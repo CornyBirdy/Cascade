@@ -52,6 +52,7 @@ mod mouseedge;
 mod mousehook;
 mod notifications;
 mod nvml;
+mod openwith;
 mod pomodoro;
 mod preview;
 mod priority;

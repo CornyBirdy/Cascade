@@ -1304,6 +1304,8 @@ pub fn init(instance: HINSTANCE, main: HWND) {
     }
     register_hotkeys(main);
     crate::snapdrag::create(instance);
+    // Windows' "Open with" box: without Explorer it lands off the screen.
+    crate::openwith::watch();
     signal_ready();
     ensure_guard();
     trial();
@@ -2053,7 +2055,7 @@ pub(crate) fn window_rect(h: HWND) -> RECT {
 
 /// What you see of window `h`: its rect without the invisible resize border
 /// Windows adds round it.
-fn visible_rect(h: HWND) -> RECT {
+pub(crate) fn visible_rect(h: HWND) -> RECT {
     let mut r = RECT::default();
     let ok = unsafe {
         DwmGetWindowAttribute(

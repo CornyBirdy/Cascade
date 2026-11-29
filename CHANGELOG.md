@@ -10,6 +10,9 @@ Settings > Updates > What's new opens the list.
 - **Files, closer to Explorer**: icons are asked of Windows at the size they're drawn (and on screen pixel for pixel), so they're sharp and not shrunk from a big picture; This PC shows Explorer's tiles (drive icon, name, usage bar and free space, under "Devices and drives"); the command bar's icons keep Windows' two-tone colours when they can be used; the tab row is plain grey instead of tinted with the wallpaper.
 - **Files shows other apps' thumbnails**: any file type something has given Explorer a thumbnail for (like OpenOSV Extras' covers for .osv clips) now gets that thumbnail in Large icons and in the details pane, through the same Windows path Explorer uses, and a type with its own icon handler gets each file's own icon in Details. Wide or tall thumbnails keep their shape instead of being squashed square, and the details pane shows a thumbnail bigger than an icon, as Explorer's preview does.
 
+**Fixed**
+- **"Open with" box stuck in the top-left corner** (shell mode): without Explorer, Windows puts its "How do you want to open this file?" box at the top-left of the screen with nearly all of it off the edge, so only "Just once" showed. Giving it the Files window as its owner (the earlier fix) doesn't change where Windows puts it. Cascade now watches for the box and moves it to the middle of the screen you were working on whenever it comes up (or grows, with "More apps") off the screen, wherever it was opened from. Once you drag it yourself it stays where you put it. `cascade.log` has an "open with:" line each time it's moved.
+
 ## 2026-11-28
 
 **New**
