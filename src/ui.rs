@@ -688,7 +688,7 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, ob
 enum RightClick {
     General,
     App { id: String, name: String, pinned: bool, windows: usize },
-    LauncherApp { target: String, pinned: bool },
+    LauncherApp { target: String, pinned: bool, uninstall: Option<crate::winset::apps::Installed> },
     Nothing,
 }
 
@@ -719,9 +719,15 @@ fn right_click(hwnd: HWND) {
             let cmd = shell::show_app_menu(hwnd, &name, pinned, windows);
             with_app(|a| a.on_app_cmd(&id, cmd));
         }
-        RightClick::LauncherApp { target, pinned } => {
+        RightClick::LauncherApp { target, pinned, uninstall } => {
             with_app(|a| a.launcher_menu = true);
-            let cmd = shell::show_pin_menu(hwnd, pinned);
+            let cmd = shell::show_pin_menu(hwnd, pinned, uninstall.is_some());
+            // Uninstalling is asked about first (the box needs the app free: not inside `with_app`).
+            // The menu stays up behind the question, then goes so the uninstaller is seen.
+            let go = match (&cmd, &uninstall) {
+                (PinCmd::Uninstall, Some(app)) => crate::winset::confirm(hwnd, &crate::winset::apps::confirm_text(app)),
+                _ => false,
+            };
             with_app(|a| {
                 a.launcher_menu = false;
                 match cmd {
@@ -730,12 +736,20 @@ fn right_click(hwnd: HWND) {
                         shell::open_as_admin(&target);
                         a.launcher.hide();
                     }
+                    PinCmd::Uninstall => {
+                        if go {
+                            a.launcher.hide();
+                        }
+                    }
                     PinCmd::None => {}
                 }
                 if a.launcher.open {
                     launcher::force_foreground(a.launcher.hwnd);
                 }
             });
+            if let (true, Some(app)) = (go, uninstall) {
+                crate::winset::apps::remove(app);
+            }
         }
         RightClick::Nothing => {}
     }
@@ -3783,8 +3797,15 @@ impl App {
                 let _ = GetCursorPos(&mut p);
                 let _ = ScreenToClient(hwnd, &mut p);
             }
-            return match self.launcher.target_at(p.x, p.y).and_then(|t| self.launcher.app_target(t)) {
-                Some(target) => RightClick::LauncherApp { pinned: self.dock.is_pinned(&target), target },
+            let t = self.launcher.target_at(p.x, p.y);
+            return match t.and_then(|t| self.launcher.app_target(t)) {
+                Some(target) => {
+                    // Only apps that have an uninstaller (and not Windows' own) get "Uninstall".
+                    let uninstall = t
+                        .and_then(|t| self.launcher.app_name(t))
+                        .and_then(|name| crate::winset::apps::find_for(&name, &target));
+                    RightClick::LauncherApp { pinned: self.dock.is_pinned(&target), target, uninstall }
+                }
                 None => RightClick::Nothing,
             };
         }
