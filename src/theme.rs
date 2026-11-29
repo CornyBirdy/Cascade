@@ -34,6 +34,38 @@ use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use crate::backdrop::Backdrop;
 use crate::gfx::{Color, Painter};
 
+/// The tones of a layered app (trial, in Files first): four depths, from the
+/// furthest back to the nearest, for dark or light. An app picks one for each
+/// part of its window (see `files::Pal::layered`) so parts read as stacked.
+/// - `sunken`: furthest back, framing the rest (title bar, status bar).
+/// - `base`: the backdrop beside the content (navigation pane).
+/// - `raised`: the surface at work (the list, the details pane).
+/// - `overlay`: nearest, what sits on the rest (the active tab and address row).
+#[derive(Clone, Copy)]
+pub struct Surfaces {
+    pub sunken: Color,
+    pub base: Color,
+    pub raised: Color,
+    pub overlay: Color,
+}
+
+const fn grey(c: u32) -> Color {
+    Color(((c >> 16) & 0xFF) as f32 / 255.0, ((c >> 8) & 0xFF) as f32 / 255.0, (c & 0xFF) as f32 / 255.0, 1.0)
+}
+
+pub const SURFACES_DARK: Surfaces =
+    Surfaces { sunken: grey(0x141414), base: grey(0x1B1B1B), raised: grey(0x242424), overlay: grey(0x2F2F2F) };
+pub const SURFACES_LIGHT: Surfaces =
+    Surfaces { sunken: grey(0xE6E6E6), base: grey(0xF0F0F0), raised: grey(0xFFFFFF), overlay: grey(0xFAFAFA) };
+
+pub fn surfaces(dark: bool) -> Surfaces {
+    if dark {
+        SURFACES_DARK
+    } else {
+        SURFACES_LIGHT
+    }
+}
+
 /// What DWM puts behind a panel.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Glass {
