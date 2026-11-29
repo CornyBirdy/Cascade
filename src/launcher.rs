@@ -54,7 +54,7 @@ pub const SETTINGS_TARGET: &str = "cascade:settings";
 /// Cascade's own apps in Start: (name, target, the flag that starts them).
 pub const OWN_APPS: [(&str, &str, &str); 12] = [
     ("Files", "cascade:files", "--files"),
-    ("Disk Usage", "cascade:disk", "--disk"),
+    ("Disk Viewer", "cascade:disk", "--disk"),
     ("Lighting", "cascade:lighting", "--rgb"),
     ("Calculator", "cascade:calc", "--calc"),
     ("Camera", "cascade:camera", "--camera"),

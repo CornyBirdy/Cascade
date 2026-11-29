@@ -53,6 +53,9 @@ pub struct Tree {
     pub indexed: bool,
     /// The walk has finished (always, for the index).
     pub done: bool,
+    /// Goes up whenever anything in the tree changes, so the window can
+    /// tell a frame that only moves its spinners from one with news in it.
+    pub changes: u64,
     stop: Arc<AtomicBool>,
 }
 
@@ -111,6 +114,7 @@ impl Tree {
     /// every folder above it, and changes their folders still to read by
     /// `pending`: all in one pass up the tree.
     fn climb(&mut self, id: usize, size: u64, files: u64, folders: u64, modified: u64, pending: i32) {
+        self.changes += 1;
         let mut at = Some(id);
         while let Some(i) = at {
             let n = &mut self.nodes[i];
@@ -141,6 +145,7 @@ impl Tree {
     /// to it alone from now on, as it's no longer joined to the tree.
     pub fn remove(&mut self, id: usize) -> bool {
         let Some(parent) = self.nodes.get(id).and_then(|n| n.parent) else { return false };
+        self.changes += 1;
         let n = &self.nodes[id];
         let (size, files, folders, pending) = (n.size, n.files, n.folders + 1, n.pending);
         self.nodes[parent].children.retain(|&k| k != id);
@@ -166,6 +171,7 @@ impl Tree {
     /// Takes `size` bytes of folder `id`'s own files off it (one of them
     /// has been deleted) and every folder above it.
     pub fn remove_file(&mut self, id: usize, size: u64) {
+        self.changes += 1;
         if let Some(n) = self.nodes.get_mut(id) {
             n.own_size = n.own_size.saturating_sub(size);
             n.own_files = n.own_files.saturating_sub(1);
@@ -194,6 +200,7 @@ impl Tree {
 
     /// Fills folder `id` in from the index's list of what's in it.
     fn fill_from_index(&mut self, id: usize, items: Vec<(String, bool, u64)>) {
+        self.changes += 1;
         self.nodes[id].read = true;
         for (name, dir, size) in items {
             if dir {
@@ -230,6 +237,7 @@ pub fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> Shared {
         nodes: vec![Node { name, size: total, pending: if indexed { 0 } else { 1 }, ..Default::default() }],
         indexed,
         done: indexed,
+        changes: 0,
         stop: stop.clone(),
     }));
     if let Some((_, items)) = top {
@@ -239,7 +247,10 @@ pub fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> Shared {
     let shared = tree.clone();
     std::thread::spawn(move || {
         walk(&shared, &stop, &wake);
-        shared.lock().unwrap_or_else(|e| e.into_inner()).done = true;
+        let mut t = shared.lock().unwrap_or_else(|e| e.into_inner());
+        t.done = true;
+        t.changes += 1;
+        drop(t);
         wake();
     });
     tree
@@ -467,6 +478,15 @@ pub fn par_walk<T: Send>(
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
+                // Below the window's own thread, so a scan that keeps every
+                // core busy (an SSD answers as fast as it's asked) never
+                // takes the time the window needs to draw and answer clicks.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
                 let mut found = Vec::new();
                 loop {
                     // The next folder to read, or the end once none is left and none is being read.
@@ -650,6 +670,7 @@ mod tests {
             nodes: vec![Node { name: "C:\\".into(), ..Default::default() }],
             indexed: false,
             done: false,
+            changes: 0,
             stop: Arc::new(AtomicBool::new(false)),
         };
         for (name, parent) in [("Users", 0), ("Windows", 0), ("you", 1)] {

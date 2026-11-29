@@ -1931,7 +1931,7 @@ impl State {
         let entries = vec![
             item(1, "Open in Terminal"),
             item(2, "Copy path"),
-            item(3, "Disk usage of this folder"),
+            item(3, "Open in Disk viewer"),
             self.pin_entry(7),
             Entry::Separator,
             item(4, "Select all"),
@@ -2405,12 +2405,39 @@ impl State {
         let px = self.px(dip);
         let item = &self.tabs[self.cur].items[i];
         let thumb = big && !item.folder && filesio::has_thumbnail(&item.path);
-        let key = if thumb { format!("thumb:{}@{px}", item.path) } else { format!("{}@{px}", item.icon_key) };
-        if let Some(b) = self.icons.get(&key) {
-            return b.clone();
+        // A folder in the big view is drawn the way Explorer does: with a
+        // peek at the pictures inside. Until that arrives (or if the shell
+        // has none) it shows its plain folder icon.
+        let folder_thumb = big
+            && item.folder
+            && !self.pc_tiles()
+            && matches!(self.tabs[self.cur].loc, Loc::Path(_))
+            && item.path.trim_end_matches('\\').len() > 2;
+        let plain = format!("{}@{px}", item.icon_key);
+        let key = if thumb {
+            format!("thumb:{}@{px}", item.path)
+        } else if folder_thumb {
+            format!("fthumb:{}@{px}", item.path)
+        } else {
+            plain.clone()
+        };
+        let path = item.path.clone();
+        let got = self.icons.get(&key).cloned();
+        if let Some(b) = got {
+            if b.is_some() || !folder_thumb {
+                return b;
+            }
+            // The shell had no preview for this folder: its plain icon.
+            return self.icons.get(&plain).cloned().flatten();
         }
         if self.asked.insert(key.clone()) {
-            let _ = self.icon_tx.send((key, item.path.clone(), thumb, px));
+            let _ = self.icon_tx.send((key, path.clone(), thumb || folder_thumb, px));
+        }
+        if folder_thumb {
+            if self.asked.insert(plain.clone()) {
+                let _ = self.icon_tx.send((plain.clone(), path, false, px));
+            }
+            return self.icons.get(&plain).cloned().flatten();
         }
         None
     }

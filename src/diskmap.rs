@@ -1,5 +1,5 @@
-//! Disk usage (`cascade.exe --disk [folder]`): what's taking the space, as a
-//! tree (TreeSize's view, see `disktree`: open folders to see what's in
+//! Disk viewer (`cascade.exe --disk [folder]`, once called Disk usage):
+//! what's taking the space, as a tree (TreeSize's view, see `disktree`: open folders to see what's in
 //! them, filling in live as it's worked out) or as a map of rectangles sized
 //! by how much each folder and file holds, with the biggest listed beside
 //! it. Click a folder to go into it, Backspace or ‹ to go back up;
@@ -34,6 +34,15 @@ const DONE: u32 = WM_APP + 1;
 const TREE_MORE: u32 = WM_APP + 2;
 /// Something sent to the Recycle Bin from here has gone (or not).
 const DELETED: u32 = WM_APP + 3;
+/// The map's count of files while it adds a folder up.
+const TIMER_COUNT: usize = 1;
+/// The tree's spinners and the bar along the bottom while it's worked
+/// out: a frame every tick of Windows' clock (15.6 ms), whatever the scan
+/// is doing, rather than only when a folder has been read.
+const TIMER_SPIN: usize = 2;
+/// How often the tree's rows take in what the scan has found since (the
+/// spinners turn every frame in between).
+const NEWS_EVERY: std::time::Duration = std::time::Duration::from_millis(150);
 /// The tree's rows and header.
 const TREE_ROW: f32 = 26.0;
 const TREE_HEAD: f32 = 30.0;
@@ -86,7 +95,10 @@ struct State {
     tree_scroll: f32,
     tree_sel: Option<crate::disktree::Row>,
     tree_hot: Option<usize>,
-    tree_rows: Vec<(crate::disktree::Row, usize)>,
+    /// The tree as last drawn (its rows are what clicks land on).
+    snap: TreeSnap,
+    /// The spinners' timer is running.
+    spinning: bool,
     /// How the tree's folders are ordered (a click on a column's title).
     tree_sort: crate::disktree::Sort,
     /// The toolbar button under the pointer.
@@ -222,7 +234,7 @@ impl State {
             }
         });
         unsafe {
-            SetTimer(Some(self.hwnd), 1, 250, None);
+            SetTimer(Some(self.hwnd), TIMER_COUNT, 250, None);
         }
         appwin::redraw(self.hwnd);
     }
@@ -239,6 +251,9 @@ impl State {
         }));
         self.open.clear();
         self.open.insert(0);
+        // Read the new tree on the next frame (a new tree can be given the
+        // old one's address).
+        self.snap.key = None;
         self.tree_scroll = 0.0;
         self.tree_sel = None;
         self.tree_hot = None;
@@ -257,11 +272,14 @@ impl State {
     /// The tree's row at `y`, if there's one there.
     fn tree_row_at(&self, y: f32) -> Option<usize> {
         let top = TOP + TOOL_H + TREE_HEAD;
-        if y < top {
+        let (_, h) = appwin::client(self.hwnd);
+        // Not below the tree's panel either (the status line), where a row
+        // scrolled out of sight would be.
+        if y < top || y >= h - STATUS - 6.0 {
             return None;
         }
-        let i = ((y - top + self.tree_scroll) / TREE_ROW).floor() as usize;
-        (i < self.tree_rows.len()).then_some(i)
+        let i = ((y - top + self.snap.scroll) / TREE_ROW).floor() as usize;
+        (i < self.snap.rows.len()).then_some(i)
     }
 
     /// The toolbar button at (x, y), if there is one.
@@ -364,19 +382,29 @@ impl State {
         true
     }
 
-    /// A click in the tree: on a folder's arrow opens or closes it, and so
+    /// A press in the tree: on a folder's arrow opens or closes it, and so
     /// does a double-click (`double`) on the rest of the row. A quick
     /// second click on the arrow comes as a double-click, and the first
     /// click has opened (or closed) it already, so it's left at that:
     /// before, the double-click undid the first click.
+    ///
+    /// It's the press that counts (as in Explorer's folder tree), on the
+    /// rows as they were last drawn: while the tree is still being worked
+    /// out its folders move as their sizes climb, and the row under the
+    /// pointer when the button came up again could be another one.
     fn tree_click(&mut self, x: f32, y: f32, double: bool) {
         use crate::disktree::Row;
         let Some(i) = self.tree_row_at(y) else { return };
-        let (row, depth) = self.tree_rows[i];
+        let (row, depth) = self.snap.rows[i];
         self.tree_sel = Some(row);
         if let Row::Folder(id) = row {
-            let arrow = 12.0 + depth as f32 * 18.0;
-            let on_arrow = x >= arrow && x < arrow + 20.0;
+            // Where the arrow is drawn (see `paint_tree`: the panel's edge,
+            // then the indent, then the arrow's middle 8 in), with room
+            // round it. This used to leave out the panel's edge, so the
+            // spot taken for the arrow ended in the arrow's middle and a
+            // click on its right half only picked the row.
+            let arrow = 12.0 + 12.0 + depth as f32 * 18.0 + 8.0;
+            let on_arrow = (x - arrow).abs() < 12.0;
             if on_arrow != double && !self.open.remove(&id) {
                 if let Some(t) = &self.tree {
                     t.lock().unwrap_or_else(|e| e.into_inner()).read_from_index(id);
@@ -392,7 +420,7 @@ impl State {
         use crate::disktree::Row;
         use crate::menu::{item, show, Entry, Place};
         let Some(i) = self.tree_row_at(y) else { return };
-        let (row, _) = self.tree_rows[i];
+        let (row, _) = self.snap.rows[i];
         let Some(tree) = self.tree.clone() else { return };
         let id = match row {
             Row::Folder(id) | Row::Files(id) => id,
@@ -512,7 +540,7 @@ impl State {
             }
         }
         unsafe {
-            let _ = KillTimer(Some(self.hwnd), 1);
+            let _ = KillTimer(Some(self.hwnd), TIMER_COUNT);
         }
         appwin::redraw(self.hwnd);
     }
@@ -640,30 +668,167 @@ fn colour(name: &str, dir: bool, i: usize) -> Color {
     }
 }
 
-/// Draws the tree in (x, y, w, h): a header, then its rows from `scroll` down.
+/// One row of the tree as it's drawn, read out of the tree (see `TreeSnap`).
+struct RowView {
+    folder: bool,
+    /// Its arrow, open or not (a folder with anything in it).
+    arrow: Option<bool>,
+    /// Something in it not read yet: a spinner on its icon.
+    busy: bool,
+    name: String,
+    size: u64,
+    /// Its share of the folder above (0 to 1).
+    share: f32,
+    files: String,
+    folders: String,
+    modified: String,
+}
+
+/// What the tree shows, read out of it in one go: the window draws from
+/// this, so drawing never holds the tree (the scan's threads wait while
+/// it's held), and a frame that only turns the spinners neither reads the
+/// tree nor puts its folders in order again. Read again at once when what's
+/// asked for changes (a folder opened, scrolled, another order), and at
+/// most every `NEWS_EVERY` for what the scan has found.
+#[derive(Default)]
+struct TreeSnap {
+    /// What it was read for: the tree (its address), the order, how far
+    /// it's scrolled and how tall the rows' room is (as bits), and the
+    /// open folders.
+    key: Option<(usize, crate::disktree::Sort, u32, u32)>,
+    open: std::collections::HashSet<usize>,
+    /// The tree's `changes` when it was read, and when.
+    changes: u64,
+    at: Option<std::time::Instant>,
+    /// Every row, and each one's last child (for the tree's lines).
+    rows: Vec<(crate::disktree::Row, usize)>,
+    last_child: Vec<Option<usize>>,
+    /// How far it's scrolled (kept within the rows), the first row in sight
+    /// and those in sight.
+    scroll: f32,
+    first: usize,
+    shown: Vec<RowView>,
+    done: bool,
+    indexed: bool,
+    stopped: bool,
+    /// The top folder: size, files, folders.
+    root: (u64, u64, u64),
+}
+
+impl TreeSnap {
+    /// Reads `tree` again if what's shown has changed or there's news from
+    /// the scan, for rows in `room` (the panel's height under its header).
+    #[allow(clippy::too_many_arguments)]
+    fn refresh(
+        &mut self,
+        tree: &crate::disktree::Shared,
+        open: &std::collections::HashSet<usize>,
+        sort: crate::disktree::Sort,
+        scroll: f32,
+        room: f32,
+    ) {
+        let key = (Arc::as_ptr(tree) as usize, sort, scroll.to_bits(), room.to_bits());
+        let asked = self.key != Some(key) || self.open != *open;
+        let t = if asked {
+            tree.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            // Only news from the scan to take in: not if a scan thread has the
+            // tree right now (the spinners keep turning; the next frame tries
+            // again), nor more often than `NEWS_EVERY` while the scan runs
+            // (the spinners' timer brings the next frame; once it's over,
+            // news such as a delete shows at once).
+            if !self.done && self.at.is_some_and(|at| at.elapsed() < NEWS_EVERY) {
+                return;
+            }
+            let Ok(t) = tree.try_lock() else { return };
+            if t.changes == self.changes {
+                return;
+            }
+            t
+        };
+        self.key = Some(key);
+        if asked {
+            self.open = open.clone();
+        }
+        self.changes = t.changes;
+        self.at = Some(std::time::Instant::now());
+        self.rows = crate::disktree::rows(&t, open, sort);
+        self.last_child = crate::disktree::last_children(&self.rows);
+        self.done = t.done;
+        self.indexed = t.indexed;
+        self.stopped = t.stopped();
+        let r = &t.nodes[0];
+        self.root = (r.size, r.files, r.folders);
+        let max = (self.rows.len() as f32 * TREE_ROW - room).max(0.0);
+        self.scroll = scroll.min(max);
+        self.first = (self.scroll / TREE_ROW).floor().max(0.0) as usize;
+        let count = (room / TREE_ROW).ceil() as usize + 1;
+        self.shown = self.rows.iter().skip(self.first).take(count).map(|&(row, _)| view(&t, open, row)).collect();
+    }
+}
+
+/// Row `row` of tree `t`, as it's drawn.
+fn view(t: &crate::disktree::Tree, open: &std::collections::HashSet<usize>, row: crate::disktree::Row) -> RowView {
+    use crate::disktree::Row;
+    let id = match row {
+        Row::Folder(id) | Row::Files(id) => id,
+    };
+    let n = &t.nodes[id];
+    let counts = !t.indexed || matches!(row, Row::Files(_));
+    match row {
+        Row::Folder(id) => {
+            let parent_size = n.parent.map_or(n.size, |p| t.nodes[p].size);
+            let has = !n.children.is_empty() || n.own_files > 0 || (t.indexed && !n.read);
+            RowView {
+                folder: true,
+                arrow: has.then(|| open.contains(&id)),
+                busy: n.pending > 0 && !t.done,
+                name: n.name.clone(),
+                size: n.size,
+                share: if id == 0 { 1.0 } else { n.size as f32 / parent_size.max(1) as f32 },
+                files: if counts { n.files.to_string() } else { String::new() },
+                folders: if counts { n.folders.to_string() } else { String::new() },
+                modified: crate::disktree::date(n.modified),
+            }
+        }
+        Row::Files(_) => {
+            let k = n.own_files;
+            RowView {
+                folder: false,
+                arrow: None,
+                busy: false,
+                name: format!("[{k} File{}]", if k == 1 { "" } else { "s" }),
+                size: n.own_size,
+                share: n.own_size as f32 / n.size.max(1) as f32,
+                files: k.to_string(),
+                folders: String::new(),
+                modified: crate::disktree::date(0),
+            }
+        }
+    }
+}
+
+/// Draws the tree in (x, y, w, h) from `snap`: a header, then its rows.
 #[allow(clippy::too_many_arguments)]
 fn paint_tree(
     p: &crate::gfx::Painter,
     f: &crate::gfx::Fonts,
     area: (f32, f32, f32, f32),
-    t: &crate::disktree::Tree,
-    rows: &[(crate::disktree::Row, usize)],
-    open: &std::collections::HashSet<usize>,
-    scroll: f32,
+    snap: &TreeSnap,
     sel: Option<crate::disktree::Row>,
     hot: Option<usize>,
     icons: Option<&(ID2D1Bitmap, ID2D1Bitmap)>,
     sort: crate::disktree::Sort,
 ) {
-    use crate::disktree::{Row, Sort};
+    use crate::disktree::Sort;
     let (x, y, w, h) = area;
+    let (rows, scroll) = (&snap.rows, snap.scroll);
     // Kept small: seconds since 1970 times 6 is ~1e10, where an f32 can't tell
     // one angle from the next, so the arc used to collapse to nothing and only
     // its dark backing disc showed.
     let spin = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| (d.as_secs_f64() * 6.0) % std::f64::consts::TAU) as f32;
-    let last_child = crate::disktree::last_children(rows);
     p.rrect(x, y, w, h, 8.0, PANEL);
     // The header.
     let fixed: f32 = TREE_COLS.iter().map(|c| c.1).sum();
@@ -693,13 +858,11 @@ fn paint_tree(
     // The rows.
     let top = y + TREE_HEAD;
     p.clip(x, top, w, h - TREE_HEAD);
-    let first = (scroll / TREE_ROW).floor().max(0.0) as usize;
-    let count = ((h - TREE_HEAD) / TREE_ROW).ceil() as usize + 1;
     // The tree's lines: from each open folder down to its last child, with a
     // short line across to each child, as TreeSize and Explorer draw them.
     let line = Color::white(0.16);
     let row_y = |i: usize| top + i as f32 * TREE_ROW - scroll;
-    for (i, last) in last_child.iter().enumerate() {
+    for (i, last) in snap.last_child.iter().enumerate() {
         let Some(last) = *last else { continue };
         let (y0, y1) = (row_y(i) + TREE_ROW - 5.0, row_y(last) + TREE_ROW / 2.0);
         if y1 < top || y0 > y + h {
@@ -716,22 +879,10 @@ fn paint_tree(
             }
         }
     }
-    for (i, &(row, depth)) in rows.iter().enumerate().skip(first).take(count) {
+    for (k, v) in snap.shown.iter().enumerate() {
+        let i = snap.first + k;
+        let Some(&(row, depth)) = rows.get(i) else { break };
         let ry = top + i as f32 * TREE_ROW - scroll;
-        let (node, parent_size) = match row {
-            Row::Folder(id) => {
-                let n = &t.nodes[id];
-                (n, n.parent.map_or(n.size, |p| t.nodes[p].size))
-            }
-            Row::Files(id) => (&t.nodes[id], t.nodes[id].size),
-        };
-        let (name, size, files, folders, modified) = match row {
-            Row::Folder(_) => (node.name.clone(), node.size, node.files, node.folders, node.modified),
-            Row::Files(_) => {
-                let n = node.own_files;
-                (format!("[{n} File{}]", if n == 1 { "" } else { "s" }), node.own_size, n, 0, 0)
-            }
-        };
         if sel == Some(row) {
             p.rrect(x + 6.0, ry + 1.0, w - 12.0, TREE_ROW - 2.0, 4.0, BAR.alpha(0.30));
         } else if hot == Some(i) {
@@ -742,78 +893,68 @@ fn paint_tree(
         }
         let ix = x + 12.0 + depth as f32 * 18.0;
         // The arrow: open or closed, for a folder with anything in it.
-        if let Row::Folder(id) = row {
-            let n = &t.nodes[id];
-            let has = !n.children.is_empty() || n.own_files > 0 || (t.indexed && !n.read);
-            if has {
-                let (ax, ay) = (ix + 8.0, ry + TREE_ROW / 2.0);
-                let c = Color::white(0.65);
-                if open.contains(&id) {
-                    p.line(ax - 4.0, ay - 2.0, ax, ay + 2.0, c, 1.4);
-                    p.line(ax, ay + 2.0, ax + 4.0, ay - 2.0, c, 1.4);
-                } else {
-                    p.line(ax - 2.0, ay - 4.0, ax + 2.0, ay, c, 1.4);
-                    p.line(ax + 2.0, ay, ax - 2.0, ay + 4.0, c, 1.4);
-                }
+        if let Some(open) = v.arrow {
+            let (ax, ay) = (ix + 8.0, ry + TREE_ROW / 2.0);
+            let c = Color::white(0.65);
+            if open {
+                p.line(ax - 4.0, ay - 2.0, ax, ay + 2.0, c, 1.4);
+                p.line(ax, ay + 2.0, ax + 4.0, ay - 2.0, c, 1.4);
+            } else {
+                p.line(ax - 2.0, ay - 4.0, ax + 2.0, ay, c, 1.4);
+                p.line(ax + 2.0, ay, ax - 2.0, ay + 4.0, c, 1.4);
             }
         }
         // Windows' own folder icon, or its document icon for the loose files.
         let (gx, gy) = (ix + 22.0, ry + 7.0);
-        match (row, icons) {
-            (Row::Folder(_), Some((folder, _))) => p.image(folder, gx - 1.0, ry + 4.0, 18.0, 18.0, 1.0),
-            (Row::Files(_), Some((_, file))) => p.image(file, gx - 1.0, ry + 4.0, 18.0, 18.0, 1.0),
-            (Row::Folder(_), None) => {
+        match (v.folder, icons) {
+            (true, Some((folder, _))) => p.image(folder, gx - 1.0, ry + 4.0, 18.0, 18.0, 1.0),
+            (false, Some((_, file))) => p.image(file, gx - 1.0, ry + 4.0, 18.0, 18.0, 1.0),
+            (true, None) => {
                 p.rrect(gx, gy, 7.0, 3.0, 1.0, Color(0.96, 0.75, 0.25, 1.0));
                 p.rrect(gx, gy + 2.0, 16.0, 11.0, 2.0, Color(0.98, 0.80, 0.32, 1.0));
             }
-            (Row::Files(_), None) => {
+            (false, None) => {
                 p.rrect(gx + 2.0, gy - 1.0, 11.0, 14.0, 2.0, Color::white(0.75));
             }
         }
         // Still being worked out (something in it not read yet): a spinning arc on its icon.
-        if let Row::Folder(id) = row {
-            if t.nodes[id].pending > 0 && !t.done {
-                let (sx, sy) = (gx + 14.0, ry + 18.0);
-                p.circle(sx, sy, 5.5, Color(0.12, 0.12, 0.13, 0.9));
-                p.arc(sx, sy, 3.5, spin, spin + 4.2, BAR, 1.8);
-            }
+        if v.busy {
+            let (sx, sy) = (gx + 14.0, ry + 18.0);
+            p.circle(sx, sy, 5.5, Color(0.12, 0.12, 0.13, 0.9));
+            p.arc(sx, sy, 3.5, spin, spin + 4.2, BAR, 1.8);
         }
         // Its size on a bar for its share of the folder above, as TreeSize
         // shows it beside the name, then the name.
-        let share = if matches!(row, Row::Folder(0)) { 1.0 } else { size as f32 / parent_size.max(1) as f32 };
+        let share = v.share.clamp(0.0, 1.0);
         let (sbx, sbw) = (gx + 24.0, 70.0);
         p.rrect(sbx, ry + 4.0, sbw, TREE_ROW - 8.0, 3.0, Color::white(0.05));
-        p.rrect(sbx, ry + 4.0, (sbw * share.clamp(0.0, 1.0)).max(2.0), TREE_ROW - 8.0, 3.0, Color::white(0.16));
-        p.text(&size_text(size), &f.small, sbx, ry, sbw - 6.0, TREE_ROW, Align::Right, Color::white(0.92));
+        p.rrect(sbx, ry + 4.0, (sbw * share).max(2.0), TREE_ROW - 8.0, 3.0, Color::white(0.16));
+        let size = size_text(v.size);
+        p.text(&size, &f.small, sbx, ry, sbw - 6.0, TREE_ROW, Align::Right, Color::white(0.92));
         let tx = sbx + sbw + 8.0;
         let name_room = (x + 8.0 + name_w - tx - 8.0).max(0.0);
-        let bold = depth <= 1 && matches!(row, Row::Folder(_));
+        let bold = depth <= 1 && v.folder;
         let font = if bold { &f.title } else { &f.body };
-        p.text(&name, font, tx, ry, name_room, TREE_ROW, Align::Left, Color::white(if bold { 0.97 } else { 0.86 }));
+        p.text(&v.name, font, tx, ry, name_room, TREE_ROW, Align::Left, Color::white(if bold { 0.97 } else { 0.86 }));
         // The numbers.
         let mut cx = x + 8.0 + name_w;
         let cell = |cx: f32, cw: f32, text: &str| {
             p.text(text, &f.small, cx, ry, cw - 12.0, TREE_ROW, Align::Right, Color::white(0.75));
         };
-        cell(cx, TREE_COLS[0].1, &size_text(size));
+        cell(cx, TREE_COLS[0].1, &size);
         cx += TREE_COLS[0].1;
-        let counts = !t.indexed || matches!(row, Row::Files(_));
-        cell(cx, TREE_COLS[1].1, &if counts { files.to_string() } else { String::new() });
+        cell(cx, TREE_COLS[1].1, &v.files);
         cx += TREE_COLS[1].1;
-        cell(
-            cx,
-            TREE_COLS[2].1,
-            &if counts && matches!(row, Row::Folder(_)) { folders.to_string() } else { String::new() },
-        );
+        cell(cx, TREE_COLS[2].1, &v.folders);
         cx += TREE_COLS[2].1;
         // % of the folder above, as a blue bar with the number on it.
         let (bx, bw) = (cx + 8.0, TREE_COLS[3].1 - 16.0);
         p.rrect(bx, ry + 5.0, bw, TREE_ROW - 10.0, 3.0, Color::white(0.06));
-        p.rrect(bx, ry + 5.0, bw * share.clamp(0.0, 1.0), TREE_ROW - 10.0, 3.0, BAR.alpha(0.85));
+        p.rrect(bx, ry + 5.0, bw * share, TREE_ROW - 10.0, 3.0, BAR.alpha(0.85));
         p.stroke_rrect(bx + 0.5, ry + 5.5, bw - 1.0, TREE_ROW - 11.0, 3.0, Color::white(0.10), 1.0);
-        p.text(&format!("{:.1} %", share * 100.0), &f.small, bx, ry, bw, TREE_ROW, Align::Center, Color::white(0.92));
+        p.text(&format!("{:.1} %", v.share * 100.0), &f.small, bx, ry, bw, TREE_ROW, Align::Center, Color::white(0.92));
         cx += TREE_COLS[3].1;
-        cell(cx, TREE_COLS[4].1, &crate::disktree::date(modified));
+        cell(cx, TREE_COLS[4].1, &v.modified);
     }
     p.unclip();
     // Scrollbar.
@@ -830,10 +971,17 @@ fn paint(s: &mut State) {
     let hwnd = s.hwnd;
     let tree_view = s.tree_view;
     let tree = s.tree.clone();
-    let open = s.open.clone();
     let (tree_scroll, tree_sel, tree_hot) = (s.tree_scroll, s.tree_sel, s.tree_hot);
     let (tree_sort, tool_hot) = (s.tree_sort, s.tool_hot);
-    let mut tree_rows = Vec::new();
+    // The tree's rows, read again only when there's something new to show
+    // (see `TreeSnap`): a frame that only turns the spinners doesn't wait on
+    // the scan's threads for the tree.
+    if let (true, Some(t)) = (tree_view, &tree) {
+        let (_, h) = appwin::client(hwnd);
+        let room = h - TOP - STATUS - 6.0 - TOOL_H - TREE_HEAD;
+        s.snap.refresh(t, &s.open, tree_sort, tree_scroll, room);
+    }
+    let snap = std::mem::take(&mut s.snap);
     let stock = s.stock.clone();
     let drives = s.drives.clone();
     let path_text = s.path.to_string_lossy().into_owned();
@@ -886,13 +1034,13 @@ fn paint(s: &mut State) {
         }
         let (mx, my, mw, mh) = (12.0, TOP, w - LIST_W - 24.0, h - TOP - STATUS - 6.0);
         if tree_view {
-            let Some(tree) = &tree else { return };
-            let t = tree.lock().unwrap_or_else(|e| e.into_inner());
-            tree_rows = crate::disktree::rows(&t, &open, tree_sort);
+            if tree.is_none() {
+                return;
+            }
             // The toolbar.
             for (i, (glyph, label, bw)) in TOOLS.iter().enumerate() {
                 let bx = tool_x(i);
-                let enabled = i != 1 || !t.done;
+                let enabled = i != 1 || !snap.done;
                 let lit = tool_hot == Some(i) && enabled;
                 p.rrect(bx, TOP + 4.0, *bw, TOOL_H - 12.0, 6.0, Color::white(if lit { 0.10 } else { 0.05 }));
                 let ink = Color::white(if enabled { 0.92 } else { 0.35 });
@@ -916,27 +1064,13 @@ fn paint(s: &mut State) {
                 p.text(label, &f.body, bx + 32.0, TOP + 4.0, bw - 36.0, TOOL_H - 12.0, Align::Left, ink);
             }
             let (ty, th) = (TOP + TOOL_H, mh - TOOL_H);
-            let max = (tree_rows.len() as f32 * TREE_ROW - (th - TREE_HEAD)).max(0.0);
-            let scroll = tree_scroll.min(max);
             let icons = stock.as_ref().and_then(|(folder, file)| {
                 Some((p.bitmap(TREE_ICON, TREE_ICON, folder)?, p.bitmap(TREE_ICON, TREE_ICON, file)?))
             });
-            paint_tree(
-                p,
-                f,
-                (12.0, ty, w - 24.0, th),
-                &t,
-                &tree_rows,
-                &open,
-                scroll,
-                tree_sel,
-                tree_hot,
-                icons.as_ref(),
-                tree_sort,
-            );
-            let root = &t.nodes[0];
+            paint_tree(p, f, (12.0, ty, w - 24.0, th), &snap, tree_sel, tree_hot, icons.as_ref(), tree_sort);
+            let (size, files, folders) = snap.root;
             // Working it out: a bar running along the bottom.
-            if !t.done {
+            if !snap.done {
                 let run = (std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0.0, |d| d.as_secs_f32())
@@ -945,23 +1079,16 @@ fn paint(s: &mut State) {
                 p.rrect(12.0, h - STATUS - 2.0, w - 24.0, 2.0, 1.0, Color::white(0.06));
                 p.rrect(12.0 + (w - 24.0) * run * 0.8, h - STATUS - 2.0, (w - 24.0) * 0.2, 2.0, 1.0, BAR);
             }
-            let status = if t.indexed {
-                format!("{} \u{b7} from the file index, so it's all here already", size_text(root.size))
-            } else if t.done && t.stopped() {
-                format!(
-                    "Stopped \u{b7} {} so far \u{b7} {} files \u{b7} {} folders",
-                    size_text(root.size),
-                    root.files,
-                    root.folders
-                )
-            } else if t.done {
-                format!("{} \u{b7} {} files \u{b7} {} folders", size_text(root.size), root.files, root.folders)
+            let status = if snap.indexed {
+                format!("{} \u{b7} from the file index, so it's all here already", size_text(size))
+            } else if snap.done && snap.stopped {
+                format!("Stopped \u{b7} {} so far \u{b7} {files} files \u{b7} {folders} folders", size_text(size))
+            } else if snap.done {
+                format!("{} \u{b7} {files} files \u{b7} {folders} folders", size_text(size))
             } else {
                 format!(
-                    "Working it out\u{2026} {} so far \u{b7} {} files \u{b7} {} folders found",
-                    size_text(root.size),
-                    root.files,
-                    root.folders
+                    "Working it out\u{2026} {} so far \u{b7} {files} files \u{b7} {folders} folders found",
+                    size_text(size)
                 )
             };
             p.text(&status, &f.small, 14.0, h - STATUS + 6.0, w - 28.0, 18.0, Align::Left, Color::white(0.6));
@@ -1067,8 +1194,18 @@ fn paint(s: &mut State) {
         p.text(&status, &f.small, 14.0, h - STATUS + 6.0, w - 28.0, 18.0, Align::Left, Color::white(0.6));
     });
     s.rects = rects;
-    if tree_view {
-        s.tree_rows = tree_rows;
+    // The spinners turn on a timer of their own while the tree is worked out.
+    let spin = tree_view && tree.is_some() && !snap.done;
+    s.snap = snap;
+    if spin != s.spinning {
+        s.spinning = spin;
+        unsafe {
+            if spin {
+                SetTimer(Some(hwnd), TIMER_SPIN, 15, None);
+            } else {
+                let _ = KillTimer(Some(hwnd), TIMER_SPIN);
+            }
+        }
     }
 }
 
@@ -1089,7 +1226,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if s.tree_view {
                     let (_, h) = appwin::client(hwnd);
                     let view = h - TOP - STATUS - 6.0 - TOOL_H - TREE_HEAD;
-                    let max = (s.tree_rows.len() as f32 * TREE_ROW - view).max(0.0);
+                    let max = (s.snap.rows.len() as f32 * TREE_ROW - view).max(0.0);
                     s.tree_scroll = (s.tree_scroll - delta / 120.0 * TREE_ROW * 3.0).clamp(0.0, max);
                     appwin::redraw(hwnd);
                 }
@@ -1119,6 +1256,19 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if h != s.hovered {
                     s.hovered = h;
                     appwin::redraw(hwnd);
+                }
+            });
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = appwin::mouse(hwnd, lp);
+            with(|s| {
+                // A new press: whatever came before is over (a double-click
+                // whose release came outside the window used to leave the
+                // next click's release skipped).
+                s.skip_up = false;
+                // A row of the tree answers the press (see `tree_click`).
+                if s.tree_view && y >= TOP && s.tool_at(x, y).is_none() {
+                    s.tree_click(x, y, false);
                 }
             });
         }
@@ -1153,10 +1303,8 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                         s.tool(i);
                         return;
                     }
-                    if s.tree_header(x, y, w) {
-                        return;
-                    }
-                    s.tree_click(x, y, false);
+                    // (A row answered the press already.)
+                    s.tree_header(x, y, w);
                     return;
                 }
                 if let Some(i) = s.hit(x, y) {
@@ -1215,7 +1363,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 pub fn run(start: Option<String>) {
     appwin::init();
     let Ok(gfx) = Gfx::new() else { return };
-    let Some(hwnd) = appwin::create(w!("CascadeDisk"), "Disk usage", 1180, 760, Some(proc)) else { return };
+    let Some(hwnd) = appwin::create(w!("CascadeDisk"), "Disk viewer", 1180, 760, Some(proc)) else { return };
     appwin::identity(hwnd, "Cascade.DiskUsage");
     let path = PathBuf::from(start.unwrap_or_else(|| "C:\\".into()));
     STATE.with(|s| {
@@ -1235,7 +1383,8 @@ pub fn run(start: Option<String>) {
             tree_scroll: 0.0,
             tree_sel: None,
             tree_hot: None,
-            tree_rows: Vec::new(),
+            snap: TreeSnap::default(),
+            spinning: false,
             tree_sort: crate::disktree::Sort::Size,
             tool_hot: None,
             stock: crate::disktree::stock_icons(TREE_ICON),
