@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-11-29
+
+**Changed**
+- **Files, closer to Explorer**: icons are asked of Windows at the size they're drawn (and on screen pixel for pixel), so they're sharp and not shrunk from a big picture; This PC shows Explorer's tiles (drive icon, name, usage bar and free space, under "Devices and drives"); the command bar's icons keep Windows' two-tone colours when they can be used; the tab row is plain grey instead of tinted with the wallpaper.
+
 ## 2026-11-28
 
 **New**

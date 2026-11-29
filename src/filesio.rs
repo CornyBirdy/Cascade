@@ -493,13 +493,15 @@ pub fn load(loc: &Loc, show_hidden: bool) -> Vec<Item> {
 // --------------------------------------------------------------- icons --
 
 /// Asks for icons and thumbnails on a thread of its own: send (key, path,
-/// thumbnail), get (key, premultiplied BGRA 96 x 96) back through `done`,
-/// which is told with a message to `hwnd`.
-/// Icons that have come back: (key, pixels).
-pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+/// thumbnail, size in pixels), get (key, premultiplied BGRA `size` square,
+/// size) back through `done`, which is told with a message to `hwnd`. The
+/// shell is asked for the size wanted, so it draws (or picks) the icon at
+/// that size and nothing is shrunk afterwards.
+/// Icons that have come back: (key, pixels, size).
+pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>, u32)>>>;
 
-pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool)>, Arrived) {
-    let (tx, rx) = channel::<(String, String, bool)>();
+pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool, u32)>, Arrived) {
+    let (tx, rx) = channel::<(String, String, bool, u32)>();
     let done = std::sync::Arc::new(Mutex::new(Vec::new()));
     let out = done.clone();
     let hwnd = hwnd.0 as isize;
@@ -509,11 +511,11 @@ pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool)>, Arr
         else {
             return;
         };
-        while let Ok((key, path, thumb)) = rx.recv() {
+        while let Ok((key, path, thumb, size)) = rx.recv() {
             let target = path.clone();
-            let pixels = image(&wic, &target, thumb).unwrap_or_default();
+            let pixels = image(&wic, &target, thumb, size).unwrap_or_default();
             if let Ok(mut d) = out.lock() {
-                d.push((key, pixels));
+                d.push((key, pixels, size));
             }
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(HWND(hwnd as *mut _)),
@@ -526,16 +528,18 @@ pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool)>, Arr
     (tx, done)
 }
 
-unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool) -> Option<Vec<u8>> {
+unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> Option<Vec<u8>> {
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     let factory: IShellItemImageFactory = item.cast().ok()?;
-    let size = SIZE { cx: crate::icons::ICON_SIZE as i32, cy: crate::icons::ICON_SIZE as i32 };
-    let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0) };
-    let hbmp = factory.GetImage(size, flags).ok()?;
+    let size = SIZE { cx: px as i32, cy: px as i32 };
+    // A thumbnail may come back bigger; an icon asked for at its own size
+    // comes at exactly that (the shell picks its nearest drawing of it).
+    let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
+    let hbmp = factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK)).ok()?;
     let r = wic
         .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)
         .ok()
-        .and_then(|b| crate::icons::to_pixels(wic, &b).ok());
+        .and_then(|b| crate::icons::to_pixels_sized(wic, &b, px).ok());
     let _ = DeleteObject(hbmp.into());
     r
 }

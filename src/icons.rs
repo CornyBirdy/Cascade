@@ -314,11 +314,16 @@ unsafe fn own_icon(wic: &IWICImagingFactory) -> Result<Vec<u8>> {
 
 /// Scales a bitmap to ICON_SIZE square, premultiplied BGRA.
 pub(crate) unsafe fn to_pixels(wic: &IWICImagingFactory, bmp: &IWICBitmap) -> Result<Vec<u8>> {
+    to_pixels_sized(wic, bmp, ICON_SIZE)
+}
+
+/// Scales a bitmap to `size` square, premultiplied BGRA (as is, if it's that size already).
+pub(crate) unsafe fn to_pixels_sized(wic: &IWICImagingFactory, bmp: &IWICBitmap, size: u32) -> Result<Vec<u8>> {
     // Fant both ways: a cubic grows small icons a little sharper, but rings
     // at their see-through edges, which reads as a faint outline.
     let mode = WICBitmapInterpolationModeFant;
     let scaler = wic.CreateBitmapScaler()?;
-    scaler.Initialize(bmp, ICON_SIZE, ICON_SIZE, mode)?;
+    scaler.Initialize(bmp, size, size, mode)?;
     let conv = wic.CreateFormatConverter()?;
     conv.Initialize(
         &scaler,
@@ -328,8 +333,8 @@ pub(crate) unsafe fn to_pixels(wic: &IWICImagingFactory, bmp: &IWICBitmap) -> Re
         0.0,
         WICBitmapPaletteTypeCustom,
     )?;
-    let mut px = vec![0u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
-    conv.CopyPixels(std::ptr::null(), ICON_SIZE * 4, &mut px)?;
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    conv.CopyPixels(std::ptr::null(), size * 4, &mut px)?;
     Ok(px)
 }
 
