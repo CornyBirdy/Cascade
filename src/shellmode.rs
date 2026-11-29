@@ -2499,7 +2499,7 @@ fn start_program(file: &str, args: &str) {
 }
 
 /// Where a shortcut (.lnk) points.
-unsafe fn link_target(path: &Path) -> Option<String> {
+pub(crate) unsafe fn link_target(path: &Path) -> Option<String> {
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
     let file: IPersistFile = link.cast().ok()?;
     file.Load(&HSTRING::from(path.as_os_str()), STGM_READ).ok()?;

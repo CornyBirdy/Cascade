@@ -789,6 +789,15 @@ impl Launcher {
         (s != SETTINGS_TARGET).then_some(s)
     }
 
+    /// The name of the app behind a target (see `app_target`).
+    pub fn app_name(&self, t: Target) -> Option<String> {
+        match t {
+            Target::Pinned(i) => self.pinned.get(i).map(|p| p.1.clone()),
+            Target::App(i) => self.apps.get(i).map(|a| a.name.clone()),
+            _ => None,
+        }
+    }
+
     fn icon_id<'a>(&'a self, target: &'a str) -> &'a str {
         // Cascade's own apps each have their own icon (see `appicons`).
         const ICONS: [(&str, &str); 13] = [

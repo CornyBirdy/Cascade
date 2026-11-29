@@ -14,14 +14,16 @@ use super::{confirm, reg_dword, reg_text, set_reg_binary, subkeys};
 use crate::{config, msg};
 
 /// Something that can be uninstalled.
-struct Installed {
+pub(crate) struct Installed {
     name: String,
     /// Who made it and how big it is, shown beside its name.
     hint: String,
+    /// The folder a desktop program is installed in (empty if it doesn't say).
+    location: String,
     how: Remove,
 }
 
-enum Remove {
+pub(crate) enum Remove {
     /// A desktop program's own uninstaller (its command) and the registry key
     /// it's listed under (which goes when it has been uninstalled).
     Command(String, HKEY, String, REG_SAM_FLAGS),
@@ -54,6 +56,14 @@ fn programs() -> Vec<Installed> {
             let name = read("DisplayName");
             let cmd = read("UninstallString");
             let publisher = read("Publisher");
+            let location = read("InstallLocation")
+                .or_else(|| {
+                    // Else the folder of the icon it names ("C:\\App\\app.exe,0").
+                    let icon = read("DisplayIcon")?;
+                    let icon = icon.rsplit_once(',').map_or(icon.as_str(), |(p, _)| p).trim_matches('"').to_string();
+                    Path::new(&icon).parent().map(|d| d.to_string_lossy().into_owned())
+                })
+                .unwrap_or_default();
             let release = read("ReleaseType");
             let parent = read("ParentKeyName");
             let system = reg_dword(h, "", "SystemComponent") == Some(1);
@@ -79,38 +89,101 @@ fn programs() -> Vec<Installed> {
                 .flatten()
                 .collect::<Vec<_>>()
                 .join("  \u{b7}  ");
-            out.push(Installed { name, hint, how: Remove::Command(cmd, root, key, access) });
+            out.push(Installed { name, hint, location, how: Remove::Command(cmd, root, key, access) });
         }
     }
     out
+}
+
+/// A Store app as an `Installed`, unless it's a framework, a resource or one of Windows' own.
+fn package_entry(p: &windows::ApplicationModel::Package) -> Option<Installed> {
+    use windows::ApplicationModel::PackageSignatureKind;
+    if p.IsFramework().unwrap_or(true) || p.IsResourcePackage().unwrap_or(false) {
+        return None;
+    }
+    if matches!(p.SignatureKind(), Ok(PackageSignatureKind::System)) {
+        return None;
+    }
+    let name = p.DisplayName().map(|n| n.to_string()).unwrap_or_default();
+    if name.is_empty() || name.starts_with("ms-resource:") {
+        return None;
+    }
+    Some(Installed {
+        name,
+        hint: "Store app".into(),
+        location: String::new(),
+        how: Remove::Package(p.Id().ok()?.FullName().ok()?.to_string()),
+    })
 }
 
 /// This user's Store apps that can be removed (not frameworks, nor Windows' own).
 fn packages() -> Vec<Installed> {
     let get = || -> windows::core::Result<Vec<Installed>> {
         let pm = PackageManager::new()?;
-        let mut out = Vec::new();
-        for p in pm.FindPackagesByUserSecurityId(&HSTRING::new())? {
-            if p.IsFramework().unwrap_or(true) || p.IsResourcePackage().unwrap_or(false) {
-                continue;
-            }
-            use windows::ApplicationModel::PackageSignatureKind;
-            if matches!(p.SignatureKind(), Ok(PackageSignatureKind::System)) {
-                continue;
-            }
-            let name = p.DisplayName().map(|n| n.to_string()).unwrap_or_default();
-            if name.is_empty() || name.starts_with("ms-resource:") {
-                continue;
-            }
-            out.push(Installed {
-                name,
-                hint: "Store app".into(),
-                how: Remove::Package(p.Id()?.FullName()?.to_string()),
-            });
-        }
-        Ok(out)
+        Ok(pm.FindPackagesByUserSecurityId(&HSTRING::new())?.into_iter().filter_map(|p| package_entry(&p)).collect())
     };
     get().unwrap_or_default()
+}
+
+/// The Store app of a package family, if it can be removed.
+fn package_of(family: &str) -> Option<Installed> {
+    let pm = PackageManager::new().ok()?;
+    let found = pm.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family)).ok()?;
+    found.into_iter().find_map(|p| package_entry(&p))
+}
+
+/// What the Start menu entry `target` (a shortcut, or an AppsFolder id that is a path) runs.
+fn exe_of(target: &str) -> Option<String> {
+    let path = if target.to_ascii_lowercase().ends_with(".lnk") {
+        unsafe { crate::shellmode::link_target(Path::new(target)) }?
+    } else {
+        crate::shellmode::expand_env(target.strip_prefix("shell:AppsFolder\\").unwrap_or(target))
+    };
+    Path::new(&path).is_absolute().then_some(path)
+}
+
+/// The uninstaller for a Start menu app: `name` as listed, `target` what it launches.
+/// None when it can't be uninstalled from here (Windows' own apps, Cascade, apps that
+/// never registered an uninstaller) or can't be matched with confidence.
+pub(crate) fn find_for(name: &str, target: &str) -> Option<Installed> {
+    if name.to_lowercase().starts_with("cascade") || target.starts_with("cascade:") {
+        return None;
+    }
+    if let Some(id) = target.strip_prefix("shell:AppsFolder\\") {
+        // A Store app's id is "<package family>!<app>".
+        if let Some((family, _)) = id.split_once('!') {
+            return package_of(family);
+        }
+    }
+    let exe = exe_of(target).map(|e| e.to_lowercase());
+    let want = name.trim().to_lowercase();
+    let mut all = programs();
+    all.retain(|a| matches!(a.how, Remove::Command(..)));
+    let norm = |p: &str| p.trim_end_matches('\\').to_lowercase();
+    let at = |a: &Installed| {
+        let loc = norm(&a.location);
+        // Not a shared folder like C:\Program Files itself.
+        loc.matches('\\').count() >= 2 && exe.as_ref().is_some_and(|e| e.starts_with(&format!("{loc}\\")))
+    };
+    let i = all
+        .iter()
+        .position(|a| a.name.to_lowercase() == want)
+        .or_else(|| all.iter().position(at))
+        .or_else(|| {
+            // "Steam" for "Steam Client Bootstrapper": one name starts the other.
+            all.iter().position(|a| {
+                let n = a.name.to_lowercase();
+                let short = n.len().min(want.len());
+                short >= 5 && (n.starts_with(&want) || want.starts_with(&n))
+            })
+        })?;
+    Some(all.swap_remove(i))
+}
+
+/// What to ask before uninstalling `app`.
+pub(crate) fn confirm_text(app: &Installed) -> String {
+    let detail = if app.hint.is_empty() { String::new() } else { format!("\n\n{}", app.hint) };
+    format!("Uninstall {}?{detail}", app.name)
 }
 
 /// "1.4 GB", "230 MB".
@@ -198,10 +271,15 @@ pub fn pick_uninstall(owner: HWND) {
         .collect();
     let Some(i) = crate::menu::show(owner, entries, crate::menu::Place::Cursor).checked_sub(1) else { return };
     let app = all.swap_remove(i);
-    let detail = if app.hint.is_empty() { String::new() } else { format!("\n\n{}", app.hint) };
-    if !confirm(owner, &format!("Uninstall {}?{detail}", app.name)) {
+    if !confirm(owner, &confirm_text(&app)) {
         return;
     }
+    remove(app);
+}
+
+/// Uninstalls `app` (already confirmed): by its own uninstaller, or removing its
+/// package, and says so when it's gone; the Start menu's list is read again then.
+pub(crate) fn remove(app: Installed) {
     match app.how {
         Remove::Command(cmd, root, key, access) => {
             let is_file = |p: &str| Path::new(p).is_file();
@@ -222,6 +300,7 @@ pub fn pick_uninstall(owner: HWND) {
                     if !key_exists(root, &key, access) {
                         config::log(&format!("apps: {name} is gone"));
                         msg::note(format!("{name} was uninstalled"));
+                        crate::launcher::spawn_scan();
                         return;
                     }
                 }
@@ -235,6 +314,9 @@ pub fn pick_uninstall(owner: HWND) {
                     .and_then(|op| op.get());
                 let ok = r.is_ok();
                 config::log(&format!("apps: removed {name} ({full}): {ok}"));
+                if ok {
+                    crate::launcher::spawn_scan();
+                }
                 msg::note(if ok {
                     format!("{name} was uninstalled")
                 } else {

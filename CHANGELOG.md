@@ -7,6 +7,7 @@ Settings > Updates > What's new opens the list.
 ## 2026-11-29
 
 **New**
+- **Uninstall from the Start menu**: right-click an app in Start (pinned or All apps) and choose **Uninstall**. After a confirmation Cascade runs the app's own uninstaller (Windows asks for permission if it needs it) or, for Store apps, removes the package, instead of just opening Windows' Installed apps page. The entry only shows for apps Cascade can match to an uninstaller (not Windows' own apps, frameworks or Cascade); the Start list is read again once the app is gone, and `cascade.log` has an "apps:" line.
 - **Default apps in Settings**: Settings > Apps > Default apps has *Default app for a file type*: pick a kind of file (text, pictures, video, music, archives, web and code), see the app it opens with now, and pick another from the apps Windows lists for it. Cascade writes the choice the way Windows' own Settings does and checks that Windows took it; if Windows turned it down the old app is put back and Cascade says so (`cascade.log` has "defaults:" lines). It doesn't need the Settings app, so it works in shell mode.
 
 **Changed**

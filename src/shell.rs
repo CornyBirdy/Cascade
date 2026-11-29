@@ -906,17 +906,23 @@ pub enum PinCmd {
     None,
     TogglePin,
     RunAsAdmin,
+    Uninstall,
 }
 
-/// Right-click menu for an app in the launcher.
-pub fn show_pin_menu(hwnd: HWND, pinned: bool) -> PinCmd {
+/// Right-click menu for an app in the launcher (`uninstall`: it can be uninstalled from here).
+pub fn show_pin_menu(hwnd: HWND, pinned: bool, uninstall: bool) -> PinCmd {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return PinCmd::None };
         let _ = AppendMenuW(menu, MF_STRING, 1, if pinned { w!("Unpin from taskbar") } else { w!("Pin to taskbar") });
         let _ = AppendMenuW(menu, MF_STRING, 2, w!("Run as administrator"));
+        if uninstall {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Uninstall"));
+        }
         match track(hwnd, menu) {
             1 => PinCmd::TogglePin,
             2 => PinCmd::RunAsAdmin,
+            3 => PinCmd::Uninstall,
             _ => PinCmd::None,
         }
     }
