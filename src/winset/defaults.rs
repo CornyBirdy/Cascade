@@ -215,9 +215,11 @@ fn user_choice_hash(base: &str) -> String {
 fn assoc(what: ASSOCSTR, name: &str) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
-    unsafe {
+    let found = unsafe {
         AssocQueryStringW(ASSOCF_NONE, what, &HSTRING::from(name), PCWSTR::null(), Some(PWSTR(buf.as_mut_ptr())), &mut len)
-            .ok()?;
+    };
+    if found.is_err() {
+        return None;
     }
     let text = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1).min(buf.len())]);
     (!text.trim().is_empty()).then_some(text)
