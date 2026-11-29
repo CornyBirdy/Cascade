@@ -365,9 +365,9 @@ pub(crate) unsafe fn to_pixels_fit(wic: &IWICImagingFactory, bmp: &IWICBitmap, s
     )?;
     let mut fit = vec![0u8; (fw * fh * 4) as usize];
     conv.CopyPixels(std::ptr::null(), fw * 4, &mut fit)?;
-    let no_alpha = fit.chunks_exact(4).all(|p| p[3] == 0);
-    if no_alpha && fit.chunks_exact(4).any(|p| p[0] | p[1] | p[2] != 0) {
-        fit.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+    let no_alpha = fit.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    if no_alpha && fit.as_chunks::<4>().0.iter().any(|p| p[0] | p[1] | p[2] != 0) {
+        fit.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
     }
     let (size, fw, fh) = (size as usize, fw as usize, fh as usize);
     let mut px = vec![0u8; size * size * 4];
