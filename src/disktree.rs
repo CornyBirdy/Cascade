@@ -673,6 +673,38 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_folder_comes_off_everything_above_it() {
+        let mut t = tree();
+        t.add(3, 500, 2, 0, 0);
+        t.add(2, 900, 1, 0, 0);
+        t.add(0, 0, 0, 3, 0);
+        assert_eq!(t.find(Path::new("C:\\users\\YOU")), Some(3));
+        assert!(t.remove(3));
+        assert_eq!((t.nodes[0].size, t.nodes[0].files, t.nodes[0].folders), (900, 1, 2));
+        assert_eq!(t.nodes[1].size, 0);
+        assert!(t.nodes[1].children.is_empty());
+        assert_eq!(t.find(Path::new("C:\\Users\\you")), None);
+        assert!(!t.remove(3) && !t.remove(0));
+        // A walk still in it adds to it alone.
+        t.climb(3, 50, 1, 0, 0, 0);
+        assert_eq!(t.nodes[0].size, 900);
+        t.nodes[2].own_files = 1;
+        t.nodes[2].own_size = 900;
+        t.remove_file(2, 900);
+        assert_eq!((t.nodes[0].size, t.nodes[2].own_files), (0, 0));
+    }
+
+    #[test]
+    fn long_paths_are_listed_with_the_long_path_prefix() {
+        assert_eq!(search_pattern(Path::new("C:\\")), "C:\\*");
+        assert_eq!(search_pattern(Path::new("C:/Users/")), "C:\\Users\\*");
+        let long = format!("C:\\{}", "a\\".repeat(130));
+        assert!(search_pattern(Path::new(&long)).starts_with("\\\\?\\C:\\a"));
+        let unc = format!("\\\\srv\\share\\{}", "a\\".repeat(130));
+        assert!(search_pattern(Path::new(&unc)).starts_with("\\\\?\\UNC\\srv\\share\\a"));
+    }
+
+    #[test]
     fn lines_go_to_the_last_child() {
         // Root, two children (the first with one of its own), then the second.
         let rows = vec![

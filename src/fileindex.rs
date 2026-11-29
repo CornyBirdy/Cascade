@@ -979,3 +979,32 @@ fn start_in_process() {
 fn is_elevated() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(parent: u32, dir: bool, size: u64) -> Entry {
+        Entry { size, parent, name_len: 1, flags: IN_USE | if dir { DIR } else { 0 }, ..Default::default() }
+    }
+
+    #[test]
+    fn totals_and_contents_in_one_go() {
+        let mut v = vec![Entry::default(); 13];
+        v[5] = rec(5, true, 0); // the root
+        v[6] = rec(5, true, 0); // a folder
+        v[7] = rec(6, false, 100);
+        v[8] = rec(6, true, 0); // a folder in it
+        v[9] = rec(8, false, 50);
+        v[10] = rec(5, false, 7);
+        v[11] = Entry { flags: 0, ..rec(6, false, 999) }; // deleted
+        v[12] = rec(12, true, 0); // its own parent (a broken record)
+        let t = tally(&v);
+        assert_eq!((t.size[5], t.size[6], t.size[8]), (157, 150, 50));
+        let mut k = t.kids(6).to_vec();
+        k.sort();
+        assert_eq!(k, vec![7, 8]);
+        assert!(t.kids(11).is_empty() && t.kids(99).is_empty());
+        assert_eq!(t.size[12], 0);
+    }
+}
