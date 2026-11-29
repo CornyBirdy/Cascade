@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use windows::core::{implement, w, Ref, Result as WinResult, BOOL, HRESULT, HSTRING, PCWSTR};
+use windows::core::{implement, w, Ref, Result as WinResult, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
@@ -411,6 +411,16 @@ enum View {
     Icons,
 }
 
+/// What letting go of a press on an item does when it didn't become a drag.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Release {
+    Keep,
+    /// Unpick the item (a Ctrl+press on a picked one).
+    Unpick,
+    /// Leave just the item picked (a press on one of several picked).
+    Only,
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Tab(usize),
@@ -616,8 +626,9 @@ struct State {
     hovered: Option<Hit>,
     /// A box being dragged out: start and now (window coordinates).
     band: Option<((f32, f32), (f32, f32))>,
-    /// A press on an item that may become a drag out.
-    press: Option<(f32, f32, usize)>,
+    /// A press on an item that may become a drag out: where, which item, and
+    /// what letting go without dragging does to the selection.
+    press: Option<(f32, f32, usize, Release)>,
     rename: Option<(HWND, String)>,
     last_click: Option<(usize, Instant)>,
     side: Vec<(char, String, Loc)>,
@@ -3059,9 +3070,19 @@ impl State {
                 }
                 self.last_click = Some((pos, Instant::now()));
                 let tab = self.tab();
-                if ctrl {
-                    tab.sel[i] = !tab.sel[i];
+                // As in Explorer, any press on an item can start a drag: a
+                // Ctrl+press on a picked item unpicks it only when it's let
+                // go without a drag (a Ctrl+drag copies the selection), and
+                // a plain press on one of several picked items leaves just
+                // that one picked when it's let go.
+                let release = if ctrl {
                     tab.anchor = Some(pos);
+                    if tab.sel[i] {
+                        Release::Unpick
+                    } else {
+                        tab.sel[i] = true;
+                        Release::Keep
+                    }
                 } else if shift {
                     let a = tab.anchor.unwrap_or(pos);
                     let (lo, hi) = (a.min(pos), a.max(pos));
@@ -3070,14 +3091,18 @@ impl State {
                         let k = tab.order[p];
                         tab.sel[k] = true;
                     }
+                    Release::Keep
                 } else {
-                    if !tab.sel[i] {
+                    tab.anchor = Some(pos);
+                    if tab.sel[i] {
+                        Release::Only
+                    } else {
                         tab.sel.iter_mut().for_each(|s| *s = false);
                         tab.sel[i] = true;
+                        Release::Keep
                     }
-                    tab.anchor = Some(pos);
-                    self.press = Some((x, y, pos));
-                }
+                };
+                self.press = Some((x, y, pos, release));
                 unsafe {
                     SetCapture(self.hwnd);
                 }
@@ -3097,7 +3122,9 @@ impl State {
         appwin::redraw(self.hwnd);
     }
 
-    fn on_move(&mut self, x: f32, y: f32) {
+    /// Follows the pointer; true when a press on an item has become a drag
+    /// (the caller starts it, see `drag_out`).
+    fn on_move(&mut self, x: f32, y: f32) -> bool {
         if let Some((i, from, start)) = self.col_drag {
             // The column and the one after it share what they had between
             // them: widening one narrows the other, and the rest stay put.
@@ -3111,16 +3138,18 @@ impl State {
                 }
             }
             appwin::redraw(self.hwnd);
-            return;
+            return false;
         }
-        if let Some((px, py, _)) = self.press {
-            if (x - px).hypot(y - py) > 6.0 {
+        if let Some((px, py, _, _)) = self.press {
+            // Windows' own drag distance (4 pixels by default), as Explorer uses.
+            let k = appwin::scale(self.hwnd);
+            let (dx, dy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+            if (x - px).abs() * k > dx.max(1) as f32 || (y - py).abs() * k > dy.max(1) as f32 {
                 self.press = None;
                 unsafe {
                     let _ = ReleaseCapture();
                 }
-                self.drag_out();
-                return;
+                return true;
             }
         }
         if let Some((a, _)) = self.band {
@@ -3143,17 +3172,31 @@ impl State {
                 tab.sel[i] = true;
             }
             appwin::redraw(self.hwnd);
-            return;
+            return false;
         }
         let h = self.hit(x, y);
         if h != self.hovered {
             self.hovered = h;
             appwin::redraw(self.hwnd);
         }
+        false
     }
 
     fn on_up(&mut self) {
-        self.press = None;
+        if let Some((_, _, pos, release)) = self.press.take() {
+            let tab = self.tab();
+            if let Some(&i) = tab.order.get(pos) {
+                match release {
+                    Release::Keep => {}
+                    Release::Unpick => tab.sel[i] = false,
+                    Release::Only => {
+                        tab.sel.iter_mut().for_each(|s| *s = false);
+                        tab.sel[i] = true;
+                    }
+                }
+                appwin::redraw(self.hwnd);
+            }
+        }
         if self.col_drag.take().is_some() {
             self.remember();
         }
@@ -3449,11 +3492,13 @@ impl State {
         appwin::redraw(self.hwnd);
     }
 
-    /// Files dragged out of the window (to an app, the desktop, another folder).
-    fn drag_out(&mut self) {
+    /// The picked items as the shell's own data object, for a drag (see
+    /// `drag_out`): any app or folder that takes files from Explorer takes
+    /// them from here.
+    fn drag_data(&self) -> Option<IDataObject> {
         let paths = self.t().selected_paths();
         if paths.is_empty() {
-            return;
+            return None;
         }
         unsafe {
             let mut pidls = Vec::new();
@@ -3467,12 +3512,41 @@ impl State {
             for p in &pidls {
                 CoTaskMemFree(Some(*p as *const _));
             }
-            let Ok(data) = array.and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)) else {
-                return;
-            };
-            let source: IDropSource = DragSource.into();
-            let mut effect = DROPEFFECT_NONE;
-            let _ = DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &mut effect);
+            array.and_then(|a| a.BindToHandler::<_, IDataObject>(None, &BHID_DataObject)).ok()
+        }
+    }
+
+    /// While something is dragged over the list near its top or bottom
+    /// edge, the list scrolls that way, as Explorer's does.
+    fn drag_scroll(&mut self, x: f32, y: f32) {
+        let (x0, y0, cw, ch) = self.content();
+        let (top, bottom) = (self.rows_top(), y0 + ch);
+        if x < x0 || x >= x0 + cw || y < top || y >= bottom {
+            return;
+        }
+        const EDGE: f32 = 24.0;
+        let way = if y < top + EDGE {
+            -1.0
+        } else if y > bottom - EDGE {
+            1.0
+        } else {
+            return;
+        };
+        let m = self.max_scroll();
+        let row = if self.view == View::Details { self.row_h() } else { ROW_H };
+        let t = self.tab();
+        let to = (t.scroll + way * row / 2.0).clamp(0.0, m);
+        if to != t.scroll {
+            t.scroll = to;
+            appwin::redraw(self.hwnd);
+        }
+    }
+
+    /// Lights up where a drag would drop (or nothing).
+    fn drop_light(&mut self, at: Option<Hit>) {
+        if self.hovered != at {
+            self.hovered = at;
+            appwin::redraw(self.hwnd);
         }
     }
 }
@@ -3513,28 +3587,170 @@ fn shortcut_folder(path: &str) -> Option<String> {
 
 static PENDING_RENAME: Mutex<Option<String>> = Mutex::new(None);
 
-#[implement(IDropSource)]
-struct DragSource;
+// ------------------------------------------------------- drag and drop --
+//
+// As Explorer does it, the shell does the work at both ends. Files dragged
+// out go as the shell's own data object, with the shell's drag picture
+// (`drag_out`). A drag over the window is handed to the shell's own drop
+// target for the folder under the pointer: a folder in the list, a place in
+// the navigation pane, a part of the path, or the open folder itself
+// (`DropHere`). That target picks move, copy or shortcut the way Explorer
+// does (move on the same drive, copy to another; Ctrl copies, Shift moves,
+// Alt or Ctrl+Shift makes shortcuts; a right-button drag asks), shows
+// Windows' copy progress, and can be undone with Ctrl+Z in Explorer.
+//
+// Neither end may run inside `with`: OLE calls the drop target while the
+// drag goes on, and the target reads the state to find what's under the
+// pointer, so the drag starts only once the state is let go.
 
-impl IDropSource_Impl for DragSource_Impl {
-    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        const MK_LBUTTON: u32 = 1;
-        if escape.as_bool() {
-            DRAGDROP_S_CANCEL
-        } else if keys.0 & MK_LBUTTON == 0 {
-            DRAGDROP_S_DROP
-        } else {
-            S_OK
+thread_local! {
+    /// Files from this window are being dragged (see `drag_out`).
+    static DRAGGING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Drags `data` (the picked items, from `State::drag_data`) until it's
+/// dropped somewhere or the drag is called off (Esc). Waits till then.
+fn drag_out(hwnd: HWND, data: IDataObject) {
+    DRAGGING.with(|d| d.set(true));
+    unsafe {
+        // No drop source of our own: the shell's ends the drag when the
+        // button is let go or Esc is pressed, and SHDoDragDrop draws the
+        // picture of what's dragged (icons or thumbnails, with a count).
+        let _ = SHDoDragDrop(Some(hwnd), &data, None, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+    }
+    DRAGGING.with(|d| d.set(false));
+}
+
+/// Where a drop would go, by what's under the pointer, with the shell name
+/// of the folder (or file) that takes it.
+#[derive(Clone, Debug, PartialEq)]
+enum Spot {
+    /// An item in the list (a folder, a drive, or a file that takes drops,
+    /// such as a program or a zip): its position.
+    /// (Whether it's a folder.)
+    Item(usize, String, bool),
+    /// A place in the navigation pane.
+    Side(usize, String),
+    /// A part of the path in the address bar.
+    Crumb(usize, String),
+    /// The open folder (the list's empty space, or an item that takes nothing).
+    Here(String),
+}
+
+impl Spot {
+    fn name(&self) -> &str {
+        match self {
+            Spot::Item(_, n, _) | Spot::Side(_, n) | Spot::Crumb(_, n) | Spot::Here(n) => n,
         }
     }
 
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
-        DRAGDROP_S_USEDEFAULTCURSORS
+    /// What lights up while a drop would go there.
+    fn hit(&self) -> Option<Hit> {
+        match self {
+            Spot::Item(pos, _, _) => Some(Hit::Item(*pos)),
+            Spot::Side(i, _) => Some(Hit::Side(*i)),
+            Spot::Crumb(i, _) => Some(Hit::Crumb(*i)),
+            Spot::Here(_) => None,
+        }
     }
 }
 
+/// The shell name of a place, if it's somewhere things can be dropped.
+fn shell_name(loc: &Loc) -> Option<String> {
+    match loc {
+        Loc::Path(p) => Some(p.clone()),
+        Loc::Shell(name, _) => Some(name.clone()),
+        Loc::Home | Loc::Search(..) => None,
+    }
+}
+
+/// What's under `pt` (screen pixels), as somewhere to drop.
+fn spot_at(s: &State, pt: &POINTL) -> Option<Spot> {
+    let mut p = POINT { x: pt.x, y: pt.y };
+    unsafe {
+        let _ = ScreenToClient(s.hwnd, &mut p);
+    }
+    let k = appwin::scale(s.hwnd);
+    let here = || shell_name(&s.t().loc).map(Spot::Here);
+    match s.hit(p.x as f32 / k, p.y as f32 / k)? {
+        Hit::Item(pos) => {
+            let t = s.t();
+            let i = *t.order.get(pos)?;
+            // An item that's being dragged isn't somewhere to drop it.
+            if DRAGGING.with(|d| d.get()) && t.sel.get(i) == Some(&true) {
+                return here();
+            }
+            let item = t.items.get(i)?;
+            Some(Spot::Item(pos, item.path.clone(), item.folder))
+        }
+        Hit::Empty | Hit::Header(_) | Hit::HeaderEdge(_) => here(),
+        Hit::Side(i) => shell_name(&s.side.get(i)?.2).map(|n| Spot::Side(i, n)),
+        Hit::Crumb(i) => {
+            let (_, loc) = crumbs(&s.t().loc).into_iter().nth(i)?;
+            shell_name(&loc).map(|n| Spot::Crumb(i, n))
+        }
+        _ => None,
+    }
+}
+
+/// The shell's own drop target for `name` (a folder, a drive, a program...),
+/// as Explorer would use; its messages (a name clash, copy progress) belong
+/// to `owner`. None when it takes no drops (a text file).
+fn shell_target(owner: HWND, name: &str) -> Option<IDropTarget> {
+    unsafe {
+        let mut pidl = std::ptr::null_mut();
+        SHParseDisplayName(&HSTRING::from(name), None, &mut pidl, 0, None).ok()?;
+        let mut child: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
+        let target = SHBindToParent::<IShellFolder>(pidl, Some(&mut child))
+            .and_then(|parent| parent.GetUIObjectOf::<IDropTarget>(owner, &[child as *const _], None))
+            .ok();
+        // `child` points into `pidl`: only now is it done with.
+        CoTaskMemFree(Some(pidl as *const _));
+        target
+    }
+}
+
+/// Whether dropping `files` on `target` with `effect` would do nothing or go
+/// wrong, so the pointer should say no, as Explorer's does: moving files to
+/// the folder they're already in, or a folder into itself.
+fn pointless_drop(files: &[String], target: &str, effect: DROPEFFECT) -> bool {
+    let norm = |p: &str| p.trim_end_matches('\\').to_lowercase();
+    let to = norm(target);
+    if files.is_empty() {
+        return false;
+    }
+    let into_itself = files.iter().any(|f| {
+        let f = norm(f);
+        to == f || to.starts_with(&format!("{f}\\"))
+    });
+    let same_folder = effect == DROPEFFECT_MOVE
+        && files.iter().all(|f| std::path::Path::new(f).parent().is_some_and(|d| norm(&d.to_string_lossy()) == to));
+    into_itself || same_folder
+}
+
+/// A drag going on over the window (from this window or anywhere else).
+struct Over {
+    data: IDataObject,
+    /// What the drag's source lets be done: copy, move, shortcut.
+    allowed: DROPEFFECT,
+    /// The dragged files' paths, when they're files.
+    files: Vec<String>,
+    /// What `spot_at` last found, and where a drop goes for it (a file that
+    /// takes nothing hands its drops to the open folder).
+    at: Option<Spot>,
+    spot: Option<Spot>,
+    /// The shell's drop target for `spot`, and what it said it would do.
+    target: Option<IDropTarget>,
+    effect: DROPEFFECT,
+    /// Draws the dragged files' picture over the window.
+    helper: Option<IDropTargetHelper>,
+}
+
 #[implement(IDropTarget)]
-struct DropHere;
+struct DropHere {
+    hwnd: HWND,
+    over: RefCell<Option<Over>>,
+}
 
 fn set_effect(out: *mut DROPEFFECT, e: DROPEFFECT) {
     if let Some(o) = unsafe { out.as_mut() } {
@@ -3542,42 +3758,77 @@ fn set_effect(out: *mut DROPEFFECT, e: DROPEFFECT) {
     }
 }
 
-/// Where a drop goes: the folder under the pointer, or the one open.
-fn drop_dir(pt: &POINTL) -> Option<String> {
-    with(|s| {
-        let mut p = POINT { x: pt.x, y: pt.y };
+impl DropHere {
+    /// Follows the pointer: finds what's under it, hands the drag to the
+    /// shell's drop target there, and lights it up. What a drop would do.
+    fn follow(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL) -> DROPEFFECT {
+        let mut guard = self.over.borrow_mut();
+        let Some(o) = guard.as_mut() else { return DROPEFFECT_NONE };
+        let at = with(|s| {
+            let mut p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = ScreenToClient(s.hwnd, &mut p);
+            }
+            let k = appwin::scale(s.hwnd);
+            s.drag_scroll(p.x as f32 / k, p.y as f32 / k);
+            spot_at(s, pt)
+        })
+        .flatten();
+        let mut effect = DROPEFFECT_NONE;
         unsafe {
-            let _ = ScreenToClient(s.hwnd, &mut p);
-        }
-        let k = appwin::scale(s.hwnd);
-        if let Some(Hit::Item(pos)) = s.hit(p.x as f32 / k, p.y as f32 / k) {
-            let item = &s.t().items[s.t().order[pos]];
-            if item.folder && std::path::Path::new(&item.path).is_dir() {
-                return Some(item.path.clone());
+            if at != o.at {
+                if let Some(t) = o.target.take() {
+                    let _ = t.DragLeave();
+                }
+                // The shell's drop target there, and what it would do.
+                let enter = |spot: &Option<Spot>| {
+                    let target = spot.as_ref().and_then(|s| shell_target(self.hwnd, s.name()));
+                    let mut e = o.allowed;
+                    match &target {
+                        Some(t) if t.DragEnter(&o.data, keys, *pt, &mut e).is_ok() => (target, e),
+                        _ => (target, DROPEFFECT_NONE),
+                    }
+                };
+                let mut spot = at.clone();
+                let (mut target, mut e) = enter(&spot);
+                // A file that takes nothing (a text file, say) hands the drop
+                // to the folder it's in, as in Explorer; a folder that takes
+                // nothing says no.
+                if e == DROPEFFECT_NONE && matches!(spot, Some(Spot::Item(_, _, false))) {
+                    if let Some(t) = target.take() {
+                        let _ = t.DragLeave();
+                    }
+                    spot = with(|s| shell_name(&s.t().loc)).flatten().map(Spot::Here);
+                    (target, e) = enter(&spot);
+                }
+                effect = e;
+                o.at = at;
+                o.spot = spot;
+                o.target = target;
+            } else if let Some(t) = &o.target {
+                let mut e = o.allowed;
+                if t.DragOver(keys, *pt, &mut e).is_ok() {
+                    effect = e;
+                }
             }
         }
-        s.t().loc.dir()
-    })
-    .flatten()
-}
+        effect &= o.allowed;
+        if o.spot.as_ref().is_some_and(|s| pointless_drop(&o.files, s.name(), effect)) {
+            effect = DROPEFFECT_NONE;
+        }
+        o.effect = effect;
+        let light = if effect == DROPEFFECT_NONE { None } else { o.spot.as_ref().and_then(Spot::hit) };
+        with(|s| s.drop_light(light));
+        effect
+    }
 
-fn how(keys: MODIFIERKEYS_FLAGS, dir: &str, first: Option<&str>) -> DROPEFFECT {
-    const MK_CONTROL: u32 = 0x8;
-    const MK_SHIFT: u32 = 0x4;
-    if keys.0 & MK_CONTROL != 0 {
-        return DROPEFFECT_COPY;
-    }
-    if keys.0 & MK_SHIFT != 0 {
-        return DROPEFFECT_MOVE;
-    }
-    let drive = |p: &str| p.get(..2).map(str::to_ascii_lowercase);
-    match first {
-        Some(f) if drive(f) == drive(dir) => DROPEFFECT_MOVE,
-        _ => DROPEFFECT_COPY,
+    /// The drag has gone (dropped or left): what it was, with the light off.
+    fn finish(&self) -> Option<Over> {
+        let o = self.over.borrow_mut().take();
+        with(|s| s.drop_light(None));
+        o
     }
 }
-
-static DRAG_FIRST: Mutex<Option<String>> = Mutex::new(None);
 
 impl IDropTarget_Impl for DropHere_Impl {
     fn DragEnter(
@@ -3587,61 +3838,89 @@ impl IDropTarget_Impl for DropHere_Impl {
         pt: &POINTL,
         out: *mut DROPEFFECT,
     ) -> WinResult<()> {
-        let files = data.ok().map(crate::drop::files).unwrap_or_default();
-        *DRAG_FIRST.lock().unwrap_or_else(|e| e.into_inner()) = files.first().cloned();
-        let e = match (files.is_empty(), drop_dir(pt)) {
-            (false, Some(d)) => how(keys, &d, files.first().map(String::as_str)),
-            _ => DROPEFFECT_NONE,
+        let Some(data) = data.ok().ok().cloned() else {
+            set_effect(out, DROPEFFECT_NONE);
+            return Ok(());
         };
+        let allowed = unsafe { out.as_ref() }.copied().unwrap_or(DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK);
+        let helper: Option<IDropTargetHelper> =
+            unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
+        let files = crate::drop::files(&data);
+        *self.over.borrow_mut() = Some(Over {
+            data: data.clone(),
+            allowed,
+            files,
+            at: None,
+            spot: None,
+            target: None,
+            effect: DROPEFFECT_NONE,
+            helper: helper.clone(),
+        });
+        let e = self.follow(keys, pt);
+        if let Some(h) = helper {
+            let p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = h.DragEnter(self.hwnd, &data, &p, e);
+            }
+        }
         set_effect(out, e);
         Ok(())
     }
 
     fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> WinResult<()> {
-        let first = DRAG_FIRST.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let e = match (first, drop_dir(pt)) {
-            (Some(f), Some(d)) => how(keys, &d, Some(&f)),
-            _ => DROPEFFECT_NONE,
-        };
+        let e = self.follow(keys, pt);
+        if let Some(h) = self.over.borrow().as_ref().and_then(|o| o.helper.clone()) {
+            let p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = h.DragOver(&p, e);
+            }
+        }
         set_effect(out, e);
         Ok(())
     }
 
     fn DragLeave(&self) -> WinResult<()> {
+        if let Some(o) = self.finish() {
+            unsafe {
+                if let Some(t) = o.target {
+                    let _ = t.DragLeave();
+                }
+                if let Some(h) = o.helper {
+                    let _ = h.DragLeave();
+                }
+            }
+        }
         Ok(())
     }
 
-    fn Drop(
-        &self,
-        data: Ref<IDataObject>,
-        keys: MODIFIERKEYS_FLAGS,
-        pt: &POINTL,
-        out: *mut DROPEFFECT,
-    ) -> WinResult<()> {
-        let files = data.ok().map(crate::drop::files).unwrap_or_default();
-        let Some(dir) = drop_dir(pt) else { return Ok(()) };
-        let files: Vec<String> = files
-            .into_iter()
-            .filter(|f| std::path::Path::new(f).parent() != Some(std::path::Path::new(&dir)))
-            .collect();
-        if files.is_empty() {
+    fn Drop(&self, _: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> WinResult<()> {
+        // Where it goes is where the last DragOver found (the keys now have
+        // no button down, so asking again would lose a right-button drag).
+        let Some(o) = self.finish() else {
             set_effect(out, DROPEFFECT_NONE);
             return Ok(());
+        };
+        let p = POINT { x: pt.x, y: pt.y };
+        let mut done = DROPEFFECT_NONE;
+        unsafe {
+            // The picture goes first, before any copy progress or question.
+            if let Some(h) = &o.helper {
+                let _ = h.Drop(&o.data, &p, o.effect);
+            }
+            match o.target {
+                Some(t) if o.effect != DROPEFFECT_NONE => {
+                    let mut e = o.allowed;
+                    if t.Drop(&o.data, keys, *pt, &mut e).is_ok() {
+                        done = e;
+                    }
+                }
+                Some(t) => {
+                    let _ = t.DragLeave();
+                }
+                None => {}
+            }
         }
-        let e = how(keys, &dir, files.first().map(String::as_str));
-        set_effect(out, e);
-        std::thread::spawn(move || unsafe {
-            let from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).chain([0]).collect();
-            let to: Vec<u16> = dir.encode_utf16().chain([0, 0]).collect();
-            let mut op = SHFILEOPSTRUCTW {
-                wFunc: if e == DROPEFFECT_MOVE { FO_MOVE } else { FO_COPY },
-                pFrom: PCWSTR(from.as_ptr()),
-                pTo: PCWSTR(to.as_ptr()),
-                fFlags: FOF_ALLOWUNDO.0 as u16,
-                ..Default::default()
-            };
-            let _ = SHFileOperationW(&mut op);
-        });
+        set_effect(out, done);
         Ok(())
     }
 }
@@ -3808,7 +4087,14 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_MOUSEMOVE => {
             let (x, y) = appwin::mouse(hwnd, lp);
-            with(|s| s.on_move(x, y));
+            if with(|s| s.on_move(x, y)) == Some(true) {
+                // A press on an item became a drag: it runs here, with the
+                // state let go, so drops on this window work too.
+                if let Some(data) = with(|s| s.drag_data()).flatten() {
+                    drag_out(hwnd, data);
+                }
+                return LRESULT(0);
+            }
             let mut t = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
@@ -3937,7 +4223,7 @@ pub fn run(start: Option<String>) {
         // EM_SETCUEBANNER: a grey hint in the empty search box.
         SendMessageW(search, 0x1501, Some(WPARAM(1)), Some(LPARAM(w!("Search").as_ptr() as isize)));
         let (icon_tx, icon_done) = filesio::icon_worker(hwnd, ICONS);
-        let target: IDropTarget = DropHere.into();
+        let target: IDropTarget = DropHere { hwnd, over: RefCell::new(None) }.into();
         let _ = RegisterDragDrop(hwnd, &target);
         let store = ViewStore::load();
         filesio::set_ext_mode(store.exts);
@@ -4053,6 +4339,20 @@ mod tests {
         let after = fit_columns(shares, 1000.0);
         assert!((after[1] - before[1] - 40.0).abs() < 0.5 && (after[0] - before[0]).abs() < 0.5);
         assert!(normalised([1.0, 0.0, 1.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn drops_that_would_do_nothing_say_no() {
+        let files = vec!["C:\\Users\\you\\Downloads\\a.txt".to_string(), "C:\\Users\\you\\Downloads\\Pics".to_string()];
+        // Moving them to where they already are, or a folder into itself.
+        assert!(pointless_drop(&files, "C:\\Users\\you\\Downloads\\", DROPEFFECT_MOVE));
+        assert!(pointless_drop(&files, "c:\\users\\you\\downloads\\pics", DROPEFFECT_COPY));
+        assert!(pointless_drop(&files, "C:\\Users\\you\\Downloads\\Pics\\2026", DROPEFFECT_MOVE));
+        // A copy beside them (Ctrl), or anywhere else, goes ahead.
+        assert!(!pointless_drop(&files, "C:\\Users\\you\\Downloads", DROPEFFECT_COPY));
+        assert!(!pointless_drop(&files, "C:\\Users\\you\\Documents", DROPEFFECT_MOVE));
+        assert!(!pointless_drop(&files, "C:\\Users\\you\\Downloads\\Pictures", DROPEFFECT_MOVE));
+        assert!(!pointless_drop(&[], "C:\\", DROPEFFECT_MOVE));
     }
 
     #[test]
