@@ -1608,9 +1608,15 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("auto", "Auto"), ("cascade", "Cascade"), ("windows", "Usual app")]),
             ),
             row(
+                "win_defaults",
+                "Default app for a file type",
+                "Pick a kind of file (text, pictures, video, music, archives, web...), then the app that opens it.",
+                Pick,
+            ),
+            row(
                 "win_defaults_note",
                 "Default apps",
-                "Windows keeps these from being set by other apps: right-click a file > Open with > Choose another app > Always.",
+                "Windows guards these choices; Cascade sets them the way Windows' own Settings does, and says if Windows turned one down.",
                 Note,
             ),
         ],
