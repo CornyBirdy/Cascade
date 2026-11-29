@@ -18,6 +18,7 @@ Settings > Updates > What's new opens the list.
 - **Disk usage scans faster**: folders are listed in big batches with only the details the scan needs (no 8.3 short names), an SSD or network share is read with up to 16 folders at once (a hard drive stays at 8), and the scanning threads hardly wait on each other or on the window. The Map view's scan, which read one folder at a time, now uses the same many-at-once walk. With instant search on, opening a folder (or Expand) is instant instead of a pass over every file on the drive each time.
 
 **Fixed**
+- **Disk usage, the scanning spinner is a spinner again**: over folder icons it had collapsed to a black dot (its angle lost its precision), and now turns as it should.
 - **Run with PowerShell is one click away**: a file's menu no longer hides Run with PowerShell, Run as administrator, Edit, Merge and Install under More options, so .ps1, .bat, .cmd, .vbs, .reg and .ini files keep their verbs at the top level.
 - **Disk usage, deleting something no longer starts over**: it comes out of the tree (or map) where it is, with its size, files and folders taken off every folder above it, and the folder you're in, what's open and how far it's scrolled all stay. If Windows doesn't delete it (cancelled, in use), it stays.
 - **Disk usage, a quick second click on a folder's arrow** no longer closes it again: Windows counted it as a double-click, which undid the first click.
