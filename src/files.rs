@@ -465,6 +465,17 @@ struct Pics {
     pane: Option<ID2D1Bitmap>,
 }
 
+/// How big the details pane shows the one thing selected: a thumbnail
+/// nearly as tall as its picture box (as Explorer's preview pane shows
+/// one), an icon at 96.
+fn pane_pic(item: &filesio::Item) -> f32 {
+    if !item.folder && filesio::has_thumbnail(&item.path) {
+        134.0
+    } else {
+        96.0
+    }
+}
+
 /// Where the status bar's view button `k` (0 Details, 1 Large icons) is,
 /// at the right as Explorer has them.
 fn status_view_x(w: f32, k: u8) -> f32 {
@@ -2403,7 +2414,7 @@ impl State {
             [i] if self.details => Some(i),
             _ => None,
         };
-        let pane = one.and_then(|i| self.icon_for(i, 96.0, true));
+        let pane = one.and_then(|i| self.icon_for(i, pane_pic(&self.t().items[i]), true));
         let pics = Pics { items, side, tabs, root, pane };
         let hwnd = self.hwnd;
         let Some(mut gfx) = self.gfx.take() else { return };

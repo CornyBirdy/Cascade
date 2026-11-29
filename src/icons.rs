@@ -338,6 +338,47 @@ pub(crate) unsafe fn to_pixels_sized(wic: &IWICImagingFactory, bmp: &IWICBitmap,
     Ok(px)
 }
 
+/// Fits a picture of any shape (a thumbnail) into `size` square without
+/// stretching it: scaled to fit, centred, see-through around it, as
+/// Explorer draws a wide or tall thumbnail in its square tile. A picture
+/// that came back with no alpha at all (a thumbnail provider that hands
+/// over plain RGB) is made opaque, or it would draw as nothing.
+pub(crate) unsafe fn to_pixels_fit(wic: &IWICImagingFactory, bmp: &IWICBitmap, size: u32) -> Result<Vec<u8>> {
+    let (mut w, mut h) = (0u32, 0u32);
+    bmp.GetSize(&mut w, &mut h)?;
+    if w == 0 || h == 0 || size == 0 {
+        return Err(E_FAIL.into());
+    }
+    let k = size as f32 / w.max(h) as f32;
+    let fw = ((w as f32 * k).round() as u32).clamp(1, size);
+    let fh = ((h as f32 * k).round() as u32).clamp(1, size);
+    let scaler = wic.CreateBitmapScaler()?;
+    scaler.Initialize(bmp, fw, fh, WICBitmapInterpolationModeFant)?;
+    let conv = wic.CreateFormatConverter()?;
+    conv.Initialize(
+        &scaler,
+        &GUID_WICPixelFormat32bppPBGRA,
+        WICBitmapDitherTypeNone,
+        None,
+        0.0,
+        WICBitmapPaletteTypeCustom,
+    )?;
+    let mut fit = vec![0u8; (fw * fh * 4) as usize];
+    conv.CopyPixels(std::ptr::null(), fw * 4, &mut fit)?;
+    let no_alpha = fit.chunks_exact(4).all(|p| p[3] == 0);
+    if no_alpha && fit.chunks_exact(4).any(|p| p[0] | p[1] | p[2] != 0) {
+        fit.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+    }
+    let (size, fw, fh) = (size as usize, fw as usize, fh as usize);
+    let mut px = vec![0u8; size * size * 4];
+    let (ox, oy) = ((size - fw) / 2, (size - fh) / 2);
+    for y in 0..fh {
+        let dst = ((oy + y) * size + ox) * 4;
+        px[dst..dst + fw * 4].copy_from_slice(&fit[y * fw * 4..(y + 1) * fw * 4]);
+    }
+    Ok(px)
+}
+
 /// The app's friendly name: an exe's "File description", else the shell's name.
 unsafe fn display_name(id: &str, item: Option<&IShellItem>) -> String {
     if id.to_ascii_lowercase().ends_with(".exe") {

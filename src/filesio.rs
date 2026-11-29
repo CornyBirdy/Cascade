@@ -236,9 +236,53 @@ fn type_name(ext: &str, dir: bool) -> String {
     t
 }
 
-/// Files whose icon is their own (programs, shortcuts, icons): cached by path, not extension.
+/// Whether each file ending `ext` draws its own icon, so it can't share one
+/// icon with the rest of its kind: programs, shortcuts and icon files, and
+/// any kind whose icon handler (a shell extension, like OpenOSV's for .osv)
+/// hands each file an icon of its own.
 fn own_icon(ext: &str) -> bool {
     matches!(ext, ".exe" | ".lnk" | ".ico" | ".url" | ".cpl" | ".msc" | ".scr" | ".appref-ms" | ".cur" | ".ani")
+        || handlers(ext).1
+}
+
+/// The interface a thumbnail provider registers under (IThumbnailProvider).
+const THUMBNAIL_PROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+
+/// What the shell has registered for files ending `ext`, found the way
+/// Explorer finds it (the extension, its program's class, the kind's
+/// SystemFileAssociations): (a thumbnail provider, an icon handler). Looked
+/// up once for each extension and kept.
+fn handlers(ext: &str) -> (bool, bool) {
+    static SEEN: std::sync::OnceLock<Mutex<HashMap<String, (bool, bool)>>> = std::sync::OnceLock::new();
+    if ext.len() < 2 {
+        return (false, false);
+    }
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(h) = seen.lock().ok().and_then(|s| s.get(ext).copied()) {
+        return h;
+    }
+    let h = (shell_extension(ext, THUMBNAIL_PROVIDER), shell_extension(ext, "IconHandler"));
+    if let Ok(mut s) = seen.lock() {
+        s.insert(ext.to_string(), h);
+    }
+    h
+}
+
+/// Whether files ending `ext` have a shell extension under `ShellEx\<which>`.
+fn shell_extension(ext: &str, which: &str) -> bool {
+    let mut buf = [0u16; 128];
+    let mut len = buf.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_SHELLEXTENSION,
+            &HSTRING::from(ext),
+            &HSTRING::from(which),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    found.is_ok() && len > 1
 }
 
 pub fn ext_of(name: &str) -> String {
@@ -536,18 +580,25 @@ unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> O
     // comes at exactly that (the shell picks its nearest drawing of it).
     let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
     let hbmp = factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK)).ok()?;
-    let r = wic
-        .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)
-        .ok()
-        .and_then(|b| crate::icons::to_pixels_sized(wic, &b, px).ok());
+    let r = wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha).ok().and_then(|b| {
+        if thumb {
+            crate::icons::to_pixels_fit(wic, &b, px).ok()
+        } else {
+            crate::icons::to_pixels_sized(wic, &b, px).ok()
+        }
+    });
     let _ = DeleteObject(hbmp.into());
     r
 }
 
-/// Whether a file gets a thumbnail (a picture or video) rather than its icon.
+/// Whether a file gets a thumbnail rather than its icon in the big views:
+/// pictures, videos and PDFs, and any kind something has registered a
+/// thumbnail provider for (as Explorer would draw it), like OpenOSV's
+/// covers for .osv clips.
 pub fn has_thumbnail(name: &str) -> bool {
+    let ext = ext_of(name);
     matches!(
-        ext_of(name).as_str(),
+        ext.as_str(),
         ".jpg"
             | ".jpeg"
             | ".png"
@@ -563,5 +614,5 @@ pub fn has_thumbnail(name: &str) -> bool {
             | ".avi"
             | ".webm"
             | ".pdf"
-    )
+    ) || handlers(&ext).0
 }
