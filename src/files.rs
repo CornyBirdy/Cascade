@@ -87,8 +87,6 @@ struct Pal {
     /// The address and search boxes.
     field: Color,
     field_edge: Color,
-    /// The command bar, the navigation pane, the list and the status bar.
-    base: Color,
     /// The lines under the address row and the command bar.
     line: Color,
     /// The lines between groups of commands, of tabs and in the navigation pane.
@@ -113,6 +111,16 @@ struct Pal {
     /// Group by's headings.
     group: Color,
     scroll: Color,
+    /// Where each part sits (the command bar, navigation pane, list, status
+    /// bar and details pane). One colour as Explorer has it; with Layered
+    /// surfaces (see `layered`) each is its own tone.
+    nav: Color,
+    cmd: Color,
+    list: Color,
+    status: Color,
+    pane: Color,
+    /// Layered surfaces are on: parts get edges and shadows to show depth.
+    layers: bool,
 }
 
 const DARK: Pal = Pal {
@@ -121,7 +129,6 @@ const DARK: Pal = Pal {
     layer: rgb(0x2C2C2C),
     field: rgb(0x383838),
     field_edge: Color(1.0, 1.0, 1.0, 0.03),
-    base: rgb(0x191919),
     line: rgb(0x3A3A3A),
     sep: rgb(0x2E2E2E),
     head_sep: rgb(0x5A5A5A),
@@ -136,6 +143,12 @@ const DARK: Pal = Pal {
     row_edge: None,
     group: rgb(0xFFFFFF),
     scroll: Color(1.0, 1.0, 1.0, 0.4),
+    nav: rgb(0x191919),
+    cmd: rgb(0x191919),
+    list: rgb(0x191919),
+    status: rgb(0x191919),
+    pane: rgb(0x191919),
+    layers: false,
 };
 
 const LIGHT: Pal = Pal {
@@ -144,7 +157,6 @@ const LIGHT: Pal = Pal {
     layer: rgb(0xF9F9F9),
     field: rgb(0xFFFFFF),
     field_edge: rgb(0xE5E5E5),
-    base: rgb(0xFFFFFF),
     line: rgb(0xE5E5E5),
     sep: rgb(0xE5E5E5),
     head_sep: rgb(0xE5E5E5),
@@ -159,10 +171,50 @@ const LIGHT: Pal = Pal {
     row_edge: Some(rgb(0x99D1FF)),
     group: rgb(0x1E3287),
     scroll: Color(0.0, 0.0, 0.0, 0.45),
+    nav: rgb(0xFFFFFF),
+    cmd: rgb(0xFFFFFF),
+    list: rgb(0xFFFFFF),
+    status: rgb(0xFFFFFF),
+    pane: rgb(0xFFFFFF),
+    layers: false,
 };
 
 impl Pal {
-    /// Windows' app mode now (light unless apps are set to dark).
+    /// Layered surfaces (a trial; Settings > Apps): the same palette with each
+    /// part of the window on its own depth from `theme::Surfaces`, furthest
+    /// back to nearest: the tab row and status bar sunken; the navigation
+    /// pane and details pane as the backdrop; the list raised, the surface
+    /// at work; the active tab, address row and command bar on top. Text,
+    /// icons and the selection colours keep Explorer's (dark mode's rows are
+    /// lifted a step to stay visible on the new tones).
+    fn layered(mut self) -> Self {
+        let s = theme::surfaces(self.dark);
+        self.strip = s.sunken;
+        self.status = s.sunken;
+        self.nav = s.base;
+        self.pane = s.base;
+        self.list = s.raised;
+        self.layer = s.overlay;
+        self.cmd = s.overlay;
+        self.layers = true;
+        if self.dark {
+            self.field = rgb(0x3B3B3B);
+            self.field_edge = Color(1.0, 1.0, 1.0, 0.07);
+            self.line = rgb(0x3C3C3C);
+            self.sep = rgb(0x333333);
+            self.row_hover = rgb(0x2F2F2F);
+            self.row_sel = rgb(0x3A3A3A);
+            self.row_sel_hover = rgb(0x444444);
+            self.row_sel_idle = rgb(0x333333);
+        } else {
+            self.field_edge = rgb(0xE0E0E0);
+            self.line = rgb(0xDEDEDE);
+        }
+        self
+    }
+
+    /// Windows' app mode now (light unless apps are set to dark), layered if
+    /// the setting is on.
     fn current() -> Self {
         use windows::Win32::System::Registry::HKEY_CURRENT_USER;
         let light = crate::winset::reg_dword(
@@ -170,10 +222,11 @@ impl Pal {
             "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
             "AppsUseLightTheme",
         );
-        if light == Some(0) {
-            DARK
+        let pal = if light == Some(0) { DARK } else { LIGHT };
+        if crate::config::Config::load().files_layers {
+            pal.layered()
         } else {
-            LIGHT
+            pal
         }
     }
 
@@ -2275,9 +2328,8 @@ impl State {
     fn apply_theme(&mut self) {
         self.pal = Pal::current();
         crate::menu::set_light(!self.pal.dark);
-        // The tab row stays plain: Windows' Mica tint (from the wallpaper)
-        // read as an odd blue next to everything else.
-        self.pal.strip = if self.pal.dark { DARK.strip } else { LIGHT.strip };
+        // The tab row stays plain (Pal's own): Windows' Mica tint (from the
+        // wallpaper) read as an odd blue next to everything else.
         unsafe {
             let dark = BOOL(self.pal.dark as i32);
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
@@ -2451,17 +2503,12 @@ impl State {
             }
         };
         // Mica behind the tabs while the window's in front; plain once it isn't, as Windows does.
-        let strip = if self.active {
-            pal.strip
-        } else if pal.dark {
-            DARK.strip
-        } else {
-            LIGHT.strip
-        };
+        let strip = pal.strip;
         let top_ink = if self.active { pal.text } else { pal.text_off };
         p.rrect(0.0, 0.0, w, TABS_H, 0.0, strip);
         p.rrect(0.0, TABS_H, w, BAR_H, 0.0, pal.layer);
-        p.rrect(0.0, TABS_H + BAR_H, w, h - TABS_H - BAR_H, 0.0, pal.base);
+        p.rrect(0.0, TABS_H + BAR_H, w, h - TABS_H - BAR_H, 0.0, pal.list);
+        p.rrect(0.0, TABS_H + BAR_H, w, CMD_H, 0.0, pal.cmd);
         p.rrect(0.0, TABS_H + BAR_H - 1.0, w, 1.0, 0.0, pal.line);
         p.rrect(0.0, TABS_H + BAR_H + CMD_H - 1.0, w, 1.0, 0.0, pal.line);
 
@@ -2621,6 +2668,10 @@ impl State {
         let y0 = TABS_H + BAR_H + CMD_H;
         let foot = h - STATUS_H;
         if self.nav {
+            p.rrect(0.0, y0, SIDE_W, foot - y0, 0.0, pal.nav);
+            if pal.layers {
+                p.line(SIDE_W - 0.5, y0, SIDE_W - 0.5, foot, pal.sep, 1.0);
+            }
             p.clip(0.0, y0, SIDE_W, foot - y0);
             let hl_w = SIDE_W - 11.0;
             for (i, ry) in self.side_layout() {
@@ -2797,8 +2848,20 @@ impl State {
         }
         p.unclip();
 
+        // Layered: a soft shadow where the command bar lies over the rest.
+        if pal.layers {
+            let a = if pal.dark { [0.28, 0.12] } else { [0.07, 0.03] };
+            let y0 = TABS_H + BAR_H + CMD_H;
+            p.rrect(0.0, y0, w, 1.0, 0.0, Color(0.0, 0.0, 0.0, a[0]));
+            p.rrect(0.0, y0 + 1.0, w, 1.0, 0.0, Color(0.0, 0.0, 0.0, a[1]));
+        }
+
         // The status bar, across the bottom: how many, what's selected, and the view buttons.
         let sy = h - STATUS_H;
+        p.rrect(0.0, sy, w, STATUS_H, 0.0, pal.status);
+        if pal.layers {
+            p.line(0.0, sy + 0.5, w, sy + 0.5, pal.sep, 1.0);
+        }
         let sel = t.selected();
         let n = t.order.len();
         let mut parts = vec![if busy {
@@ -2861,7 +2924,7 @@ impl State {
         let x = w - PANE_W;
         let y0 = TABS_H + BAR_H + CMD_H;
         let foot = h - STATUS_H;
-        p.rrect(x, y0, PANE_W, foot - y0, 0.0, pal.base);
+        p.rrect(x, y0, PANE_W, foot - y0, 0.0, pal.pane);
         p.line(x + 0.5, y0, x + 0.5, foot, pal.sep, 1.0);
         let sel = t.selected();
         let line = |label: &str, value: &str, y: &mut f32| {
@@ -3714,6 +3777,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_ACTIVATE => {
             with(|s| {
                 s.active = wp.0 & 0xFFFF != 0;
+                // Layered surfaces may have been switched in Settings meanwhile.
+                if crate::config::Config::load().files_layers != s.pal.layers {
+                    s.apply_theme();
+                }
                 appwin::redraw(s.hwnd);
             });
         }

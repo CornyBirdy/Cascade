@@ -1602,6 +1602,12 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("cascade", "Files"), ("explorer", "File Explorer")]),
             ),
             row(
+                "files_layers",
+                "Layered surfaces in Files",
+                "Trial: the title bar, navigation pane, list, command bar and status bar each get their own tone, so Files has depth. Off: File Explorer's flat colours.",
+                Toggle,
+            ),
+            row(
                 "photo_viewer",
                 "Open pictures in",
                 "Auto: Cascade's viewer in shell mode (where Photos can't open), your usual app otherwise.",
