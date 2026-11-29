@@ -49,7 +49,7 @@ struct Volume {
     entries: Vec<Entry>,
     names: Vec<u8>,
     /// Folder totals for the disk map (worked out when asked, after changes).
-    totals: Option<Vec<u64>>,
+    totals: Option<Totals>,
 }
 
 const ROOT: u32 = 5;
@@ -102,44 +102,108 @@ impl Volume {
         None
     }
 
-    /// Record number of a folder's path ("C:\Users"), walking down from the root.
-    fn find(&self, path: &str) -> Option<u32> {
+    /// Record number of a folder's path ("C:\Users"), walking down from the
+    /// root through each folder's list of what's in it.
+    fn find(&self, t: &Totals, path: &str) -> Option<u32> {
         let rest = path.get(3..).unwrap_or("").trim_end_matches('\\');
         let mut at = ROOT;
         for part in rest.split('\\').filter(|p| !p.is_empty()) {
-            at = self
-                .entries
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.parent == at && e.flags & IN_USE != 0 && self.name(e).eq_ignore_ascii_case(part))
-                .map(|(i, _)| i as u32)?;
+            at = *t.kids(at).iter().find(|&&k| self.name(&self.entries[k as usize]).eq_ignore_ascii_case(part))?;
         }
         Some(at)
     }
 
-    /// Each folder's total size (all it holds, at every depth).
-    fn totals(&mut self) -> &Vec<u64> {
+    /// Each folder's total and what's in it (worked out when asked, after changes).
+    fn totals(&mut self) -> &Totals {
         if self.totals.is_none() {
-            let mut t = vec![0u64; self.entries.len()];
-            for (i, e) in self.entries.iter().enumerate() {
-                if e.flags & IN_USE == 0 || e.flags & DIR != 0 || e.size == 0 {
-                    continue;
-                }
-                let mut at = e.parent as usize;
-                for _ in 0..256 {
-                    let Some(slot) = t.get_mut(at) else { break };
-                    *slot += e.size;
-                    if at == ROOT as usize {
-                        break;
-                    }
-                    at = self.entries.get(at).map_or(ROOT as usize, |p| p.parent as usize);
-                }
-                let _ = i;
-            }
-            self.totals = Some(t);
+            self.totals = Some(tally(&self.entries));
         }
         self.totals.as_ref().expect("just made")
     }
+}
+
+/// Every folder's total size and what's in it, worked out together.
+struct Totals {
+    /// Each record's total: a file's own size, a folder's everything in it.
+    size: Vec<u64>,
+    /// What's in record n: kids[first[n]..first[n + 1]].
+    first: Vec<u32>,
+    kids: Vec<u32>,
+}
+
+impl Totals {
+    fn kids(&self, n: u32) -> &[u32] {
+        let n = n as usize;
+        match (self.first.get(n), self.first.get(n + 1)) {
+            (Some(&a), Some(&b)) => &self.kids[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+}
+
+/// Works out every folder's total and contents in a few straight passes
+/// over the records: each record is listed under its parent, the folders
+/// are put in order from the root down, and then totals are added up from
+/// the bottom. Before, each file's size was carried up every folder above
+/// it (a pass per level), and a folder's contents meant a pass over every
+/// record on the drive each time one was opened.
+fn tally(entries: &[Entry]) -> Totals {
+    let n = entries.len();
+    let listed = |i: usize, e: &Entry| {
+        e.flags & IN_USE != 0 && e.name_len > 0 && e.parent as usize != i && (e.parent as usize) < n
+    };
+    // How many are in each folder, then where each folder's list starts.
+    let mut first = vec![0u32; n + 1];
+    for (i, e) in entries.iter().enumerate() {
+        if listed(i, e) {
+            first[e.parent as usize + 1] += 1;
+        }
+    }
+    for i in 0..n {
+        first[i + 1] += first[i];
+    }
+    let mut kids = vec![0u32; first[n] as usize];
+    let mut at = first.clone();
+    for (i, e) in entries.iter().enumerate() {
+        if listed(i, e) {
+            let slot = &mut at[e.parent as usize];
+            kids[*slot as usize] = i as u32;
+            *slot += 1;
+        }
+    }
+    drop(at);
+    // Everything reachable from the root, each folder before what's in it
+    // (each record once, so a broken index that loops can't go round forever).
+    let mut size = vec![0u64; n];
+    if (ROOT as usize) < n {
+        let mut seen = vec![false; n];
+        let mut order = vec![ROOT];
+        seen[ROOT as usize] = true;
+        let mut i = 0;
+        while i < order.len() {
+            let f = order[i] as usize;
+            i += 1;
+            for &k in &kids[first[f] as usize..first[f + 1] as usize] {
+                if !std::mem::replace(&mut seen[k as usize], true) {
+                    order.push(k);
+                }
+            }
+        }
+        // Files their own size, then each total added to its folder's, from the bottom up.
+        for &r in &order {
+            let e = &entries[r as usize];
+            if e.flags & DIR == 0 {
+                size[r as usize] = e.size;
+            }
+        }
+        for &r in order.iter().rev() {
+            if r != ROOT {
+                let p = entries[r as usize].parent as usize;
+                size[p] += size[r as usize];
+            }
+        }
+    }
+    Totals { size, first, kids }
 }
 
 type Shared = Arc<RwLock<Volume>>;
@@ -589,18 +653,20 @@ pub fn children_local(path: &str) -> Option<Folder> {
     let vols = VOLUMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let vol = vols.iter().find(|v| v.read().map(|v| v.letter == letter).unwrap_or(false))?;
     let mut v = vol.write().unwrap_or_else(|e| e.into_inner());
-    let at = v.find(path)?;
-    let totals = v.totals().clone();
-    let mut out = Vec::new();
-    for (i, e) in v.entries.iter().enumerate() {
-        if e.parent == at && i as u32 != at && e.flags & IN_USE != 0 && e.name_len > 0 {
-            let dir = e.flags & DIR != 0;
-            let size = if dir { totals.get(i).copied().unwrap_or(0) } else { e.size };
-            out.push((v.name(e).to_string(), dir, size));
-        }
-    }
+    v.totals();
+    let v = &*v;
+    let t = v.totals.as_ref()?;
+    let at = v.find(t, path)?;
+    let mut out: Vec<(String, bool, u64)> = t
+        .kids(at)
+        .iter()
+        .map(|&k| {
+            let e = &v.entries[k as usize];
+            (v.name(e).to_string(), e.flags & DIR != 0, t.size[k as usize])
+        })
+        .collect();
     out.sort_by_key(|c| std::cmp::Reverse(c.2));
-    Some((totals.get(at as usize).copied().unwrap_or(0), out))
+    Some((t.size.get(at as usize).copied().unwrap_or(0), out))
 }
 
 // ----------------------------------------------------------------- pipe --
@@ -912,4 +978,33 @@ fn start_in_process() {
 
 fn is_elevated() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(parent: u32, dir: bool, size: u64) -> Entry {
+        Entry { size, parent, name_len: 1, flags: IN_USE | if dir { DIR } else { 0 }, ..Default::default() }
+    }
+
+    #[test]
+    fn totals_and_contents_in_one_go() {
+        let mut v = vec![Entry::default(); 13];
+        v[5] = rec(5, true, 0); // the root
+        v[6] = rec(5, true, 0); // a folder
+        v[7] = rec(6, false, 100);
+        v[8] = rec(6, true, 0); // a folder in it
+        v[9] = rec(8, false, 50);
+        v[10] = rec(5, false, 7);
+        v[11] = Entry { flags: 0, ..rec(6, false, 999) }; // deleted
+        v[12] = rec(12, true, 0); // its own parent (a broken record)
+        let t = tally(&v);
+        assert_eq!((t.size[5], t.size[6], t.size[8]), (157, 150, 50));
+        let mut k = t.kids(6).to_vec();
+        k.sort();
+        assert_eq!(k, vec![7, 8]);
+        assert!(t.kids(11).is_empty() && t.kids(99).is_empty());
+        assert_eq!(t.size[12], 0);
+    }
 }
