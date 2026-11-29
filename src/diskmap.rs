@@ -560,8 +560,12 @@ fn paint_tree(
 ) {
     use crate::disktree::{Row, Sort};
     let (x, y, w, h) = area;
-    let spin =
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f32()) * 6.0;
+    // Kept small: seconds since 1970 times 6 is ~1e10, where an f32 can't tell
+    // one angle from the next, so the arc used to collapse to nothing and only
+    // its dark backing disc showed.
+    let spin = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| (d.as_secs_f64() * 6.0) % std::f64::consts::TAU) as f32;
     let last_child = crate::disktree::last_children(rows);
     p.rrect(x, y, w, h, 8.0, PANEL);
     // The header.
@@ -673,8 +677,8 @@ fn paint_tree(
         if let Row::Folder(id) = row {
             if t.nodes[id].pending > 0 && !t.done {
                 let (sx, sy) = (gx + 14.0, ry + 18.0);
-                p.circle(sx, sy, 5.0, Color(0.12, 0.12, 0.13, 1.0));
-                p.arc(sx, sy, 3.5, spin + depth as f32, spin + depth as f32 + 4.2, BAR, 1.6);
+                p.circle(sx, sy, 5.5, Color(0.12, 0.12, 0.13, 0.9));
+                p.arc(sx, sy, 3.5, spin, spin + 4.2, BAR, 1.8);
             }
         }
         // Its size on a bar for its share of the folder above, as TreeSize
