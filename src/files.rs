@@ -1931,7 +1931,7 @@ impl State {
         let entries = vec![
             item(1, "Open in Terminal"),
             item(2, "Copy path"),
-            item(3, "Disk usage of this folder"),
+            item(3, "Open in Disk viewer"),
             self.pin_entry(7),
             Entry::Separator,
             item(4, "Select all"),
