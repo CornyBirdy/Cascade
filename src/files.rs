@@ -87,8 +87,6 @@ struct Pal {
     /// The address and search boxes.
     field: Color,
     field_edge: Color,
-    /// The command bar, the navigation pane, the list and the status bar.
-    base: Color,
     /// The lines under the address row and the command bar.
     line: Color,
     /// The lines between groups of commands, of tabs and in the navigation pane.
@@ -113,7 +111,8 @@ struct Pal {
     /// Group by's headings.
     group: Color,
     scroll: Color,
-    /// Where each part sits. All `base` as Explorer has it; with Layered
+    /// Where each part sits (the command bar, navigation pane, list, status
+    /// bar and details pane). One colour as Explorer has it; with Layered
     /// surfaces (see `layered`) each is its own tone.
     nav: Color,
     cmd: Color,
@@ -130,7 +129,6 @@ const DARK: Pal = Pal {
     layer: rgb(0x2C2C2C),
     field: rgb(0x383838),
     field_edge: Color(1.0, 1.0, 1.0, 0.03),
-    base: rgb(0x191919),
     line: rgb(0x3A3A3A),
     sep: rgb(0x2E2E2E),
     head_sep: rgb(0x5A5A5A),
@@ -159,7 +157,6 @@ const LIGHT: Pal = Pal {
     layer: rgb(0xF9F9F9),
     field: rgb(0xFFFFFF),
     field_edge: rgb(0xE5E5E5),
-    base: rgb(0xFFFFFF),
     line: rgb(0xE5E5E5),
     sep: rgb(0xE5E5E5),
     head_sep: rgb(0xE5E5E5),
