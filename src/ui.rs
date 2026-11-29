@@ -3592,9 +3592,9 @@ impl App {
             // Into its button where Windows won't show it going; out of it
             // always (Windows doesn't animate a restore for its shell).
             if !into || !crate::minanim::windows_animates() {
-                let button = std::iter::once(&self.dock).chain(self.screens.iter()).find_map(|d| d.min_rect(hwnd));
-                // Where it sits when it's out: as the restore begins it's
-                // still parked off screen, so not where it is now.
+                let button = self.button_of(hwnd);
+                // Where it sits when it's out (as the restore begins it may
+                // not be there yet).
                 let place = crate::minanim::normal_rect(hwnd);
                 if let (Some(button), Some(place)) = (button, place) {
                     crate::minanim::play(hwnd, place, button, into);
@@ -4584,6 +4584,11 @@ impl App {
 
     // ------------------------------------------------- other screens --
 
+    /// `window`'s taskbar button on screen, on whichever taskbar has it.
+    fn button_of(&self, window: HWND) -> Option<RECT> {
+        std::iter::once(&self.dock).chain(self.screens.iter()).find_map(|d| d.min_rect(window))
+    }
+
     fn dock_ref(&self, di: usize) -> &Dock {
         match di.checked_sub(1) {
             Some(i) if i < self.screens.len() => &self.screens[i],
@@ -4863,7 +4868,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_SWITCH);
         }
         if let Some(h) = self.switcher.commit() {
-            dock::focus_window(h);
+            dock::focus_window_from(h, self.button_of(h));
         }
     }
 
@@ -4919,7 +4924,7 @@ impl App {
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_SWITCH);
                     }
-                    dock::focus_window(h);
+                    dock::focus_window_from(h, self.button_of(h));
                 }
             }
             _ => return None,
@@ -4970,7 +4975,7 @@ impl App {
         }
         match action {
             ViewAction::MoveWindow(..) => {}
-            ViewAction::Focus(h) => dock::focus_window(h),
+            ViewAction::Focus(h) => dock::focus_window_from(h, self.button_of(h)),
             ViewAction::Desktop(i) => desktops::switch(self.desks.current, i),
             // Windows jumps into a new desktop; stay on this one.
             ViewAction::NewDesktop => desktops::create(self.desks.current),
@@ -5628,7 +5633,7 @@ impl App {
                     match self.preview.on_click(x, y) {
                         Some(preview::Action::Focus(w)) => {
                             self.preview.hide();
-                            dock::focus_window(w);
+                            dock::focus_window_from(w, self.button_of(w));
                         }
                         Some(preview::Action::Close(w)) => {
                             let _ = PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0));

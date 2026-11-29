@@ -18,7 +18,8 @@ use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, GetMonitorInfoW, MonitorFromWindow, UnionRect, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateSolidBrush, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, UnionRect, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -46,90 +47,69 @@ pub fn windows_animates() -> bool {
     ok && info.iMinAnimate != 0 && crate::shellmode::active()
 }
 
-/// Windows about to be restored from the taskbar, already parked off the
-/// screen: the window, its placement before, and where it belongs (screen
-/// pixels).
-static PARKED: Mutex<Vec<(isize, WINDOWPLACEMENT, RECT)>> = Mutex::new(Vec::new());
+/// Windows Cascade is restoring itself (`restore_from`), and when: the
+/// restore event that follows mustn't play a second animation of its own.
+static RESTORING: Mutex<Vec<(isize, Instant)>> = Mutex::new(Vec::new());
 
-/// Before a minimised `window` is restored: change where it will come back to,
-/// off the screen, so Windows restores it out of sight. Without this the
-/// restored window shows in its place for a frame before the animation takes
-/// it off the screen to grow it out of its button (the flicker). The animation
-/// (`play`) puts it back where it belongs when it lands, and if nothing plays
-/// one within a moment the window is put back anyway. A window that comes back
-/// maximised is parked as a normal window and maximised again when it's put
-/// back (it would otherwise show for a moment before it was taken away).
-pub fn park_for_restore(window: HWND) {
-    if !ON.load(Ordering::Relaxed) {
-        return;
+/// Notes that `window` is being restored; false if it already is.
+fn mark_restoring(window: HWND) -> bool {
+    let Ok(mut r) = RESTORING.lock() else { return true };
+    r.retain(|p| p.1.elapsed() < Duration::from_secs(2));
+    if r.iter().any(|p| p.0 == window.0 as isize) {
+        return false;
     }
-    unsafe {
-        if !IsIconic(window).as_bool() {
-            return;
-        }
-        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        if GetWindowPlacement(window, &mut wp).is_err() {
-            return;
-        }
-        let Some(place) = normal_rect(window) else { return };
-        let original = wp;
-        // Not to come back maximised: it's maximised again once it's put back.
-        wp.flags = WINDOWPLACEMENT_FLAGS(wp.flags.0 & !WPF_RESTORETOMAXIMIZED.0);
-        wp.rcNormalPosition.right -= wp.rcNormalPosition.left + 32000;
-        wp.rcNormalPosition.bottom -= wp.rcNormalPosition.top + 32000;
-        wp.rcNormalPosition.left = -32000;
-        wp.rcNormalPosition.top = -32000;
-        if SetWindowPlacement(window, &wp).is_err() {
-            return;
-        }
-        if let Ok(mut parked) = PARKED.lock() {
-            parked.retain(|p| p.0 != window.0 as isize);
-            parked.push((window.0 as isize, original, place));
-        }
-        let w = window.0 as isize;
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(900));
-            unpark(HWND(w as *mut _));
-        });
-    }
+    r.push((window.0 as isize, Instant::now()));
+    true
 }
 
-/// Puts a window `park_for_restore` moved back where it belongs, if it's still
-/// parked (the restore failed, or no animation came to do it).
-pub fn unpark(window: HWND) {
-    let Some((_, original, place)) = take_parked(window) else { return };
-    unsafe {
-        if IsIconic(window).as_bool() {
-            let _ = SetWindowPlacement(window, &original);
-        } else {
-            land(window, &original, place);
+/// Whether `window` was restored by `restore_from` a moment ago (forgets it).
+fn take_restoring(window: HWND) -> bool {
+    let Ok(mut r) = RESTORING.lock() else { return false };
+    let Some(at) = r.iter().position(|p| p.0 == window.0 as isize) else { return false };
+    r.remove(at).1.elapsed() < Duration::from_secs(2)
+}
+
+/// Restores a minimised `window` out of its taskbar `button`: its picture (the
+/// DWM thumbnail Windows keeps of a minimised window) grows out of the button
+/// first, and the window itself is restored only once the picture has landed
+/// where it belongs, so it's never on the screen anywhere else, and only ever
+/// once. A window that comes back maximised lands maximised. `restore` brings
+/// it back and to the front (on the animation's thread). False, and nothing
+/// done, when there's no animation to play: restore it straight away instead.
+///
+/// (Restoring it first and hiding it off the screen while the picture flies
+/// doesn't work: Windows puts a window it's asked to restore entirely off the
+/// screen back on it, in the top left corner, where it showed as a second copy.)
+pub fn restore_from(window: HWND, button: RECT, restore: fn(HWND)) -> bool {
+    if !ON.load(Ordering::Relaxed) || !unsafe { IsIconic(window).as_bool() } {
+        return false;
+    }
+    let Some(place) = normal_rect(window) else { return false };
+    // Already on its way out (a second click while it flies).
+    if !mark_restoring(window) {
+        return true;
+    }
+    let w = window.0 as isize;
+    std::thread::spawn(move || {
+        let window = HWND(w as *mut _);
+        let landed = || unsafe {
+            restore(window);
+            // Held over it until it's back and drawn, so it can't blink.
+            for _ in 0..75 {
+                if !IsIconic(window).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+        };
+        if !fly(window, place, button, false, landed) {
+            // No picture to fly: it comes back anyway.
+            landed();
         }
-    }
-}
-
-/// Whether the window was to come back maximised.
-fn comes_back_maximised(original: &WINDOWPLACEMENT) -> bool {
-    original.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0
-}
-
-/// A parked window, restored, to where it belongs: moved back, or (it came
-/// back maximised) maximised again with its normal place as it had it.
-unsafe fn land(window: HWND, original: &WINDOWPLACEMENT, place: RECT) {
-    if comes_back_maximised(original) {
-        let mut wp = *original;
-        wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
-        wp.flags = WINDOWPLACEMENT_FLAGS(wp.flags.0 & !WPF_RESTORETOMAXIMIZED.0);
-        let _ = SetWindowPlacement(window, &wp);
-    } else {
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-        let _ = SetWindowPos(window, None, place.left, place.top, 0, 0, flags);
-    }
-}
-
-fn take_parked(window: HWND) -> Option<(isize, WINDOWPLACEMENT, RECT)> {
-    let mut parked = PARKED.lock().ok()?;
-    let at = parked.iter().position(|p| p.0 == window.0 as isize)?;
-    Some(parked.remove(at))
+    });
+    true
 }
 
 /// Where `window` sits when not minimised (screen pixels).
@@ -151,9 +131,17 @@ pub fn normal_rect(window: HWND) -> Option<RECT> {
         r.right += dx;
         r.top += dy;
         r.bottom += dy;
-        if wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || IsZoomed(window).as_bool() {
-            // Maximised: the screen's work area it's on.
-            let mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let minimised = wp.showCmd == SW_SHOWMINIMIZED.0 as u32 || IsIconic(window).as_bool();
+        let comes_back_maximised = minimised && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
+        if wp.showCmd == SW_SHOWMAXIMIZED.0 as u32 || IsZoomed(window).as_bool() || comes_back_maximised {
+            // Maximised (or to come back maximised): the work area of the
+            // screen it's on. A minimised window is off every screen: the
+            // one its normal place is on.
+            let mon = if minimised {
+                MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST)
+            } else {
+                MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST)
+            };
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 r = mi.rcWork;
@@ -175,9 +163,14 @@ fn ease_out(t: f32) -> f32 {
     1.0 - (1.0 - t) * (1.0 - t)
 }
 
-/// Plays it: `window` from `place` into `button` (`into`), or out of it.
+/// Plays it: `window` from `place` into `button` (`into`), or out of it
+/// (a window restored some other way than `restore_from`).
 pub fn play(window: HWND, place: RECT, button: RECT, into: bool) {
     if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    // Restored by `restore_from`, which has already shown it coming out.
+    if !into && take_restoring(window) {
         return;
     }
     let w = window.0 as isize;
@@ -189,8 +182,6 @@ pub fn play(window: HWND, place: RECT, button: RECT, into: bool) {
         // it's there the moment the picture lands, not before.
         let mut place = place;
         let mut hidden_at: Option<RECT> = None;
-        // How a parked window is put back (it may have to be maximised again).
-        let mut parked_from: Option<WINDOWPLACEMENT> = None;
         if !into {
             for _ in 0..25 {
                 if !IsIconic(window).as_bool() {
@@ -199,13 +190,7 @@ pub fn play(window: HWND, place: RECT, button: RECT, into: bool) {
                 std::thread::sleep(Duration::from_millis(4));
             }
             let mut r = RECT::default();
-            if let Some((_, original, parked)) = take_parked(window) {
-                // Restored out of sight already (`park_for_restore`): nothing
-                // to move away, only to put back at the end.
-                place = parked;
-                hidden_at = Some(parked);
-                parked_from = Some(original);
-            } else if !IsIconic(window).as_bool() && GetWindowRect(window, &mut r).is_ok() && r.left > -10000 {
+            if !IsIconic(window).as_bool() && GetWindowRect(window, &mut r).is_ok() && r.left > -10000 {
                 place = r;
                 let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                 if SetWindowPos(window, None, -32000, -32000, 0, 0, flags).is_ok() {
@@ -215,16 +200,26 @@ pub fn play(window: HWND, place: RECT, button: RECT, into: bool) {
         }
         let put_back = || {
             if let Some(r) = hidden_at {
-                match &parked_from {
-                    Some(original) => land(window, original, r),
-                    None => {
-                        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                        let _ = SetWindowPos(window, None, r.left, r.top, 0, 0, flags);
-                    }
-                }
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                let _ = SetWindowPos(window, None, r.left, r.top, 0, 0, flags);
+                let _ = DwmFlush();
+                let _ = DwmFlush();
             }
         };
-        let Ok(module) = GetModuleHandleW(None) else { return };
+        if !fly(window, place, button, into, put_back) {
+            put_back();
+        }
+    });
+}
+
+/// Flies `window`'s picture from `place` into `button` (`into`), or out of it,
+/// on a see-through window over everything, then calls `at_end` with the
+/// picture still where it landed, and takes the picture away. Blocks for the
+/// quarter of a second it takes. False (and `at_end` not called) when there's
+/// no picture to fly.
+fn fly(window: HWND, place: RECT, button: RECT, into: bool, at_end: impl FnOnce()) -> bool {
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return false };
         let instance: HINSTANCE = module.into();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -252,16 +247,12 @@ pub fn play(window: HWND, place: RECT, button: RECT, into: bool) {
             Some(instance),
             None,
         );
-        let Ok(over) = made else {
-            put_back();
-            return;
-        };
+        let Ok(over) = made else { return false };
         // Its own black is see-through: only the window's picture shows.
         let _ = SetLayeredWindowAttributes(over, COLORREF(0), 0, LWA_COLORKEY);
         let Ok(thumb) = DwmRegisterThumbnail(over, window) else {
-            put_back();
             let _ = DestroyWindow(over);
-            return;
+            return false;
         };
         // Nothing drawn until the first frame is placed: a thumbnail not told
         // where to go shows the window at its own size in the overlay's corner.
@@ -316,13 +307,10 @@ pub fn play(window: HWND, place: RECT, button: RECT, into: bool) {
                 DispatchMessageW(&m);
             }
         }
-        // The window back in its place, drawn, before its picture goes.
-        put_back();
-        if hidden_at.is_some() {
-            let _ = DwmFlush();
-            let _ = DwmFlush();
-        }
+        // The window in its place, drawn, before its picture goes.
+        at_end();
         let _ = DwmUnregisterThumbnail(thumb);
         let _ = DestroyWindow(over);
-    });
+        true
+    }
 }

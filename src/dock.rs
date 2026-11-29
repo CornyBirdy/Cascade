@@ -603,10 +603,26 @@ pub(crate) fn app_user_model_id(h: HWND) -> Option<String> {
 }
 
 pub fn focus_window(h: HWND) {
+    focus_window_from(h, None);
+}
+
+/// Brings `h` to the front. A minimised one clicked in the taskbar (its
+/// `button`) grows out of the button first and is restored where it lands
+/// (`minanim::restore_from`); without a button it's restored at once.
+pub fn focus_window_from(h: HWND, button: Option<RECT>) {
+    let minimised = unsafe { IsIconic(h).as_bool() };
+    if let Some(button) = button.filter(|_| minimised) {
+        if crate::minanim::restore_from(h, button, restore_and_focus) {
+            return;
+        }
+    }
+    restore_and_focus(h);
+}
+
+/// Restores `h` if it's minimised and brings it to the front.
+fn restore_and_focus(h: HWND) {
     unsafe {
         if IsIconic(h).as_bool() {
-            // Out of sight until the animation lands it (see `minanim`).
-            crate::minanim::park_for_restore(h);
             let _ = ShowWindow(h, SW_RESTORE);
             // Some windows are slow to take it or ignore it (the click then
             // seems to do nothing): ask the way the title bar's own button does,
@@ -626,10 +642,6 @@ pub fn focus_window(h: HWND) {
                     Some(&mut res),
                 );
             }
-        }
-        // A restore that didn't happen leaves the window where it was.
-        if IsIconic(h).as_bool() {
-            crate::minanim::unpark(h);
         }
         let _ = SetForegroundWindow(h);
         // Windows' foreground lock can turn that down (a click that took a
@@ -1768,8 +1780,14 @@ impl Dock {
                         crate::helper::request_minimize(fg);
                     }
                 }
-                Some(pos) => focus_window(app.windows[(pos + 1) % app.windows.len()]),
-                None => focus_window(app.windows[0]),
+                Some(pos) => {
+                    let w = app.windows[(pos + 1) % app.windows.len()];
+                    focus_window_from(w, self.min_rect(w));
+                }
+                None => {
+                    let w = app.windows[0];
+                    focus_window_from(w, self.min_rect(w));
+                }
             }
         }
     }
