@@ -1782,7 +1782,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_lock", "Lock", "Locks the PC (Win+L).", Button("Lock")),
             heading("h_storage", "Storage"),
             row("win_storage", "Storage", "Space on each drive.", Note),
-            row("win_diskmap", "Disk usage", "What's taking the space, as a map you can click into.", Button("Open")),
+            row("win_diskmap", "Disk viewer", "What's taking the space, as a tree or a map you can click into.", Button("Open")),
             row("win_storage_sense", "Storage Sense", "Empties the Recycle Bin and temporary files now and then.", Toggle),
             row("win_cleanup", "Free up space", "Windows' Disk Cleanup.", Button("Clean up")),
             heading("h_system_more", "System"),

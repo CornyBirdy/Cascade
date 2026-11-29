@@ -293,7 +293,7 @@ pub fn caption_press(hwnd: HWND, b: u8) {
 pub const OWN_APPS: [(&str, &str, &str, i32, &str); 12] = [
     ("Cascade.Files", "Files", "--files", 3, ""),
     ("Cascade.Photos", "Photos", "--view", 72, ""),
-    ("Cascade.DiskUsage", "Disk Usage", "--disk", 8, ""),
+    ("Cascade.DiskUsage", "Disk Viewer", "--disk", 8, ""),
     ("Cascade.Calculator", "Calculator", "--calc", 2, "calc.exe"),
     ("Cascade.Camera", "Camera", "--camera", 73, ""),
     ("Cascade.Notepad", "Notepad", "--notepad", 1, "notepad.exe"),
