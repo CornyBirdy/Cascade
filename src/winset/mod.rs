@@ -16,6 +16,7 @@ pub mod access;
 pub mod apps;
 pub mod audio;
 pub mod debloat;
+pub mod defaults;
 pub mod display;
 pub mod gaming;
 pub mod input;
@@ -470,6 +471,7 @@ pub fn action(key: &str, owner: HWND) {
         "win_wallpaper_fit" => look::pick_fit(owner),
         "win_uninstall" => apps::pick_uninstall(owner),
         "win_startup" => apps::pick_startup(owner),
+        "win_defaults" => defaults::pick(owner),
         "win_appwiz" => open("appwiz.cpl"),
         "win_features" => open("optionalfeatures.exe"),
         "win_power_mode" | "win_power_plan" | "win_screen_ac" | "win_sleep_ac" | "win_screen_dc" | "win_sleep_dc" => {

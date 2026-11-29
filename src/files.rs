@@ -183,25 +183,6 @@ impl Pal {
     }
 }
 
-/// Mica, as Windows draws it behind Explorer's tabs: the plain colour with a
-/// hint of the wallpaper's colour (its hue, not its brightness). Mica is
-/// blurred so far that it's all but one colour, so one colour, the
-/// wallpaper's average, stands in for it.
-fn mica(base: Color, strength: f32) -> Color {
-    let Some(px) = crate::wallpaper::thumbnail(8, 8) else { return base };
-    let n = (px.len() / 4).max(1) as f32;
-    let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
-    for p in px.as_chunks::<4>().0 {
-        b += p[0] as f32;
-        g += p[1] as f32;
-        r += p[2] as f32;
-    }
-    let (r, g, b) = (r / n / 255.0, g / n / 255.0, b / n / 255.0);
-    let l = 0.299 * r + 0.587 * g + 0.114 * b;
-    let tint = |base: f32, c: f32| (base + (c - l) * strength).clamp(0.0, 1.0);
-    Color(tint(base.0, r), tint(base.1, g), tint(base.2, b), 1.0)
-}
-
 /// The type Files draws with, at Explorer's sizes: 12 px for almost
 /// everything, 14 px for the path and the search box; Windows' icon font at
 /// the sizes Explorer's buttons use.
@@ -242,6 +223,16 @@ struct FolderView {
 }
 
 const DEFAULT_VIEW: FolderView = FolderView { view: View::Details, sort: (0, true), group: 0 };
+
+/// How a folder not seen before is shown: This PC as big drive icons with
+/// their usage bars (as Explorer shows it), everything else as details.
+fn default_view(loc: &Loc) -> FolderView {
+    if *loc == filesio::this_pc() {
+        FolderView { view: View::Icons, ..DEFAULT_VIEW }
+    } else {
+        DEFAULT_VIEW
+    }
+}
 
 /// What Files remembers between runs, in `files_view.ini` beside the config:
 /// each folder's view, sorting and grouping (as Explorer keeps them per
@@ -458,6 +449,10 @@ enum Hit {
 
 /// How far a group heading takes (Group by).
 const GROUP_H: f32 = 34.0;
+/// This PC's tiles (see `pc_tiles`): their size, and the heading above them.
+const PC_TILE_W: f32 = 254.0;
+const PC_TILE_H: f32 = 62.0;
+const PC_HEAD: f32 = 34.0;
 
 /// The pictures a frame draws, looked up before drawing starts: each shown
 /// item's icon (by position), the navigation pane's, each tab's, the
@@ -468,6 +463,17 @@ struct Pics {
     tabs: Vec<Option<ID2D1Bitmap>>,
     root: Option<ID2D1Bitmap>,
     pane: Option<ID2D1Bitmap>,
+}
+
+/// How big the details pane shows the one thing selected: a thumbnail
+/// nearly as tall as its picture box (as Explorer's preview pane shows
+/// one), an icon at 96.
+fn pane_pic(item: &filesio::Item) -> f32 {
+    if !item.folder && filesio::has_thumbnail(&item.path) {
+        134.0
+    } else {
+        96.0
+    }
 }
 
 /// Where the status bar's view button `k` (0 Details, 1 Large icons) is,
@@ -601,7 +607,7 @@ struct State {
     show_hidden: bool,
     icons: HashMap<String, Option<ID2D1Bitmap>>,
     asked: HashSet<String>,
-    icon_tx: std::sync::mpsc::Sender<(String, String, bool)>,
+    icon_tx: std::sync::mpsc::Sender<(String, String, bool, u32)>,
     icon_done: filesio::Arrived,
     addr: HWND,
     search: HWND,
@@ -676,10 +682,6 @@ static SIZES: Mutex<Vec<(u32, String, u64)>> = Mutex::new(Vec::new());
 /// The listing whose folders are being sized (an older sizing stops).
 static SIZING: AtomicU32 = AtomicU32::new(0);
 const SIZED: u32 = WM_APP + 105;
-/// The tab row's Mica colour has been worked out (see `mica`).
-const MICA: u32 = WM_APP + 106;
-/// The tab row's Mica colour, once worked out: (for dark mode, the colour).
-static MICA_TINT: Mutex<Option<(bool, Color)>> = Mutex::new(None);
 static NEXT_GEN: AtomicU32 = AtomicU32::new(1);
 /// The folder being watched for changes (its generation; a newer one stops the old watcher).
 static WATCH_GEN: AtomicU32 = AtomicU32::new(0);
@@ -845,17 +847,32 @@ impl State {
         let (_, y0, _, _) = self.content();
         if self.view == View::Details {
             y0 + HEAD_H
+        } else if self.pc_tiles() {
+            y0 + 8.0 + PC_HEAD
         } else {
             y0 + 8.0
         }
     }
 
+    /// This PC in Icons view is laid out as Explorer's tiles: a drive's icon
+    /// at the left, its name, usage bar and free space beside it, under a
+    /// "Devices and drives" heading.
+    fn pc_tiles(&self) -> bool {
+        self.view == View::Icons && self.t().loc == filesio::this_pc()
+    }
+
     /// A tile's size in Icons view: it grows with the icon.
     fn tile_w(&self) -> f32 {
+        if self.pc_tiles() {
+            return PC_TILE_W;
+        }
         40.0 + 72.0 * self.icon_scale
     }
 
     fn tile_h(&self) -> f32 {
+        if self.pc_tiles() {
+            return PC_TILE_H;
+        }
         52.0 + 72.0 * self.icon_scale
     }
 
@@ -920,7 +937,8 @@ impl State {
                 let c = self.cols();
                 let heads = &self.t().heads;
                 let rows = if heads.is_empty() { n.div_ceil(c) } else { heads.iter().map(|h| h.2.div_ceil(c)).sum() };
-                rows as f32 * self.tile_h() + heads.len() as f32 * GROUP_H + 8.0
+                let head = if self.pc_tiles() { PC_HEAD } else { 0.0 };
+                rows as f32 * self.tile_h() + heads.len() as f32 * GROUP_H + 8.0 + head
             }
         }
     }
@@ -987,7 +1005,7 @@ impl State {
     /// ones for a folder not seen before). Search results keep what's set.
     fn apply_view(&mut self) {
         let Some(key) = folder_key(&self.t().loc) else { return };
-        let v = self.store.folders.get(&key).copied().unwrap_or(DEFAULT_VIEW);
+        let v = self.store.folders.get(&key).copied().unwrap_or_else(|| default_view(&self.t().loc));
         self.view = v.view;
         self.sort = v.sort;
         self.group = v.group;
@@ -1005,7 +1023,7 @@ impl State {
             self.store.pins = pins;
         }
         if let Some(key) = folder_key(&self.t().loc) {
-            if here == DEFAULT_VIEW {
+            if here == default_view(&self.t().loc) {
                 self.store.folders.remove(&key);
             } else {
                 self.store.folders.insert(key, here);
@@ -2235,14 +2253,21 @@ impl State {
             Loc::Shell(name, _) => name.clone(),
             Loc::Search(..) => return None,
         };
-        let key = format!("side:{target}");
+        let px = self.px(16.0);
+        let key = format!("side:{target}@{px}");
         if let Some(b) = self.icons.get(&key) {
             return b.clone();
         }
         if self.asked.insert(key.clone()) {
-            let _ = self.icon_tx.send((key, target, false));
+            let _ = self.icon_tx.send((key, target, false, px));
         }
         None
+    }
+
+    /// `dip` layout pixels as device pixels: the size icons are asked for, so
+    /// each is drawn by the shell at the size it's shown (and 1:1 on screen).
+    fn px(&self, dip: f32) -> u32 {
+        (dip * appwin::scale(self.hwnd)).round().max(8.0) as u32
     }
 
     /// Windows' app mode changed (or the window's just made): Explorer's
@@ -2250,18 +2275,9 @@ impl State {
     fn apply_theme(&mut self) {
         self.pal = Pal::current();
         crate::menu::set_light(!self.pal.dark);
-        // Mica's tint comes from the wallpaper, which takes a moment to read:
-        // the plain colour until then.
-        let dark = self.pal.dark;
-        let hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            let base = if dark { DARK.strip } else { LIGHT.strip };
-            let tint = mica(base, if dark { 0.22 } else { 0.30 });
-            *MICA_TINT.lock().unwrap_or_else(|e| e.into_inner()) = Some((dark, tint));
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), MICA, WPARAM(0), LPARAM(0));
-            }
-        });
+        // The tab row stays plain: Windows' Mica tint (from the wallpaper)
+        // read as an odd blue next to everything else.
+        self.pal.strip = if self.pal.dark { DARK.strip } else { LIGHT.strip };
         unsafe {
             let dark = BOOL(self.pal.dark as i32);
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
@@ -2276,13 +2292,8 @@ impl State {
         self.mica_arrived();
     }
 
-    /// The tab row's Mica colour is ready (for the mode it was made for).
+    /// The window's caption colour follows the tab row's.
     fn mica_arrived(&mut self) {
-        if let Some((dark, tint)) = *MICA_TINT.lock().unwrap_or_else(|e| e.into_inner()) {
-            if dark == self.pal.dark {
-                self.pal.strip = tint;
-            }
-        }
         let caption = Pal::colorref(self.pal.strip);
         unsafe {
             let _ = DwmSetWindowAttribute(self.hwnd, DWMWINDOWATTRIBUTE(35), &caption as *const _ as *const _, 4);
@@ -2327,24 +2338,24 @@ impl State {
 
     // ---------------------------------------------------------- drawing --
 
-    fn icon_for(&mut self, i: usize, big: bool) -> Option<ID2D1Bitmap> {
+    fn icon_for(&mut self, i: usize, dip: f32, big: bool) -> Option<ID2D1Bitmap> {
+        let px = self.px(dip);
         let item = &self.tabs[self.cur].items[i];
         let thumb = big && !item.folder && filesio::has_thumbnail(&item.path);
-        let key = if thumb { format!("thumb:{}", item.path) } else { item.icon_key.clone() };
+        let key = if thumb { format!("thumb:{}@{px}", item.path) } else { format!("{}@{px}", item.icon_key) };
         if let Some(b) = self.icons.get(&key) {
             return b.clone();
         }
         if self.asked.insert(key.clone()) {
-            let _ = self.icon_tx.send((key, item.path.clone(), thumb));
+            let _ = self.icon_tx.send((key, item.path.clone(), thumb, px));
         }
         None
     }
 
     fn icons_arrived(&mut self) {
-        let done: Vec<(String, Vec<u8>)> =
+        let done: Vec<(String, Vec<u8>, u32)> =
             self.icon_done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-        for (key, pixels) in done {
-            let s = crate::icons::ICON_SIZE;
+        for (key, pixels, s) in done {
             let b =
                 (!pixels.is_empty()).then(|| self.gfx.as_ref().and_then(|g| g.bitmap(s, s, &pixels).ok())).flatten();
             self.icons.insert(key, b);
@@ -2371,7 +2382,20 @@ impl State {
             .clone()
             .map(|pos| {
                 let i = self.tabs[self.cur].order[pos];
-                (pos, self.icon_for(i, big))
+                (
+                    pos,
+                    self.icon_for(
+                        i,
+                        if self.pc_tiles() {
+                            48.0
+                        } else if big {
+                            72.0 * self.icon_scale
+                        } else {
+                            16.0
+                        },
+                        big,
+                    ),
+                )
             })
             .collect();
         let side: Vec<Option<ID2D1Bitmap>> = (0..self.side.len()).map(|i| self.side_icon(i)).collect();
@@ -2390,7 +2414,7 @@ impl State {
             [i] if self.details => Some(i),
             _ => None,
         };
-        let pane = one.and_then(|i| self.icon_for(i, true));
+        let pane = one.and_then(|i| self.icon_for(i, pane_pic(&self.t().items[i]), true));
         let pics = Pics { items, side, tabs, root, pane };
         let hwnd = self.hwnd;
         let Some(mut gfx) = self.gfx.take() else { return };
@@ -2460,7 +2484,7 @@ impl State {
                 p.line(tx + tw - 0.5, TAB_TOP + 8.0, tx + tw - 0.5, TAB_TOP + 24.0, tab_line, 1.0);
             }
             match pics.tabs.get(i).cloned().flatten() {
-                Some(b) => p.image(&b, tx + 9.0, TAB_TOP + 8.0, 16.0, 16.0, 1.0),
+                Some(b) => p.icon(&b, tx + 17.0, TAB_TOP + 16.0, 1.0),
                 None => icon(0xE8B7, &ty.i16, tx + 9.0, TAB_TOP + 8.0, 16.0, 16.0, top_ink),
             }
             let title_ink = if on { top_ink } else { pal.text2 };
@@ -2527,7 +2551,7 @@ impl State {
             p.rrect(ax + 1.0, by + BTN_H - 2.0, aw - 2.0, 2.0, 1.0, accent);
         } else {
             match &pics.root {
-                Some(b) => p.image(b, ax + 13.0, by + 8.0, 16.0, 16.0, 1.0),
+                Some(b) => p.icon(b, ax + 21.0, by + 16.0, 1.0),
                 None => icon(0xE721, &ty.i16, ax + 13.0, by + 8.0, 16.0, 16.0, pal.text2),
             }
             let crumb_hover = |x: f32, cw: f32| p.rrect(x, by + 4.0, cw, BTN_H - 8.0, 4.0, pal.hover);
@@ -2572,6 +2596,16 @@ impl State {
                 p.rrect(x, cy + 8.0, bw, BTN_H, 4.0, pal.hover);
             }
             let ink = if enabled { pal.text } else { pal.text_off };
+            // Windows' icon font draws some glyphs in two tones (a blue
+            // layer under the ink), as Explorer's command bar shows them;
+            // greyed ones stay one plain grey.
+            let icon = |code: u32, font: &Option<IDWriteTextFormat>, x: f32, y: f32, bw: f32, bh: f32, c: Color| {
+                if let (Some(f), true) = (font, enabled) {
+                    p.text_colour(&glyph(code), f, x, y, bw, bh, c);
+                } else if let Some(f) = font {
+                    p.text(&glyph(code), f, x, y, bw, bh, Align::Center, c);
+                }
+            };
             if labelled(i) {
                 icon(*code, &ty.i16, x + 11.0, cy + 8.0, 16.0, BTN_H, ink);
                 p.text(label, &ty.t12, x + 35.0, cy + 8.0, bw - 35.0, BTN_H, Align::Left, ink);
@@ -2600,7 +2634,7 @@ impl State {
                     icon(code, &ty.i10, 8.0, ry, 16.0, SIDE_ROW, pal.text2);
                 }
                 match pics.side.get(i).cloned().flatten() {
-                    Some(b) => p.image(&b, 34.0 + indent, ry + 8.0, 16.0, 16.0, 1.0),
+                    Some(b) => p.icon(&b, 42.0 + indent, ry + 16.0, 1.0),
                     None => icon(*g as u32, &ty.i16, 34.0 + indent, ry + 8.0, 16.0, 16.0, pal.text),
                 }
                 let pinned = i >= 1 && i <= self.pin_n;
@@ -2657,6 +2691,17 @@ impl State {
             let ly = hy + GROUP_H / 2.0 + 2.0;
             p.line(lx + 20.0 + lw, ly, x0 + cw - 20.0, ly, pal.sep, 1.0);
         }
+        if self.pc_tiles() {
+            p.unclip();
+            p.clip(x0, cy0, cw, chh);
+            let hy = top - PC_HEAD - scroll;
+            icon(0xE70D, &ty.i10, lx, hy + 2.0, 24.0, 24.0, pal.text2);
+            p.text("Devices and drives", &ty.t14, lx + 26.0, hy + 2.0, 200.0, 24.0, Align::Left, pal.text);
+            let lw = p.measure("Devices and drives", &ty.t14);
+            p.line(lx + 36.0 + lw, hy + 14.0, x0 + cw - 20.0, hy + 14.0, pal.sep, 1.0);
+            p.unclip();
+            p.clip(x0, top, cw, chh - (top - cy0));
+        }
         for (pos, bmp) in &pics.items {
             let i = t.order[*pos];
             let item = &t.items[i];
@@ -2669,7 +2714,7 @@ impl State {
             match self.view {
                 View::Details => {
                     if let Some(b) = bmp {
-                        p.image(b, ix + 14.0, iy + (ih - 16.0) / 2.0, 16.0, 16.0, alpha);
+                        p.icon(b, ix + 22.0, iy + ih / 2.0, alpha);
                     }
                     let widths = self.col_widths(cw);
                     let nw = widths[0];
@@ -2687,18 +2732,37 @@ impl State {
                         cx += cwid;
                     }
                 }
+                View::Icons if self.pc_tiles() => {
+                    if let Some(b) = bmp {
+                        p.icon(b, ix + 32.0, iy + ih / 2.0, alpha);
+                    }
+                    let tx = ix + 62.0;
+                    let tw = iw - 62.0 - 12.0;
+                    p.text(&item.name, &ty.t12, tx, iy + 4.0, tw, 18.0, Align::Left, pal.text.alpha(alpha));
+                    if let Some((free, total)) = item.space {
+                        let frac = if total > 0 { 1.0 - free as f32 / total as f32 } else { 0.0 };
+                        let track = rgb(0xE6E6E6);
+                        let c = if frac > 0.9 { rgb(0xDA2626) } else { accent };
+                        p.rrect(tx, iy + 23.0, tw, 12.0, 0.0, track);
+                        p.rrect(tx, iy + 23.0, tw * frac, 12.0, 0.0, c);
+                        let line = format!("{} free of {}", size_text(free), size_text(total));
+                        p.text(&line, &ty.t12, tx, iy + 38.0, tw, 18.0, Align::Left, pal.text2.alpha(alpha));
+                    } else {
+                        p.text(&item.kind, &ty.t12, tx, iy + 22.0, tw, 18.0, Align::Left, pal.text2.alpha(alpha));
+                    }
+                }
                 View::Icons => {
                     let s = 72.0 * self.icon_scale;
                     if let Some(b) = bmp {
-                        p.image(b, ix + (iw - s) / 2.0, iy + 6.0, s, s, alpha);
+                        p.icon(b, ix + iw / 2.0, iy + 6.0 + s / 2.0, alpha);
                     }
                     if let Some((free, total)) = item.space {
                         // A drive's bar, as Explorer shows it: red when it's nearly full.
                         let frac = if total > 0 { 1.0 - free as f32 / total as f32 } else { 0.0 };
                         let track = if pal.dark { rgb(0x3A3A3A) } else { rgb(0xE6E6E6) };
-                        p.rrect(ix + 12.0, iy + 8.0 + s, iw - 24.0, 5.0, 0.0, track);
+                        p.rrect(ix + 12.0, iy + 8.0 + s, iw - 24.0, 4.0, 0.0, track);
                         let c = if frac > 0.9 { rgb(0xDA2626) } else { accent };
-                        p.rrect(ix + 12.0, iy + 8.0 + s, (iw - 24.0) * frac, 5.0, 0.0, c);
+                        p.rrect(ix + 12.0, iy + 8.0 + s, (iw - 24.0) * frac, 4.0, 0.0, c);
                     }
                     p.text_wrap(&item.name, &ty.t12, ix + 4.0, iy + 16.0 + s, iw - 8.0, 32.0, pal.text.alpha(alpha));
                 }
@@ -2815,8 +2879,7 @@ impl State {
                 let item = &t.items[i];
                 let (bw, bh) = (PANE_W - 36.0, 150.0);
                 if let Some(b) = pic {
-                    let s = 96.0f32.min(bh - 16.0);
-                    p.image(b, x + 18.0 + (bw - s) / 2.0, y + (bh - s) / 2.0, s, s, 1.0);
+                    p.icon(b, x + 18.0 + bw / 2.0, y + bh / 2.0, 1.0);
                 }
                 y += bh + 14.0;
                 p.text_wrap(&item.name, &ty.t14, x + 18.0, y, PANE_W - 36.0, 40.0, pal.text);
@@ -3707,9 +3770,6 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         ICONS => {
             with(|s| s.icons_arrived());
-        }
-        MICA => {
-            with(|s| s.mica_arrived());
         }
         SIZED => {
             with(|s| s.sized());

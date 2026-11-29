@@ -12,7 +12,7 @@ use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// The signed-in user's SID, as text ("S-1-5-21-...").
-fn user_sid() -> Option<String> {
+pub(crate) fn user_sid() -> Option<String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;

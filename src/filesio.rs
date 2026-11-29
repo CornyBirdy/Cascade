@@ -236,9 +236,53 @@ fn type_name(ext: &str, dir: bool) -> String {
     t
 }
 
-/// Files whose icon is their own (programs, shortcuts, icons): cached by path, not extension.
+/// Whether each file ending `ext` draws its own icon, so it can't share one
+/// icon with the rest of its kind: programs, shortcuts and icon files, and
+/// any kind whose icon handler (a shell extension, like OpenOSV's for .osv)
+/// hands each file an icon of its own.
 fn own_icon(ext: &str) -> bool {
     matches!(ext, ".exe" | ".lnk" | ".ico" | ".url" | ".cpl" | ".msc" | ".scr" | ".appref-ms" | ".cur" | ".ani")
+        || handlers(ext).1
+}
+
+/// The interface a thumbnail provider registers under (IThumbnailProvider).
+const THUMBNAIL_PROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
+
+/// What the shell has registered for files ending `ext`, found the way
+/// Explorer finds it (the extension, its program's class, the kind's
+/// SystemFileAssociations): (a thumbnail provider, an icon handler). Looked
+/// up once for each extension and kept.
+fn handlers(ext: &str) -> (bool, bool) {
+    static SEEN: std::sync::OnceLock<Mutex<HashMap<String, (bool, bool)>>> = std::sync::OnceLock::new();
+    if ext.len() < 2 {
+        return (false, false);
+    }
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(h) = seen.lock().ok().and_then(|s| s.get(ext).copied()) {
+        return h;
+    }
+    let h = (shell_extension(ext, THUMBNAIL_PROVIDER), shell_extension(ext, "IconHandler"));
+    if let Ok(mut s) = seen.lock() {
+        s.insert(ext.to_string(), h);
+    }
+    h
+}
+
+/// Whether files ending `ext` have a shell extension under `ShellEx\<which>`.
+fn shell_extension(ext: &str, which: &str) -> bool {
+    let mut buf = [0u16; 128];
+    let mut len = buf.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_SHELLEXTENSION,
+            &HSTRING::from(ext),
+            &HSTRING::from(which),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    found.is_ok() && len > 1
 }
 
 pub fn ext_of(name: &str) -> String {
@@ -493,13 +537,15 @@ pub fn load(loc: &Loc, show_hidden: bool) -> Vec<Item> {
 // --------------------------------------------------------------- icons --
 
 /// Asks for icons and thumbnails on a thread of its own: send (key, path,
-/// thumbnail), get (key, premultiplied BGRA 96 x 96) back through `done`,
-/// which is told with a message to `hwnd`.
-/// Icons that have come back: (key, pixels).
-pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+/// thumbnail, size in pixels), get (key, premultiplied BGRA `size` square,
+/// size) back through `done`, which is told with a message to `hwnd`. The
+/// shell is asked for the size wanted, so it draws (or picks) the icon at
+/// that size and nothing is shrunk afterwards.
+/// Icons that have come back: (key, pixels, size).
+pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>, u32)>>>;
 
-pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool)>, Arrived) {
-    let (tx, rx) = channel::<(String, String, bool)>();
+pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool, u32)>, Arrived) {
+    let (tx, rx) = channel::<(String, String, bool, u32)>();
     let done = std::sync::Arc::new(Mutex::new(Vec::new()));
     let out = done.clone();
     let hwnd = hwnd.0 as isize;
@@ -509,11 +555,11 @@ pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool)>, Arr
         else {
             return;
         };
-        while let Ok((key, path, thumb)) = rx.recv() {
+        while let Ok((key, path, thumb, size)) = rx.recv() {
             let target = path.clone();
-            let pixels = image(&wic, &target, thumb).unwrap_or_default();
+            let pixels = image(&wic, &target, thumb, size).unwrap_or_default();
             if let Ok(mut d) = out.lock() {
-                d.push((key, pixels));
+                d.push((key, pixels, size));
             }
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(HWND(hwnd as *mut _)),
@@ -526,24 +572,33 @@ pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool)>, Arr
     (tx, done)
 }
 
-unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool) -> Option<Vec<u8>> {
+unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> Option<Vec<u8>> {
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
     let factory: IShellItemImageFactory = item.cast().ok()?;
-    let size = SIZE { cx: crate::icons::ICON_SIZE as i32, cy: crate::icons::ICON_SIZE as i32 };
-    let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0) };
-    let hbmp = factory.GetImage(size, flags).ok()?;
-    let r = wic
-        .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)
-        .ok()
-        .and_then(|b| crate::icons::to_pixels(wic, &b).ok());
+    let size = SIZE { cx: px as i32, cy: px as i32 };
+    // A thumbnail may come back bigger; an icon asked for at its own size
+    // comes at exactly that (the shell picks its nearest drawing of it).
+    let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
+    let hbmp = factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK)).ok()?;
+    let r = wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha).ok().and_then(|b| {
+        if thumb {
+            crate::icons::to_pixels_fit(wic, &b, px).ok()
+        } else {
+            crate::icons::to_pixels_sized(wic, &b, px).ok()
+        }
+    });
     let _ = DeleteObject(hbmp.into());
     r
 }
 
-/// Whether a file gets a thumbnail (a picture or video) rather than its icon.
+/// Whether a file gets a thumbnail rather than its icon in the big views:
+/// pictures, videos and PDFs, and any kind something has registered a
+/// thumbnail provider for (as Explorer would draw it), like OpenOSV's
+/// covers for .osv clips.
 pub fn has_thumbnail(name: &str) -> bool {
+    let ext = ext_of(name);
     matches!(
-        ext_of(name).as_str(),
+        ext.as_str(),
         ".jpg"
             | ".jpeg"
             | ".png"
@@ -559,5 +614,5 @@ pub fn has_thumbnail(name: &str) -> bool {
             | ".avi"
             | ".webm"
             | ".pdf"
-    )
+    ) || handlers(&ext).0
 }
