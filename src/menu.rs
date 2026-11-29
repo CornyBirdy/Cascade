@@ -1000,6 +1000,14 @@ fn run(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
                 if m.wParam.0 as u16 == VK_MENU.0 || m.wParam.0 as u16 == VK_F10.0 {
                     st.done = true;
                 } else {
+                    // A key only becomes a character (the WM_CHAR below, which
+                    // types into the filter box) once translated: without this
+                    // the filter never saw a letter.
+                    if m.message == WM_KEYDOWN {
+                        unsafe {
+                            let _ = TranslateMessage(&m);
+                        }
+                    }
                     st.on_key(m.wParam.0 as u16);
                 }
             }
@@ -1019,6 +1027,11 @@ fn run(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
         if focused && !st.done && unsafe { GetForegroundWindow() } != root {
             st.done = true;
         }
+    }
+    // A character from the key that closed the menu (Enter, Space) would
+    // otherwise land in the window underneath.
+    unsafe {
+        while PeekMessageW(&mut m, None, WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool() {}
     }
     let picked = st.picked;
     st.close_after(0);
