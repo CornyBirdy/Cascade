@@ -32,6 +32,8 @@ const GAP: f32 = 2.0;
 const DONE: u32 = WM_APP + 1;
 /// The tree's walk found more (redraw).
 const TREE_MORE: u32 = WM_APP + 2;
+/// Something sent to the Recycle Bin from here has gone (or not).
+const DELETED: u32 = WM_APP + 3;
 /// The tree's rows and header.
 const TREE_ROW: f32 = 26.0;
 const TREE_HEAD: f32 = 30.0;
@@ -91,6 +93,11 @@ struct State {
     tool_hot: Option<usize>,
     /// Windows' folder and document icons for the tree (BGRA, `TREE_ICON` square).
     stock: Option<(Vec<u8>, Vec<u8>)>,
+    /// What's been sent to the Recycle Bin, once Windows is done with it.
+    deleted: Arc<Mutex<Vec<PathBuf>>>,
+    /// A double-click just came: the button's release after it is part of
+    /// it, not a click of its own.
+    skip_up: bool,
 }
 
 /// The tree's icons' size in pixels (drawn at 18, so sharp to 200%).
@@ -124,40 +131,52 @@ fn drives() -> Vec<(char, u64, u64)> {
 }
 
 /// Walks `dir`: each child's total (folders summed all the way down), not
-/// following junctions and links. Counts files in `count` as it goes.
+/// following junctions and links. Counts files in `count` as it goes. The
+/// folders inside are read on several threads at once (as the tree is),
+/// each adding to the total of the folder of `dir` it's in.
 fn walk(dir: &Path, count: &Progress) -> Listing {
-    fn total(p: &Path, count: &Progress) -> u64 {
-        use std::os::windows::fs::MetadataExt;
-        let Ok(entries) = std::fs::read_dir(p) else { return 0 };
-        let mut sum = 0;
-        for e in entries.flatten() {
-            let Ok(m) = e.metadata() else { continue };
-            // Reparse points (junctions, links, OneDrive placeholders) aren't followed.
-            if m.file_attributes() & 0x400 != 0 {
-                continue;
-            }
-            if m.is_dir() {
-                sum += total(&e.path(), count);
-            } else {
-                sum += m.len();
-                if let Ok(mut c) = count.lock() {
-                    c.0 += 1;
-                }
-            }
-        }
-        sum
-    }
+    use crate::disktree::{list_dir, par_walk, threads_for};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const DIRECTORY: u32 = 0x10;
+    const REPARSE: u32 = 0x400;
     let mut items = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for e in entries.flatten() {
-            use std::os::windows::fs::MetadataExt;
-            let Ok(m) = e.metadata() else { continue };
-            let name = e.file_name().to_string_lossy().into_owned();
-            if m.file_attributes() & 0x400 != 0 {
-                continue;
+    let mut dirs = Vec::new();
+    list_dir(dir, |e| {
+        if e.attributes & REPARSE != 0 {
+            return;
+        }
+        let folder = e.attributes & DIRECTORY != 0;
+        if folder {
+            dirs.push((dir.join(e.name()), items.len()));
+        }
+        items.push((e.name(), folder, if folder { 0 } else { e.size }));
+    });
+    let totals: Vec<AtomicU64> = items.iter().map(|_| AtomicU64::new(0)).collect();
+    let files = AtomicU64::new(0);
+    let stop = AtomicBool::new(false);
+    par_walk(dirs, threads_for(dir), &stop, |path, top, more| {
+        let (mut sum, mut n) = (0u64, 0u64);
+        list_dir(path, |e| {
+            if e.attributes & REPARSE != 0 {
+                return;
             }
-            let size = if m.is_dir() { total(&e.path(), count) } else { m.len() };
-            items.push((name, m.is_dir(), size));
+            if e.attributes & DIRECTORY != 0 {
+                more.push((path.join(e.name()), top));
+            } else {
+                sum += e.size;
+                n += 1;
+            }
+        });
+        totals[top].fetch_add(sum, Ordering::Relaxed);
+        // The count shown as it goes: once per folder, not once per file.
+        let so_far = files.fetch_add(n, Ordering::Relaxed) + n;
+        if let Ok(mut c) = count.try_lock() {
+            c.0 = so_far;
+        }
+    });
+    for (item, total) in items.iter_mut().zip(&totals) {
+        if item.1 {
+            item.2 = total.load(Ordering::Relaxed);
         }
     }
     items.sort_by_key(|i| std::cmp::Reverse(i.2));
@@ -345,15 +364,20 @@ impl State {
         true
     }
 
-    /// A click in the tree: on a folder's arrow (or `toggle`) opens or closes it.
-    fn tree_click(&mut self, x: f32, y: f32, toggle: bool) {
+    /// A click in the tree: on a folder's arrow opens or closes it, and so
+    /// does a double-click (`double`) on the rest of the row. A quick
+    /// second click on the arrow comes as a double-click, and the first
+    /// click has opened (or closed) it already, so it's left at that:
+    /// before, the double-click undid the first click.
+    fn tree_click(&mut self, x: f32, y: f32, double: bool) {
         use crate::disktree::Row;
         let Some(i) = self.tree_row_at(y) else { return };
         let (row, depth) = self.tree_rows[i];
         self.tree_sel = Some(row);
         if let Row::Folder(id) = row {
             let arrow = 12.0 + depth as f32 * 18.0;
-            if (toggle || (x >= arrow && x < arrow + 20.0)) && !self.open.remove(&id) {
+            let on_arrow = x >= arrow && x < arrow + 20.0;
+            if on_arrow != double && !self.open.remove(&id) {
                 if let Some(t) = &self.tree {
                     t.lock().unwrap_or_else(|e| e.into_inner()).read_from_index(id);
                 }
@@ -391,13 +415,91 @@ impl State {
             4 if id != 0 && matches!(row, Row::Folder(_)) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if crate::winset::confirm(self.hwnd, &format!("Move \u{201c}{name}\u{201d} to the Recycle Bin?")) {
-                    crate::deskicons::delete(self.hwnd, &[p.to_string_lossy().into_owned()], false);
-                    self.cache.clear();
-                    self.tree = None;
-                    self.start_tree();
+                    self.recycle(p);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Sends `p` to the Recycle Bin; once it's gone, it comes out of what's
+    /// shown (see `gone`).
+    fn recycle(&mut self, p: PathBuf) {
+        let (deleted, hwnd) = (self.deleted.clone(), self.hwnd.0 as isize);
+        let text = p.to_string_lossy().into_owned();
+        crate::deskicons::delete_then(self.hwnd, &[text], false, move || {
+            deleted.lock().unwrap_or_else(|e| e.into_inner()).push(p);
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), DELETED, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// What's been deleted comes out of the tree and the map where it is:
+    /// its size off every folder above it, the rest left as it was (the
+    /// folder shown, what's open, how far it's scrolled), with no rescan.
+    /// Anything Windows didn't delete (cancelled, in use) stays.
+    fn gone(&mut self) {
+        let done = std::mem::take(&mut *self.deleted.lock().unwrap_or_else(|e| e.into_inner()));
+        for p in done {
+            if std::fs::symlink_metadata(&p).is_err() {
+                self.forget(&p);
+            }
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    fn forget(&mut self, p: &Path) {
+        use crate::disktree::Row;
+        let (Some(parent), Some(name)) = (p.parent(), p.file_name().map(|n| n.to_string_lossy().into_owned())) else {
+            return;
+        };
+        let same = |a: &str| a.eq_ignore_ascii_case(&name);
+        // How big it was: from the map's list of its folder, else the tree's.
+        let listed = self.cache.get(parent).and_then(|l| l.items.iter().find(|i| same(&i.0))).map(|i| (i.1, i.2));
+        let mut size = listed.map(|i| i.1);
+        if let Some(tree) = &self.tree {
+            let mut t = tree.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = t.find(p).filter(|&id| id != 0) {
+                size = size.or(Some(t.nodes[id].size));
+                t.remove(id);
+                if self.tree_sel == Some(Row::Folder(id)) || self.tree_sel == Some(Row::Files(id)) {
+                    self.tree_sel = None;
+                }
+            } else if let (Some((false, bytes)), Some(at)) = (listed, t.find(parent)) {
+                // A file, from the map: off its folder's loose files.
+                t.remove_file(at, bytes);
+            }
+        }
+        match size {
+            Some(size) => {
+                for (dir, l) in self.cache.iter_mut() {
+                    if dir == parent {
+                        l.items.retain(|i| !same(&i.0));
+                    } else if let Some(top) = p.strip_prefix(dir).ok().and_then(|r| r.components().next()) {
+                        let top = top.as_os_str().to_string_lossy();
+                        let Some(item) = l.items.iter_mut().find(|i| i.0.eq_ignore_ascii_case(&top)) else { continue };
+                        item.2 = item.2.saturating_sub(size);
+                        l.items.sort_by_key(|i| std::cmp::Reverse(i.2));
+                    } else {
+                        continue;
+                    }
+                    l.total = l.total.saturating_sub(size);
+                }
+            }
+            // Not known: the folders it was in are worked out again when they're next shown.
+            None => self.cache.retain(|dir, _| !p.starts_with(dir)),
+        }
+        if self.listing.is_some() {
+            self.hovered = None;
+            match self.cache.get(&self.path) {
+                Some(l) => self.listing = Some(l.clone()),
+                None if !self.tree_view => {
+                    let path = self.path.clone();
+                    self.go(path);
+                }
+                None => {}
+            }
         }
     }
 
@@ -447,12 +549,7 @@ impl State {
             4 => {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if crate::winset::confirm(self.hwnd, &format!("Move \u{201c}{name}\u{201d} to the Recycle Bin?")) {
-                    crate::deskicons::delete(self.hwnd, &[p.to_string_lossy().into_owned()], false);
-                    // Its size goes from this folder and every one above it.
-                    self.cache.clear();
-                    let path = self.path.clone();
-                    std::thread::sleep(std::time::Duration::from_millis(400));
-                    self.go(path);
+                    self.recycle(p);
                 }
             }
             _ => {}
@@ -998,6 +1095,9 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         DONE => {
             with(|s| s.walked());
         }
+        DELETED => {
+            with(|s| s.gone());
+        }
         WM_MOUSEMOVE => {
             let (x, y) = appwin::mouse(hwnd, lp);
             with(|s| {
@@ -1022,6 +1122,9 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let (x, y) = appwin::mouse(hwnd, lp);
             let (w, _) = appwin::client(hwnd);
             with(|s| {
+                if std::mem::take(&mut s.skip_up) {
+                    return;
+                }
                 if y < TOP {
                     if x < 46.0 {
                         s.up();
@@ -1062,12 +1165,22 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_LBUTTONDBLCLK => {
             let (x, y) = appwin::mouse(hwnd, lp);
             with(|s| {
-                if s.tree_view {
-                    s.tree_click(x, y, true);
+                // (Along the top, two quick clicks stay two: back, back.)
+                if y < TOP {
                     return;
                 }
+                s.skip_up = true;
+                if s.tree_view {
+                    if s.tool_at(x, y).is_none() {
+                        s.tree_click(x, y, true);
+                    }
+                    return;
+                }
+                // A folder opened on the first click; a file opens on a double-click.
                 if let Some(i) = s.hit(x, y) {
-                    s.open(i);
+                    if s.listing.as_ref().is_some_and(|l| !l.items[i].1) {
+                        s.open(i);
+                    }
                 }
             });
         }
@@ -1122,6 +1235,8 @@ pub fn run(start: Option<String>) {
             tree_sort: crate::disktree::Sort::Size,
             tool_hot: None,
             stock: crate::disktree::stock_icons(TREE_ICON),
+            deleted: Arc::new(Mutex::new(Vec::new())),
+            skip_up: false,
         })
     });
     with(|s| s.go(path));

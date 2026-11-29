@@ -1117,6 +1117,12 @@ pub(crate) fn verb(owner: HWND, paths: &[String], name: &str, shift: bool) {
 /// Bin...) picked on their own are taken off the desktop instead, as
 /// unticking them in Desktop icon settings does; View brings them back.
 pub fn delete(owner: HWND, paths: &[String], for_good: bool) {
+    delete_then(owner, paths, for_good, || {});
+}
+
+/// `delete`, then `done` (on the thread that did it) once Windows has
+/// finished, whether it all went or not.
+pub fn delete_then(owner: HWND, paths: &[String], for_good: bool, done: impl FnOnce() + Send + 'static) {
     let (icons, files): (Vec<String>, Vec<String>) = paths.iter().cloned().partition(|p| regitem(p).is_some());
     // Only when they're all that's picked: Ctrl+A and Delete clears the files, not the Recycle Bin.
     if files.is_empty() {
@@ -1127,12 +1133,16 @@ pub fn delete(owner: HWND, paths: &[String], for_good: bool) {
         }
     }
     if files.is_empty() {
+        done();
         return;
     }
     let owner = owner.0 as isize;
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else { return };
+        let Ok(op) = CoCreateInstance::<_, IFileOperation>(&FileOperation, None, CLSCTX_ALL) else {
+            done();
+            return;
+        };
         let mut flags = FOF_NOCONFIRMMKDIR.0;
         if !for_good {
             // To the Recycle Bin, without asking (as Explorer does by default).
@@ -1151,6 +1161,7 @@ pub fn delete(owner: HWND, paths: &[String], for_good: bool) {
         let r = op.PerformOperations();
         config::log(&format!("desktop: deleted {n} of {} item(s) (for good: {for_good}): {r:?}", files.len()));
         msg::post(msg::DESK_ICONS, 0, 0);
+        done();
     });
 }
 

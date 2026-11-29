@@ -91,16 +91,6 @@ impl Tree {
         kids
     }
 
-    /// Changes `pending` by `by` for `id` and every folder above it.
-    fn pend(&mut self, id: usize, by: i32) {
-        let mut at = Some(id);
-        while let Some(i) = at {
-            let n = &mut self.nodes[i];
-            n.pending = (n.pending as i32 + by).max(0) as u32;
-            at = n.parent;
-        }
-    }
-
     /// Stops the walk (Stop): what's been found stays.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -112,7 +102,15 @@ impl Tree {
     }
 
     /// Adds `size` bytes and `files` files under `id` (and so to each folder above it).
+    #[cfg(test)]
     fn add(&mut self, id: usize, size: u64, files: u64, folders: u64, modified: u64) {
+        self.climb(id, size, files, folders, modified, 0);
+    }
+
+    /// Adds `size` bytes, `files` files and `folders` folders to `id` and
+    /// every folder above it, and changes their folders still to read by
+    /// `pending`: all in one pass up the tree.
+    fn climb(&mut self, id: usize, size: u64, files: u64, folders: u64, modified: u64, pending: i32) {
         let mut at = Some(id);
         while let Some(i) = at {
             let n = &mut self.nodes[i];
@@ -120,7 +118,64 @@ impl Tree {
             n.files += files;
             n.folders += folders;
             n.modified = n.modified.max(modified);
+            n.pending = n.pending.saturating_add_signed(pending);
             at = n.parent;
+        }
+    }
+
+    /// The folder at `path` in the tree, if it's been found.
+    pub fn find(&self, path: &Path) -> Option<usize> {
+        let rel = path.strip_prefix(&self.root).ok()?;
+        let mut at = 0;
+        for part in rel.components() {
+            let name = part.as_os_str().to_string_lossy();
+            at = *self.nodes[at].children.iter().find(|&&k| self.nodes[k].name.eq_ignore_ascii_case(&name))?;
+        }
+        Some(at)
+    }
+
+    /// Takes folder `id` out of the tree (it's been deleted): its size,
+    /// files and folders come off every folder above it, and it's gone
+    /// from its folder's list. The rest of the tree (what's open, how far
+    /// it's scrolled) stays as it is. A walk still reading inside it adds
+    /// to it alone from now on, as it's no longer joined to the tree.
+    pub fn remove(&mut self, id: usize) -> bool {
+        let Some(parent) = self.nodes.get(id).and_then(|n| n.parent) else { return false };
+        let n = &self.nodes[id];
+        let (size, files, folders, pending) = (n.size, n.files, n.folders + 1, n.pending);
+        self.nodes[parent].children.retain(|&k| k != id);
+        self.nodes[id].parent = None;
+        let mut at = Some(parent);
+        let mut first = true;
+        while let Some(i) = at {
+            let indexed = self.indexed;
+            let p = &mut self.nodes[i];
+            p.size = p.size.saturating_sub(size);
+            p.files = p.files.saturating_sub(files);
+            // From the index, a folder's count is of the folders right in it.
+            if !indexed || first {
+                p.folders = p.folders.saturating_sub(if indexed { 1 } else { folders });
+            }
+            p.pending = p.pending.saturating_sub(pending);
+            first = false;
+            at = p.parent;
+        }
+        true
+    }
+
+    /// Takes `size` bytes of folder `id`'s own files off it (one of them
+    /// has been deleted) and every folder above it.
+    pub fn remove_file(&mut self, id: usize, size: u64) {
+        if let Some(n) = self.nodes.get_mut(id) {
+            n.own_size = n.own_size.saturating_sub(size);
+            n.own_files = n.own_files.saturating_sub(1);
+        }
+        let mut at = Some(id);
+        while let Some(i) = at {
+            let p = &mut self.nodes[i];
+            p.size = p.size.saturating_sub(size);
+            p.files = p.files.saturating_sub(1);
+            at = p.parent;
         }
     }
 
@@ -129,9 +184,17 @@ impl Tree {
         if !self.indexed || self.nodes[id].read {
             return;
         }
-        self.nodes[id].read = true;
         let path = self.path_of(id);
-        let Some((_, items)) = crate::fileindex::children(&path.to_string_lossy()) else { return };
+        let Some((_, items)) = crate::fileindex::children(&path.to_string_lossy()) else {
+            self.nodes[id].read = true;
+            return;
+        };
+        self.fill_from_index(id, items);
+    }
+
+    /// Fills folder `id` in from the index's list of what's in it.
+    fn fill_from_index(&mut self, id: usize, items: Vec<(String, bool, u64)>) {
+        self.nodes[id].read = true;
         for (name, dir, size) in items {
             if dir {
                 let child = self.nodes.len();
@@ -158,8 +221,10 @@ impl Drop for Tree {
 pub fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> Shared {
     let stop = Arc::new(AtomicBool::new(false));
     let name = root.to_string_lossy().into_owned();
-    let indexed = crate::fileindex::children(&name).is_some();
-    let total = if indexed { crate::fileindex::children(&name).map_or(0, |f| f.0) } else { 0 };
+    // Asked once: each ask of the index is a trip to the indexer and back.
+    let top = crate::fileindex::children(&name);
+    let indexed = top.is_some();
+    let total = top.as_ref().map_or(0, |f| f.0);
     let tree = Arc::new(Mutex::new(Tree {
         root: root.to_path_buf(),
         nodes: vec![Node { name, size: total, pending: if indexed { 0 } else { 1 }, ..Default::default() }],
@@ -167,8 +232,8 @@ pub fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> Shared {
         done: indexed,
         stop: stop.clone(),
     }));
-    if indexed {
-        tree.lock().unwrap_or_else(|e| e.into_inner()).read_from_index(0);
+    if let Some((_, items)) = top {
+        tree.lock().unwrap_or_else(|e| e.into_inner()).fill_from_index(0, items);
         return tree;
     }
     let shared = tree.clone();
@@ -185,90 +250,263 @@ pub fn start(root: &Path, wake: impl Fn() + Send + Sync + 'static) -> Shared {
 /// together (rather than one folder at a time, with the rest at nothing).
 /// Each folder appears as it's found and its files count as it's read.
 fn walk(tree: &Shared, stop: &AtomicBool, wake: &(dyn Fn() + Sync)) {
-    use std::collections::VecDeque;
-    use std::sync::Condvar;
-    let queue: Mutex<(VecDeque<usize>, usize)> = Mutex::new((VecDeque::from([0usize]), 0));
-    let more = Condvar::new();
+    let root = tree.lock().unwrap_or_else(|e| e.into_inner()).root.clone();
     let last_wake = Mutex::new(std::time::Instant::now());
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| loop {
-                // The next folder to read, or the end once none is left and none is being read.
-                let id = {
-                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if stop.load(Ordering::Relaxed) {
-                            more.notify_all();
-                            return;
-                        }
-                        if let Some(id) = q.0.pop_front() {
-                            q.1 += 1;
-                            break id;
-                        }
-                        if q.1 == 0 {
-                            more.notify_all();
-                            return;
-                        }
-                        q = more.wait(q).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                let found = read_folder(tree, id);
-                {
-                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    q.0.extend(found);
-                    q.1 -= 1;
-                }
-                more.notify_all();
-                let mut lw = last_wake.lock().unwrap_or_else(|e| e.into_inner());
-                if lw.elapsed() > std::time::Duration::from_millis(150) {
-                    *lw = std::time::Instant::now();
-                    wake();
-                }
-            });
+    par_walk(vec![(root.clone(), 0usize)], threads_for(&root), stop, |path, id, more| {
+        read_folder(tree, path, id, more);
+        // A try_lock: a thread that finds another one waking the window just carries on.
+        if let Ok(mut lw) = last_wake.try_lock() {
+            if lw.elapsed() > std::time::Duration::from_millis(150) {
+                *lw = std::time::Instant::now();
+                wake();
+            }
         }
     });
 }
 
-/// Reads folder `id`: its files counted, its folders added (returned, to be read).
-fn read_folder(tree: &Shared, id: usize) -> Vec<usize> {
-    use std::os::windows::fs::MetadataExt;
-    let path = tree.lock().unwrap_or_else(|e| e.into_inner()).path_of(id);
+/// Reads folder `id` (at `path`): its files counted, its folders added and
+/// queued in `more`, to be read. The folder is listed before the tree is
+/// locked, and the tree is locked once, so threads hardly wait on each other.
+fn read_folder(tree: &Shared, path: &Path, id: usize, more: &mut Vec<(PathBuf, usize)>) {
     let (mut size, mut files, mut newest) = (0u64, 0u64, 0u64);
     let mut dirs: Vec<(String, u64)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&path) {
-        for e in entries.flatten() {
-            let Ok(m) = e.metadata() else { continue };
-            // Reparse points (junctions, links, OneDrive placeholders) aren't followed.
-            if m.file_attributes() & 0x400 != 0 {
-                continue;
-            }
-            let modified = m.last_write_time();
-            if m.is_dir() {
-                dirs.push((e.file_name().to_string_lossy().into_owned(), modified));
-            } else {
-                size += m.len();
-                files += 1;
-                newest = newest.max(modified);
-            }
+    list_dir(path, |e| {
+        // Reparse points (junctions, links, OneDrive placeholders) aren't followed.
+        if e.attributes & REPARSE != 0 {
+            return;
         }
-    }
+        if e.attributes & DIRECTORY != 0 {
+            dirs.push((e.name(), e.modified));
+        } else {
+            size += e.size;
+            files += 1;
+            newest = newest.max(e.modified);
+        }
+    });
     let mut t = tree.lock().unwrap_or_else(|e| e.into_inner());
     t.nodes[id].read = true;
     t.nodes[id].own_size += size;
     t.nodes[id].own_files += files;
-    let n = dirs.len() as u64;
-    t.add(id, size, files, n, newest);
-    let mut found = Vec::with_capacity(dirs.len());
+    // Its folders each wait to be read (1 apiece) and it's done (-1): one
+    // pass up the tree for all of it.
+    let n = dirs.len();
+    t.climb(id, size, files, n as u64, newest, n as i32 - 1);
+    t.nodes[id].children.reserve(n);
     for (name, modified) in dirs {
         let child = t.nodes.len();
-        t.nodes.push(Node { name, parent: Some(id), modified, ..Default::default() });
+        more.push((path.join(&name), child));
+        t.nodes.push(Node { name, parent: Some(id), modified, pending: 1, ..Default::default() });
         t.nodes[id].children.push(child);
-        t.pend(child, 1);
-        found.push(child);
     }
-    t.pend(id, -1);
-    found
+}
+
+const DIRECTORY: u32 = 0x10;
+const REPARSE: u32 = 0x400;
+
+/// One thing in a folder, as `list_dir` finds it.
+pub struct Found<'a> {
+    name: &'a [u16],
+    pub attributes: u32,
+    pub size: u64,
+    /// Date modified (FILETIME).
+    pub modified: u64,
+}
+
+impl Found<'_> {
+    pub fn name(&self) -> String {
+        String::from_utf16_lossy(self.name)
+    }
+}
+
+/// Calls `each` for everything in folder `dir` (not "." and ".."). This is
+/// FindFirstFileEx asked for the basic details only (no 8.3 names, which
+/// NTFS otherwise looks up for every file) and in big batches (64 KB at a
+/// time rather than a few KB), so a folder of thousands of files takes a
+/// handful of calls into the kernel. Names aren't made into Strings unless
+/// asked for (a walk only needs its folders' names).
+pub fn list_dir(dir: &Path, mut each: impl FnMut(&Found)) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, FIND_FIRST_EX_LARGE_FETCH,
+        WIN32_FIND_DATAW,
+    };
+    let mut pattern: Vec<u16> = search_pattern(dir).encode_utf16().collect();
+    pattern.push(0);
+    let mut fd = WIN32_FIND_DATAW::default();
+    let Ok(h) = (unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            &mut fd as *mut _ as *mut _,
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }) else {
+        return;
+    };
+    loop {
+        let len = fd.cFileName.iter().position(|&c| c == 0).unwrap_or(fd.cFileName.len());
+        let name = &fd.cFileName[..len];
+        if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+            each(&Found {
+                name,
+                attributes: fd.dwFileAttributes,
+                size: (fd.nFileSizeHigh as u64) << 32 | fd.nFileSizeLow as u64,
+                modified: (fd.ftLastWriteTime.dwHighDateTime as u64) << 32 | fd.ftLastWriteTime.dwLowDateTime as u64,
+            });
+        }
+        if unsafe { FindNextFileW(h, &mut fd) }.is_err() {
+            break;
+        }
+    }
+    unsafe {
+        let _ = FindClose(h);
+    }
+}
+
+/// The pattern that lists folder `dir` ("C:\Users\*"). A long path is
+/// given as \\?\C:\... (or \\?\UNC\server\share\...), which takes paths
+/// past 260 characters; such a path isn't tidied by Windows, so it's
+/// tidied here (backslashes, no trailing one).
+fn search_pattern(dir: &Path) -> String {
+    let s = dir.to_string_lossy().replace('/', "\\");
+    let s = s.trim_end_matches('\\');
+    if s.len() < 240 || s.starts_with("\\\\?\\") {
+        return format!("{s}\\*");
+    }
+    match s.strip_prefix("\\\\") {
+        Some(unc) => format!("\\\\?\\UNC\\{unc}\\*"),
+        None => format!("\\\\?\\{s}\\*"),
+    }
+}
+
+/// How many folders to read at once on the drive `path` is on. An SSD (or
+/// a network share) answers many requests at a time, so it's read with as
+/// many threads as the PC has, up to 16; a hard drive keeps to 8 (as
+/// before), so its head isn't sent all over the disk.
+pub fn threads_for(path: &Path) -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let p = path.to_string_lossy();
+    let b = p.as_bytes();
+    let hdd = b.len() >= 2 && b[1] == b':' && seek_penalty(b[0] as char) == Some(true);
+    if hdd {
+        cores.clamp(2, 8)
+    } else {
+        cores.clamp(4, 16)
+    }
+}
+
+/// Whether drive `letter` is a spinning disk (None if Windows won't say).
+fn seek_penalty(letter: char) -> Option<bool> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    unsafe {
+        // No access rights asked for: enough to ask the drive about itself, without admin.
+        let h = CreateFileW(
+            &HSTRING::from(format!("\\\\.\\{}:", letter.to_ascii_uppercase())),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            ..Default::default()
+        };
+        let mut out = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut got = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const _),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(&mut out as *mut _ as *mut _),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut got),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        (ok && got as usize >= std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()).then_some(out.IncursSeekPenalty)
+    }
+}
+
+/// Reads folders on `threads` threads at once, starting from `roots`:
+/// `visit` reads one (its path and tag) and puts the folders it finds in
+/// it in the Vec it's given, to be read in turn. Returns once every folder
+/// is read, or soon after `stop` is set.
+///
+/// The queue is first in, first out, so it goes level by level. A thread
+/// with nothing to do sleeps until there's a folder for it (or the walk is
+/// over), and only as many are woken as there are new folders.
+pub fn par_walk<T: Send>(
+    roots: Vec<(PathBuf, T)>,
+    threads: usize,
+    stop: &AtomicBool,
+    visit: impl Fn(&Path, T, &mut Vec<(PathBuf, T)>) + Sync,
+) {
+    use std::collections::VecDeque;
+    use std::sync::Condvar;
+    // The folders waiting, and how many are being read right now.
+    let queue: Mutex<(VecDeque<(PathBuf, T)>, usize)> = Mutex::new((roots.into(), 0));
+    let more = Condvar::new();
+    let threads = threads.max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let mut found = Vec::new();
+                loop {
+                    // The next folder to read, or the end once none is left and none is being read.
+                    let (path, tag) = {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if stop.load(Ordering::Relaxed) {
+                                more.notify_all();
+                                return;
+                            }
+                            if let Some(next) = q.0.pop_front() {
+                                q.1 += 1;
+                                break next;
+                            }
+                            if q.1 == 0 {
+                                more.notify_all();
+                                return;
+                            }
+                            q = more.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    visit(&path, tag, &mut found);
+                    let n = found.len();
+                    let over = {
+                        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        q.0.extend(found.drain(..));
+                        q.1 -= 1;
+                        q.0.is_empty() && q.1 == 0
+                    };
+                    if over || n >= threads {
+                        more.notify_all();
+                    } else {
+                        for _ in 0..n {
+                            more.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// A row of the tree as shown.
