@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-11-29
+
+**Fixed**
+- **"Open with" box stuck in the top-left corner** (shell mode): without Explorer, Windows puts its "How do you want to open this file?" box at the top-left of the screen with nearly all of it off the edge, so only "Just once" showed. Giving it the Files window as its owner (the earlier fix) doesn't change where Windows puts it. Cascade now watches for the box and moves it to the middle of the screen you were working on whenever it comes up (or grows, with "More apps") off the screen, wherever it was opened from. Once you drag it yourself it stays where you put it. `cascade.log` has an "open with:" line each time it's moved.
+
 ## 2026-11-28
 
 **New**
