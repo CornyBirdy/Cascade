@@ -6,6 +6,9 @@ Settings > Updates > What's new opens the list.
 
 ## 2026-11-29
 
+**New**
+- **Default apps in Settings**: Settings > Apps > Default apps has *Default app for a file type*: pick a kind of file (text, pictures, video, music, archives, web and code), see the app it opens with now, and pick another from the apps Windows lists for it. Cascade writes the choice the way Windows' own Settings does and checks that Windows took it; if Windows turned it down the old app is put back and Cascade says so (`cascade.log` has "defaults:" lines). It doesn't need the Settings app, so it works in shell mode.
+
 **Changed**
 - **Files, closer to Explorer**: icons are asked of Windows at the size they're drawn (and on screen pixel for pixel), so they're sharp and not shrunk from a big picture; This PC shows Explorer's tiles (drive icon, name, usage bar and free space, under "Devices and drives"); the command bar's icons keep Windows' two-tone colours when they can be used; the tab row is plain grey instead of tinted with the wallpaper.
 - **Files shows other apps' thumbnails**: any file type something has given Explorer a thumbnail for (like OpenOSV Extras' covers for .osv clips) now gets that thumbnail in Large icons and in the details pane, through the same Windows path Explorer uses, and a type with its own icon handler gets each file's own icon in Details. Wide or tall thumbnails keep their shape instead of being squashed square, and the details pane shows a thumbnail bigger than an icon, as Explorer's preview does.
@@ -16,7 +19,6 @@ Settings > Updates > What's new opens the list.
 ## 2026-11-28
 
 **New**
-- **Default apps in Settings**: Settings > Apps > Default apps has *Default app for a file type*: pick a kind of file (text, pictures, video, music, archives, web and code), see the app it opens with now, and pick another from the apps Windows lists for it. Cascade writes the choice the way Windows' own Settings does and checks that Windows took it; if Windows turned it down the old app is put back and Cascade says so (`cascade.log` has "defaults:" lines). It doesn't need the Settings app, so it works in shell mode.
 - **Paint, a pasted picture can be resized**: it has handles on its corners and sides before it's put down (corners keep its shape, hold Shift to stretch it any way); drag it to move it, Enter or a click elsewhere puts it down scaled to its new size.
 - **Paint has a new icon**: a brush and a swoosh of colour, in the flat style of the other apps.
 - **Files looks like File Explorer**: Explorer's own colours, measured from it, in dark and light (following Windows' app mode, and changing with it), with Mica's wallpaper tint behind the tabs while the window's in front. Explorer's tabs (the one in front joins the bar under it), the address bar (the place's icon, a "..." for the start of a long path, Search *folder*), the command bar (greyed when there's nothing to cut, copy or paste, and **Details** at the right for the details pane), Segoe UI Variable at Explorer's sizes, the navigation pane with pins on pinned folders, This PC's drives under it (its arrow folds them away), rows and columns as Explorer spaces them with the sort arrow over the column's title, and the status bar across the bottom with Details and Large icons buttons. Menus in Files are light in light mode too. The TreeSize-style bars behind folder sizes are gone (the sizes stay).
