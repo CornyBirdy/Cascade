@@ -1115,6 +1115,14 @@ pub fn from_hmenu(menu: HMENU, init: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
     out
 }
 
+/// The verbs of scripts and config files (Run with PowerShell, Run as
+/// administrator, Edit, Merge, Install): one click away, not under More options.
+fn runs_or_edits(t: &str) -> bool {
+    t.starts_with("run with powershell")
+        || t.starts_with("run as ")
+        || matches!(t, "edit" | "edit in notepad" | "edit with notepad" | "merge" | "install" | "uninstall")
+}
+
 /// A file's menu, shortened as Windows 11's is: the everyday commands stay,
 /// and what other apps added (7-Zip, WinRAR, Resize, Share...) goes under
 /// "More options". Ids are kept, so a pick is carried out as before.
@@ -1136,7 +1144,10 @@ pub fn compact(entries: Vec<Entry>) -> Vec<Entry> {
         "properties",
     ];
     let keeps = |e: &Entry| match e {
-        Entry::Item(i) => KEEP.contains(&i.text.to_lowercase().as_str()),
+        Entry::Item(i) => {
+            let t = i.text.to_lowercase();
+            KEEP.contains(&t.as_str()) || runs_or_edits(&t)
+        }
         _ => false,
     };
     let extra: Vec<Entry> = entries.iter().filter(|e| matches!(e, Entry::Item(_)) && !keeps(e)).cloned().collect();
@@ -1184,6 +1195,28 @@ mod tests {
     fn labels_lose_their_ampersands() {
         assert_eq!(split_label("&Open"), ("Open".into(), String::new()));
         assert_eq!(split_label("Save && close\tCtrl+S"), ("Save & close".into(), "Ctrl+S".into()));
+    }
+
+    #[test]
+    fn script_verbs_stay_on_top() {
+        let e = vec![
+            item(1, "Open"),
+            item(2, "Run with PowerShell"),
+            item(3, "Edit"),
+            item(4, "7-Zip"),
+            item(5, "WinRAR"),
+            item(6, "Share"),
+            item(7, "Properties"),
+        ];
+        let out = compact(e);
+        let top: Vec<&str> = out
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item(i) => Some(i.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(top, vec!["Open", "Run with PowerShell", "Edit", "More options", "Properties"]);
     }
 
     #[test]
