@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-11-30
+
+**Fixed**
+- **"Open with" still stuck in the top-left corner** (shell mode, build 322): the earlier fix tried to move Windows' "How do you want to open this file?" box, but that box sits in one of Windows' special screen layers, which only Explorer places, and Cascade can't reliably see it to move it. Without Explorer, Cascade now shows its own **Open with** menu instead, centred over the window you opened the file from. You get it for a file nothing is set to open (in Files, on the desktop or anywhere else), for *Open with > Choose another app*, and for Photos' *Open with*. It lists the apps Windows suggests for the file, with the rest under **More apps**. **Always use for .ext files** makes your pick the type's app from now on (the way Settings > Default apps does), and **Look for another app on this PC** lets you pick any program. With Explorer as the shell, Windows' own box is used as before. `cascade.log` has an "open with:" line for each file opened this way.
+
 ## 2026-11-29
 
 **New**

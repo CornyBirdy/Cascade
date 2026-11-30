@@ -1304,8 +1304,6 @@ pub fn init(instance: HINSTANCE, main: HWND) {
     }
     register_hotkeys(main);
     crate::snapdrag::create(instance);
-    // Windows' "Open with" box: without Explorer it lands off the screen.
-    crate::openwith::watch();
     signal_ready();
     ensure_guard();
     trial();
@@ -1584,6 +1582,11 @@ pub fn open(target: &str, admin: bool) {
         return;
     }
     if !admin && open_in_cascade(target) {
+        return;
+    }
+    // A file nothing is set to open: Windows' box would land in a corner.
+    if !admin && crate::openwith::unassociated(target) {
+        crate::openwith::pick(None, target);
         return;
     }
     if lower.starts_with("ms-settings:") {
