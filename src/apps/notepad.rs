@@ -202,7 +202,7 @@ impl Notepad {
 
 impl App for Notepad {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
-        p.rrect(0.0, 0.0, w, BAR, 0.0, Color(0.14, 0.14, 0.145, 1.0));
+        p.rrect(0.0, 0.0, w, BAR, 0.0, crate::theme::app_bar(Color(0.14, 0.14, 0.145, 1.0)));
         let items: [(&str, u32, u32); 4] =
             [("New", 0xE710, 1), ("Open", 0xE8E5, 2), ("Save", 0xE74E, 3), ("Save as", 0xE792, 4)];
         let mut x = 8.0;
@@ -222,7 +222,7 @@ impl App for Notepad {
         // The status line.
         let (line, col) = self.caret();
         let chars = unsafe { GetWindowTextLengthW(self.edit) };
-        p.rrect(0.0, h - FOOT, w, FOOT, 0.0, Color(0.14, 0.14, 0.145, 1.0));
+        p.rrect(0.0, h - FOOT, w, FOOT, 0.0, crate::theme::app_sunken(Color(0.14, 0.14, 0.145, 1.0)));
         let status = format!(
             "Ln {line}, Col {col}   \u{b7}   {chars} characters   \u{b7}   {}%   \u{b7}   UTF-8",
             100 + self.zoom * 10

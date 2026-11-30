@@ -15,10 +15,28 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{Color, Fonts, Gfx, Painter};
 
-/// An app window's background, and its title bar's (the same colour).
-pub const BG: Color = Color(0.125, 0.125, 0.13, 1.0);
-const CAPTION: u32 = 0x0021_2020;
-pub const PANEL: Color = Color(0.155, 0.155, 0.16, 1.0);
+/// An app window's background, and its title bar's (the same colour; layered,
+/// the title bar is the sunken tone, furthest back).
+pub fn bg() -> Color {
+    crate::theme::app_bg()
+}
+
+fn caption() -> u32 {
+    if crate::theme::layers() {
+        0x0014_1414
+    } else {
+        0x0021_2020
+    }
+}
+
+/// Cards and panels in an app window.
+pub fn panel() -> Color {
+    if crate::theme::layers() {
+        crate::theme::app_panel()
+    } else {
+        Color(0.155, 0.155, 0.16, 1.0)
+    }
+}
 pub const LINE: Color = Color(1.0, 1.0, 1.0, 0.07);
 
 pub fn instance() -> HINSTANCE {
@@ -79,7 +97,7 @@ pub fn create(class: PCWSTR, title: &str, w: i32, h: i32, proc: WNDPROC) -> Opti
         .ok()?;
         let dark = BOOL(1);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-        let caption = COLORREF(CAPTION);
+        let caption = COLORREF(caption());
         let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), &caption as *const _ as *const _, 4);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -112,7 +130,7 @@ pub fn paint(hwnd: HWND, gfx: &mut Gfx, draw: impl FnOnce(&Painter, &Fonts, f32,
         let _ = GetClientRect(hwnd, &mut r);
         let k = scale(hwnd);
         let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-        if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, BG).is_ok() {
+        if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, bg()).is_ok() {
             {
                 let p = gfx.painter();
                 draw(&p, &gfx.fonts, pw as f32 / k, ph as f32 / k);

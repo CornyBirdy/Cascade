@@ -25,7 +25,7 @@
 //! own palette, and can tint the glass too, as Windows' *Show accent colour
 //! on Start and taskbar* does.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use windows::core::BOOL;
 use windows::Win32::Graphics::Direct2D::ID2D1Brush;
@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dwm::DwmGetColorizationColor;
 use crate::backdrop::Backdrop;
 use crate::gfx::{Color, Painter};
 
-/// The tones of a layered app (trial, in Files first): four depths, from the
+/// The tones of a layered app (trial; Settings > Apps): four depths, from the
 /// furthest back to the nearest, for dark or light. An app picks one for each
 /// part of its window (see `files::Pal::layered`) so parts read as stacked.
 /// - `sunken`: furthest back, framing the rest (title bar, status bar).
@@ -63,6 +63,66 @@ pub fn surfaces(dark: bool) -> Surfaces {
         SURFACES_DARK
     } else {
         SURFACES_LIGHT
+    }
+}
+
+/// Layered surfaces on or off (`app_layers`): 0 off, 1 on, 2 not read yet.
+static LAYERS: AtomicU8 = AtomicU8::new(2);
+
+/// Whether Cascade's apps use layered surfaces (Settings > Apps). Each app
+/// is a process of its own, so the setting is read once, when first asked
+/// for, and set again with `set_layers` if it changes (Settings does).
+pub fn layers() -> bool {
+    match LAYERS.load(Ordering::Relaxed) {
+        2 => {
+            let on = crate::config::Config::load().app_layers;
+            LAYERS.store(on as u8, Ordering::Relaxed);
+            on
+        }
+        v => v == 1,
+    }
+}
+
+pub fn set_layers(on: bool) {
+    LAYERS.store(on as u8, Ordering::Relaxed);
+}
+
+/// The dark apps' (Calculator, Disk viewer, Paint and the rest, which have
+/// no light mode) window colour: the flat grey they have always had, or the
+/// layered backdrop.
+pub fn app_bg() -> Color {
+    if layers() {
+        SURFACES_DARK.base
+    } else {
+        Color(0.125, 0.125, 0.13, 1.0)
+    }
+}
+
+/// A dark app's cards and panels: the surface at work, a step above the window.
+pub fn app_panel() -> Color {
+    if layers() {
+        SURFACES_DARK.raised
+    } else {
+        Color(0.16, 0.16, 0.165, 1.0)
+    }
+}
+
+/// A dark app's toolbars: layered, they sit on top (`overlay`); otherwise `flat`.
+pub fn app_bar(flat: Color) -> Color {
+    if layers() {
+        SURFACES_DARK.overlay
+    } else {
+        flat
+    }
+}
+
+/// A dark app's side and status bars and its title bar: layered, furthest
+/// back (`sunken`); otherwise `flat`.
+pub fn app_sunken(flat: Color) -> Color {
+    if layers() {
+        SURFACES_DARK.sunken
+    } else {
+        flat
     }
 }
 

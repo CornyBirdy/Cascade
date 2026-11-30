@@ -12,7 +12,7 @@ use windows::core::w;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
-use super::{App, Ctx, Kit, Look, PANEL};
+use super::{panel, App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
 
 fn folder() -> PathBuf {
@@ -191,7 +191,7 @@ impl App for Recorder {
             if y > h - 50.0 {
                 break;
             }
-            p.rrect(24.0, y, w - 48.0, 44.0, 8.0, PANEL);
+            p.rrect(24.0, y, w - 48.0, 44.0, 8.0, panel());
             let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             p.text(&name, &f.body, 40.0, y, w - 220.0, 44.0, Align::Left, Color::white(0.9));
             // Its length: 16-bit samples at the format in the header (near enough from the size).

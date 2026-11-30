@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
-use crate::appwin::{self, size_text, LINE, PANEL};
+use crate::appwin::{self, panel, size_text, LINE};
 use crate::gfx::{Align, Color, Gfx};
 use crate::theme;
 
@@ -829,7 +829,7 @@ fn paint_tree(
     let spin = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| (d.as_secs_f64() * 6.0) % std::f64::consts::TAU) as f32;
-    p.rrect(x, y, w, h, 8.0, PANEL);
+    p.rrect(x, y, w, h, 8.0, panel());
     // The header.
     let fixed: f32 = TREE_COLS.iter().map(|c| c.1).sum();
     let name_w = (w - fixed - 16.0).max(200.0);
@@ -1094,7 +1094,7 @@ fn paint(s: &mut State) {
             p.text(&status, &f.small, 14.0, h - STATUS + 6.0, w - 28.0, 18.0, Align::Left, Color::white(0.6));
             return;
         }
-        p.rrect(w - LIST_W - 6.0, TOP, LIST_W - 6.0, mh, 8.0, PANEL);
+        p.rrect(w - LIST_W - 6.0, TOP, LIST_W - 6.0, mh, 8.0, panel());
         let Some(l) = listing else {
             p.text(
                 &format!("Adding up what\u{2019}s in here\u{2026} {counted} files so far"),

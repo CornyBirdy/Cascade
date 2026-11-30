@@ -28,8 +28,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::appwin;
 use crate::gfx::{Align, Color, Fonts, Gfx, Painter};
 
-pub const BG: Color = Color(0.125, 0.125, 0.13, 1.0);
-pub const PANEL: Color = Color(0.16, 0.16, 0.165, 1.0);
+pub fn bg() -> Color {
+    crate::theme::app_bg()
+}
+
+pub fn panel() -> Color {
+    crate::theme::app_panel()
+}
 
 /// What an app knows about its window.
 pub struct Ctx {
@@ -269,7 +274,7 @@ fn paint(hwnd: HWND) {
             let _ = GetClientRect(hwnd, &mut r);
             let k = appwin::scale(hwnd);
             let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, BG).is_ok() {
+            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, bg()).is_ok() {
                 {
                     let p = gfx.painter();
                     host.app.draw(&p, &gfx.fonts, pw as f32 / k, ph as f32 / k, &mut host.kit);
