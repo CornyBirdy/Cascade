@@ -578,8 +578,16 @@ unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> O
     let size = SIZE { cx: px as i32, cy: px as i32 };
     // A thumbnail may come back bigger; an icon asked for at its own size
     // comes at exactly that (the shell picks its nearest drawing of it).
-    let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
-    let hbmp = factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK)).ok()?;
+    // A folder only ever gets a real preview: when the shell has none it
+    // would hand back its icon on an opaque white square, so fail instead
+    // and let the caller show the plain transparent folder icon.
+    let is_dir = thumb && std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
+    let hbmp = if is_dir {
+        factory.GetImage(size, SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_BIGGERSIZEOK.0)).ok()?
+    } else {
+        let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
+        factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK)).ok()?
+    };
     let r = wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha).ok().and_then(|b| {
         if thumb {
             crate::icons::to_pixels_fit(wic, &b, px).ok()
@@ -588,6 +596,16 @@ unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> O
         }
     });
     let _ = DeleteObject(hbmp.into());
+    // A real folder preview has a shape with see-through corners; a fully
+    // opaque square is the shell's no-alpha fallback, not a preview.
+    if is_dir {
+        if let Some(px) = &r {
+            let opaque = px.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
+            if opaque * 100 >= (px.len() / 4) * 98 {
+                return None;
+            }
+        }
+    }
     r
 }
 
