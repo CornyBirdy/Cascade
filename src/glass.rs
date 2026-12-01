@@ -421,8 +421,9 @@ pub fn usable() -> bool {
     with(|s| {
         if s.usable.is_none() {
             let ok = init(s);
-            if let Err(e) = &ok {
-                s.log(&format!("not available ({e}), using DWM's blur instead"));
+            match &ok {
+                Err(e) => s.log(&format!("not available ({e}), using DWM's blur instead")),
+                Ok(_) => s.log("on (Windows' screen copy, bent on the graphics card)"),
             }
             s.usable = Some(ok.is_ok());
             READY.store(ok.is_ok(), Ordering::Relaxed);

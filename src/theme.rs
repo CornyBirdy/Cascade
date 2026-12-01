@@ -234,14 +234,15 @@ pub const THEMES: [Theme; 2] = [
         // A cool, light wash over the blur: enough that white text reads over
         // a bright wallpaper without it going grey and flat (the Tint slider
         // sets how much).
-        tint: (0.16, 0.19, 0.28),
+        // Neutral, not blue: glass has no colour of its own.
+        tint: (0.15, 0.15, 0.16),
         tint_scale: 0.30,
-        solid: (0.17, 0.19, 0.25),
+        solid: (0.18, 0.18, 0.19),
         film: (white(0.025), white(0.012)),
         // The rim: a fine bright edge where the light catches the curve (the
         // top left and the bottom right), a faint glow inside it, and a
         // whisper of an outline all round so the shape reads on dark pages.
-        rim: Rim::Shine { lit: 0.95, back: 0.6, hairline: 0.30 },
+        rim: Rim::Shine { lit: 0.55, back: 0.3, hairline: 0.16 },
         // Light gathered in the curved edge, its colours split a little, a
         // soft highlight from the top left, and the glass's thickness as a
         // faint shade along the bottom inside.
@@ -250,19 +251,21 @@ pub const THEMES: [Theme; 2] = [
         // with what's bent in softened first, colours split a little.
         refract: Some(crate::lens::Lens { band: 28.0, bend: 1.4, split: 0.08, soften: 5.0 }),
         // A 24 px curved edge (all of a taskbar's height) bending what's
-        // behind up to 11 px in, its colours split a little; a light blur,
+        // behind up to 19 px in, its colours split a little; a light blur,
         // softer in the curve; a fine line of light where the curve faces
-        // the top left (and fainter at the bottom right); a touch more vivid.
+        // the top left (and fainter at the bottom right), next to none
+        // round the rest of the edge (it read as a white outline); a little
+        // more vivid.
         gpu: Some(crate::glassmath::Look {
             band: 24.0,
-            bend: 0.45,
-            split: 0.06,
-            blur: 0.8,
+            bend: 0.8,
+            split: 0.08,
+            blur: 1.5,
             edge_blur: 1.2,
-            key: 1.0,
-            back: 0.5,
-            ambient: 0.14,
-            vivid: 1.12,
+            key: 0.7,
+            back: 0.35,
+            ambient: 0.05,
+            vivid: 1.25,
         }),
         accent: Color(0.38, 0.67, 1.0, 1.0),
     },
@@ -490,7 +493,14 @@ pub const GLASS_FROM: f32 = 0.3;
 
 /// Whether panels blur what's behind them (`acrylic` is the Blur setting).
 pub fn blurs(acrylic: bool) -> bool {
-    acrylic && current().glass != Glass::Solid
+    let t = current();
+    // Liquid Glass with Refraction on is glass whatever Blur says: with Blur
+    // off it used to fall back to a clear, flat panel with only the drawn
+    // tint and rim, so nothing under it was ever bent (the GPU glass never
+    // started). Blur still decides for Acrylic, and for Liquid Glass with
+    // Refraction off.
+    let refracts = gpu_of(&t).is_some() || lens_of(&t).is_some();
+    (acrylic || refracts) && t.glass != Glass::Solid
 }
 
 /// Sets up a panel's blur window for the current theme, with the Tint

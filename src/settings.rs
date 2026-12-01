@@ -1536,7 +1536,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
             row("win_transparency", "Transparency effects", "Windows' and apps' see-through surfaces.", Toggle),
             heading("h_glass", "Glass"),
-            row("acrylic", "Blur", "Blur what's behind panels and the lip.", Toggle),
+            row("acrylic", "Blur", "Blur what's behind panels and the lip. Liquid Glass with Refraction on is always glass.", Toggle),
             row(
                 "taskbar_corners",
                 "Corners",
@@ -1859,7 +1859,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // Check first; Update now once there's something to update to.
         (9, "update_now") => on("update_available"),
         (9, "update_check_now") => !on("update_available"),
-        (page::LOOK, "refraction") => get("theme") == "liquid_glass" && on("acrylic"),
+        (page::LOOK, "refraction") => get("theme") == "liquid_glass",
         (0, "alt_tab_style") => on("alt_tab"),
         // Explorer snaps windows when it's the shell; Cascade does when it is.
         (0, "snap_drag") => on("shell_mode") || on("shell_active"),
