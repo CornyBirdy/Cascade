@@ -596,12 +596,29 @@ unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> O
         }
     });
     let _ = DeleteObject(hbmp.into());
-    // A real folder preview has a shape with see-through corners; a fully
-    // opaque square is the shell's no-alpha fallback, not a preview.
+    // A real folder preview has a shape with see-through corners; a solid
+    // opaque box (the shell's no-alpha fallback, however it was letterboxed
+    // into the square) is not a preview.
     if is_dir {
         if let Some(px) = &r {
+            let size = px.len() / 4;
+            let side = (size as f64).sqrt() as usize;
+            let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0, 0);
+            for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
+                if p[3] != 0 {
+                    let (x, y) = (i % side, i / side);
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x);
+                    y1 = y1.max(y);
+                }
+            }
+            if x1 < x0 {
+                return None;
+            }
+            let area = (x1 - x0 + 1) * (y1 - y0 + 1);
             let opaque = px.as_chunks::<4>().0.iter().filter(|p| p[3] == 255).count();
-            if opaque * 100 >= (px.len() / 4) * 98 {
+            if opaque * 100 >= area * 96 {
                 return None;
             }
         }
