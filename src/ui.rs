@@ -690,7 +690,8 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, ob
 }
 
 /// One of Cascade's own windows began or ended a drag (see `apply_dock`):
-/// only its app windows wobble, never its panels.
+/// it can be snapped by dragging like any other window, and only its app
+/// windows wobble, never its panels.
 unsafe extern "system" fn own_move_event(
     _: HWINEVENTHOOK,
     event: u32,
@@ -710,6 +711,8 @@ unsafe extern "system" fn own_move_event(
     if event != EVENT_SYSTEM_MOVESIZESTART {
         return;
     }
+    // Snapping by dragging takes any of them that can be resized (it checks).
+    crate::snapdrag::on_start(hwnd);
     let mut class = [0u16; 64];
     let n = GetClassNameW(hwnd, &mut class) as usize;
     if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "CascadeSettings" | "CascadeSnipEditor") {
@@ -1731,7 +1734,7 @@ impl App {
             }
             // Cascade's own app windows (Settings, the snip editor) being
             // dragged: the hooks above skip this process, so wobbly windows
-            // hear of these here (and nothing else does).
+            // and snapping by dragging hear of these here.
             let h = unsafe {
                 SetWinEventHook(
                     EVENT_SYSTEM_MOVESIZESTART,

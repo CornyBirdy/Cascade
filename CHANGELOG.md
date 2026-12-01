@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-02
+
+**Fixed**
+- **Snapping Cascade's own windows, and at edges between screens** (shell mode, untested on Windows): dragging Settings (or another of Cascade's own windows) to an edge did nothing but Windows' own maximise at the top, because Cascade's snapping never heard that its own windows were being moved. They now snap like any other window, so on a vertical (portrait) monitor a side edge gives the top or bottom half, the bottom edge the bottom half, and the corners quarters. An edge another screen sits against (a portrait monitor beside a wide one, say) now catches the pointer a little further in (10 px at 100% scaling) instead of only on its last couple of pixels, since the pointer runs straight on to the next screen there.
+
 ## 2026-12-01
 
 **New**
