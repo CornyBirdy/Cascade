@@ -1140,13 +1140,12 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
             let start = parse_time(job.opt("start"));
             let end = parse_time(job.opt("end"));
             let mut span = length;
-            let out: PathBuf;
-            match job.tool {
+            let out: PathBuf = match job.tool {
                 "convert-audio" | "extract-audio" => {
                     let e = job.opt("format");
                     a.extend([os("-i"), file.clone().into_os_string(), os("-vn")]);
                     a.extend(audio_codec(e, job.opt("quality")).into_iter().map(os));
-                    out = free_name(&dir, &stem(file), e);
+                    free_name(&dir, &stem(file), e)
                 }
                 "trim-audio" | "trim-video" => {
                     if let Some(s) = start {
@@ -1166,7 +1165,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                     } else if job.tool == "trim-video" {
                         a.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(os));
                     }
-                    out = free_name(&dir, &format!("{} (trimmed)", stem(file)), &ext(file));
+                    free_name(&dir, &format!("{} (trimmed)", stem(file)), &ext(file))
                 }
                 "convert-video" => {
                     let e = job.opt("format");
@@ -1195,7 +1194,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                             a.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(os));
                         }
                     }
-                    out = free_name(&dir, &stem(file), e);
+                    free_name(&dir, &stem(file), e)
                 }
                 "compress-video" => {
                     a.extend([os("-i"), file.clone().into_os_string()]);
@@ -1240,7 +1239,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                         }
                     }
                     a.extend(["-movflags", "+faststart"].map(os));
-                    out = free_name(&dir, &format!("{} (small)", stem(file)), "mp4");
+                    free_name(&dir, &format!("{} (small)", stem(file)), "mp4")
                 }
                 "gif" => {
                     let s = start.unwrap_or(0.0);
@@ -1254,7 +1253,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                         job.opt("width")
                     );
                     a.extend([os("-vf"), os(&filter), os("-loop"), os("0")]);
-                    out = free_name(&dir, &stem(file), "gif");
+                    free_name(&dir, &stem(file), "gif")
                 }
                 "frames" => {
                     let sub = free_name(&dir, &stem(file), "");
@@ -1268,10 +1267,10 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                     if job.opt("format") == "jpg" {
                         a.extend(["-q:v", "2"].map(os));
                     }
-                    out = sub.join(format!("frame %05d.{}", if job.opt("format") == "jpg" { "jpg" } else { "png" }));
+                    sub.join(format!("frame %05d.{}", if job.opt("format") == "jpg" { "jpg" } else { "png" }))
                 }
                 _ => return Err("unknown".into()),
-            }
+            };
             a.push(out.into_os_string());
             ffmpeg(&a, span, &label, p)
         })();

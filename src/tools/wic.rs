@@ -197,7 +197,7 @@ pub fn flip(img: &Img, horizontal: bool) -> Img {
 /// See-through parts laid over white (for JPEG and BMP).
 pub fn flatten(img: &Img) -> Img {
     let mut px = img.px.clone();
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         for c in &mut p[..3] {
             *c = ((*c as u32 * a + 255 * (255 - a)) / 255) as u8;
@@ -208,7 +208,7 @@ pub fn flatten(img: &Img) -> Img {
 }
 
 pub fn has_alpha(img: &Img) -> bool {
-    img.px.chunks_exact(4).any(|p| p[3] != 255)
+    img.px.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
 }
 
 /// Saves `img` as `fmt` (`quality` 0 to 1, for JPEG). Nothing of the
@@ -384,7 +384,9 @@ pub fn ocr(img: &Img) -> Result<String, String> {
 pub fn read_qr(img: &Img) -> Vec<String> {
     let grey: Vec<u8> = flatten(img)
         .px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|p| ((p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) >> 8) as u8)
         .collect();
     let (w, h) = (img.w as usize, img.h as usize);
