@@ -1587,6 +1587,10 @@ impl App {
         self.apply_flyout();
         self.apply_dock();
         self.retarget();
+        // Starts the timer that keeps Liquid Glass live (it used to start
+        // only after a setting changed, so until then the GPU glass showed
+        // whatever was behind it when it was first drawn).
+        self.arm_lens();
         if std::env::args().any(|a| a == "--settings") {
             self.open_settings();
         }
@@ -4038,7 +4042,10 @@ impl App {
     fn arm_lens(&mut self) {
         self.lens_wanted = theme::refracts(self.cfg.acrylic);
         let fast = crate::glass::active();
-        let on = self.lens_wanted && (crate::lens::active() || fast);
+        // GPU glass on screen is kept live whatever else is going on: it
+        // only ever comes up when the theme asks for it, and left unticked
+        // it shows the screen as it was when it was last placed.
+        let on = fast || (self.lens_wanted && crate::lens::active());
         if on != self.lens_on || (on && fast != self.lens_fast) {
             self.lens_on = on;
             self.lens_fast = fast;
@@ -5978,9 +5985,10 @@ impl App {
         }
         self.perf.flush();
         // A ring of bent light or GPU glass came on screen (or went): refresh it, or stop.
-        if self.lens_wanted {
+        {
             let fast = crate::glass::active();
-            if (crate::lens::active() || fast) != self.lens_on || (self.lens_on && fast != self.lens_fast) {
+            let ring = self.lens_wanted && crate::lens::active();
+            if (ring || fast) != self.lens_on || (self.lens_on && fast != self.lens_fast) {
                 self.arm_lens();
             }
         }

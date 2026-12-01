@@ -73,6 +73,11 @@ const OWN: Duration = Duration::from_millis(100);
 /// didn't report (or reported as the glass's own) can't leave a pane showing
 /// something old for good.
 const FULL: Duration = Duration::from_millis(250);
+/// How long a screen's copy may go without being looked at before a pane
+/// being placed looks at it itself (in case the ticks that keep the glass
+/// live aren't running: then each placed frame at least shows the screen as
+/// it is, not as it was when the glass was first drawn).
+const POLL: Duration = Duration::from_millis(12);
 /// How often the screens are looked for again, at most.
 const REENUMERATE: Duration = Duration::from_secs(1);
 /// How many times in a row a pane asks its panel to draw again before
@@ -318,6 +323,8 @@ struct Output {
     /// copy reports there is the pane's own, not what's behind it.
     own: Vec<(RECT, Instant)>,
     retry_at: Option<Instant>,
+    /// When its copy was last looked at for a new frame.
+    polled_at: Option<Instant>,
     idle_since: Option<Instant>,
     /// When what's behind the panes was last worked out in full, and whether
     /// it must be again at the next tick (a pane just came on).
@@ -620,6 +627,7 @@ fn new_output(name: [u16; 32], rect: RECT, gpu: usize, output: IDXGIOutput1, uns
         pending: Vec::new(),
         own: Vec::new(),
         retry_at: None,
+        polled_at: None,
         idle_since: None,
         full_at: None,
         full_due: false,
@@ -1122,7 +1130,8 @@ fn show(
         // What's behind it is worked out afresh, not left from before.
         s.outputs[oi].full_due = true;
     }
-    if s.outputs[oi].dup.is_none() {
+    let stale = s.outputs[oi].polled_at.is_none_or(|t| t.elapsed() >= POLL);
+    if s.outputs[oi].dup.is_none() || stale {
         poll(s, oi);
         merge(s, oi);
         if s.outputs[oi].unsupported {
@@ -1305,6 +1314,7 @@ fn poll(s: &mut State, oi: usize) {
     }
     let o = &mut s.outputs[oi];
     let Some(dup) = o.dup.clone() else { return };
+    o.polled_at = Some(now);
     // A pane just came on: work out what's behind it from the copy as it is
     // (it's always the whole screen), even if nothing changes on screen.
     if o.full_due {
@@ -1832,6 +1842,10 @@ pub fn tick() -> bool {
                     o.pending.clear();
                 }
             }
+        }
+        if s.panes.iter().any(|p| p.visible) {
+            // Once, for the log: the glass on screen is being kept live.
+            s.log("kept live (what's behind it looked at about every frame)");
         }
         for pi in 0..s.panes.len() {
             if s.panes[pi].visible && s.panes[pi].dirty {
