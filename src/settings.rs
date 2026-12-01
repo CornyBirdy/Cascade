@@ -8,11 +8,12 @@
 //! change is written to config.ini and applied at once.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use windows::core::{w, Result, BOOL};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -23,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Config;
 use crate::gfx::{Align, Color, Fonts, Gfx, Measure, Painter};
+use crate::library::{self, Picker};
 use crate::theme;
 use crate::weather::Lookup;
 
@@ -60,7 +62,6 @@ fn nav_icon(i: usize) -> Option<char> {
     let code = match i {
         0 => 0xE713,  // Settings
         1 => 0xE790,  // Colour
-        4 => 0xE80F,  // Home
         5 => 0xE765,  // Keyboard
         6 => 0xE8A9,  // View all
         7 => 0xE7C4,  // Task view
@@ -78,6 +79,9 @@ fn nav_icon(i: usize) -> Option<char> {
         19 => 0xE774, // Globe
         20 => 0xE776, // Ease of access
         21 => 0xE72E, // Lock
+        24 => 0xE80F, // Home
+        25 => 0xE768, // Play
+        26 => 0xE734, // Star
         22 => 0xEA18, // Shield
         23 => 0xE770, // System
         _ => return None,
@@ -91,13 +95,13 @@ const LINE_H: f32 = 15.0;
 /// Most lines a description wraps to.
 const MAX_LINES: usize = 3;
 
-pub const SECTIONS: [&str; 24] = [
+pub const SECTIONS: [&str; 27] = [
     "General",
     "Appearance",
     "Notch",
     "Taskbar",
     "Start menu",
-    "Shortcuts",
+    "Windows & keys",
     "Widgets",
     "Screens",
     "Focus & weather",
@@ -108,7 +112,7 @@ pub const SECTIONS: [&str; 24] = [
     "Sound",
     "Network & internet",
     "Bluetooth & devices",
-    "Personalisation",
+    "Glass & colour",
     "Apps",
     "Gaming",
     "Power & battery",
@@ -117,6 +121,10 @@ pub const SECTIONS: [&str; 24] = [
     "Privacy & security",
     "Debloat",
     "System",
+    // Cascade's newer pages, at the end so the numbers above stay put.
+    "Home",
+    "Motion",
+    "Features",
 ];
 
 /// The pages for Windows' own settings, by number (see `winset::page_for`).
@@ -134,34 +142,52 @@ pub mod page {
     pub const PRIVACY: usize = 21;
     pub const DEBLOAT: usize = 22;
     pub const SYSTEM: usize = 23;
+    /// Cascade's own pages that other code opens.
+    pub const KEYS: usize = 5;
+    pub const HOME: usize = 24;
+    pub const MOTION: usize = 25;
+    pub const FEATURES: usize = 26;
 }
 
-/// The sidebar's pages, in order: as Windows 11's Settings has them, with
-/// Cascade's own parts (the notch, taskbar, Start menu...) after
-/// Personalisation. Appearance, Screens and About have no entry of their
-/// own: they're parts of Personalisation, Display and System (see `merged`).
-const NAV: [usize; 21] = [
-    0,
-    page::LOOK,
-    2,
-    3,
-    4,
-    6,
-    5,
-    8,
-    page::DISPLAY,
-    page::SOUND,
-    page::NETWORK,
-    page::DEVICES,
-    page::APPS,
-    page::GAMING,
-    page::POWER,
-    page::TIME,
-    page::ACCESS,
-    page::PRIVACY,
-    page::DEBLOAT,
-    9,
-    page::SYSTEM,
+/// A line of the sidebar: a page, or a group's name over the pages after it.
+#[derive(Clone, Copy, PartialEq)]
+enum Nav {
+    Page(usize),
+    Group(&'static str),
+}
+
+/// The sidebar, in order: Home, then Cascade's parts to customise, the
+/// library of extras and General, then Windows' own settings as Windows 11's
+/// Settings has them. Appearance, Screens, About, Focus & weather and
+/// Updates have no entry of their own: they're parts of other pages (see `merged`).
+const NAV: [Nav; 26] = [
+    Nav::Page(page::HOME),
+    Nav::Group("Customise"),
+    Nav::Page(page::LOOK),
+    Nav::Page(3),
+    Nav::Page(4),
+    Nav::Page(2),
+    Nav::Page(6),
+    Nav::Page(page::MOTION),
+    Nav::Page(page::KEYS),
+    Nav::Group("Library"),
+    Nav::Page(page::FEATURES),
+    Nav::Page(0),
+    Nav::Group("Windows"),
+    Nav::Page(page::DISPLAY),
+    Nav::Page(page::SOUND),
+    Nav::Page(page::NETWORK),
+    Nav::Page(page::DEVICES),
+    Nav::Page(page::APPS),
+    Nav::Page(page::GAMING),
+    Nav::Page(page::POWER),
+    Nav::Page(page::TIME),
+    Nav::Page(page::ACCESS),
+    Nav::Page(page::PRIVACY),
+    Nav::Page(page::DEBLOAT),
+    Nav::Page(page::SYSTEM),
+    // Room under the last page.
+    Nav::Group(""),
 ];
 
 /// The page an old page number means now (Appearance, Screens and About
@@ -171,13 +197,15 @@ fn merged(section: usize) -> usize {
         1 => page::LOOK,
         7 => page::DISPLAY,
         10 => page::SYSTEM,
+        8 => 6,
+        9 => 0,
         s => s,
     }
 }
 
 /// Where page `section` is in the sidebar.
 fn nav_pos(section: usize) -> Option<usize> {
-    NAV.iter().position(|&s| s == merged(section))
+    NAV.iter().position(|&s| s == Nav::Page(merged(section)))
 }
 
 /// Where sidebar entry `pos` starts (before scrolling).
@@ -294,6 +322,11 @@ const SEARCH: usize = SECTIONS.len();
 /// Lighting (RGB), a page under Personalisation: its content is the Lighting
 /// pane (see `rgb::app`), a child window placed over the page.
 pub const LIGHTING: usize = SECTIONS.len() + 1;
+/// First-run setup: its steps are pages after Lighting, with no sidebar (see `setup_rows`).
+pub const SETUP: usize = SECTIONS.len() + 2;
+const SETUP_STEPS: usize = 5;
+/// The bar along the bottom of setup (Back, Skip, Next).
+const SETUP_BAR: f32 = 68.0;
 /// The search box's id (for its change notifications) and place in the sidebar.
 pub const SEARCH_ID: usize = 900;
 const SEARCH_BOX: (f32, f32, f32, f32) = (14.0, 18.0, SIDEBAR - 28.0, 32.0);
@@ -320,11 +353,16 @@ fn search(query: &str) {
     let (mut out, mut from) = (Vec::new(), Vec::new());
     if !words.is_empty() {
         for (s, name) in SECTIONS.iter().enumerate() {
-            let hits: Vec<Row> = rows(s)
+            let hits: Vec<Row> = searchable(s)
                 .into_iter()
-                .filter(|r| !matches!(r.ctl, Ctl::Heading | Ctl::Note))
                 .filter(|r| {
-                    let text = format!("{} {} {} {}", r.title, r.desc, r.key.replace('_', " "), name).to_lowercase();
+                    let extra = match r.ctl {
+                        Ctl::Chips(chips) => chips.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(" "),
+                        Ctl::Tiles(p) => p.options().iter().map(|(l, _)| *l).collect::<Vec<_>>().join(" "),
+                        _ => String::new(),
+                    };
+                    let text =
+                        format!("{} {} {} {} {}", r.title, r.desc, r.key.replace('_', " "), name, extra).to_lowercase();
                     words.iter().all(|w| text.contains(w))
                 })
                 .collect();
@@ -349,6 +387,23 @@ fn search(query: &str) {
     FOUND.with(|f| *f.borrow_mut() = Found { rows: out, from });
 }
 
+/// The rows of page `s` that search can list: not headings, notes, folds,
+/// previews or galleries; the Motion page's animation cards as switches.
+fn searchable(s: usize) -> Vec<Row> {
+    let mut out = Vec::new();
+    for r in rows(s) {
+        match r.ctl {
+            Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Looks(_) | Ctl::Links(_) => {}
+            Ctl::Cards(Shelf::Motion) => {
+                out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
+            }
+            Ctl::Cards(_) => {}
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
 /// Settings whose name holds every word of `query`, for the Start menu's
 /// search: (the setting's name, its page's name, its page), the best few.
 pub fn find(query: &str) -> Vec<(String, &'static str, usize)> {
@@ -358,10 +413,7 @@ pub fn find(query: &str) -> Vec<(String, &'static str, usize)> {
     }
     let mut out = Vec::new();
     for (s, name) in SECTIONS.iter().enumerate() {
-        for r in rows(s) {
-            if matches!(r.ctl, Ctl::Heading | Ctl::Note) {
-                continue;
-            }
+        for r in searchable(s) {
             let text = format!("{} {}", r.title, name).to_lowercase();
             if words.iter().all(|w| text.contains(w.as_str())) {
                 out.push((r.title.to_string(), *name, s));
@@ -425,6 +477,33 @@ enum Ctl {
     Note,
     /// A group title with no control.
     Heading,
+    /// A choice made from drawn pictures (see `library::Picker`).
+    Tiles(Picker),
+    /// Switches as pills to click: (setting, label).
+    Chips(&'static [(&'static str, &'static str)]),
+    /// The looks gallery (true: the built-in ones only, for first-run setup).
+    Looks(bool),
+    /// Cards with a picture and a switch (see `library::Card`).
+    Cards(Shelf),
+    /// Pictures that open other pages: (label, page).
+    Links(&'static [(&'static str, usize)]),
+    /// The page's part of Cascade drawn as it's set up now (true: with Start open).
+    Preview(bool),
+    /// The fold: the rows under it show only once it's clicked open.
+    More,
+}
+
+/// Which cards a `Ctl::Cards` row shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Shelf {
+    /// Every feature, filtered by the chips above them.
+    Features,
+    /// The animations.
+    Motion,
+    /// A few features that are off, for Home.
+    Suggested,
+    /// The extras first-run setup offers.
+    Setup,
 }
 
 #[derive(Clone)]
@@ -453,6 +532,11 @@ fn row_h(r: &Row) -> f32 {
         Ctl::PenCurve => BOARD_HEAD + CURVE_H + 16.0,
         Ctl::PenPad => BOARD_HEAD + PAD_H + 16.0,
         Ctl::Note => ROW_H,
+        // Sized to the window in `refit`; this is only a first guess.
+        Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
+        Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
+        Ctl::Preview(_) => 200.0,
+        Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
     }
@@ -821,67 +905,30 @@ fn rows(section: usize) -> Vec<Row> {
                 Toggle,
             ),
             row("hide_in_fullscreen", "Hide in fullscreen", "Get out of the way of games and videos.", Toggle),
-            row(
-                "notch_fullscreen",
-                "Notch over fullscreen apps",
-                "Keep the notch on top of fullscreen apps and games (the taskbar still hides).",
-                Toggle,
-            ),
-            row(
-                "super_drag",
-                "Super drag",
-                "Hold the Win key and drag a window by any part of it, not only its title bar.",
-                Toggle,
-            ),
-            row(
-                "snap_drag",
-                "Snap by dragging",
-                "Drag a window to a screen's edge to snap it to that half, a corner for a quarter, the top to maximise.",
-                Toggle,
-            ),
-            row("alt_tab", "Alt+Tab switcher", "Cascade's own, with live previews, instead of Windows'.", Toggle),
-            row(
-                "alt_tab_style",
-                "Alt+Tab look",
-                "Cards with live previews, larger previews, big app icons, or a list of titles.",
-                Choice(&[("cards", "Cards"), ("large", "Large"), ("icons", "Icons"), ("list", "List")]),
-            ),
+            row("setup_run", "Set up Cascade", "Go through the first-run setup again: a look, your taskbar and Start, and the extras.", Button("Run setup")),
+            heading("h_updates", "Updates"),
+            row("update_check_now", "Updates", "Look for a newer build of Cascade.", Button("Check for updates")),
+            row("update_now", "Update Cascade", "Download and install the newest build.", Button("Update now")),
+            row("update_check", "Check automatically", "Look for a new build every few hours.", Toggle),
+            row("changelog", "What's new", "What changed in each build.", Button("Open changelog")),
+            row("more_general", "More options", "Priority, where updates come from, the GitHub token and Windows Update.", More),
+            heading("h_perf", "Performance"),
             row(
                 "priority",
                 "Priority",
                 "How much of the PC Cascade gets, so the taskbar, Start and the notch never lag behind a game or a busy app.",
                 Choice(&[("high", "High"), ("above_normal", "Above normal"), ("normal", "Normal")]),
             ),
-            row(
-                "max_fps",
-                "Animation frame cap",
-                "Also limited to your monitor's refresh rate.",
-                slider(30.0, 240.0, 10.0, Unit::Fps),
-            ),
+            heading("h_update_more", "More on updates"),
+            row("update_branch", "Update from", "Stable releases, or the newest build of a branch.", Pick),
+            row("github_token", "GitHub token", "Only needed while the repo is private.", Text { secret: true }),
+            row("win_update", "Windows Update", "Look for updates now.", Button("Check")),
         ],
         1 => vec![],
         2 => vec![
             row("notch", "Show the notch", "The island at the top of your main screen.", Toggle),
-            row(
-                "notch_style",
-                "Style",
-                "Lip: pulled down from a thin strip on hover.",
-                Choice(&[("lip", "Lip"), ("notch", "Notch")]),
-            ),
-            row(
-                "notch_edge",
-                "Edge",
-                "Which edge of the screen it sits on.",
-                Choice(&[("top", "Top"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right")]),
-            ),
-            row(
-                "notch_position",
-                "Position along the edge",
-                "0% = the left or top end, 50% = the middle.",
-                slider(0.0, 1.0, 0.01, Unit::Percent),
-            ),
-            row("lip_width", "Lip length", "How long the resting lip is.", slider(40.0, 400.0, 2.0, Unit::Px)),
-            row("lip_height", "Lip thickness", "Push the pointer into it to open.", slider(2.0, 16.0, 1.0, Unit::Px)),
+            row("notch_shape", "Shape", "The lip pulls the notch down from a thin strip when you push the pointer into it; the notch is there all the time.", Tiles(Picker::NotchShape)),
+            row("scale", "Size", "Scales the whole notch.", slider(0.6, 2.0, 0.05, Unit::Times)),
             row("clock_seconds", "Seconds on the clock", "Counts the seconds on the notch's clock.", Toggle),
             heading("h_music", "While music or the focus timer plays"),
             row(
@@ -902,10 +949,55 @@ fn rows(section: usize) -> Vec<Row> {
                 "The coloured line pulses out from the middle with the music instead of staying still.",
                 Toggle,
             ),
-            heading("h_more", "Pop-ups, size and hover"),
-            row("volume_osd", "Volume pop-up", "Show volume changes in the notch.", Toggle),
-            row("brightness_osd", "Brightness pop-up", "Show brightness changes in the notch.", Toggle),
-            row("charge_osd", "Charger pop-up", "Show plugging the charger in or out, and the battery level.", Toggle),
+            heading("h_popups", "Pop-ups"),
+            row("notch_popups", "Show in the notch", "Click one to turn it on or off.", Chips(&[("volume_osd", "Volume"), ("brightness_osd", "Brightness"), ("charge_osd", "Charger")])),
+            row(
+                "usb_popups",
+                "USB devices",
+                "Say when one is plugged in: flight controllers, radios, headsets, phones and your list, or any device.",
+                Choice(&[("known", "Known"), ("all", "Any"), ("off", "Off")]),
+            ),
+            row("more_notch", "More options", "Style and edge one by one, its place along the edge, the lip's size, the hover delay, fullscreen apps, the Windows flyout and the volume mixer.", More),
+            heading("h_shape", "Shape, exactly"),
+            row(
+                "notch_style",
+                "Style",
+                "Lip: pulled down from a thin strip on hover.",
+                Choice(&[("lip", "Lip"), ("notch", "Notch")]),
+            ),
+            row(
+                "notch_edge",
+                "Edge",
+                "Which edge of the screen it sits on.",
+                Choice(&[("top", "Top"), ("bottom", "Bottom"), ("left", "Left"), ("right", "Right")]),
+            ),
+            row(
+                "notch_position",
+                "Position along the edge",
+                "0% = the left or top end, 50% = the middle.",
+                slider(0.0, 1.0, 0.01, Unit::Percent),
+            ),
+            row("lip_width", "Lip length", "How long the resting lip is.", slider(40.0, 400.0, 2.0, Unit::Px)),
+            row("lip_height", "Lip thickness", "Push the pointer into it to open.", slider(2.0, 16.0, 1.0, Unit::Px)),
+            row(
+                "idle_width",
+                "Notch width",
+                "Width of the closed notch (Notch style).",
+                slider(100.0, 320.0, 2.0, Unit::Px),
+            ),
+            heading("h_behaviour", "Behaviour"),
+            row(
+                "expand_delay_ms",
+                "Hover delay",
+                "How long to hover before it opens.",
+                slider(0.0, 800.0, 10.0, Unit::Ms),
+            ),
+            row(
+                "notch_fullscreen",
+                "Notch over fullscreen apps",
+                "Keep the notch on top of fullscreen apps and games (the taskbar still hides).",
+                Toggle,
+            ),
             row(
                 "hide_windows_flyout",
                 "Hide the Windows flyout",
@@ -919,12 +1011,6 @@ fn rows(section: usize) -> Vec<Row> {
                 "Each app playing sound on Controls, with its own volume, and the output device to pick.",
                 Toggle,
             ),
-            row(
-                "usb_popups",
-                "USB devices",
-                "Say when one is plugged in: flight controllers, radios, headsets, phones and your list, or any device.",
-                Choice(&[("known", "Known"), ("all", "Any"), ("off", "Off")]),
-            ),
             row("usb_unplug", "Unplugging too", "Also say when one is unplugged.", Toggle),
             row(
                 "edit_devices",
@@ -932,24 +1018,28 @@ fn rows(section: usize) -> Vec<Row> {
                 "Names, and what clicking the pop-up opens (devices.txt).",
                 Button("Edit list"),
             ),
-            row("scale", "Size", "Scales the whole notch.", slider(0.6, 2.0, 0.05, Unit::Times)),
-            row(
-                "idle_width",
-                "Notch width",
-                "Width of the closed notch (Notch style).",
-                slider(100.0, 320.0, 2.0, Unit::Px),
-            ),
-            row(
-                "expand_delay_ms",
-                "Hover delay",
-                "How long to hover before it opens.",
-                slider(0.0, 800.0, 10.0, Unit::Ms),
-            ),
         ],
         3 => vec![
+            row("taskbar_preview", "", "", Preview(false)),
             row("dock", "Show the taskbar", "Cascade's taskbar along the bottom.", Toggle),
-            row("hide_taskbar", "Replace the Windows taskbar", "Hide the Windows one while Cascade's is on.", Toggle),
+            row("taskbar_layout", "Layout", "Its style, alignment and where the Start button sits, in one choice.", Tiles(Picker::TaskbarLayout)),
+            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are arranged on the Widgets page.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
+            row("dock_icon_size", "Icon size", "Size of the app icons.", slider(16.0, 48.0, 1.0, Unit::Px)),
+            row(
+                "dock_magnify",
+                "Magnification",
+                "Grow icons under the cursor (0 for the Windows look).",
+                slider(0.0, 1.0, 0.05, Unit::Percent),
+            ),
             row("dock_autohide", "Auto-hide", "Push the mouse to the bottom edge to show it.", Toggle),
+            row(
+                "taskbar_peek",
+                "Peek at windows",
+                "Rest the pointer on a window's preview to see where it is: the other windows turn to glass.",
+                Toggle,
+            ),
+            row("more_taskbar", "More options", "Replacing the Windows taskbar, the layout one setting at a time, padding and gaps, battery percentage, what the status icons open, and other screens.", More),
+            heading("h_layout_exact", "Layout, exactly"),
             row(
                 "taskbar_style",
                 "Style",
@@ -967,13 +1057,6 @@ fn rows(section: usize) -> Vec<Row> {
                 "Start button",
                 "With your apps (centre or left, as set above), or alone on its own island at the far left.",
                 Choice(&[("with_apps", "With the apps"), ("left", "Far left")]),
-            ),
-            row("dock_icon_size", "Icon size", "Size of the app icons.", slider(16.0, 48.0, 1.0, Unit::Px)),
-            row(
-                "taskbar_peek",
-                "Peek at windows",
-                "Rest the pointer on a window's preview to see where it is: the other windows turn to glass.",
-                Toggle,
             ),
             row(
                 "taskbar_tile",
@@ -993,27 +1076,14 @@ fn rows(section: usize) -> Vec<Row> {
                 "Set it equal to Bar padding for an even look. 0 = flush.",
                 slider(0.0, 32.0, 1.0, Unit::Px),
             ),
-            row("show_search", "Search box", "Next to the Start button.", Toggle),
-            row("show_status", "Network, volume and battery", "Status icons by the clock.", Toggle),
+            heading("h_bar_more", "More"),
+            row("hide_taskbar", "Replace the Windows taskbar", "Hide the Windows one while Cascade's is on.", Toggle),
             row("battery_percent", "Battery percentage", "The charge level as a number next to the battery icon.", Toggle),
             row(
                 "status_click",
                 "Clicking them",
                 "The notch's Controls, or Windows' quick settings.",
                 Choice(&[("notch", "Notch"), ("windows", "Windows")]),
-            ),
-            row("show_clock", "Clock", "Opens the widgets panel, with your notifications, when clicked.", Toggle),
-            row(
-                "tray_icons",
-                "App icons by the clock",
-                "Tray icons. Which show is set in Windows' taskbar settings.",
-                Toggle,
-            ),
-            row(
-                "dock_magnify",
-                "Magnification",
-                "Grow icons under the cursor (0 for the Windows look).",
-                slider(0.0, 1.0, 0.05, Unit::Percent),
             ),
             heading("h_screens", "Other screens"),
             row(
@@ -1031,39 +1101,33 @@ fn rows(section: usize) -> Vec<Row> {
             row("taskbar_screen_clock", "Clock on other screens", "The widgets and tray stay on the main screen.", Toggle),
         ],
         4 => vec![
-            heading("h_open", "Opening"),
+            row("start_preview", "", "", Preview(true)),
             row("launcher", "Cascade Start menu", "Opened by the Start button on the taskbar.", Toggle),
             row("launcher_win_key", "Open with the Win key", "Win+E, Win+R and other shortcuts keep working.", Toggle),
-            row(
-                "file_index",
-                "Instant file search",
-                "Finds any file or folder on your drives as you type, from Windows' own file tables, like Everything. Asks for permission once; about 45 MB of memory per million files.",
-                Toggle,
-            ),
-            row(
-                "admin_helper",
-                "Work over admin apps",
-                "So the Win key works over Task Manager. Asks for permission once.",
-                Toggle,
-            ),
-            heading("h_look", "Look"),
+            row("start_layout", "Layout", "What the menu shows: the sidebar, pinned apps, recent files and every app.", Tiles(Picker::StartLayout)),
             row(
                 "start_position",
                 "Position",
                 "Where it opens. Auto follows the taskbar's alignment.",
                 Choice(&[("auto", "Auto"), ("center", "Centre"), ("left", "Left")]),
             ),
-            row("start_height", "Height", "How tall the menu is.", slider(500.0, 800.0, 10.0, Unit::Px)),
             row(
                 "start_web_search",
                 "Web search",
                 "Offered under your search. Sums, unit conversions and commands are answered either way.",
                 Choice(&[("google", "Google"), ("bing", "Bing"), ("duckduckgo", "DuckDuckGo"), ("none", "None")]),
             ),
-            heading("h_parts", "What it shows"),
-            row("start_show_pinned", "Pinned apps", "The grid of pinned apps at the top.", Toggle),
             row("start_columns", "Pinned columns", "Apps per row in Pinned.", slider(3.0, 6.0, 1.0, Unit::Count)),
             row("start_pinned_rows", "Pinned rows", "Rows of pinned apps.", slider(1.0, 4.0, 1.0, Unit::Count)),
+            row(
+                "file_index",
+                "Instant file search",
+                "Finds any file or folder on your drives as you type, from Windows' own file tables, like Everything. Asks for permission once; about 45 MB of memory per million files.",
+                Toggle,
+            ),
+            row("more_start", "More options", "Each part one by one, the height, the sidebar's buttons and shortcuts, your picture, and working over admin apps.", More),
+            heading("h_parts_exact", "What it shows, exactly"),
+            row("start_show_pinned", "Pinned apps", "The grid of pinned apps at the top.", Toggle),
             row("start_show_recent", "Recent files", "Under the pinned apps.", Toggle),
             row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
             row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
@@ -1073,6 +1137,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "A slim icon rail. The button at its top opens the full sidebar.",
                 Toggle,
             ),
+            row("start_height", "Height", "How tall the menu is.", slider(500.0, 800.0, 10.0, Unit::Px)),
             heading("h_side", "Sidebar buttons"),
             row("start_show_profile", "Account button", "Your name at the top of the sidebar.", Toggle),
             row(
@@ -1092,8 +1157,30 @@ fn rows(section: usize) -> Vec<Row> {
             row("start_place_music", "Music", "", Toggle),
             row("start_place_videos", "Videos", "", Toggle),
             row("start_place_network", "Network", "", Toggle),
+            heading("h_admin", "Admin apps"),
+            row(
+                "admin_helper",
+                "Work over admin apps",
+                "So the Win key works over Task Manager. Asks for permission once.",
+                Toggle,
+            ),
         ],
         5 => vec![
+            heading("h_windows_keys", "Windows"),
+            row(
+                "super_drag",
+                "Super drag",
+                "Hold the Win key and drag a window by any part of it, not only its title bar.",
+                Toggle,
+            ),
+            row(
+                "snap_drag",
+                "Snap by dragging",
+                "Drag a window to a screen's edge to snap it to that half, a corner for a quarter, the top to maximise.",
+                Toggle,
+            ),
+            row("alt_tab", "Alt+Tab switcher", "Cascade's own, with live previews, instead of Windows'.", Toggle),
+            row("alt_tab_look", "Alt+Tab look", "Cards with live previews, larger previews, big app icons, or a list of titles.", Tiles(Picker::AltTab)),
             heading("h_menus", "Windows' shortcut menus, in Cascade's look"),
             row(
                 "shortcut_win_x",
@@ -1126,12 +1213,6 @@ fn rows(section: usize) -> Vec<Row> {
                 Toggle,
             ),
             row(
-                "desktop_osd",
-                "Desktop switch pop-up",
-                "Your desktops in the middle of the screen for a moment as you switch between them.",
-                Toggle,
-            ),
-            row(
                 "shortcuts_note",
                 "Turned off",
                 "The key opens Windows' own menu, as usual. Other Win+key shortcuts are never touched.",
@@ -1154,23 +1235,50 @@ fn rows(section: usize) -> Vec<Row> {
                 Board(self::Board::Panel),
             ),
             row(
-                "widget_visualizer",
-                "Music visualizer",
-                "Bars that move with the music, on the music widget and the panel's music card.",
-                Toggle,
-            ),
-            row(
                 "widgets_notifications",
                 "Notifications card",
                 "Windows' notifications at the top of the panel. The clock opens it.",
                 Toggle,
             ),
+            row(
+                "widget_visualizer",
+                "Music visualizer",
+                "Bars that move with the music, on the music widget and the panel's music card.",
+                Toggle,
+            ),
+            heading("h_weather", "Weather"),
+            row("weather", "Show weather", "On the taskbar, and in the notch when nothing plays.", Toggle),
+            row(
+                "weather_location",
+                "Location",
+                "City, or lat,lon. Empty = detect from your IP.",
+                Text { secret: false },
+            ),
+            row("fahrenheit", "Use Fahrenheit", "Otherwise Celsius.", Toggle),
+            heading("h_focus", "Focus timer"),
+            row("focus_minutes", "Focus length", "Length of a focus session.", slider(5.0, 90.0, 5.0, Unit::Min)),
+            row("break_minutes", "Break length", "Length of a break.", slider(1.0, 30.0, 1.0, Unit::Min)),
+            heading("h_calendar", "Calendar"),
+            row(
+                "calendar_url",
+                "Calendar link",
+                "Your calendar's private iCal address (Google: its settings > Secret address in iCal format).",
+                Text { secret: true },
+            ),
+            row("more_widgets", "More options", "Panel columns, the desktops widget, graphics cards, how often stats refresh, what clicking the weather opens, and the calendar countdown.", More),
+            heading("h_panel_more", "Panel and taskbar"),
             row("widgets_columns", "Panel columns", "Cards side by side.", Choice(&[("1", "One"), ("2", "Two")])),
             row(
                 "desktops_style",
                 "Desktops widget",
                 "A dot per desktop, or a numbered box for each.",
                 Choice(&[("dots", "Dots"), ("numbers", "Numbers")]),
+            ),
+            row(
+                "stats_seconds",
+                "Stats refresh",
+                "Seconds between readings (only while one is on screen).",
+                slider(1.0, 10.0, 1.0, Unit::Seconds),
             ),
             heading("h_gpu", "Graphics cards (NVIDIA)"),
             row(
@@ -1192,25 +1300,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "Each card by number (GPU 1) or by name (RTX 5070 Ti).",
                 Choice(&[("number", "Number"), ("name", "Name")]),
             ),
-            row(
-                "stats_seconds",
-                "Stats refresh",
-                "Seconds between readings (only while one is on screen).",
-                slider(1.0, 10.0, 1.0, Unit::Seconds),
-            ),
-        ],
-        7 => vec![],
-        8 => vec![
-            row("focus_minutes", "Focus length", "Length of a focus session.", slider(5.0, 90.0, 5.0, Unit::Min)),
-            row("break_minutes", "Break length", "Length of a break.", slider(1.0, 30.0, 1.0, Unit::Min)),
-            row("weather", "Show weather", "On the taskbar, and in the notch when nothing plays.", Toggle),
-            row(
-                "weather_location",
-                "Location",
-                "City, or lat,lon. Empty = detect from your IP.",
-                Text { secret: false },
-            ),
-            row("fahrenheit", "Use Fahrenheit", "Otherwise Celsius.", Toggle),
+            heading("h_weather_more", "Weather and calendar"),
             row(
                 "weather_click",
                 "Clicking the weather",
@@ -1224,13 +1314,6 @@ fn rows(section: usize) -> Vec<Row> {
                 ]),
             ),
             row("weather_url", "Custom page", "Used by Custom. {q} is replaced by the search.", Text { secret: false }),
-            heading("h_calendar", "Calendar"),
-            row(
-                "calendar_url",
-                "Calendar link",
-                "Your calendar's private iCal address (Google: its settings > Secret address in iCal format).",
-                Text { secret: true },
-            ),
             row(
                 "calendar_soon",
                 "Countdown",
@@ -1238,17 +1321,51 @@ fn rows(section: usize) -> Vec<Row> {
                 slider(0.0, 30.0, 1.0, Unit::Min),
             ),
         ],
-        9 => vec![
-            heading("h_cascade_update", "Cascade"),
-            row("update_check_now", "Updates", "Look for a newer build of Cascade.", Button("Check for updates")),
-            row("update_now", "Update Cascade", "Download and install the newest build.", Button("Update now")),
-            row("update_branch", "Update from", "Stable releases, or the newest build of a branch.", Pick),
-            row("update_check", "Check automatically", "Look for a new build every few hours.", Toggle),
-            row("changelog", "What's new", "What changed in each build.", Button("Open changelog")),
-            row("github_token", "GitHub token", "Only needed while the repo is private.", Text { secret: true }),
-            heading("h_windows_update", "Windows Update"),
-            row("win_update", "Windows Update", "Look for updates now.", Button("Check")),
+        7 => vec![],
+        8 => vec![],
+        9 => vec![],
+        page::HOME => vec![
+            row("looks", "Looks", "Pick one to start from. Applying a look asks which parts to take, and you can undo it.", Looks(false)),
+            row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
+            heading("h_yours", "Make it yours"),
+            row("home_links", "", "", Links(&[("Taskbar", 3), ("Start menu", 4), ("Glass & colour", page::LOOK), ("Notch", 2), ("Motion", page::MOTION), ("Features", page::FEATURES)])),
+            heading("h_suggested", "You might like"),
+            row("suggested", "", "", Cards(Shelf::Suggested)),
         ],
+        page::MOTION => vec![
+            row("animations", "Animations", "One switch for every animation below. Snapping also follows Windows' own Animation effects.", Toggle),
+            row("motion_cards", "Each animation", "Point at one to see it, and switch it on or off.", Cards(Shelf::Motion)),
+            row(
+                "wobbly_strength",
+                "Wobbliness",
+                "How far windows bend and swing.",
+                slider(0.3, 2.0, 0.1, Unit::Times),
+            ),
+            row(
+                "wobbly_friction",
+                "Settling",
+                "Low keeps them wobbling a while; high settles them at once.",
+                slider(0.1, 1.0, 0.05, Unit::Percent),
+            ),
+            row("more_motion", "More options", "The desktop switch pop-up and the animation frame cap.", More),
+            heading("h_motion_more", "More"),
+            row(
+                "desktop_osd",
+                "Desktop switch pop-up",
+                "Your desktops in the middle of the screen for a moment as you switch between them.",
+                Toggle,
+            ),
+            row(
+                "max_fps",
+                "Animation frame cap",
+                "Also limited to your monitor's refresh rate.",
+                slider(30.0, 240.0, 10.0, Unit::Fps),
+            ),
+        ],
+        page::FEATURES => vec![
+            row("features", "", "", Cards(Shelf::Features)),
+        ],
+        s if (SETUP..SETUP + SETUP_STEPS).contains(&s) => setup_rows(s - SETUP),
         page::DISPLAY => vec![
             heading("h_screens", "Screens"),
             row(
@@ -1520,39 +1637,16 @@ fn rows(section: usize) -> Vec<Row> {
         // Everything about the look, Cascade's and Windows', on one page: the
         // theme (the title and description show the one picked), its colours, the glass.
         page::LOOK => vec![
-
+            row("look_preview", "", "", Preview(false)),
             row("theme", "Theme", "", Gallery),
-            heading("h_colour", "Colour"),
             row("accent", "Accent colour", "", Accents(false)),
-            row(
-                "accent_glass",
-                "Accent colour on the glass",
-                "Tint the taskbar, Start menu, panels and the lip with it, as Windows can.",
-                Toggle,
-            ),
-            row("win_accent_bars", "Accent colour on title bars", "And on window borders.", Toggle),
-            heading("h_mode", "Light and dark"),
-            row("win_dark_apps", "Dark mode for apps", "Apps that follow Windows' choice.", Toggle),
-            row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
-            row("win_transparency", "Transparency effects", "Windows' and apps' see-through surfaces.", Toggle),
             heading("h_glass", "Glass"),
+            row("corners", "Corners", "Taskbar, Start menu, panels and the lip.", Tiles(Picker::Corners)),
             row("acrylic", "Blur", "Blur what's behind panels and the lip. Liquid Glass with Refraction on is always glass.", Toggle),
-            row(
-                "taskbar_corners",
-                "Corners",
-                "Taskbar, Start menu, panels and the lip.",
-                Choice(&[("round", "Round"), ("small", "Small"), ("square", "Square")]),
-            ),
             row(
                 "taskbar_opacity",
                 "Tint",
                 "How strong the glass's tint is: taskbar, panels and the lip.",
-                slider(0.0, 1.0, 0.05, Unit::Percent),
-            ),
-            row(
-                "start_opacity",
-                "Start menu tint",
-                "The same, for the Start menu.",
                 slider(0.0, 1.0, 0.05, Unit::Percent),
             ),
             row(
@@ -1567,47 +1661,17 @@ fn rows(section: usize) -> Vec<Row> {
                 "The edge bends what's behind it like a lens, as Apple's liquid glass does. Reads the screen just around each panel a few times a second; off draws the edge instead.",
                 Toggle,
             ),
-            heading("h_windows", "Windows"),
             row(
-                "min_animation",
-                "Minimise animation",
-                "Windows go into their taskbar button when minimised, and come back out of it (where Windows doesn't animate them itself).",
+                "accent_glass",
+                "Accent colour on the glass",
+                "Tint the taskbar, Start menu, panels and the lip with it, as Windows can.",
                 Toggle,
             ),
-            row(
-                "snap_animation",
-                "Snap animation",
-                "Snapped windows glide into place (by dragging or with Win+arrows), and the snap preview and layouts ease in and out. Off, or with Windows' Animation effects off, they jump.",
-                Toggle,
-            ),
-            row(
-                "menu_animation",
-                "Menu animation",
-                "Cascade's menus (in Files and everywhere) fade and slide in, and their highlight glides to the row you point at. Off, they appear at once.",
-                Toggle,
-            ),
-            row(
-                "wobbly",
-                "Wobbly windows",
-                "Windows bend like jelly while you drag them, and wobble as they settle.",
-                Toggle,
-            ),
-            row(
-                "wobbly_strength",
-                "Wobbliness",
-                "How far windows bend and swing.",
-                slider(0.3, 2.0, 0.1, Unit::Times),
-            ),
-            row(
-                "wobbly_friction",
-                "Settling",
-                "Low keeps them wobbling a while; high settles them at once.",
-                slider(0.1, 1.0, 0.05, Unit::Percent),
-            ),
+            heading("h_mode", "Light and dark"),
+            row("win_dark_apps", "Dark mode for apps", "Apps that follow Windows' choice.", Toggle),
+            row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
             heading("h_wall", "Background"),
             row("win_wallpaper", "Wallpaper", "A picture for the desktop.", Button("Choose\u{2026}")),
-            row("win_wallpaper_fit", "Fit", "How the picture fills each screen.", Pick),
-            row("win_lockscreen", "Lock screen picture", "The picture behind the sign-in and lock screen (Windows asks for permission).", Button("Choose\u{2026}")),
             heading("h_rgb", "Lighting"),
             row(
                 "lighting_open",
@@ -1615,6 +1679,25 @@ fn rows(section: usize) -> Vec<Row> {
                 "Profiles, effects and layout for Corsair, ASUS Aura, RGB Fusion, Razer, Logitech, HyperX and more, without their apps.",
                 Button("Open"),
             ),
+            row("more_look", "More options", "The Start menu's own tint, accent on title bars, transparency, how the wallpaper fits, and the lock screen picture.", More),
+            heading("h_glass_more", "Glass, exactly"),
+            row(
+                "start_opacity",
+                "Start menu tint",
+                "The same, for the Start menu.",
+                slider(0.0, 1.0, 0.05, Unit::Percent),
+            ),
+            row(
+                "taskbar_corners",
+                "Corners",
+                "Taskbar, Start menu, panels and the lip.",
+                Choice(&[("round", "Round"), ("small", "Small"), ("square", "Square")]),
+            ),
+            heading("h_windows_more", "Windows"),
+            row("win_accent_bars", "Accent colour on title bars", "And on window borders.", Toggle),
+            row("win_transparency", "Transparency effects", "Windows' and apps' see-through surfaces.", Toggle),
+            row("win_wallpaper_fit", "Fit", "How the picture fills each screen.", Pick),
+            row("win_lockscreen", "Lock screen picture", "The picture behind the sign-in and lock screen (Windows asks for permission).", Button("Choose\u{2026}")),
         ],
         page::APPS => vec![
             heading("h_installed", "Installed apps"),
@@ -1854,15 +1937,21 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     if key.starts_with("win_") && !crate::winset::shown(key) {
         return false;
     }
+    // The folds come and go with what's under them (see `visible_rows`).
+    if key.starts_with("more_") {
+        return true;
+    }
     match (section, key) {
-        (page::LOOK, "wobbly_strength" | "wobbly_friction") => on("wobbly"),
+        (page::MOTION, "motion_cards") => on("animations"),
+        (page::MOTION, "wobbly_strength" | "wobbly_friction") => on("animations") && on("wobbly"),
+        (page::HOME, "suggested" | "h_suggested") => !suggestions(get).is_empty(),
         // Check first; Update now once there's something to update to.
-        (9, "update_now") => on("update_available"),
-        (9, "update_check_now") => !on("update_available"),
+        (0, "update_now") => on("update_available"),
+        (0, "update_check_now") => !on("update_available"),
         (page::LOOK, "refraction") => get("theme") == "liquid_glass",
-        (0, "alt_tab_style") => on("alt_tab"),
+        (page::KEYS, "alt_tab_look") => on("alt_tab"),
         // Explorer snaps windows when it's the shell; Cascade does when it is.
-        (0, "snap_drag") => on("shell_mode") || on("shell_active"),
+        (page::KEYS, "snap_drag") => on("shell_mode") || on("shell_active"),
         // As the shell, Windows starts Cascade itself.
         (0, "autostart") => !on("shell_active"),
         (page::POWER, "battery_saver") => on("battery"),
@@ -1926,27 +2015,42 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::DEVICES, k) if k.starts_with("tablet_") => on("tablet"),
         (page::DISPLAY, "mouse_align" | "screen_inches") => on("mouse_match"),
         // Weather.
-        (8, "weather_location" | "fahrenheit" | "weather_click") => on("weather"),
-        (8, "weather_url") => on("weather") && get("weather_click") == "custom",
-        (8, "calendar_soon") => !get("calendar_url").trim().is_empty(),
+        (6, "weather_location" | "fahrenheit" | "weather_click") => on("weather"),
+        (6, "weather_url") => on("weather") && get("weather_click") == "custom",
+        (6, "calendar_soon") => !get("calendar_url").trim().is_empty(),
         _ => true,
     }
 }
 
-/// The rows of `section` that apply (see `shown`), without headings left
-/// with nothing under them.
+/// The rows of `section` that apply (see `shown`), without headings (or a
+/// fold) left with nothing under them.
 fn visible_rows(section: usize, get: &dyn Fn(&str) -> String) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
-    for r in rows(section).into_iter().filter(|r| matches!(r.ctl, Ctl::Heading) || shown(section, r.key, get)) {
-        if matches!(r.ctl, Ctl::Heading) && out.last().is_some_and(|l| matches!(l.ctl, Ctl::Heading)) {
+    let empty = |r: &Row| matches!(r.ctl, Ctl::Heading | Ctl::More);
+    let keep = |r: &Row| matches!(r.ctl, Ctl::Heading) || shown(section, r.key, get);
+    for r in rows(section).into_iter().filter(keep) {
+        // A heading straight after another, or after the fold, had nothing under it.
+        if matches!(r.ctl, Ctl::Heading | Ctl::More) && out.last().is_some_and(|l| matches!(l.ctl, Ctl::Heading)) {
             out.pop();
         }
         out.push(r);
     }
-    if out.last().is_some_and(|l| matches!(l.ctl, Ctl::Heading)) {
+    while out.last().is_some_and(empty) {
         out.pop();
     }
     out
+}
+
+/// Features that are off and could be on, for Home's suggestions (the first few).
+fn suggestions(get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
+    const PICKS: [&str; 7] =
+        ["super_drag", "shortcut_win_v", "ducker", "file_index", "shortcut_win_tab", "quickshare", "wobbly"];
+    PICKS
+        .iter()
+        .filter_map(|k| library::feature(k))
+        .filter(|c| !c.is_on(get) && shown(c.page, c.key, get))
+        .take(3)
+        .collect()
 }
 
 /// Descriptions that depend on other settings: what a row does with the
@@ -2094,6 +2198,25 @@ enum Hit {
     Screen(usize, usize),
     /// An accent colour's dot: row, dot (0 the Windows accent).
     Accent(usize, usize),
+    /// A picture, pill, look or link of a row: row, which.
+    Pick(usize, usize),
+    /// A saved look's delete button: row, look.
+    LookDel(usize, usize),
+    /// A card: row, card, and whether it's the card's Options link.
+    Card(usize, usize, bool),
+    /// A filter pill over the features: row, filter.
+    Filter(usize, usize),
+    /// The Apply box: a part's tick, Apply, Cancel, or the box itself.
+    ApplyPart(usize),
+    ApplyOk,
+    ApplyCancel,
+    ApplyBox,
+    /// The toast's Undo.
+    Undo,
+    /// First-run setup's buttons.
+    SetupBack,
+    SetupSkip,
+    SetupNext,
 }
 
 /// The default for `key`, if the row should offer a reset button.
@@ -2184,6 +2307,18 @@ pub struct Settings {
     /// The Lighting pane (made the first time its page opens), and where it was put.
     lighting: std::cell::Cell<Option<HWND>>,
     lighting_at: std::cell::Cell<(i32, i32, i32, i32)>,
+    /// Pages whose "More options" fold is open.
+    expanded: HashSet<usize>,
+    /// The Features page's filter (0 all, then each category, then those on).
+    filter: usize,
+    /// The Apply box, while a look is being applied.
+    apply: Option<ApplyBox>,
+    /// "Applied …" with its Undo, for a while after.
+    toast: Option<Toast>,
+    /// When the pointer came onto what it's over (cards play their pictures).
+    hover_since: Instant,
+    /// Whether a card's picture is playing (set as it's drawn; see `tick`).
+    playing: std::cell::Cell<bool>,
 }
 
 /// The rows shown (see `shown`), their heights (descriptions wrap onto
@@ -2194,6 +2329,8 @@ struct Fit {
     keys: Vec<&'static str>,
     heights: Vec<f32>,
     segs: Vec<f32>,
+    /// How many rows the closed fold is hiding.
+    more: usize,
 }
 
 fn edit_text(h: HWND) -> String {
@@ -2207,7 +2344,13 @@ impl Settings {
     /// Shows page `section` (see `SECTIONS`).
     pub fn show_section(&mut self, section: usize) {
         if section < SECTIONS.len() || section == LIGHTING {
+            if self.in_setup() {
+                self.place_search();
+            }
             self.go_to(merged(section));
+        } else if (SETUP..SETUP + SETUP_STEPS).contains(&section) {
+            self.start_setup();
+            self.go_to(section);
         }
     }
 
@@ -2220,6 +2363,7 @@ impl Settings {
         self.scroll = 0.0;
         self.scroll_to = 0.0;
         self.hovered = None;
+        self.apply = None;
         if section == LIGHTING {
             self.room_for_lighting();
         }
@@ -2305,7 +2449,17 @@ impl Settings {
         if before != self.scroll || sliding || growing {
             self.place_edits();
         }
+        if self.toast.as_ref().is_some_and(|t| t.at.elapsed().as_secs_f32() > TOAST_S) {
+            self.toast = None;
+            self.hovered = None;
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+        // The toast fading in or out (it waits in between without redrawing).
+        let toast = self.toast.as_ref().map(|t| t.at.elapsed().as_secs_f32());
+        let fading = toast.is_some_and(|a| !(0.25..=TOAST_S - 0.45).contains(&a));
         let busy = sliding
+            || fading
+            || self.playing.get()
             || self.scroll != self.scroll_to
             || self.nav_mark != mark
             || self.glow.iter().any(|(g, a)| *a < 1.0 && Some(*g) == hovered || *a > 0.0 && Some(*g) != hovered)
@@ -2327,12 +2481,12 @@ impl Settings {
             if busy || pen_moved {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
-            if !busy && !watching {
+            if !busy && !watching && toast.is_none() {
                 let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
                 self.animating.set(false);
             }
         }
-        busy || watching
+        busy || watching || toast.is_some()
     }
 
     /// The pen's latest reading: it draws on the test pad while it touches inside it.
@@ -2389,7 +2543,7 @@ impl Settings {
             let mut s = Self {
                 hwnd,
                 k: 1.0,
-                section: 0,
+                section: page::HOME,
                 scroll: 0.0,
                 hovered: None,
                 tracking: false,
@@ -2422,6 +2576,12 @@ impl Settings {
                 animating: std::cell::Cell::new(false),
                 lighting: std::cell::Cell::new(None),
                 lighting_at: std::cell::Cell::new((0, 0, 0, 0)),
+                expanded: HashSet::new(),
+                filter: 0,
+                apply: None,
+                toast: None,
+                hover_since: Instant::now(),
+                playing: std::cell::Cell::new(false),
             };
             s.apply_dpi(None);
             s.search_edit = CreateWindowExW(
@@ -2617,6 +2777,9 @@ impl Settings {
         if self.section == LIGHTING {
             return "Lighting";
         }
+        if self.in_setup() {
+            return SETUP_TITLES[self.section - SETUP];
+        }
         SECTIONS.get(self.section).copied().unwrap_or("Search results")
     }
 
@@ -2705,16 +2868,17 @@ impl Settings {
     }
 
     fn content_w(&self) -> f32 {
-        (self.cw - SIDEBAR - 64.0).clamp(300.0, MAX_CONTENT)
+        let most = if self.in_setup() { 960.0 } else { MAX_CONTENT };
+        (self.cw - self.side() - 64.0).clamp(300.0, most)
     }
 
     /// The cards' left edge (centred in a wide window).
     fn x0(&self) -> f32 {
-        SIDEBAR + ((self.cw - SIDEBAR - self.content_w()) / 2.0).max(28.0)
+        self.side() + ((self.cw - self.side() - self.content_w()) / 2.0).max(28.0)
     }
 
     fn max_scroll(&self) -> f32 {
-        (TOP + self.offset(usize::MAX) + 24.0 - self.ch).max(0.0)
+        (TOP + self.offset(usize::MAX) + 24.0 - self.view_h()).max(0.0)
     }
 
     /// The current section's rows as shown: those that apply with the
@@ -2786,7 +2950,11 @@ impl Settings {
             | Ctl::PenCurve
             | Ctl::PenPad
             | Ctl::Note
-            | Ctl::Heading => cw - 36.0,
+            | Ctl::Heading
+            | Ctl::Tiles(_)
+            | Ctl::Chips(_) => cw - 36.0,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => cw,
+            Ctl::More => cw - 36.0 - 120.0,
             _ => {
                 let (rx, ..) = self.reset_rect(i, &r.ctl);
                 rx - 8.0 - (self.x0() + 18.0)
@@ -2856,7 +3024,15 @@ impl Settings {
     /// text: segmented buttons wide enough for their labels, descriptions
     /// wrapped instead of cut off. Returns whether anything moved.
     fn refit(&self, get: &dyn Fn(&str) -> String, build: u32) -> bool {
-        let rows = visible_rows(self.section, get);
+        let mut rows = visible_rows(self.section, get);
+        // A closed fold hides everything after it.
+        let mut more = 0;
+        if !self.expanded.contains(&self.section) {
+            if let Some(f) = rows.iter().position(|r| matches!(r.ctl, Ctl::More)) {
+                more = rows[f + 1..].iter().filter(|r| !matches!(r.ctl, Ctl::Heading | Ctl::Note)).count();
+                rows.truncate(f + 1);
+            }
+        }
         let m = self.measure.as_ref();
         let segs: Vec<f32> = rows
             .iter()
@@ -2874,6 +3050,7 @@ impl Settings {
                 keys: rows.iter().map(|r| r.key).collect(),
                 heights: rows.iter().map(row_h).collect(),
                 segs,
+                more,
             },
         );
         // Rows new to the page as it was (not a page just opened) grow open.
@@ -2905,6 +3082,12 @@ impl Settings {
                 let base = row_h(r);
                 if matches!(
                     r.ctl,
+                    Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_)
+                ) {
+                    return self.visual_row_h(r, get);
+                }
+                if matches!(
+                    r.ctl,
                     Ctl::Board(_)
                         | Ctl::Gallery
                         | Ctl::Arrange
@@ -2930,6 +3113,7 @@ impl Settings {
             || before.keys != fit.keys
             || before.heights != fit.heights
             || before.segs != fit.segs
+            || before.more != fit.more
     }
 
     /// Moves the text boxes onto their rows (after rows above changed height
@@ -2999,6 +3183,17 @@ impl Settings {
             Ctl::PenCurve => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, CURVE_H),
             Ctl::PenPad => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, PAD_H),
             Ctl::Note | Ctl::Heading => (x1, y, 0.0, 0.0),
+            // The pictures or pills, under the title.
+            Ctl::Tiles(_) | Ctl::Chips(_) => {
+                (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
+            }
+            // Across the page, under the title (if it has one).
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {
+                let head = self.rows().get(i).map_or(0.0, bare_head);
+                (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
+            }
+            // The chevron.
+            Ctl::More => (x1 - 24.0, y + (h - 24.0) / 2.0, 24.0, 24.0),
         }
     }
 
@@ -3092,12 +3287,27 @@ impl Settings {
 
     fn hit(&self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Hit> {
         let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
-        if lx < SIDEBAR {
+        // The Apply box takes every click while it's open.
+        if self.apply.is_some() {
+            return Some(self.apply_hit(lx, ly));
+        }
+        if let Some((ux, uy, uw, uh)) = self.undo_rect() {
+            if lx >= ux && lx < ux + uw && ly >= uy && ly < uy + uh {
+                return Some(Hit::Undo);
+            }
+        }
+        if self.in_setup() && ly >= self.view_h() {
+            return self.setup_hit(lx, ly);
+        }
+        if lx < self.side() {
             if ly < NAV_TOP {
                 return None;
             }
             let y = ly + self.nav_scroll;
-            return (0..NAV.len()).find(|&p| y >= nav_y(p) && y < nav_y(p) + NAV_H).map(|p| Hit::Nav(NAV[p]));
+            return (0..NAV.len()).find(|&p| y >= nav_y(p) && y < nav_y(p) + NAV_H).and_then(|p| match NAV[p] {
+                Nav::Page(i) => Some(Hit::Nav(i)),
+                Nav::Group(_) => None,
+            });
         }
         for (i, r) in self.rows().iter().enumerate() {
             let (rx, ry, rs) = self.reset_rect(i, &r.ctl);
@@ -3106,6 +3316,24 @@ impl Settings {
             }
         }
         for (i, r) in self.rows().iter().enumerate() {
+            if matches!(r.ctl, Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_)) {
+                if ly < TOP - 8.0 {
+                    continue;
+                }
+                if let Some(h) = self.visual_hit(i, r, lx, ly, get) {
+                    return Some(h);
+                }
+                continue;
+            }
+            // The whole fold is its button.
+            if let Ctl::More = r.ctl {
+                let (y, h) = (self.row_y(i), self.row_h(i));
+                let x0 = self.x0();
+                if lx >= x0 && lx < x0 + self.content_w() && ly >= y && ly < y + h && ly >= TOP - 8.0 {
+                    return Some(Hit::Row(i));
+                }
+                continue;
+            }
             if let Ctl::Gallery = r.ctl {
                 let area = self.ctl_rect(i, &r.ctl);
                 for k in 0..theme::THEMES.len() {
@@ -3217,6 +3445,7 @@ impl Settings {
         let h = self.hit(x, y, get);
         if h != self.hovered {
             self.hovered = h;
+            self.hover_since = Instant::now();
             self.invalidate();
         }
     }
@@ -3230,6 +3459,18 @@ impl Settings {
     pub fn on_down(&mut self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Change> {
         let hit = self.hit(x, y, get)?;
         match hit {
+            Hit::Pick(..)
+            | Hit::LookDel(..)
+            | Hit::Card(..)
+            | Hit::Filter(..)
+            | Hit::ApplyPart(_)
+            | Hit::ApplyOk
+            | Hit::ApplyCancel
+            | Hit::Undo
+            | Hit::SetupBack
+            | Hit::SetupSkip
+            | Hit::SetupNext => self.visual_down(hit, get),
+            Hit::ApplyBox => None,
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let d = changed(&r, &get(r.key))?;
@@ -3321,7 +3562,14 @@ impl Settings {
                         let value = opts[j as usize].0;
                         (get(r.key) != value).then(|| Change::Set(r.key, value.to_string()))
                     }
-                    Ctl::Button(_) => Some(Change::Action(r.key)),
+                    Ctl::Button(_) => match self.own_button(r.key, get) {
+                        Some(done) => done,
+                        None => Some(Change::Action(r.key)),
+                    },
+                    Ctl::More => {
+                        self.fold(get);
+                        None
+                    }
                     Ctl::PenCurve => {
                         let (gx, gy, gw, gh) = curve_plot(self.ctl_rect(i, &r.ctl));
                         let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
@@ -3442,8 +3690,11 @@ impl Settings {
             let _ = GetCursorPos(&mut p);
             let _ = ScreenToClient(self.hwnd, &mut p);
         }
+        if self.apply.is_some() {
+            return;
+        }
         let step = delta as f32 / 120.0 * 100.0;
-        if (p.x as f32 / self.k) < SIDEBAR {
+        if (p.x as f32 / self.k) < self.side() {
             self.nav_scroll = (self.nav_scroll - step * 0.6).clamp(0.0, self.nav_max());
         } else {
             self.scroll_to = (self.scroll_to - step).clamp(0.0, self.max_scroll());
@@ -3469,60 +3720,84 @@ impl Settings {
                 // The backdrop: the wallpaper, blurred and darkened, as
                 // Windows 11's Settings sits on Mica.
                 self.backdrop(&p, cwin, chin);
-                // Sidebar: the search box, then each page with its icon.
-                let (bx, by, bw, bh) = SEARCH_BOX;
-                p.rrect(bx, by, bw, bh, 5.0, BOX_BG);
-                p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.06), 1.0);
-                p.rrect(bx + 1.0, by + bh - 1.0, bw - 2.0, 1.0, 0.5, Color::white(0.16));
-                p.stroke_circle(bx + 17.0, by + 15.0, 5.0, Color::white(0.55), 1.5);
-                p.line(bx + 20.5, by + 18.5, bx + 24.0, by + 22.0, Color::white(0.55), 1.5);
-                p.clip(0.0, NAV_TOP, SIDEBAR, chin - NAV_TOP);
-                let ns = self.nav_scroll;
-                for (pos, &i) in NAV.iter().enumerate() {
-                    let y = nav_y(pos) - ns;
-                    if y + NAV_H < NAV_TOP || y > chin {
-                        continue;
-                    }
-                    let active = i == self.section || (self.section == LIGHTING && i == page::LOOK);
-                    let lit = self.glow(Hit::Nav(i));
-                    let a = if active { 0.06 + 0.02 * lit } else { 0.04 * lit };
-                    if a > 0.0 {
-                        p.rrect(12.0, y + 2.0, SIDEBAR - 24.0, NAV_H - 4.0, 5.0, Color::white(a));
-                    }
-                    let c = Color::white(if active { 0.96 } else { 0.80 + 0.12 * lit });
-                    let (ix, iy) = (34.0, y + NAV_H / 2.0);
-                    match (nav_icon(i), &f.icons) {
-                        (Some(ch), Some(font)) => {
-                            p.text(&ch.to_string(), font, ix - 12.0, y, 24.0, NAV_H, Align::Center, c);
+                if !self.in_setup() {
+                    // Sidebar: the search box, then each page with its icon.
+                    let (bx, by, bw, bh) = SEARCH_BOX;
+                    p.rrect(bx, by, bw, bh, 5.0, BOX_BG);
+                    p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.06), 1.0);
+                    p.rrect(bx + 1.0, by + bh - 1.0, bw - 2.0, 1.0, 0.5, Color::white(0.16));
+                    p.stroke_circle(bx + 17.0, by + 15.0, 5.0, Color::white(0.55), 1.5);
+                    p.line(bx + 20.5, by + 18.5, bx + 24.0, by + 22.0, Color::white(0.55), 1.5);
+                    p.clip(0.0, NAV_TOP, SIDEBAR, chin - NAV_TOP);
+                    let ns = self.nav_scroll;
+                    for (pos, &n) in NAV.iter().enumerate() {
+                        let y = nav_y(pos) - ns;
+                        if y + NAV_H < NAV_TOP || y > chin {
+                            continue;
                         }
-                        // The notch and the taskbar, drawn.
-                        _ if i == 2 => p.stroke_rrect(ix - 8.0, iy - 3.5, 16.0, 7.0, 3.5, c, 1.3),
-                        _ if i == 3 => {
-                            p.stroke_rrect(ix - 8.0, iy - 6.0, 16.0, 12.0, 2.0, c, 1.2);
-                            p.rrect(ix - 8.0, iy + 3.0, 16.0, 3.0, 1.0, c);
+                        let i = match n {
+                            Nav::Page(i) => i,
+                            Nav::Group(name) => {
+                                p.text(
+                                    name,
+                                    &f.small,
+                                    26.0,
+                                    y + 12.0,
+                                    SIDEBAR - 52.0,
+                                    NAV_H - 12.0,
+                                    Align::Left,
+                                    Color::white(0.45),
+                                );
+                                continue;
+                            }
+                        };
+                        let active = i == self.section || (self.section == LIGHTING && i == page::LOOK);
+                        let lit = self.glow(Hit::Nav(i));
+                        let a = if active { 0.06 + 0.02 * lit } else { 0.04 * lit };
+                        if a > 0.0 {
+                            p.rrect(12.0, y + 2.0, SIDEBAR - 24.0, NAV_H - 4.0, 5.0, Color::white(a));
                         }
-                        _ => p.circle(ix, iy, 2.5, c),
+                        let c = Color::white(if active { 0.96 } else { 0.80 + 0.12 * lit });
+                        let (ix, iy) = (34.0, y + NAV_H / 2.0);
+                        match (nav_icon(i), &f.icons) {
+                            (Some(ch), Some(font)) => {
+                                p.text(&ch.to_string(), font, ix - 12.0, y, 24.0, NAV_H, Align::Center, c);
+                            }
+                            // The notch and the taskbar, drawn.
+                            _ if i == 2 => p.stroke_rrect(ix - 8.0, iy - 3.5, 16.0, 7.0, 3.5, c, 1.3),
+                            _ if i == 3 => {
+                                p.stroke_rrect(ix - 8.0, iy - 6.0, 16.0, 12.0, 2.0, c, 1.2);
+                                p.rrect(ix - 8.0, iy + 3.0, 16.0, 3.0, 1.0, c);
+                            }
+                            // Start: four panes.
+                            _ if i == 4 => {
+                                for (ox, oy) in [(-7.0, -7.0), (0.5, -7.0), (-7.0, 0.5), (0.5, 0.5)] {
+                                    p.stroke_rrect(ix + ox, iy + oy, 6.5, 6.5, 1.0, c, 1.2);
+                                }
+                            }
+                            _ => p.circle(ix, iy, 2.5, c),
+                        }
+                        p.text(SECTIONS[i], &f.body, 56.0, y, SIDEBAR - 68.0, NAV_H, Align::Left, c);
                     }
-                    p.text(SECTIONS[i], &f.body, 56.0, y, SIDEBAR - 68.0, NAV_H, Align::Left, c);
-                }
-                // The marker beside the open page, gliding to it.
-                if nav_pos(self.section).is_some() || self.section == LIGHTING {
-                    let my = self.nav_mark - ns + NAV_H / 2.0;
-                    p.rrect(12.0, my - 8.0, 3.0, 16.0, 1.5, theme::accent());
-                }
-                p.unclip();
-                let foot = nav_y(NAV.len()) - ns + 8.0;
-                if build > 0 && foot < chin - 30.0 {
-                    p.text(
-                        &format!("Build {build}"),
-                        &f.small,
-                        26.0,
-                        foot,
-                        160.0,
-                        20.0,
-                        Align::Left,
-                        Color::white(0.35),
-                    );
+                    // The marker beside the open page, gliding to it.
+                    if nav_pos(self.section).is_some() || self.section == LIGHTING {
+                        let my = self.nav_mark - ns + NAV_H / 2.0;
+                        p.rrect(12.0, my - 8.0, 3.0, 16.0, 1.5, theme::accent());
+                    }
+                    p.unclip();
+                    let foot = nav_y(NAV.len()) - ns + 8.0;
+                    if build > 0 && foot < chin - 30.0 {
+                        p.text(
+                            &format!("Build {build}"),
+                            &f.small,
+                            26.0,
+                            foot,
+                            160.0,
+                            20.0,
+                            Align::Left,
+                            Color::white(0.35),
+                        );
+                    }
                 }
 
                 // Content: the title, then the cards.
@@ -3530,7 +3805,10 @@ impl Settings {
                 let cw = self.content_w();
                 let dy = self.page_dy();
                 let fade = ease(self.page_since.elapsed().as_secs_f32() / PAGE_S);
-                p.clip(SIDEBAR, 0.0, cwin - SIDEBAR, chin);
+                let side = self.side();
+                let wall = library::wall_bitmap(&p, self.hwnd);
+                let wall = wall.as_ref();
+                p.clip(side, 0.0, cwin - side, self.view_h());
                 p.text(
                     self.title(),
                     &f.big,
@@ -3551,7 +3829,14 @@ impl Settings {
                     // only as much of itself as has opened.
                     let grow = self.grown(r.key);
                     if grow < 1.0 {
-                        p.clip(SIDEBAR, y, cwin - SIDEBAR, (h + ROW_GAP) * grow);
+                        p.clip(side, y, cwin - side, (h + ROW_GAP) * grow);
+                    }
+                    if bare(&r.ctl) {
+                        self.paint_bare(&p, f, i, r, get, wall);
+                        if grow < 1.0 {
+                            p.unclip();
+                        }
+                        continue;
                     }
                     if matches!(r.ctl, Ctl::Heading) {
                         p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw, 24.0, Align::Left, Color::white(0.92));
@@ -3563,8 +3848,14 @@ impl Settings {
                     let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6);
                     // A card, as Windows 11's: a faint layer over the backdrop
                     // with a hairline edge, a touch lighter under the pointer.
-                    p.rrect(x0, y, cw, h, 6.0, card_fill(lit));
-                    p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+                    if matches!(r.ctl, Ctl::More) {
+                        // The fold: a quieter card, as Windows' expanders.
+                        p.rrect(x0, y, cw, h, 6.0, Color::white(0.025 + 0.03 * lit));
+                        p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color::white(0.06), 1.0);
+                    } else {
+                        p.rrect(x0, y, cw, h, 6.0, card_fill(lit));
+                        p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+                    }
                     let text_w = self.text_w(i, r);
                     // The gallery's title and description are the picked theme's.
                     let picked = matches!(r.ctl, Ctl::Gallery)
@@ -3600,7 +3891,14 @@ impl Settings {
                         let dw = text_w - (dx - x0 - 18.0);
                         if matches!(
                             r.ctl,
-                            Ctl::Board(_) | Ctl::Gallery | Ctl::Arrange | Ctl::Accents(_) | Ctl::PenCurve | Ctl::PenPad
+                            Ctl::Board(_)
+                                | Ctl::Gallery
+                                | Ctl::Arrange
+                                | Ctl::Accents(_)
+                                | Ctl::PenCurve
+                                | Ctl::PenPad
+                                | Ctl::Tiles(_)
+                                | Ctl::Chips(_)
                         ) {
                             p.text(&desc, &f.small, dx, y + 34.0, dw, 18.0, Align::Left, tone);
                         } else {
@@ -4112,7 +4410,37 @@ impl Settings {
                             p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.08), 1.0);
                             p.text("Clear", &f.body, bx, by, bw, bh, Align::Center, Color::white(0.9));
                         }
-                        Ctl::Note | Ctl::Heading => {}
+                        Ctl::Tiles(_) | Ctl::Chips(_) => self.paint_picks(&p, f, i, r, get, wall),
+                        Ctl::More => {
+                            let open = self.expanded.contains(&self.section);
+                            let label = if open {
+                                "Show fewer".to_string()
+                            } else {
+                                let n = self.fit.borrow().more;
+                                if n == 1 {
+                                    "1 more setting".to_string()
+                                } else {
+                                    format!("{n} more settings")
+                                }
+                            };
+                            let lit = self.glow(Hit::Row(i));
+                            p.text(
+                                &label,
+                                &f.small,
+                                cx - 150.0,
+                                y,
+                                140.0,
+                                h,
+                                Align::Right,
+                                Color::white(0.55 + 0.25 * lit),
+                            );
+                            let (vx, vy) = (cx + cwid / 2.0, cy + ch / 2.0);
+                            let d = if open { -1.0 } else { 1.0 };
+                            let c = Color::white(0.7 + 0.25 * lit);
+                            p.line(vx - 5.0, vy - 2.5 * d, vx, vy + 2.5 * d, c, 1.5);
+                            p.line(vx, vy + 2.5 * d, vx + 5.0, vy - 2.5 * d, c, 1.5);
+                        }
+                        Ctl::Note | Ctl::Heading | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {}
                     }
                     let value = match self.drag {
                         Some((d, v)) if d == i => format!("{v}"),
@@ -4135,6 +4463,11 @@ impl Settings {
                     }
                 }
                 p.unclip();
+                if self.in_setup() {
+                    self.paint_setup(&p, f);
+                }
+                self.paint_over(&p, f, get, wall);
+                self.playing.set(self.playing(get));
             }
             gfx.end()
         })();
@@ -4142,6 +4475,1067 @@ impl Settings {
             let _ = EndPaint(self.hwnd, &ps);
         }
         r
+    }
+}
+
+/// Rows drawn without a card of their own (they hold cards).
+fn bare(ctl: &Ctl) -> bool {
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_))
+}
+
+/// Room above a bare row's content for its title and description.
+fn bare_head(r: &Row) -> f32 {
+    if r.title.is_empty() && r.desc.is_empty() {
+        0.0
+    } else {
+        56.0
+    }
+}
+
+/// Gap between cards and tiles.
+const GRID_GAP: f32 = 12.0;
+/// A pill of `Ctl::Chips`, and the filter pills over the features.
+const CHIP_H: f32 = 32.0;
+/// The Apply box's size.
+const APPLY_W: f32 = 660.0;
+const APPLY_PART_H: f32 = 44.0;
+/// How long a look's Undo is offered.
+const TOAST_S: f32 = 20.0;
+/// How long a moving card's picture takes to play once.
+const PLAY_S: f32 = 2.4;
+
+/// The setup steps' titles.
+const SETUP_TITLES: [&str; SETUP_STEPS] = [
+    "Welcome to Cascade",
+    "Pick a look",
+    "Your taskbar and Start",
+    "Pick your extras",
+    "Alongside Windows, or instead of it?",
+];
+
+/// First-run setup's pages.
+fn setup_rows(step: usize) -> Vec<Row> {
+    use Ctl::*;
+    match step {
+        0 => vec![
+            row(
+                "setup_hello",
+                "Cascade takes over the taskbar and Start menu, and adds a notch, widgets and more.",
+                "This takes about a minute, and everything can be changed later in Settings.",
+                Note,
+            ),
+            row(
+                "setup_quick",
+                "Use the recommended setup",
+                "Cascade's default look and the usual extras, then straight to the last step.",
+                Button("Use it"),
+            ),
+            row(
+                "setup_choose",
+                "Let me choose",
+                "Pick a look, your taskbar and Start layout, and which extras to have.",
+                Button("Choose"),
+            ),
+        ],
+        1 => vec![row(
+            "setup_looks",
+            "Click one to try it",
+            "Your desktop changes behind this window as you pick, so you can see it for real.",
+            Looks(true),
+        )],
+        2 => vec![
+            row("setup_preview", "", "", Preview(true)),
+            row(
+                "taskbar_layout",
+                "Taskbar",
+                "Its style, alignment and where the Start button sits.",
+                Tiles(Picker::TaskbarLayout),
+            ),
+            row(
+                "start_layout",
+                "Start menu",
+                "What it shows: the sidebar, pinned apps, recent files and every app.",
+                Tiles(Picker::StartLayout),
+            ),
+        ],
+        3 => vec![row(
+            "setup_extras",
+            "Switch on what you'd like",
+            "Each card says what it costs. All of these are in Settings later, with more besides.",
+            Cards(Shelf::Setup),
+        )],
+        _ => vec![
+            row(
+                "shell_mode",
+                "Run as the Windows shell",
+                "Cascade in Explorer's place, so the Windows taskbar and Start menu never exist. Turning it on offers to switch now, without signing out.",
+                Toggle,
+            ),
+            row(
+                "setup_shell_note",
+                "Off is the safe choice: Cascade runs alongside Explorer.",
+                "As the shell it replaces Explorer outright. Store apps and Windows' Settings need Explorer. You can switch either way any time in General.",
+                Note,
+            ),
+            row(
+                "setup_done",
+                "That's everything",
+                "Press Finish. The Win key opens Start, and Cascade Settings is in Start whenever you want to change something.",
+                Note,
+            ),
+        ],
+    }
+}
+
+/// Where item `k` of a grid goes: `cols` across, each `w` × `h`.
+fn cell(area: (f32, f32, f32, f32), cols: usize, w: f32, h: f32, k: usize) -> (f32, f32) {
+    let (c, r) = (k % cols.max(1), k / cols.max(1));
+    (area.0 + c as f32 * (w + GRID_GAP), area.1 + r as f32 * (h + GRID_GAP))
+}
+
+/// How many columns of at least `min` fit across `w` (at most `most`), and
+/// how wide each is.
+fn columns(w: f32, min: f32, most: usize) -> (usize, f32) {
+    let cols = (((w + GRID_GAP) / (min + GRID_GAP)).floor() as usize).clamp(1, most.max(1));
+    (cols, (w - GRID_GAP * (cols - 1) as f32) / cols as f32)
+}
+
+/// The Apply box: a look clicked in the gallery, and which of its parts to take.
+struct ApplyBox {
+    look: usize,
+    parts: [bool; 6],
+}
+
+/// "Applied …", with what Undo puts back.
+struct Toast {
+    text: String,
+    undo: Vec<(&'static str, String)>,
+    at: Instant,
+}
+
+/// Draws a switch (as the rows' toggles are), `t` of the way on.
+fn draw_switch(p: &Painter, x: f32, y: f32, t: f32, lit: f32) {
+    let (w, h) = (40.0, 20.0);
+    p.rrect(x, y, w, h, h / 2.0, theme::accent().alpha(t * (0.9 + 0.1 * lit)));
+    p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h / 2.0, Color::white((0.6 + 0.2 * lit) * (1.0 - t)), 1.0);
+    let kr = 5.0 + t + 0.8 * lit;
+    p.circle(x + h / 2.0 + (w - h) * t, y + h / 2.0, kr, Color::white(0.8 + 0.2 * t));
+}
+
+impl Settings {
+    fn in_setup(&self) -> bool {
+        (SETUP..SETUP + SETUP_STEPS).contains(&self.section)
+    }
+
+    /// The sidebar's width (none during setup).
+    fn side(&self) -> f32 {
+        if self.in_setup() {
+            0.0
+        } else {
+            SIDEBAR
+        }
+    }
+
+    /// How much of the window the page has (setup's bar takes the bottom).
+    fn view_h(&self) -> f32 {
+        self.ch - if self.in_setup() { SETUP_BAR } else { 0.0 }
+    }
+
+    /// Opens first-run setup (from the first start, or General's button).
+    pub fn start_setup(&mut self) {
+        self.go_to(SETUP);
+        unsafe {
+            let _ = ShowWindow(self.search_edit, SW_HIDE);
+        }
+    }
+
+    /// Leaves setup for Home.
+    fn end_setup(&mut self, get: &dyn Fn(&str) -> String) {
+        self.go_to(page::HOME);
+        self.place_search();
+        self.sync_edits(get);
+    }
+
+    /// The cards a `Ctl::Cards` row shows now.
+    fn shelf(&self, shelf: Shelf, get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
+        match shelf {
+            Shelf::Motion => library::MOTION.iter().collect(),
+            Shelf::Suggested => suggestions(get),
+            Shelf::Setup => library::SETUP_FEATURES
+                .iter()
+                .filter_map(|k| library::feature(k))
+                .filter(|c| shown(c.page, c.key, get))
+                .collect(),
+            Shelf::Features => library::FEATURES
+                .iter()
+                .filter(|c| shown(c.page, c.key, get))
+                .filter(|c| match self.filter {
+                    0 => true,
+                    f if f <= library::CATEGORIES.len() => c.cat == f - 1,
+                    _ => c.is_on(get),
+                })
+                .collect(),
+        }
+    }
+
+    /// The filter pills over the features: their labels.
+    fn filters(&self) -> Vec<&'static str> {
+        let mut out = vec!["All"];
+        out.extend(library::CATEGORIES);
+        out.push("Switched on");
+        out
+    }
+
+    /// Pills laid out across `w` from (x, y): each one's (x, y, w).
+    fn pills(&self, labels: &[&str], x: f32, y: f32, w: f32) -> Vec<(f32, f32, f32)> {
+        let m = self.measure.as_ref();
+        let (mut px, mut py) = (x, y);
+        let mut out = Vec::new();
+        for l in labels {
+            let lw = m.map_or(l.len() as f32 * 7.0, |m| m.width(l, &m.body)) + 40.0;
+            if px > x && px + lw > x + w {
+                px = x;
+                py += CHIP_H + 8.0;
+            }
+            out.push((px, py, lw));
+            px += lw + 8.0;
+        }
+        out
+    }
+
+    /// The chips a `Ctl::Chips` row shows (those whose settings apply here).
+    fn chips(
+        &self,
+        chips: &'static [(&'static str, &'static str)],
+        get: &dyn Fn(&str) -> String,
+    ) -> Vec<(&'static str, &'static str)> {
+        chips.iter().filter(|(k, _)| shown(self.section, k, get)).copied().collect()
+    }
+
+    /// Looks for a gallery row (built-in only, or saved ones too).
+    fn looks(&self, builtin: bool) -> Vec<library::AnyLook> {
+        let mut all = library::all_looks();
+        if builtin {
+            all.truncate(library::LOOKS.len());
+        }
+        all
+    }
+
+    /// Grid of a row's items: (columns, item width, item height).
+    fn grid(&self, r: &Row, get: &dyn Fn(&str) -> String) -> (usize, f32, f32) {
+        let w = self.ctl_w(&r.ctl);
+        match r.ctl {
+            Ctl::Tiles(p) => {
+                let (cols, cw) = columns(w, 116.0, p.options().len());
+                (cols, cw, cw * p.aspect() + 30.0)
+            }
+            Ctl::Links(l) => {
+                let (cols, cw) = columns(w, 140.0, l.len());
+                (cols, cw, cw * 0.5 + 30.0)
+            }
+            Ctl::Looks(b) => {
+                let (cols, cw) = columns(w, 230.0, 3);
+                let _ = b;
+                (cols, cw, cw * 0.56 + 76.0)
+            }
+            Ctl::Cards(s) => {
+                let most = if s == Shelf::Motion { 2 } else { 3 };
+                let (cols, cw) = columns(w, 230.0, most);
+                let pic = (cw * 0.44).clamp(96.0, 150.0);
+                let badges = if self.shelf(s, get).iter().any(|c| !c.badges.is_empty()) { 26.0 } else { 0.0 };
+                (cols, cw, pic + 84.0 + badges + 44.0)
+            }
+            _ => (1, w, 0.0),
+        }
+    }
+
+    /// The width a wide row's control has.
+    fn ctl_w(&self, ctl: &Ctl) -> f32 {
+        if bare(ctl) {
+            self.content_w()
+        } else {
+            self.content_w() - 36.0
+        }
+    }
+
+    /// Where a Features shelf's cards start, under its filter pills.
+    fn shelf_top(&self, s: Shelf) -> f32 {
+        if s != Shelf::Features {
+            return 0.0;
+        }
+        let pills = self.pills(&self.filters(), 0.0, 0.0, self.ctl_w(&Ctl::Cards(s)));
+        pills.last().map_or(0.0, |&(_, y, _)| y + CHIP_H + 16.0)
+    }
+
+    /// The height of a new kind of row's control (its content, under the title).
+    fn visual_h(&self, r: &Row, get: &dyn Fn(&str) -> String) -> f32 {
+        let n = match r.ctl {
+            Ctl::Tiles(p) => p.options().len(),
+            Ctl::Links(l) => l.len(),
+            Ctl::Looks(b) => self.looks(b).len(),
+            Ctl::Cards(s) => self.shelf(s, get).len(),
+            Ctl::Chips(c) => {
+                let labels: Vec<&str> = self.chips(c, get).iter().map(|(_, l)| *l).collect();
+                return self.pills(&labels, 0.0, 0.0, self.ctl_w(&r.ctl)).last().map_or(0.0, |&(_, y, _)| y + CHIP_H);
+            }
+            Ctl::Preview(start) => {
+                let w = self.ctl_w(&r.ctl);
+                return if start { (w * 0.34).clamp(150.0, 300.0) } else { (w * 0.28).clamp(130.0, 260.0) };
+            }
+            _ => return 0.0,
+        };
+        let (cols, _, h) = self.grid(r, get);
+        let rows = n.div_ceil(cols.max(1));
+        let top = if let Ctl::Cards(s) = r.ctl { self.shelf_top(s) } else { 0.0 };
+        if n == 0 {
+            return top + 40.0;
+        }
+        top + rows as f32 * (h + GRID_GAP) - GRID_GAP
+    }
+
+    /// A new kind of row's whole height.
+    fn visual_row_h(&self, r: &Row, get: &dyn Fn(&str) -> String) -> f32 {
+        if bare(&r.ctl) {
+            bare_head(r) + self.visual_h(r, get) + 4.0
+        } else {
+            BOARD_HEAD + self.visual_h(r, get) + 16.0
+        }
+    }
+
+    /// What the pointer's on, in a new kind of row.
+    fn visual_hit(&self, i: usize, r: &Row, lx: f32, ly: f32, get: &dyn Fn(&str) -> String) -> Option<Hit> {
+        let area = self.ctl_rect(i, &r.ctl);
+        let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
+        match r.ctl {
+            Ctl::Chips(c) => {
+                let labels: Vec<&str> = self.chips(c, get).iter().map(|(_, l)| *l).collect();
+                let pills = self.pills(&labels, area.0, area.1, area.2);
+                pills.iter().position(|&(x, y, w)| inside(x, y, w, CHIP_H)).map(|k| Hit::Pick(i, k))
+            }
+            Ctl::Tiles(_) | Ctl::Links(_) | Ctl::Looks(_) => {
+                let n = match r.ctl {
+                    Ctl::Tiles(p) => p.options().len(),
+                    Ctl::Links(l) => l.len(),
+                    Ctl::Looks(b) => self.looks(b).len(),
+                    _ => 0,
+                };
+                let (cols, w, h) = self.grid(r, get);
+                for k in 0..n {
+                    let (x, y) = cell(area, cols, w, h, k);
+                    if inside(x, y, w, h) {
+                        if let Ctl::Looks(b) = r.ctl {
+                            let saved = k >= library::LOOKS.len() && !b;
+                            if saved && inside(x + w - 34.0, y + 14.0, 22.0, 22.0) {
+                                return Some(Hit::LookDel(i, k));
+                            }
+                        }
+                        return Some(Hit::Pick(i, k));
+                    }
+                }
+                None
+            }
+            Ctl::Cards(s) => {
+                if s == Shelf::Features {
+                    let pills = self.pills(&self.filters(), area.0, area.1, area.2);
+                    if let Some(k) = pills.iter().position(|&(x, y, w)| inside(x, y, w, CHIP_H)) {
+                        return Some(Hit::Filter(i, k));
+                    }
+                }
+                let top = self.shelf_top(s);
+                let area = (area.0, area.1 + top, area.2, area.3 - top);
+                let (cols, w, h) = self.grid(r, get);
+                let cards = self.shelf(s, get);
+                for (k, c) in cards.iter().enumerate() {
+                    let (x, y) = cell(area, cols, w, h, k);
+                    if inside(x, y, w, h) {
+                        let options = self.card_has_options(s, c) && inside(x, y + h - 44.0, w * 0.5, 44.0);
+                        return Some(Hit::Card(i, k, options));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a card offers Options (a link to the page its settings are on).
+    fn card_has_options(&self, s: Shelf, c: &library::Card) -> bool {
+        s != Shelf::Motion && !self.in_setup() && c.page != self.section && !c.on.is_empty()
+    }
+
+    /// A click on a new kind of row: what to change.
+    fn visual_down(&mut self, hit: Hit, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        match hit {
+            Hit::Pick(i, k) => {
+                let r = self.rows().into_iter().nth(i)?;
+                match r.ctl {
+                    Ctl::Tiles(p) => {
+                        self.invalidate();
+                        (p.picked(get) != Some(k))
+                            .then(|| Change::Many(p.options()[k].1.iter().map(|&(k, v)| (k, v.to_string())).collect()))
+                    }
+                    Ctl::Chips(c) => {
+                        let (key, _) = *self.chips(c, get).get(k)?;
+                        self.invalidate();
+                        Some(Change::Set(key, (get(key) != "true").to_string()))
+                    }
+                    Ctl::Links(l) => {
+                        let (_, page) = *l.get(k)?;
+                        self.go_to(page);
+                        self.sync_edits(get);
+                        None
+                    }
+                    Ctl::Looks(builtin) => {
+                        let looks = self.looks(builtin);
+                        let look = looks.get(k)?;
+                        if self.in_setup() {
+                            // Setup tries each look on the spot.
+                            self.invalidate();
+                            return (!library::in_use(&look.values, get)).then(|| Change::Many(look.values.clone()));
+                        }
+                        let mut parts = [true; 6];
+                        for (p, on) in parts.iter_mut().enumerate() {
+                            *on = !library::part_hand_set(p, get) || library::part_matches(p, &look.values, get);
+                        }
+                        self.apply = Some(ApplyBox { look: k, parts });
+                        self.hovered = None;
+                        self.invalidate();
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            Hit::LookDel(i, k) => {
+                let r = self.rows().into_iter().nth(i)?;
+                let Ctl::Looks(b) = r.ctl else { return None };
+                if let Some(file) = self.looks(b).get(k).and_then(|l| l.file.clone()) {
+                    library::delete(&file);
+                }
+                self.fit.borrow_mut().section = None;
+                self.hovered = None;
+                self.invalidate();
+                None
+            }
+            Hit::Filter(_, k) => {
+                self.filter = k;
+                self.fit.borrow_mut().section = None;
+                self.invalidate();
+                None
+            }
+            Hit::Card(i, k, options) => {
+                let r = self.rows().into_iter().nth(i)?;
+                let Ctl::Cards(s) = r.ctl else { return None };
+                let c = *self.shelf(s, get).get(k)?;
+                self.invalidate();
+                if options {
+                    self.go_to(c.page);
+                    self.sync_edits(get);
+                    self.reveal(c.key, get);
+                    return None;
+                }
+                match c.flipped(get) {
+                    Some(v) => Some(Change::Set(c.key, v)),
+                    None => Some(Change::Action(c.key)),
+                }
+            }
+            Hit::ApplyPart(p) => {
+                if let Some(b) = &mut self.apply {
+                    b.parts[p] = !b.parts[p];
+                }
+                self.invalidate();
+                None
+            }
+            Hit::ApplyCancel => {
+                self.apply = None;
+                self.invalidate();
+                None
+            }
+            Hit::ApplyOk => {
+                let b = self.apply.take()?;
+                self.invalidate();
+                let looks = library::all_looks();
+                let look = looks.get(b.look)?;
+                let keys: Vec<&'static str> = b
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, on)| **on)
+                    .flat_map(|(p, _)| library::PARTS[p].1.iter().copied())
+                    .collect();
+                let values: Vec<(&'static str, String)> =
+                    look.values.iter().filter(|(k, _)| keys.contains(k)).cloned().collect();
+                let undo: Vec<(&'static str, String)> =
+                    values.iter().filter(|(k, v)| !library::same(&get(k), v)).map(|(k, _)| (*k, get(k))).collect();
+                if undo.is_empty() {
+                    return None;
+                }
+                // Keep how things were as a look of its own (not when going back to it).
+                if look.file.as_ref().is_none_or(|f| f.file_stem().is_none_or(|s| s != "before")) {
+                    let before: Vec<_> = library::look_keys().map(|k| (k, get(k))).collect();
+                    library::save("before", &format!("Before {}", look.name), &before);
+                }
+                self.fit.borrow_mut().section = None;
+                self.toast = Some(Toast { text: format!("Applied {}", look.name), undo, at: Instant::now() });
+                Some(Change::Many(values))
+            }
+            Hit::Undo => {
+                let t = self.toast.take()?;
+                self.invalidate();
+                Some(Change::Many(t.undo))
+            }
+            Hit::SetupBack => {
+                if self.section > SETUP {
+                    self.go_to(self.section - 1);
+                }
+                None
+            }
+            Hit::SetupSkip => {
+                self.end_setup(get);
+                None
+            }
+            Hit::SetupNext => {
+                if self.section + 1 < SETUP + SETUP_STEPS {
+                    self.go_to(self.section + 1);
+                } else {
+                    self.end_setup(get);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Scrolls the open page to row `key` (opening the fold if it's under it).
+    fn reveal(&mut self, key: &str, get: &dyn Fn(&str) -> String) {
+        if !self.rows().iter().any(|r| r.key == key) && rows(self.section).iter().any(|r| r.key == key) {
+            self.expanded.insert(self.section);
+            self.refit(get, crate::update::current());
+            self.place_edits();
+        }
+        if let Some(i) = self.rows().iter().position(|r| r.key == key) {
+            self.scroll_to = (self.offset(i) - 16.0).clamp(0.0, self.max_scroll());
+            self.invalidate();
+        }
+    }
+
+    /// Opens or closes the open page's "More options" fold.
+    fn fold(&mut self, get: &dyn Fn(&str) -> String) {
+        if !self.expanded.remove(&self.section) {
+            self.expanded.insert(self.section);
+        }
+        self.hovered = None;
+        self.refit(get, crate::update::current());
+        self.place_edits();
+        self.invalidate();
+    }
+
+    /// Buttons that act inside the window: true if `key` was one.
+    fn own_button(&mut self, key: &str, get: &dyn Fn(&str) -> String) -> Option<Option<Change>> {
+        match key {
+            "look_save" => {
+                let name = library::save_current(get);
+                self.fit.borrow_mut().section = None;
+                self.toast = Some(Toast { text: format!("Saved as {name}"), undo: Vec::new(), at: Instant::now() });
+                self.invalidate();
+                Some(None)
+            }
+            "setup_run" => {
+                self.start_setup();
+                Some(None)
+            }
+            "setup_choose" => {
+                self.go_to(SETUP + 1);
+                Some(None)
+            }
+            "setup_quick" => {
+                self.go_to(SETUP + SETUP_STEPS - 1);
+                let d = library::all_looks();
+                Some(d.first().filter(|l| !library::in_use(&l.values, get)).map(|l| Change::Many(l.values.clone())))
+            }
+            _ => None,
+        }
+    }
+
+    /// The Apply box's place: (x, y, w, h).
+    fn apply_rect(&self) -> (f32, f32, f32, f32) {
+        let w = APPLY_W.min(self.cw - 48.0);
+        let h = 120.0 + 6.0 * APPLY_PART_H + 70.0;
+        ((self.cw - w) / 2.0, ((self.ch - h) / 2.0).max(16.0), w, h)
+    }
+
+    fn apply_hit(&self, lx: f32, ly: f32) -> Hit {
+        let (x, y, w, h) = self.apply_rect();
+        if lx < x || lx >= x + w || ly < y || ly >= y + h {
+            return Hit::ApplyCancel;
+        }
+        let px = x + 24.0 + 240.0;
+        for p in 0..6 {
+            let py = y + 108.0 + p as f32 * APPLY_PART_H;
+            if lx >= px && lx < x + w - 20.0 && ly >= py && ly < py + APPLY_PART_H - 4.0 {
+                return Hit::ApplyPart(p);
+            }
+        }
+        let by = y + h - 50.0;
+        if ly >= by && ly < by + 34.0 {
+            if lx >= x + w - 120.0 && lx < x + w - 20.0 {
+                return Hit::ApplyOk;
+            }
+            if lx >= x + w - 232.0 && lx < x + w - 128.0 {
+                return Hit::ApplyCancel;
+            }
+        }
+        Hit::ApplyBox
+    }
+
+    /// The toast's Undo button (x, y, w, h), if there's one showing.
+    fn undo_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let t = self.toast.as_ref()?;
+        if t.undo.is_empty() {
+            return None;
+        }
+        let (x, y, w, h) = self.toast_rect();
+        Some((x + w - 88.0, y + 8.0, 78.0, h - 16.0))
+    }
+
+    fn toast_rect(&self) -> (f32, f32, f32, f32) {
+        let w = 380.0_f32.min(self.cw - self.side() - 40.0);
+        let side = self.side();
+        (side + (self.cw - side - w) / 2.0, self.view_h() - 70.0, w, 50.0)
+    }
+
+    /// Setup's buttons along the bottom: Back, Skip, Next (x, y, w, h).
+    fn setup_buttons(&self) -> [(f32, f32, f32, f32); 3] {
+        let y = self.ch - SETUP_BAR + 16.0;
+        let x0 = self.x0();
+        let x1 = x0 + self.content_w();
+        [(x0, y, 100.0, 36.0), ((self.cw - 180.0) / 2.0, y, 180.0, 36.0), (x1 - 120.0, y, 120.0, 36.0)]
+    }
+
+    fn setup_hit(&self, lx: f32, ly: f32) -> Option<Hit> {
+        let b = self.setup_buttons();
+        let inside = |(x, y, w, h): (f32, f32, f32, f32)| lx >= x && lx < x + w && ly >= y && ly < y + h;
+        if inside(b[0]) && self.section > SETUP {
+            Some(Hit::SetupBack)
+        } else if inside(b[1]) {
+            Some(Hit::SetupSkip)
+        } else if inside(b[2]) && self.section > SETUP {
+            Some(Hit::SetupNext)
+        } else {
+            None
+        }
+    }
+
+    /// How far through its animation a card's picture is (0: still).
+    fn play(&self, h: Hit) -> f32 {
+        if self.hovered != Some(h) {
+            return 0.0;
+        }
+        (self.hover_since.elapsed().as_secs_f32() / PLAY_S).fract().max(0.001)
+    }
+
+    /// Whether a card's picture is playing (the window keeps drawing then).
+    fn playing(&self, get: &dyn Fn(&str) -> String) -> bool {
+        let Some(Hit::Card(i, k, _)) = self.hovered else { return false };
+        let rows = self.rows();
+        let Some(Ctl::Cards(s)) = rows.get(i).map(|r| r.ctl.clone()) else { return false };
+        self.shelf(s, get).get(k).is_some_and(|c| library::moves(c.art))
+    }
+
+    /// Draws a bare row: its title, then its content.
+    fn paint_bare(
+        &self,
+        p: &Painter,
+        f: &Fonts,
+        i: usize,
+        r: &Row,
+        get: &dyn Fn(&str) -> String,
+        wall: Option<&ID2D1Bitmap>,
+    ) {
+        let (x0, y) = (self.x0(), self.row_y(i));
+        if bare_head(r) > 0.0 {
+            p.text(r.title, &f.title, x0 + 2.0, y + 4.0, self.content_w(), 22.0, Align::Left, Color::white(0.94));
+            p.text(r.desc, &f.small, x0 + 2.0, y + 28.0, self.content_w(), 18.0, Align::Left, Color::white(0.6));
+        }
+        let area = self.ctl_rect(i, &r.ctl);
+        match r.ctl {
+            Ctl::Preview(start) => {
+                let (x, y, w, h) = area;
+                p.clip(x, y, w, h);
+                library::desk(p, x, y, w, h, get, &library::Desk { wall, start, bar: 1.3, ..library::Desk::default() });
+                p.unclip();
+                p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color::white(0.10), 1.0);
+                p.text("Live preview", &f.small, x + 10.0, y + 8.0, 200.0, 16.0, Align::Left, Color::white(0.75));
+            }
+            Ctl::Links(links) => {
+                let (cols, w, h) = self.grid(r, get);
+                for (k, (label, page)) in links.iter().enumerate() {
+                    let (x, y) = cell(area, cols, w, h, k);
+                    let lit = self.glow(Hit::Pick(i, k));
+                    p.rrect(x, y, w, h, 7.0, card_fill(lit));
+                    let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
+                    p.clip(px, py, pw, ph);
+                    let tone = k;
+                    match *page {
+                        3 => library::desk(
+                            p,
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            get,
+                            &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
+                        ),
+                        4 => library::desk(
+                            p,
+                            px,
+                            py,
+                            pw,
+                            ph,
+                            get,
+                            &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
+                        ),
+                        2 => {
+                            library::wallpaper(p, px, py, pw, ph, wall, tone);
+                            library::notch(p, px, py, pw, ph, get, 2.2);
+                        }
+                        page::MOTION => library::art(p, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
+                        page::FEATURES => library::art(p, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
+                        _ => {
+                            library::wallpaper(p, px, py, pw, ph, wall, tone);
+                            library::glass_panel(p, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
+                        }
+                    }
+                    p.unclip();
+                    p.text(label, &f.body, x, y + h - 30.0, w, 26.0, Align::Center, Color::white(0.85 + 0.1 * lit));
+                }
+            }
+            Ctl::Looks(builtin) => {
+                let (cols, w, h) = self.grid(r, get);
+                for (k, look) in self.looks(builtin).iter().enumerate() {
+                    let (x, y) = cell(area, cols, w, h, k);
+                    let lit = self.glow(Hit::Pick(i, k));
+                    let current = library::in_use(&look.values, get);
+                    p.rrect(x, y, w, h, 8.0, card_fill(lit));
+                    if current {
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, theme::accent(), 1.5);
+                    } else {
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.1 * lit), 1.0);
+                    }
+                    let (px, py, pw, ph) = (x + 8.0, y + 8.0, w - 16.0, w * 0.56 - 8.0);
+                    let over = |key: &str| {
+                        look.values.iter().find(|(s, _)| *s == key).map_or_else(|| get(key), |(_, v)| v.clone())
+                    };
+                    library::desk(
+                        p,
+                        px,
+                        py,
+                        pw,
+                        ph,
+                        &over,
+                        &library::Desk { wall, tone: k, ..library::Desk::default() },
+                    );
+                    if current {
+                        let label = if self.in_setup() { "Picked" } else { "In use" };
+                        p.rrect(px + 8.0, py + 8.0, 64.0, 20.0, 10.0, Color(0.04, 0.06, 0.09, 0.78));
+                        p.text(label, &f.label, px + 8.0, py + 8.0, 64.0, 20.0, Align::Center, theme::accent());
+                    }
+                    let ty = py + ph + 10.0;
+                    p.text(&look.name, &f.title, x + 12.0, ty, w - 24.0, 20.0, Align::Left, Color::white(0.95));
+                    p.text_wrap(&look.about, &f.small, x + 12.0, ty + 22.0, w - 24.0, 32.0, Color::white(0.6));
+                    if look.file.is_some()
+                        && !builtin
+                        && self
+                            .hovered
+                            .is_some_and(|h| matches!(h, Hit::Pick(a, b) | Hit::LookDel(a, b) if a == i && b == k))
+                    {
+                        let (dx, dy) = (x + w - 34.0, y + 14.0);
+                        let on = self.hovered == Some(Hit::LookDel(i, k));
+                        p.circle(dx + 11.0, dy + 11.0, 11.0, Color(0.0, 0.0, 0.0, if on { 0.8 } else { 0.6 }));
+                        p.line(dx + 7.0, dy + 7.0, dx + 15.0, dy + 15.0, Color::white(0.9), 1.4);
+                        p.line(dx + 15.0, dy + 7.0, dx + 7.0, dy + 15.0, Color::white(0.9), 1.4);
+                    }
+                }
+            }
+            Ctl::Cards(s) => {
+                let mut top = 0.0;
+                if s == Shelf::Features {
+                    let labels = self.filters();
+                    for (k, (px, py, pw)) in self.pills(&labels, area.0, area.1, area.2).into_iter().enumerate() {
+                        let on = self.filter == k;
+                        let lit = self.glow(Hit::Filter(i, k));
+                        let fill = if on { theme::accent() } else { Color::white(0.06 + 0.04 * lit) };
+                        p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, fill);
+                        let ink = if on { Color(0.03, 0.08, 0.14, 1.0) } else { Color::white(0.8) };
+                        p.text(labels[k], &f.body, px, py, pw, CHIP_H, Align::Center, ink);
+                    }
+                    top = self.shelf_top(s);
+                }
+                let area = (area.0, area.1 + top, area.2, area.3 - top);
+                let cards = self.shelf(s, get);
+                if cards.is_empty() {
+                    p.text(
+                        "Nothing here yet.",
+                        &f.body,
+                        area.0 + 2.0,
+                        area.1,
+                        area.2,
+                        30.0,
+                        Align::Left,
+                        Color::white(0.55),
+                    );
+                }
+                let (cols, w, h) = self.grid(r, get);
+                for (k, c) in cards.iter().enumerate() {
+                    let (x, y) = cell(area, cols, w, h, k);
+                    let lit = self.glow(Hit::Card(i, k, false)).max(self.glow(Hit::Card(i, k, true)));
+                    p.rrect(x, y, w, h, 8.0, card_fill(lit));
+                    p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.06 * lit), 1.0);
+                    let pic = (w * 0.44).clamp(96.0, 150.0);
+                    let t = self.play(Hit::Card(i, k, false)).max(self.play(Hit::Card(i, k, true)));
+                    library::art(p, f, c.art, x + 1.0, y + 1.0, w - 2.0, pic, t, get, wall);
+                    let ty = y + pic + 12.0;
+                    p.text(c.name, &f.title, x + 14.0, ty, w - 28.0, 20.0, Align::Left, Color::white(0.95));
+                    p.text_wrap(c.desc, &f.small, x + 14.0, ty + 24.0, w - 28.0, 46.0, Color::white(0.62));
+                    let mut bx = x + 14.0;
+                    for b in c.badges {
+                        let bw = self.measure.as_ref().map_or(b.len() as f32 * 6.0, |m| m.width(b, &m.small)) + 16.0;
+                        if bx + bw > x + w - 10.0 {
+                            break;
+                        }
+                        let costly = b.contains("MB") || b.contains("permission") || b.contains("Wi-Fi");
+                        let (fill, ink) = if costly {
+                            (Color(0.94, 0.70, 0.35, 0.14), Color(0.96, 0.78, 0.5, 1.0))
+                        } else {
+                            (Color::white(0.07), Color::white(0.62))
+                        };
+                        p.rrect(bx, ty + 76.0, bw, 20.0, 10.0, fill);
+                        p.text(b, &f.small, bx, ty + 76.0, bw, 20.0, Align::Center, ink);
+                        bx += bw + 6.0;
+                    }
+                    let fy = y + h - 44.0;
+                    p.line(x + 1.0, fy, x + w - 1.0, fy, Color::white(0.06), 1.0);
+                    if self.card_has_options(s, c) {
+                        let lit = self.glow(Hit::Card(i, k, true));
+                        let a = theme::accent();
+                        p.text(
+                            "Options",
+                            &f.body,
+                            x + 14.0,
+                            fy,
+                            120.0,
+                            44.0,
+                            Align::Left,
+                            Color(a.0, a.1, a.2, 0.85 + 0.15 * lit),
+                        );
+                    }
+                    if c.on.is_empty() {
+                        let (bx, by) = (x + w - 94.0, fy + 8.0);
+                        p.rrect(bx, by, 80.0, 28.0, 5.0, Color::white(0.06 + 0.035 * lit));
+                        p.text("Open", &f.body, bx, by, 80.0, 28.0, Align::Center, Color::white(0.95));
+                    } else {
+                        let on = c.is_on(get);
+                        let tt = {
+                            let mut knobs = self.knobs.borrow_mut();
+                            let e = knobs.entry(c.key).or_insert((on as u8 as f32, on as u8 as f32));
+                            e.1 = on as u8 as f32;
+                            ease(e.0)
+                        };
+                        draw_switch(p, x + w - 54.0, fy + 12.0, tt, self.glow(Hit::Card(i, k, false)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Draws a carded row's pictures or pills, in its control's area.
+    fn paint_picks(
+        &self,
+        p: &Painter,
+        f: &Fonts,
+        i: usize,
+        r: &Row,
+        get: &dyn Fn(&str) -> String,
+        wall: Option<&ID2D1Bitmap>,
+    ) {
+        let area = self.ctl_rect(i, &r.ctl);
+        match r.ctl {
+            Ctl::Tiles(picker) => {
+                let (cols, w, h) = self.grid(r, get);
+                let picked = picker.picked(get);
+                for (k, (label, _)) in picker.options().iter().enumerate() {
+                    let (x, y) = cell(area, cols, w, h, k);
+                    let lit = self.glow(Hit::Pick(i, k));
+                    let on = picked == Some(k);
+                    p.rrect(x, y, w, h, 7.0, Color::white(0.03 + 0.03 * lit));
+                    let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
+                    p.clip(px, py, pw, ph);
+                    picker.draw(p, k, px, py, pw, ph, get, wall);
+                    p.unclip();
+                    if on {
+                        p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 7.0, theme::accent(), 2.0);
+                    } else {
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 7.0, Color::white(0.06 + 0.25 * lit), 1.0);
+                    }
+                    let c = Color::white(if on { 0.98 } else { 0.7 + 0.2 * lit });
+                    p.text(label, &f.body, x + 4.0, y + h - 30.0, w - 8.0, 26.0, Align::Center, c);
+                }
+            }
+            Ctl::Chips(c) => {
+                let chips = self.chips(c, get);
+                let labels: Vec<&str> = chips.iter().map(|(_, l)| *l).collect();
+                for (k, (x, y, w)) in self.pills(&labels, area.0, area.1, area.2).into_iter().enumerate() {
+                    let on = get(chips[k].0) == "true";
+                    let lit = self.glow(Hit::Pick(i, k));
+                    let a = theme::accent();
+                    if on {
+                        p.rrect(x, y, w, CHIP_H, CHIP_H / 2.0, Color(a.0, a.1, a.2, 0.18 + 0.06 * lit));
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, CHIP_H - 1.0, CHIP_H / 2.0, a, 1.0);
+                        let (mx, my) = (x + 16.0, y + CHIP_H / 2.0);
+                        p.line(mx - 4.0, my, mx - 1.2, my + 3.0, Color::white(0.95), 1.6);
+                        p.line(mx - 1.2, my + 3.0, mx + 4.5, my - 3.5, Color::white(0.95), 1.6);
+                    } else {
+                        p.rrect(x, y, w, CHIP_H, CHIP_H / 2.0, Color::white(0.05 + 0.04 * lit));
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, CHIP_H - 1.0, CHIP_H / 2.0, Color::white(0.12), 1.0);
+                    }
+                    let ink = Color::white(if on { 0.98 } else { 0.68 });
+                    p.text(labels[k], &f.body, x + 12.0, y, w - 12.0, CHIP_H, Align::Center, ink);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Setup's step dots, and its bar of buttons.
+    fn paint_setup(&self, p: &Painter, f: &Fonts) {
+        let step = self.section - SETUP;
+        let total = SETUP_STEPS as f32 * 30.0 - 6.0;
+        for k in 0..SETUP_STEPS {
+            let x = (self.cw - total) / 2.0 + k as f32 * 30.0;
+            let c = if k == step {
+                theme::accent()
+            } else if k < step {
+                theme::accent().alpha(0.5)
+            } else {
+                Color::white(0.18)
+            };
+            p.rrect(x, 14.0, 24.0, 4.0, 2.0, c);
+        }
+        let y = self.ch - SETUP_BAR;
+        p.rrect(0.0, y, self.cw, SETUP_BAR, 0.0, Color(0.0, 0.0, 0.0, 0.18));
+        p.line(0.0, y, self.cw, y, Color::white(0.08), 1.0);
+        let [back, skip, next] = self.setup_buttons();
+        if step > 0 {
+            let lit = self.glow(Hit::SetupBack);
+            p.rrect(back.0, back.1, back.2, back.3, 5.0, Color::white(0.06 + 0.035 * lit));
+            p.text("Back", &f.body, back.0, back.1, back.2, back.3, Align::Center, Color::white(0.95));
+            let lit = self.glow(Hit::SetupNext);
+            p.rrect(next.0, next.1, next.2, next.3, 5.0, theme::accent().alpha(0.88 + 0.12 * lit));
+            let label = if step + 1 == SETUP_STEPS { "Finish" } else { "Next" };
+            p.text(label, &f.label, next.0, next.1, next.2, next.3, Align::Center, Color(0.03, 0.08, 0.14, 1.0));
+        }
+        let lit = self.glow(Hit::SetupSkip);
+        let label = if step + 1 == SETUP_STEPS { "" } else { "Skip setup and keep the defaults" };
+        p.text(
+            label,
+            &f.small,
+            skip.0 - 40.0,
+            skip.1,
+            skip.2 + 80.0,
+            skip.3,
+            Align::Center,
+            Color::white(0.55 + 0.3 * lit),
+        );
+    }
+
+    /// The toast, and the Apply box over everything.
+    fn paint_over(&self, p: &Painter, f: &Fonts, get: &dyn Fn(&str) -> String, wall: Option<&ID2D1Bitmap>) {
+        if let Some(t) = &self.toast {
+            let age = t.at.elapsed().as_secs_f32();
+            let a = ease(age / 0.2) * (1.0 - ((age - TOAST_S + 0.4) / 0.4).clamp(0.0, 1.0));
+            let (x, y, w, h) = self.toast_rect();
+            p.rrect(x, y, w, h, 8.0, Color(0.18, 0.18, 0.21, 0.98 * a));
+            p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.1 * a), 1.0);
+            p.text(&t.text, &f.body, x + 16.0, y, w - 120.0, h, Align::Left, Color::white(0.95 * a));
+            if let Some((ux, uy, uw, uh)) = self.undo_rect() {
+                let lit = self.glow(Hit::Undo);
+                p.rrect(ux, uy, uw, uh, 5.0, Color::white((0.08 + 0.05 * lit) * a));
+                p.text("Undo", &f.body, ux, uy, uw, uh, Align::Center, Color::white(0.95 * a));
+            }
+        }
+        let Some(b) = &self.apply else { return };
+        let looks = library::all_looks();
+        let Some(look) = looks.get(b.look) else { return };
+        p.rrect(0.0, 0.0, self.cw, self.ch, 0.0, Color(0.0, 0.0, 0.0, 0.5));
+        let (x, y, w, h) = self.apply_rect();
+        p.rrect(x, y, w, h, 9.0, Color(0.165, 0.17, 0.19, 1.0));
+        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.0, Color::white(0.1), 1.0);
+        p.text(
+            &format!("Apply {}?", look.name),
+            &f.title,
+            x + 24.0,
+            y + 20.0,
+            w - 48.0,
+            24.0,
+            Align::Left,
+            Color::white(0.96),
+        );
+        p.text_wrap(&look.about, &f.small, x + 24.0, y + 50.0, w - 48.0, 34.0, Color::white(0.62));
+        // The look as it would be with the ticked parts taken.
+        let take =
+            |key: &str| library::PARTS.iter().enumerate().any(|(pi, (_, keys))| b.parts[pi] && keys.contains(&key));
+        let over = |key: &str| {
+            if take(key) {
+                look.values.iter().find(|(s, _)| *s == key).map_or_else(|| get(key), |(_, v)| v.clone())
+            } else {
+                get(key)
+            }
+        };
+        let (px, py, pw) = (x + 24.0, y + 108.0, 220.0);
+        library::desk(p, px, py, pw, pw * 0.62, &over, &library::Desk { wall, ..library::Desk::default() });
+        p.stroke_rrect(px + 0.5, py + 0.5, pw - 1.0, pw * 0.62 - 1.0, 4.0, Color::white(0.1), 1.0);
+        p.text_wrap(
+            "Shown as it will look. Your wallpaper and accent colour stay as they are.",
+            &f.small,
+            px,
+            py + pw * 0.62 + 10.0,
+            pw,
+            40.0,
+            Color::white(0.55),
+        );
+        for (k, (name, _)) in library::PARTS.iter().enumerate() {
+            let (rx, ry, rw) = (x + 24.0 + 240.0, y + 108.0 + k as f32 * APPLY_PART_H, w - 24.0 - 240.0 - 20.0);
+            let lit = self.glow(Hit::ApplyPart(k));
+            p.rrect(rx, ry, rw, APPLY_PART_H - 4.0, 5.0, Color::white(0.03 + 0.03 * lit));
+            let (cx, cy) = (rx + 10.0, ry + 12.0);
+            if b.parts[k] {
+                p.rrect(cx, cy, 16.0, 16.0, 3.0, theme::accent());
+                let ink = Color(0.03, 0.08, 0.14, 1.0);
+                p.line(cx + 4.0, cy + 8.0, cx + 7.0, cy + 11.0, ink, 1.8);
+                p.line(cx + 7.0, cy + 11.0, cx + 12.5, cy + 4.5, ink, 1.8);
+            } else {
+                p.stroke_rrect(cx + 0.5, cy + 0.5, 15.0, 15.0, 3.0, Color::white(0.55), 1.0);
+            }
+            let desc = if b.parts[k] { library::describe(k, &look.values) } else { "Keep yours".to_string() };
+            p.text(name, &f.body, rx + 36.0, ry + 3.0, rw - 44.0, 18.0, Align::Left, Color::white(0.94));
+            p.text(&desc, &f.small, rx + 36.0, ry + 20.0, rw - 44.0, 16.0, Align::Left, Color::white(0.58));
+        }
+        let fy = y + h - 64.0;
+        p.rrect(x, fy, w, 64.0, 0.0, Color(0.0, 0.0, 0.0, 0.16));
+        let note = if look.file.as_ref().is_some_and(|f| f.file_stem().is_some_and(|s| s == "before")) {
+            "Puts things back as they were.".to_string()
+        } else {
+            format!("What you have now is kept as \u{201c}Before {}\u{201d}.", look.name)
+        };
+        p.text(&note, &f.small, x + 24.0, fy, w - 280.0, 64.0, Align::Left, Color::white(0.55));
+        let by = y + h - 50.0;
+        let lit = self.glow(Hit::ApplyCancel);
+        p.rrect(x + w - 232.0, by, 104.0, 34.0, 5.0, Color::white(0.07 + 0.04 * lit));
+        p.text("Cancel", &f.body, x + w - 232.0, by, 104.0, 34.0, Align::Center, Color::white(0.95));
+        let lit = self.glow(Hit::ApplyOk);
+        let any = b.parts.iter().any(|on| *on);
+        p.rrect(x + w - 120.0, by, 100.0, 34.0, 5.0, theme::accent().alpha(if any { 0.88 + 0.12 * lit } else { 0.35 }));
+        p.text("Apply", &f.label, x + w - 120.0, by, 100.0, 34.0, Align::Center, Color(0.03, 0.08, 0.14, 1.0));
     }
 }
 
@@ -4195,13 +5589,19 @@ mod tests {
         assert!(!keys(2, &[("notch_style", "lip"), ("live_activity", "false")]).contains(&"lip_visualizer"));
         // The notch off: only the switch, and no headings left on their own.
         assert_eq!(keys(2, &[("notch", "false")]), vec!["notch"]);
-        assert_eq!(keys(4, &[("launcher", "false")]), vec!["h_open", "launcher", "admin_helper"]);
+        // The Start menu off: its switch, and the admin helper (under the fold), which serves more than Start.
+        assert_eq!(keys(4, &[("launcher", "false")]), vec!["launcher", "more_start", "h_admin", "admin_helper"]);
         // A sidebar that's off takes its buttons, and their headings, with it.
         let start = keys(4, &[("start_show_sidebar", "false")]);
         assert!(!start.iter().any(|k| k.starts_with("start_place_") || *k == "h_side" || *k == "h_places"));
-        assert!(keys(8, &[("weather", "true"), ("weather_click", "custom")]).contains(&"weather_url"));
-        assert!(!keys(8, &[("weather", "true"), ("weather_click", "google")]).contains(&"weather_url"));
-        assert!(!keys(8, &[("weather", "false"), ("weather_click", "custom")]).contains(&"weather_location"));
+        assert!(keys(6, &[("weather", "true"), ("weather_click", "custom")]).contains(&"weather_url"));
+        assert!(!keys(6, &[("weather", "true"), ("weather_click", "google")]).contains(&"weather_url"));
+        assert!(!keys(6, &[("weather", "false"), ("weather_click", "custom")]).contains(&"weather_location"));
+        // The animations' cards and wobble's sliders go with the master switch.
+        assert!(!keys(page::MOTION, &[("animations", "false")])
+            .iter()
+            .any(|k| *k == "motion_cards" || *k == "wobbly_strength"));
+        assert!(keys(page::MOTION, &[("animations", "true"), ("wobbly", "true")]).contains(&"wobbly_strength"));
         assert!(keys(page::LOOK, &[("theme", "liquid_glass")]).contains(&"accent"));
         // The tablet's settings go with the driver.
         assert!(keys(page::DEVICES, &[("tablet", "true")]).contains(&"tablet_curve"));
@@ -4248,6 +5648,39 @@ mod tests {
         assert!(!shown(SEARCH, "battery_percent", &get(&[("battery", "false"), ("show_status", "true")])));
         // The "nothing matches" note always shows.
         assert!(shown(SEARCH, "search-none", &get(&[])));
+    }
+
+    #[test]
+    fn folds_have_rows_under_them() {
+        // One fold at most per page, never last, and never a whole page.
+        for (s, name) in SECTIONS.iter().enumerate() {
+            let rs = rows(s);
+            let folds: Vec<usize> =
+                rs.iter().enumerate().filter(|(_, r)| matches!(r.ctl, Ctl::More)).map(|(i, _)| i).collect();
+            assert!(folds.len() <= 1, "{name}: more than one fold");
+            if let Some(&f) = folds.first() {
+                assert!(f > 0 && f + 1 < rs.len(), "{name}: fold with nothing around it");
+                assert!(rs[f].key.starts_with("more_"));
+            }
+        }
+        // Search lists folded rows, but not the folds themselves.
+        search("start height");
+        assert!(rows(SEARCH).iter().any(|r| r.key == "start_height"));
+        search("more options");
+        assert!(!rows(SEARCH).iter().any(|r| matches!(r.ctl, Ctl::More)));
+    }
+
+    #[test]
+    fn setup_has_every_step() {
+        for step in 0..SETUP_STEPS {
+            assert!(!rows(SETUP + step).is_empty(), "setup step {step} is empty");
+        }
+        assert!(rows(SETUP).iter().any(|r| r.key == "setup_quick"));
+        assert!(rows(SETUP + SETUP_STEPS - 1).iter().any(|r| r.key == "shell_mode"));
+        // Every extra it offers is a real feature card.
+        for k in library::SETUP_FEATURES {
+            assert!(library::feature(k).is_some(), "{k} has no card");
+        }
     }
 
     #[test]
