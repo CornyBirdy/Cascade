@@ -1534,7 +1534,11 @@ impl App {
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
         crate::superdrag::configure(self.cfg.super_drag);
-        crate::minanim::configure(self.cfg.min_animation && self.cfg.animations);
+        crate::minanim::configure(
+            self.cfg.min_animation && self.cfg.animations,
+            &self.cfg.min_style,
+            &self.cfg.restore_style,
+        );
         crate::menu::configure(self.cfg.menu_animation && self.cfg.animations);
         crate::wobble::configure(
             self.cfg.wobbly && self.cfg.animations,
@@ -1580,6 +1584,8 @@ impl App {
 
     fn shutdown(&mut self) {
         keyhook::configure(false, false, 0);
+        // Windows' own minimise animation back, as it was.
+        crate::minanim::release();
         crate::winset::stop();
         // Puts any turned-down app's volume back.
         crate::ducker::configure(None);
@@ -3961,7 +3967,11 @@ impl App {
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
         crate::superdrag::configure(self.cfg.super_drag);
-        crate::minanim::configure(self.cfg.min_animation && self.cfg.animations);
+        crate::minanim::configure(
+            self.cfg.min_animation && self.cfg.animations,
+            &self.cfg.min_style,
+            &self.cfg.restore_style,
+        );
         crate::menu::configure(self.cfg.menu_animation && self.cfg.animations);
         crate::wobble::configure(
             self.cfg.wobbly && self.cfg.animations,

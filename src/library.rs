@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::config::Config;
 use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::minmath;
 use crate::theme;
 
 /// Reads a setting (the settings window's `get`, possibly with a look or a
@@ -68,7 +69,16 @@ pub const PARTS: [(&str, &[&str]); 6] = [
     ("Widgets", &["taskbar_left", "taskbar_right", "gpu_temp"]),
     (
         "Windows & motion",
-        &["animations", "min_animation", "snap_animation", "menu_animation", "wobbly", "alt_tab_style"],
+        &[
+            "animations",
+            "min_animation",
+            "min_style",
+            "restore_style",
+            "snap_animation",
+            "menu_animation",
+            "wobbly",
+            "alt_tab_style",
+        ],
     ),
 ];
 
@@ -103,6 +113,8 @@ pub const LOOKS: [Look; 6] = [
             ("start_position", "center"),
             ("start_show_sidebar", "false"),
             ("notch_style", "notch"),
+            ("min_style", "mac"),
+            ("restore_style", "mac"),
         ],
     },
     Look {
@@ -393,6 +405,14 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
                     format!("No {} animation", off.join(" or "))
                 });
             }
+            if on("animations") && on("min_animation") {
+                match (v("min_style") == "mac", v("restore_style") == "mac") {
+                    (true, true) => out.push("Mac genie".into()),
+                    (true, false) => out.push("Mac genie minimise".into()),
+                    (false, true) => out.push("Mac genie restore".into()),
+                    _ => {}
+                }
+            }
             if on("wobbly") {
                 out.push("wobbly windows".into());
             }
@@ -419,6 +439,10 @@ pub enum Picker {
     NotchShape,
     AltTab,
     Corners,
+    /// How windows minimise: Windows' or the Mac's (see `minmath`).
+    MinStyle,
+    /// How they come back.
+    RestoreStyle,
 }
 
 pub type Opt = (&'static str, &'static [(&'static str, &'static str)]);
@@ -512,6 +536,10 @@ impl Picker {
                 ("Small", &[("taskbar_corners", "small")]),
                 ("Square", &[("taskbar_corners", "square")]),
             ],
+            Picker::MinStyle => &[("Windows", &[("min_style", "windows")]), ("Mac", &[("min_style", "mac")])],
+            Picker::RestoreStyle => {
+                &[("Windows", &[("restore_style", "windows")]), ("Mac", &[("restore_style", "mac")])]
+            }
         }
     }
 
@@ -529,8 +557,26 @@ impl Picker {
         self.options().iter().position(|(_, set)| set.iter().all(|(k, v)| same(&get(k), v)))
     }
 
-    /// Draws option `k` in (x, y, w, h).
-    pub fn draw(self, p: &Painter, k: usize, x: f32, y: f32, w: f32, h: f32, get: Get, wall: Option<&ID2D1Bitmap>) {
+    /// Whether its pictures move (and are played while the pointer's on one).
+    pub fn moves(self) -> bool {
+        matches!(self, Picker::MinStyle | Picker::RestoreStyle)
+    }
+
+    /// Draws option `k` in (x, y, w, h), `t` (0 to 1) through its
+    /// animation if it has one (0: still).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        self,
+        p: &Painter,
+        k: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        t: f32,
+        get: Get,
+        wall: Option<&ID2D1Bitmap>,
+    ) {
         let set = self.options()[k].1;
         let over = |key: &str| set.iter().find(|(s, _)| *s == key).map_or_else(|| get(key), |(_, v)| v.to_string());
         match self {
@@ -558,6 +604,13 @@ impl Picker {
                     _ => 9.0,
                 };
                 glass_panel(p, x + w * 0.18, y + h * 0.2, w * 0.64, h * 0.6, r, &over);
+            }
+            Picker::MinStyle | Picker::RestoreStyle => {
+                let into = self == Picker::MinStyle;
+                let style = minmath::Style::parse(&over(if into { "min_style" } else { "restore_style" }));
+                // Still: caught part way, so the two tell apart at a glance.
+                let k = if t == 0.0 { 0.45 } else { minimise_demo_k(t, into) };
+                minimise_scene(p, x, y, w, h, get, wall, 5, style, into, k);
             }
         }
     }
@@ -998,6 +1051,88 @@ const ICONS: [Color; 6] = [
 ];
 
 /// A window in a miniature: a dark body with a title bar.
+/// How far into its button a demo window is (0 out, 1 in), `t` through a
+/// demo of going in (`into`) or coming out: still a moment, then the move.
+fn minimise_demo_k(t: f32, into: bool) -> f32 {
+    let m = ((t - 0.15) / 0.6).clamp(0.0, 1.0);
+    if into {
+        m
+    } else {
+        1.0 - m
+    }
+}
+
+/// A desktop with one window `k` of the way into its taskbar button (0 out,
+/// 1 in), going in (`into`) or coming out, in `style`: the very shapes the
+/// real animation draws (`minmath`), so the picture can't promise one thing
+/// and the screen do another.
+#[allow(clippy::too_many_arguments)]
+fn minimise_scene(
+    p: &Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    get: Get,
+    wall: Option<&ID2D1Bitmap>,
+    tone: usize,
+    style: minmath::Style,
+    into: bool,
+    k: f32,
+) {
+    let over = |key: &str| match key {
+        "dock_autohide" => "false".to_string(),
+        "dock" => "false".to_string(),
+        _ => get(key),
+    };
+    desk(p, x, y, w, h, &over, &Desk { wall, tone, windows: false, ..Desk::default() });
+    let shown = |key: &str| if key == "dock_autohide" { "false".to_string() } else { get(key) };
+    let icon = taskbar(p, x, y, w, h, &shown, 1.6);
+    let place = minmath::Rect::new(x + w * 0.24, y + h * 0.1, x + w * 0.76, y + h * 0.66);
+    let button = icon.map_or_else(
+        || minmath::Rect::new(x + w * 0.47, y + h * 0.9, x + w * 0.53, y + h * 0.98),
+        |(ix, iy, s)| minmath::Rect::new(ix, iy, ix + s, iy + s),
+    );
+    if k >= 1.0 {
+        return;
+    }
+    match style {
+        minmath::Style::Windows => {
+            // Its time runs from where it starts: the window going in, the button coming out.
+            let t = if into { k } else { 1.0 - k };
+            let (r, o) = minmath::windows(place, button, into, t);
+            window(p, r.l, r.t, r.w(), r.h(), o);
+        }
+        minmath::Style::Mac => {
+            let (strips, o) = minmath::genie(place, button, minmath::Edge::Bottom, k, 48);
+            genie_window(p, &strips, o);
+        }
+    }
+}
+
+/// A window drawn slice by slice (the genie): `window`'s look, bent.
+fn genie_window(p: &Painter, strips: &[minmath::Strip], alpha: f32) {
+    let body = Color(0.12, 0.12, 0.14, 0.95 * alpha);
+    let title = Color(0.2, 0.2, 0.23, alpha);
+    let ink = Color::white(0.12 * alpha);
+    // The title bar's share of the window, and its lines of text (as `window` draws them).
+    let lines: [(f32, f32); 3] = [(0.24, 0.70), (0.38, 0.55), (0.52, 0.40)];
+    for s in strips {
+        let d = s.dst;
+        p.rrect(d.l, d.t, d.w(), d.h() + 0.6, 0.0, if s.from < 0.1 { title } else { body });
+        let span = (s.to - s.from).max(1e-4);
+        for (at, len) in lines {
+            let (a, b) = (at, at + 0.05);
+            let (lo, hi) = (a.max(s.from), b.min(s.to));
+            if hi > lo {
+                let y0 = d.t + d.h() * (lo - s.from) / span;
+                let y1 = d.t + d.h() * (hi - s.from) / span;
+                p.rrect(d.l + d.w() * 0.08, y0, d.w() * len, (y1 - y0).max(0.5), 0.0, ink);
+            }
+        }
+    }
+}
+
 fn window(p: &Painter, x: f32, y: f32, w: f32, h: f32, alpha: f32) {
     let r = (h * 0.04).clamp(1.0, 4.0);
     p.rrect(x, y, w, h, r, Color(0.12, 0.12, 0.14, 0.95 * alpha));
@@ -1045,15 +1180,16 @@ pub fn desk(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, o: &Desk) {
     p.unclip();
 }
 
-/// The taskbar of a miniature desktop, as `get` sets it up.
-pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32) {
+/// The taskbar of a miniature desktop, as `get` sets it up. Where its first
+/// app's icon is (x, y, size), the one with a window open, if it's shown.
+pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32) -> Option<(f32, f32, f32)> {
     if get("dock") == "false" {
-        return;
+        return None;
     }
     if get("dock_autohide") == "true" {
         // Hidden: only a hint of where it comes from.
         p.rrect(x + w * 0.3, y + h - 2.0, w * 0.4, 2.0, 1.0, Color::white(0.4));
-        return;
+        return None;
     }
     let bh = (h * 0.085 * scale).max(8.0);
     let icon = bh * 0.56 * (get("dock_icon_size").parse::<f32>().unwrap_or(24.0) / 24.0).clamp(0.75, 1.4);
@@ -1075,6 +1211,7 @@ pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32
             - gap
     };
     let draw_group = |gx: f32, cy: f32, with_start: bool| {
+        let mut first = None;
         let mut ix = gx;
         if with_start {
             start_button(p, ix + icon / 2.0, cy, icon * 0.86);
@@ -1090,9 +1227,11 @@ pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32
             p.rrect(ix + (icon - s) / 2.0, cy - s / 2.0 - (s - icon) * 0.5, s, s, s * 0.24, *c);
             if k == 0 {
                 p.rrect(ix + icon * 0.3, cy + icon * 0.62, icon * 0.4, (bh * 0.05).max(1.2), 1.0, theme::accent());
+                first = Some((ix, cy - icon / 2.0, icon));
             }
             ix += icon + gap;
         }
+        first
     };
     let pill = |px: f32, cy: f32| p.rrect(px, cy - icon * 0.3, icon * 1.4, icon * 0.6, icon * 0.15, Color::white(0.2));
     let clock = |px: f32, cy: f32| {
@@ -1111,7 +1250,7 @@ pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32
             x + (w - gw) / 2.0
         };
         glass_panel(p, gx, by, gw, bh, r, get);
-        draw_group(gx + bh * 0.25, cy, !start_alone);
+        let first = draw_group(gx + bh * 0.25, cy, !start_alone);
         if start_alone || wl > 0 {
             let lw = (if start_alone { bh } else { 0.0 }) + wl as f32 * icon * 1.6 + bh * 0.2;
             glass_panel(p, x + margin, by, lw.max(bh), bh, r, get);
@@ -1134,6 +1273,7 @@ pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32
             px += icon * 1.6;
         }
         clock(px, cy);
+        first
     } else {
         let by = y + h - bh;
         let cy = by + bh / 2.0;
@@ -1150,13 +1290,14 @@ pub fn taskbar(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get, scale: f32
         }
         let gw = group(!start_alone);
         let gx = if left { lx.max(x + pad) } else { x + (w - gw) / 2.0 };
-        draw_group(gx, cy, !start_alone);
+        let first = draw_group(gx, cy, !start_alone);
         let mut rx = x + w - pad - icon * 1.3;
         clock(rx, cy);
         for _ in 0..wr {
             rx -= icon * 1.6;
             pill(rx, cy);
         }
+        first
     }
 }
 
@@ -1396,12 +1537,15 @@ pub fn art(
             );
         }
         Art::Minimise => {
-            let over = |k: &str| if k == "dock_autohide" { "false".to_string() } else { get(k) };
-            desk(p, x, y, w, h, &over, &Desk { wall, tone, windows: false, bar: 1.6, ..Desk::default() });
-            let k = smooth(((t * 2.0) - 0.2).clamp(0.0, 1.0)) * (1.0 - smooth(((t * 2.0) - 1.1).clamp(0.0, 0.9) / 0.9));
-            let s = 1.0 - 0.92 * k;
-            let (cx, cy) = (x + w * (0.5 - 0.06 * k), y + h * (0.42 + 0.48 * k));
-            window(p, cx - w * 0.2 * s, cy - h * 0.28 * s, w * 0.4 * s, h * 0.56 * s, 1.0 - 0.5 * k);
+            // Minimises as `min_style` says, then comes back as `restore_style` says.
+            let (into, k) = if t < 0.5 {
+                (true, minimise_demo_k(t * 2.0, true))
+            } else {
+                (false, minimise_demo_k(t * 2.0 - 1.0, false))
+            };
+            let key = if into { "min_style" } else { "restore_style" };
+            let style = minmath::Style::parse(&get(key));
+            minimise_scene(p, x, y, w, h, get, wall, tone, style, into, if t == 0.0 { 0.0 } else { k });
         }
         Art::Menu => {
             wallpaper(p, x, y, w, h, wall, tone);
@@ -1660,7 +1804,15 @@ mod tests {
         assert!(in_use(&looks[0].values, &get));
         assert!(!in_use(&looks[1].values, &get));
         // Each picker's options are told apart.
-        for p in [Picker::TaskbarLayout, Picker::StartLayout, Picker::NotchShape, Picker::AltTab, Picker::Corners] {
+        for p in [
+            Picker::TaskbarLayout,
+            Picker::StartLayout,
+            Picker::NotchShape,
+            Picker::AltTab,
+            Picker::Corners,
+            Picker::MinStyle,
+            Picker::RestoreStyle,
+        ] {
             assert!(p.picked(&get).is_some(), "{p:?} has no option for the defaults");
         }
     }
