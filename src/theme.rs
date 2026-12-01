@@ -116,14 +116,408 @@ pub fn app_bar(flat: Color) -> Color {
     }
 }
 
-/// A dark app's side and status bars and its title bar: layered, furthest
-/// back (`sunken`); otherwise `flat`.
-pub fn app_sunken(flat: Color) -> Color {
-    if layers() {
-        SURFACES_DARK.sunken
-    } else {
-        flat
+// ------------------------------------------------------------ apps' look --
+//
+// Cascade's own apps (Calculator, Clock, Notepad, Paint, Media Player, Sound
+// Recorder, Camera, the photo viewer) used to be one flat dark grey whatever
+// was picked in Settings > Glass & colour. Each is a process of its own and
+// read only the accent, so the theme, Corners, *Accent colour on the glass*
+// and Windows' *Dark mode for apps* (on the same page) never reached them.
+// `app()` is that page, read for an app: light or dark as Windows' apps are,
+// Windows 11's Mica behind (the wallpaper, softly) where Windows has
+// transparency on, the cards' finish from the theme (Acrylic: a fine lit
+// edge; Liquid Glass: clearer, with a sheen and a lit rim), the corners
+// picked, the accent tint, and Layered surfaces' depths. It's read again
+// when the app comes to the front, so a change shows without reopening it.
+
+/// How far forward a part of an app's window sits (see `AppStyle::surface`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Depth {
+    /// The surface at work: cards, the canvas's frame, the keys' pad.
+    Raised,
+    /// Nearest: toolbars and what sits on the rest.
+    Overlay,
+}
+
+/// What Cascade's apps look like now (see `app`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AppStyle {
+    /// Windows' apps are dark (Settings > Glass & colour > Dark mode for apps).
+    pub dark: bool,
+    /// The Liquid Glass theme (clearer surfaces with a sheen) rather than Acrylic.
+    pub glass: bool,
+    /// Layered surfaces (Settings > Apps): each depth its own tone, with shadows.
+    pub layers: bool,
+    /// The wallpaper shows softly behind the window, as Windows 11's Mica
+    /// (Windows' Transparency effects on).
+    pub mica: bool,
+    /// Cards' corners (Corners: round, small or square).
+    pub radius: f32,
+    /// The accent, made to read on these surfaces, and text on it.
+    pub accent: Color,
+    pub on_accent: Color,
+    /// The accent colour tints the window (Accent colour on the glass).
+    pub tinted: bool,
+    /// The window's own colour, where there's no Mica.
+    pub window: Color,
+    /// Mica's wash over the wallpaper.
+    pub mica_tint: Color,
+    /// Each depth's fill (see `Depth`): over Mica, see-through.
+    pub sunken: Color,
+    pub base: Color,
+    pub raised: Color,
+    pub overlay: Color,
+    /// Menus and boxes over everything: always solid.
+    pub popup: Color,
+    /// Text and icons, at full strength (see `ink`).
+    pub text: Color,
+}
+
+impl AppStyle {
+    /// Text and icons at strength `a`: white on dark, near black on light.
+    pub fn ink(&self, a: f32) -> Color {
+        self.text.alpha(a)
     }
+
+    /// A wash over a surface to show it's under the pointer or held
+    /// (`a` as on dark; light mode's black washes are a little fainter).
+    pub fn wash(&self, a: f32) -> Color {
+        if self.dark {
+            Color::white(a)
+        } else {
+            Color(0.0, 0.0, 0.0, a * 0.6)
+        }
+    }
+
+    /// Hairlines between parts.
+    pub fn line(&self) -> Color {
+        if self.dark {
+            Color::white(0.08)
+        } else {
+            Color(0.0, 0.0, 0.0, 0.08)
+        }
+    }
+
+    /// A field's fill (a text box, a slider's track).
+    pub fn field(&self) -> Color {
+        if self.dark {
+            Color::white(if self.mica { 0.07 } else { 0.06 })
+        } else {
+            Color::white(if self.mica { 0.75 } else { 1.0 })
+        }
+    }
+
+    /// `depth`'s fill.
+    pub fn fill(&self, depth: Depth) -> Color {
+        match depth {
+            Depth::Raised => self.raised,
+            Depth::Overlay => self.overlay,
+        }
+    }
+
+    /// The content beside a side bar, as Windows 11's apps lay it: a layer
+    /// a step forward of the side bar, its top left corner rounded, running
+    /// off the window's right and bottom edges. Flat colours (Layered
+    /// surfaces off, no Mica): no layer, the window's colour runs on.
+    pub fn content(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32) {
+        let fill = match (self.mica, self.layers, self.dark) {
+            (true, _, true) => Color(0.23, 0.23, 0.23, if self.layers { 0.34 } else { 0.26 }),
+            (true, _, false) => Color::white(if self.layers { 0.6 } else { 0.45 }),
+            (false, true, _) => self.raised,
+            (false, false, _) => return,
+        };
+        let r = self.radius.min(8.0);
+        // Past the right and bottom edges, so only the top left corner shows round.
+        p.rrect(x, y, w + r + 2.0, h + r + 2.0, r, fill);
+        let line = p.px(1.0);
+        p.stroke_rrect(x + line / 2.0, y + line / 2.0, w + r + 2.0, h + r + 2.0, r, self.line(), line);
+        if self.layers && self.dark {
+            // The layer's shadow on the side bar.
+            for i in 1..=3 {
+                let d = i as f32;
+                p.line(x - d, y + r, x - d, y + h, Color(0.0, 0.0, 0.0, 0.07 / d), 1.0);
+            }
+        }
+    }
+
+    /// The corner radius for something `h` high, no rounder than `most`.
+    pub fn r(&self, h: f32, most: f32) -> f32 {
+        self.radius.min(most).min(h / 2.0)
+    }
+
+    /// A card or panel at `depth`, `r` round: its fill, then the theme's
+    /// finish. Acrylic: a fine edge, lit along the top. Liquid Glass: a sheen
+    /// from the top left and a rim catching the light at two corners.
+    /// Layered, raised parts cast a soft shadow, so they read as stacked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn surface(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, depth: Depth) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        if self.layers {
+            let k = if self.dark { 1.0 } else { 0.45 };
+            for i in 1..=3 {
+                let d = i as f32;
+                p.rrect(x - d * 0.5, y + d, w + d, h + d * 0.5, r + d, Color(0.0, 0.0, 0.0, 0.05 * k));
+            }
+        }
+        p.rrect(x, y, w, h, r, self.fill(depth));
+        let line = p.px(1.0);
+        if self.glass {
+            // The sheen, then the rim: bright at the top left, again (fainter)
+            // at the bottom right, gone along the straight runs between.
+            let s = if self.dark { 0.07 } else { 0.35 };
+            let (rx, ry) = (w * 1.2, (h * 0.8).min(w * 1.2));
+            if let Some(b) = p.elliptic(
+                x + w * 0.25,
+                y,
+                rx,
+                ry,
+                &[(0.0, Color::white(s)), (0.55, Color::white(0.0)), (1.0, Color::white(0.0))],
+            ) {
+                p.fill_rrect_with(x, y, w, h, r, &b);
+            }
+            let (lit, back) = if self.dark { (0.30, 0.14) } else { (0.9, 0.5) };
+            let run = w.min(h * 4.0);
+            let stops = [
+                (0.0, Color::white(lit)),
+                (0.3, Color::white(0.0)),
+                (0.7, Color::white(0.0)),
+                (1.0, Color::white(back)),
+            ];
+            if let Some(b) = p.linear(x + w / 2.0 - run / 2.0, y, x + w / 2.0 + run / 2.0, y + h, &stops) {
+                p.stroke_rrect_with(x + line / 2.0, y + line / 2.0, w - line, h - line, r, &b, line);
+            }
+            p.stroke_rrect(x + line / 2.0, y + line / 2.0, w - line, h - line, r, self.wash(0.05), line);
+        } else {
+            // Windows 11's control edge: lighter along the top than the bottom.
+            let (top, bottom) = if self.dark {
+                (Color::white(0.09), Color::white(0.03))
+            } else {
+                (Color(0.0, 0.0, 0.0, 0.05), Color(0.0, 0.0, 0.0, 0.11))
+            };
+            if let Some(b) = p.linear(x, y, x, y + h, &[(0.0, top), (1.0, bottom)]) {
+                p.stroke_rrect_with(x + line / 2.0, y + line / 2.0, w - line, h - line, r, &b, line);
+            }
+        }
+    }
+
+    /// A pressable plate (a key, a button), `hot` under the pointer and
+    /// `down` held: raised over the window, with the theme's edge; a step
+    /// lighter when hot, sunk back a little when held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plate(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, hot: bool, down: bool) {
+        self.surface(p, x, y, w, h, r, Depth::Raised);
+        if hot && !down {
+            p.rrect(x, y, w, h, r, self.wash(0.05));
+        } else if down {
+            p.rrect(x, y, w, h, r, if self.dark { Color(0.0, 0.0, 0.0, 0.18) } else { Color(0.0, 0.0, 0.0, 0.05) });
+        }
+    }
+
+    /// An accent-filled plate (the main thing to do): a touch of light from
+    /// the top on the Liquid Glass theme.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accent_plate(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, hot: bool, down: bool) {
+        let c = if down {
+            self.accent.alpha(0.82)
+        } else if hot {
+            lighten(self.accent, 0.1)
+        } else {
+            self.accent
+        };
+        p.rrect(x, y, w, h, r, c);
+        if self.glass && h > 6.0 {
+            p.gradient_rrect(
+                x,
+                y,
+                w,
+                h,
+                r,
+                &[(0.0, Color::white(0.22)), (0.5, Color::white(0.0)), (1.0, Color::white(0.0))],
+            );
+        } else {
+            let line = p.px(1.0);
+            if let Some(b) = p.linear(x, y, x, y + h, &[(0.0, Color::white(0.12)), (1.0, Color(0.0, 0.0, 0.0, 0.12))]) {
+                p.stroke_rrect_with(x + line / 2.0, y + line / 2.0, w - line, h - line, r, &b, line);
+            }
+        }
+    }
+
+    /// The window's own colour as 0x00BBGGRR, for its title bar.
+    pub fn caption(&self) -> u32 {
+        let c = if self.mica { self.mica_flat() } else { self.window };
+        let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (u(c.2) << 16) | (u(c.1) << 8) | u(c.0)
+    }
+
+    /// Mica as a flat colour (what the title bar is painted, next to it).
+    fn mica_flat(&self) -> Color {
+        let t = self.mica_tint;
+        let under = if self.dark { 0.16 } else { 0.85 };
+        Color(mix(under, t.0, t.3), mix(under, t.1, t.3), mix(under, t.2, t.3), 1.0)
+    }
+}
+
+/// Builds the apps' look from the config and Windows' own choices.
+fn app_style(cfg: &crate::config::Config, dark: bool, transparency: bool) -> AppStyle {
+    let glass = cfg.theme == "liquid_glass";
+    let layers = cfg.app_layers;
+    let mica = transparency;
+    let (r, g, b) = base_accent();
+    let base = Color(r, g, b, 1.0);
+    // Windows draws its accent lighter on dark and darker on light, so it reads.
+    let accent = if dark { lighten(base, 0.3) } else { darken(base, 0.12) };
+    let lum = 0.2126 * accent.0 + 0.7152 * accent.1 + 0.0722 * accent.2;
+    let on_accent = if lum > 0.55 { Color(0.0, 0.0, 0.0, 0.9) } else { Color::white(1.0) };
+    let radius = match cfg.taskbar_corners.as_str() {
+        "square" => 0.0,
+        "small" => 4.0,
+        _ if glass => 12.0,
+        _ => 8.0,
+    };
+    let tinted = cfg.accent_glass;
+    // With the accent on the glass, the window takes on a little of it.
+    let tint = |c: Color, k: f32| {
+        if tinted {
+            let (ar, ag, ab) = if dark {
+                (r * 0.45, g * 0.45, b * 0.45)
+            } else {
+                (mix(r, 1.0, 0.75), mix(g, 1.0, 0.75), mix(b, 1.0, 0.75))
+            };
+            Color(mix(c.0, ar, k), mix(c.1, ag, k), mix(c.2, ab, k), c.3)
+        } else {
+            c
+        }
+    };
+    let s = surfaces(dark);
+    let window = tint(
+        if layers {
+            s.base
+        } else if dark {
+            grey(0x202020)
+        } else {
+            grey(0xF3F3F3)
+        },
+        0.22,
+    );
+    // Liquid Glass lets more of the wallpaper through than Acrylic's frost.
+    let mica_tint = tint(
+        if dark {
+            grey(0x202020).alpha(if glass { 0.66 } else { 0.84 })
+        } else {
+            grey(0xF3F3F3).alpha(if glass { 0.6 } else { 0.8 })
+        },
+        0.3,
+    );
+    let text = if dark { Color::white(1.0) } else { Color(0.06, 0.06, 0.07, 1.0) };
+    let (sunken, base_c, raised, overlay) = match (mica, dark, layers) {
+        // Over Mica, as Windows 11's apps: see-through layers, more opaque
+        // nearer the front.
+        (true, true, true) => (Color(0.0, 0.0, 0.0, 0.16), Color::white(0.0), Color::white(0.055), Color::white(0.085)),
+        (true, true, false) => (Color::white(0.0), Color::white(0.0), Color::white(0.05), Color::white(0.05)),
+        (true, false, true) => (Color(0.0, 0.0, 0.0, 0.035), Color::white(0.0), Color::white(0.72), Color::white(0.88)),
+        (true, false, false) => (Color::white(0.0), Color::white(0.0), Color::white(0.7), Color::white(0.7)),
+        // Solid: Layered surfaces' tones, or one flat colour with cards a step up.
+        (false, _, true) => (s.sunken, s.base, s.raised, s.overlay),
+        (false, true, false) => (window, window, grey(0x2B2B2B), grey(0x2B2B2B)),
+        (false, false, false) => (window, window, grey(0xFBFBFB), grey(0xFBFBFB)),
+    };
+    let (sunken, base_c) = if mica { (sunken, base_c) } else { (tint(sunken, 0.22), tint(base_c, 0.22)) };
+    let popup = if dark { grey(0x2C2C2C) } else { grey(0xF9F9F9) };
+    AppStyle {
+        dark,
+        glass,
+        layers,
+        mica,
+        radius,
+        accent,
+        on_accent,
+        tinted,
+        window,
+        mica_tint,
+        sunken,
+        base: base_c,
+        raised,
+        overlay,
+        popup,
+        text,
+    }
+}
+
+/// The apps' look for the settings window, which stays dark and sits on its
+/// own Mica: the theme's finish (Acrylic or Liquid Glass) and Layered
+/// surfaces as they are now, so its cards and page follow them too.
+pub fn settings_style() -> AppStyle {
+    let glass = THEMES[CURRENT.load(Ordering::Relaxed).min(THEMES.len() - 1)].key == "liquid_glass";
+    let accent = self::accent();
+    AppStyle {
+        dark: true,
+        glass,
+        layers: layers(),
+        mica: true,
+        radius: 8.0,
+        accent,
+        on_accent: Color::white(1.0),
+        tinted: false,
+        window: SURFACES_DARK.base,
+        mica_tint: SURFACES_DARK.sunken.alpha(0.95),
+        sunken: Color::white(0.0),
+        base: Color::white(0.0),
+        raised: SURFACES_DARK.raised,
+        overlay: SURFACES_DARK.overlay,
+        popup: grey(0x2C2C2C),
+        text: Color::white(1.0),
+    }
+}
+
+/// `c` moved `t` of the way towards black.
+pub fn darken(c: Color, t: f32) -> Color {
+    Color(c.0 * (1.0 - t), c.1 * (1.0 - t), c.2 * (1.0 - t), c.3)
+}
+
+thread_local! {
+    static APP: std::cell::Cell<Option<AppStyle>> = const { std::cell::Cell::new(None) };
+}
+
+/// Windows' app mode and transparency (Settings > Personalisation > Colours):
+/// (dark, transparency).
+fn windows_mode() -> (bool, bool) {
+    use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+    const KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
+    let light = crate::winset::reg_dword(HKEY_CURRENT_USER, KEY, "AppsUseLightTheme");
+    let clear = crate::winset::reg_dword(HKEY_CURRENT_USER, KEY, "EnableTransparency");
+    (light == Some(0), clear != Some(0))
+}
+
+/// The apps' look now: read once, then kept (see `reload_app`).
+pub fn app() -> AppStyle {
+    APP.with(|a| match a.get() {
+        Some(s) => s,
+        None => {
+            let s = read_app();
+            a.set(Some(s));
+            s
+        }
+    })
+}
+
+fn read_app() -> AppStyle {
+    let cfg = crate::config::Config::load();
+    set(&cfg.theme);
+    set_accent(&cfg.accent, cfg.accent_glass);
+    set_edge(cfg.theme_edge);
+    set_refraction(cfg.refraction);
+    set_layers(cfg.app_layers);
+    let (dark, clear) = windows_mode();
+    app_style(&cfg, dark, clear)
+}
+
+/// Reads the apps' look again (the config, or Windows' mode or accent, may
+/// have changed): true if it's different now.
+pub fn reload_app() -> bool {
+    let new = read_app();
+    APP.with(|a| a.replace(Some(new))) != Some(new)
 }
 
 /// What DWM puts behind a panel.
@@ -830,6 +1224,41 @@ mod tests {
         assert_eq!(pack((0.0, 0.0, 1.0), 0.0), 0x0000_00FF);
         let (r, g, b) = unpack(0x00_80_40_20);
         assert_eq!(pack((r, g, b), 0.0), 0x0080_4020);
+    }
+
+    #[test]
+    fn apps_follow_what_was_picked() {
+        let mut cfg = crate::config::Config::default();
+        // Light or dark as Windows' apps are.
+        let light = app_style(&cfg, false, true);
+        let dark = app_style(&cfg, true, true);
+        assert!(light.text.0 < 0.2 && dark.text.0 > 0.9);
+        assert!(!light.dark && dark.dark);
+        // The corners picked, Liquid Glass rounder than Acrylic.
+        cfg.taskbar_corners = "square".into();
+        assert_eq!(app_style(&cfg, true, true).radius, 0.0);
+        cfg.taskbar_corners = "round".into();
+        cfg.theme = "acrylic".into();
+        let acrylic = app_style(&cfg, true, true);
+        cfg.theme = "liquid_glass".into();
+        let glass = app_style(&cfg, true, true);
+        assert!(glass.glass && !acrylic.glass && glass.radius > acrylic.radius);
+        // Liquid Glass lets more of the wallpaper through.
+        assert!(glass.mica_tint.3 < acrylic.mica_tint.3);
+        // Without Windows' transparency, no Mica, and solid surfaces.
+        let solid = app_style(&cfg, true, false);
+        assert!(!solid.mica && solid.raised.3 == 1.0 && solid.window.3 == 1.0);
+    }
+
+    #[test]
+    fn layers_stand_forward() {
+        let mut cfg = crate::config::Config::default();
+        cfg.app_layers = true;
+        for dark in [true, false] {
+            let s = app_style(&cfg, dark, true);
+            // Over Mica, nearer the front is more opaque.
+            assert!(s.overlay.3 >= s.raised.3 && s.raised.3 > s.base.3, "dark {dark}");
+        }
     }
 
     #[test]

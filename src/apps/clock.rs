@@ -9,8 +9,9 @@ use windows::core::w;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::WindowsAndMessaging::{FlashWindow, MB_ICONEXCLAMATION};
 
-use super::{panel, App, Ctx, Kit, Look};
+use super::{style, App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::theme::Depth;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -139,10 +140,11 @@ impl Clock {
     /// A big number with − and + under it, for setting a time.
     #[allow(clippy::too_many_arguments)]
     fn spinner(&self, p: &Painter, f: &Fonts, kit: &mut Kit, x: f32, y: f32, value: u32, label: &str, id: u32) {
+        let st = style();
         p.scaled(2.0, x + 50.0, y + 30.0, || {
-            p.text(&format!("{value:02}"), &f.big, x + 20.0, y + 12.0, 60.0, 36.0, Align::Center, Color::white(0.95));
+            p.text(&format!("{value:02}"), &f.big, x + 20.0, y + 12.0, 60.0, 36.0, Align::Center, st.ink(0.95));
         });
-        p.text(label, &f.small, x, y + 66.0, 100.0, 18.0, Align::Center, Color::white(0.5));
+        p.text(label, &f.small, x, y + 66.0, 100.0, 18.0, Align::Center, st.ink(0.5));
         kit.round(p, f, x + 24.0, y + 104.0, 18.0, 0xE738, Look::Plain, id);
         kit.round(p, f, x + 76.0, y + 104.0, 18.0, 0xE710, Look::Plain, id + 1);
     }
@@ -150,32 +152,45 @@ impl Clock {
 
 impl App for Clock {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
-        let accent = crate::theme::accent();
-        // The side: the four parts.
+        let st = style();
+        let accent = st.accent;
+        // The side: the four parts, on the window's backdrop (sunken, layered).
         let side = 200.0;
-        p.rrect(0.0, 0.0, side, h, 0.0, crate::theme::app_sunken(Color(0.105, 0.105, 0.11, 1.0)));
+        p.rrect(0.0, 0.0, side, h, 0.0, st.sunken);
         for (i, (t, name, g)) in TABS.iter().enumerate() {
-            let y = 16.0 + i as f32 * 42.0;
+            let y = 12.0 + i as f32 * 42.0;
             let on = self.tab == *t;
+            let r = st.r(38.0, 6.0);
             if on {
-                p.rrect(8.0, y, side - 16.0, 38.0, 6.0, Color::white(0.08));
+                p.rrect(8.0, y, side - 16.0, 38.0, r, st.wash(0.07));
                 p.rrect(8.0, y + 11.0, 3.0, 16.0, 1.5, accent);
             }
             kit.button(p, f, 8.0, y, side - 16.0, 38.0, "", None, Look::Plain, NAV + i as u32);
             if let (Some(font), Some(c)) = (&f.icons, char::from_u32(*g)) {
-                p.text(&c.to_string(), font, 22.0, y, 18.0, 38.0, Align::Center, Color::white(0.85));
+                p.text(
+                    &c.to_string(),
+                    font,
+                    22.0,
+                    y,
+                    18.0,
+                    38.0,
+                    Align::Center,
+                    if on { accent } else { st.ink(0.85) },
+                );
             }
-            p.text(name, &f.body, 52.0, y, side - 60.0, 38.0, Align::Left, Color::white(if on { 0.96 } else { 0.75 }));
+            p.text(name, &f.body, 52.0, y, side - 60.0, 38.0, Align::Left, st.ink(if on { 0.96 } else { 0.78 }));
         }
+        // The page, a layer forward of the side.
+        st.content(p, side, 0.0, w - side, h);
         let (x, cw) = (side + 28.0, w - side - 56.0);
         if let Some(what) = &self.ringing {
             p.rrect(x, h - 70.0, cw, 54.0, 10.0, accent.alpha(0.25));
-            p.text(what, &f.title, x + 16.0, h - 70.0, cw - 140.0, 54.0, Align::Left, Color::white(0.95));
+            p.text(what, &f.title, x + 16.0, h - 70.0, cw - 140.0, 54.0, Align::Left, st.ink(0.95));
             kit.button(p, f, x + cw - 116.0, h - 59.0, 100.0, 32.0, "Dismiss", None, Look::Accent, CTRL + 50);
         }
         match self.tab {
             Tab::Timer => {
-                p.text("Timer", &f.big, x, 16.0, cw, 40.0, Align::Left, Color::white(0.96));
+                p.text("Timer", &f.big, x, 16.0, cw, 40.0, Align::Left, st.ink(0.96));
                 // Setting a new one.
                 self.spinner(p, f, kit, x, 70.0, self.new_min, "minutes", CTRL);
                 self.spinner(p, f, kit, x + 120.0, 70.0, self.new_sec, "seconds", CTRL + 2);
@@ -187,11 +202,11 @@ impl App for Clock {
                     if tx + 210.0 > w || ty + 220.0 > h {
                         continue;
                     }
-                    p.rrect(tx, ty, 210.0, 220.0, 12.0, panel());
+                    st.surface(p, tx, ty, 210.0, 220.0, st.r(220.0, 12.0), Depth::Raised);
                     let (cx, cy) = (tx + 105.0, ty + 95.0);
                     let left = t.remaining();
                     let frac = left.as_secs_f32() / t.total.as_secs_f32().max(0.001);
-                    p.stroke_circle(cx, cy, 70.0, Color::white(0.08), 6.0);
+                    p.stroke_circle(cx, cy, 70.0, st.wash(0.08), 6.0);
                     p.arc(
                         cx,
                         cy,
@@ -201,23 +216,14 @@ impl App for Clock {
                         if left.is_zero() { Color(0.9, 0.35, 0.3, 1.0) } else { accent },
                         6.0,
                     );
-                    p.text(
-                        &hms(left, false),
-                        &f.big,
-                        cx - 70.0,
-                        cy - 20.0,
-                        140.0,
-                        40.0,
-                        Align::Center,
-                        Color::white(0.96),
-                    );
+                    p.text(&hms(left, false), &f.big, cx - 70.0, cy - 20.0, 140.0, 40.0, Align::Center, st.ink(0.96));
                     let (icon, look) = if t.since.is_some() { (0xE769, Look::Plain) } else { (0xE768, Look::Accent) };
                     kit.round(p, f, cx - 26.0, ty + 192.0, 18.0, icon, look, T_START + i as u32);
                     kit.round(p, f, cx + 26.0, ty + 192.0, 18.0, 0xE74D, Look::Plain, T_DEL + i as u32);
                 }
             }
             Tab::Stopwatch => {
-                p.text("Stopwatch", &f.big, x, 16.0, cw, 40.0, Align::Left, Color::white(0.96));
+                p.text("Stopwatch", &f.big, x, 16.0, cw, 40.0, Align::Left, st.ink(0.96));
                 let t = self.watch_now();
                 p.scaled(2.6, x + cw / 2.0, 150.0, || {
                     p.text(
@@ -228,7 +234,7 @@ impl App for Clock {
                         200.0,
                         36.0,
                         Align::Center,
-                        Color::white(0.97),
+                        st.ink(0.97),
                     );
                 });
                 let running = self.watch_since.is_some();
@@ -243,31 +249,13 @@ impl App for Clock {
                         break;
                     }
                     let prev = if i == 0 { Duration::ZERO } else { self.laps[i - 1] };
-                    p.text(
-                        &format!("Lap {}", i + 1),
-                        &f.body,
-                        cx - 180.0,
-                        y,
-                        100.0,
-                        26.0,
-                        Align::Left,
-                        Color::white(0.7),
-                    );
-                    p.text(
-                        &hms(*lap - prev, true),
-                        &f.body,
-                        cx - 60.0,
-                        y,
-                        120.0,
-                        26.0,
-                        Align::Center,
-                        Color::white(0.9),
-                    );
-                    p.text(&hms(*lap, true), &f.body, cx + 60.0, y, 120.0, 26.0, Align::Right, Color::white(0.55));
+                    p.text(&format!("Lap {}", i + 1), &f.body, cx - 180.0, y, 100.0, 26.0, Align::Left, st.ink(0.7));
+                    p.text(&hms(*lap - prev, true), &f.body, cx - 60.0, y, 120.0, 26.0, Align::Center, st.ink(0.9));
+                    p.text(&hms(*lap, true), &f.body, cx + 60.0, y, 120.0, 26.0, Align::Right, st.ink(0.55));
                 }
             }
             Tab::Alarm => {
-                p.text("Alarm", &f.big, x, 16.0, cw, 40.0, Align::Left, Color::white(0.96));
+                p.text("Alarm", &f.big, x, 16.0, cw, 40.0, Align::Left, st.ink(0.96));
                 self.spinner(p, f, kit, x, 70.0, self.new_alarm.0, "hour", CTRL + 20);
                 self.spinner(p, f, kit, x + 120.0, 70.0, self.new_alarm.1, "minute", CTRL + 22);
                 kit.button(p, f, x + 260.0, 160.0, 130.0, 36.0, "Add alarm", Some(0xE710), Look::Accent, CTRL + 24);
@@ -279,25 +267,34 @@ impl App for Clock {
                     cw,
                     18.0,
                     Align::Left,
-                    Color::white(0.45),
+                    st.ink(0.45),
                 );
                 for (i, a) in self.alarms.iter().enumerate() {
                     let y = 240.0 + i as f32 * 70.0;
                     if y > h - 70.0 {
                         break;
                     }
-                    p.rrect(x, y, cw.min(520.0), 62.0, 10.0, panel());
-                    let c = Color::white(if a.on { 0.96 } else { 0.45 });
+                    st.surface(p, x, y, cw.min(520.0), 62.0, st.r(62.0, 10.0), Depth::Raised);
+                    let c = st.ink(if a.on { 0.96 } else { 0.45 });
                     p.text(&format!("{:02}:{:02}", a.hour, a.minute), &f.big, x + 18.0, y, 140.0, 62.0, Align::Left, c);
                     let tx = x + cw.min(520.0) - 110.0;
-                    p.rrect(tx, y + 21.0, 40.0, 20.0, 10.0, if a.on { accent } else { Color::white(0.15) });
-                    p.circle(if a.on { tx + 30.0 } else { tx + 10.0 }, y + 31.0, 7.0, Color::white(0.95));
+                    if a.on {
+                        p.rrect(tx, y + 21.0, 40.0, 20.0, 10.0, accent);
+                    } else {
+                        p.stroke_rrect(tx + 0.5, y + 21.5, 39.0, 19.0, 9.5, st.ink(0.6), 1.0);
+                    }
+                    p.circle(
+                        if a.on { tx + 30.0 } else { tx + 10.0 },
+                        y + 31.0,
+                        7.0,
+                        if a.on { st.on_accent } else { st.ink(0.8) },
+                    );
                     kit.hit(tx - 6.0, y + 15.0, 52.0, 32.0, A_TOGGLE + i as u32);
                     kit.round(p, f, x + cw.min(520.0) - 30.0, y + 31.0, 16.0, 0xE74D, Look::Plain, A_DEL + i as u32);
                 }
             }
             Tab::World => {
-                p.text("World clock", &f.big, x, 16.0, cw, 40.0, Align::Left, Color::white(0.96));
+                p.text("World clock", &f.big, x, 16.0, cw, 40.0, Align::Left, st.ink(0.96));
                 let t = now();
                 p.scaled(2.4, x + 130.0, 110.0, || {
                     p.text(
@@ -308,10 +305,10 @@ impl App for Clock {
                         100.0,
                         36.0,
                         Align::Center,
-                        Color::white(0.97),
+                        st.ink(0.97),
                     );
                 });
-                p.text("Here", &f.body, x, 150.0, 260.0, 22.0, Align::Center, Color::white(0.55));
+                p.text("Here", &f.body, x, 150.0, 260.0, 22.0, Align::Center, st.ink(0.55));
                 let u = utc();
                 let mins = u.wHour as f32 * 60.0 + u.wMinute as f32;
                 for (i, (city, off)) in CITIES.iter().enumerate() {
@@ -320,11 +317,11 @@ impl App for Clock {
                     if cy > h - 70.0 {
                         continue;
                     }
-                    p.rrect(cx, cy, 270.0, 66.0, 10.0, panel());
+                    st.surface(p, cx, cy, 270.0, 66.0, st.r(66.0, 10.0), Depth::Raised);
                     let m = (mins + off * 60.0).rem_euclid(1440.0) as u32;
-                    p.text(city, &f.body, cx + 16.0, cy + 10.0, 150.0, 22.0, Align::Left, Color::white(0.9));
+                    p.text(city, &f.body, cx + 16.0, cy + 10.0, 150.0, 22.0, Align::Left, st.ink(0.9));
                     let diff = if *off >= 0.0 { format!("UTC+{off}") } else { format!("UTC{off}") };
-                    p.text(&diff, &f.small, cx + 16.0, cy + 34.0, 150.0, 18.0, Align::Left, Color::white(0.5));
+                    p.text(&diff, &f.small, cx + 16.0, cy + 34.0, 150.0, 18.0, Align::Left, st.ink(0.5));
                     p.text(
                         &format!("{:02}:{:02}", m / 60, m % 60),
                         &f.big,
@@ -333,7 +330,7 @@ impl App for Clock {
                         104.0,
                         66.0,
                         Align::Right,
-                        Color::white(0.95),
+                        st.ink(0.95),
                     );
                 }
             }

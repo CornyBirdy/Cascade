@@ -15,8 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::fetch::{self, Prog};
 use super::jobs::{self, Done, Job, Progress, Shared};
 use super::text;
-use crate::apps::{panel, App, Ctx, Kit, Look};
+use crate::apps::{style, App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::theme::Depth;
 
 /// What a tool works on.
 #[derive(Clone, Copy, PartialEq)]
@@ -682,16 +683,17 @@ impl App for ToolWin {
         // Content can shrink (a result cleared, files removed): don't stay
         // scrolled past its end.
         self.scroll = self.scroll.min((self.content_h - h).max(0.0));
-        let ink = Color::white(0.95);
-        let dim = Color::white(0.6);
-        let accent = crate::theme::accent();
+        let st = style();
+        let ink = st.ink(0.95);
+        let dim = st.ink(0.6);
+        let accent = st.accent;
         let cw = w - PAD * 2.0;
         let mut y = PAD - self.scroll;
 
         // Header: the tool's picture, name and what it does.
         p.circle(PAD + 20.0, y + 20.0, 20.0, accent.alpha(0.9));
         if let (Some(font), Some(c)) = (&f.icons, char::from_u32(self.tool.icon)) {
-            p.text(&c.to_string(), font, PAD, y, 40.0, 40.0, Align::Center, Color::white(1.0));
+            p.text(&c.to_string(), font, PAD, y, 40.0, 40.0, Align::Center, st.on_accent);
         }
         p.text(self.tool.name, &f.title, PAD + 54.0, y + 1.0, cw - 54.0, 22.0, Align::Left, ink);
         p.text(self.tool.blurb, &f.small, PAD + 54.0, y + 22.0, cw - 54.0, 18.0, Align::Left, dim);
@@ -708,8 +710,8 @@ impl App for ToolWin {
             );
             let lines = (p.measure(&msg, &f.body) / (cw - 24.0)).ceil().max(1.0) + 1.0;
             let ph = lines * 19.0 + 60.0;
-            p.rrect(PAD, y, cw, ph, 8.0, panel());
-            p.text_wrap(&msg, &f.body, PAD + 12.0, y + 10.0, cw - 24.0, lines * 19.0, Color::white(0.88));
+            st.surface(p, PAD, y, cw, ph, st.radius.min(8.0), Depth::Raised);
+            p.text_wrap(&msg, &f.body, PAD + 12.0, y + 10.0, cw - 24.0, lines * 19.0, st.ink(0.88));
             kit.button(
                 p,
                 f,
@@ -737,7 +739,7 @@ impl App for ToolWin {
             y += 26.0;
             let rename = (self.tool.id == "rename").then(|| jobs::rename_plan(&self.files, &self.opts));
             if self.files.is_empty() && self.pasted.is_none() {
-                p.rrect(PAD, y, cw, 70.0, 8.0, panel());
+                st.surface(p, PAD, y, cw, 70.0, st.radius.min(8.0), Depth::Raised);
                 let hint = match input {
                     Input::Folder => "Drop a folder here, or choose one",
                     _ if self.spec.paste => "Drop pictures here, choose them, or paste one you copied",
@@ -747,12 +749,12 @@ impl App for ToolWin {
                 y += 80.0;
             } else {
                 if self.pasted.is_some() {
-                    p.rrect(PAD, y, cw, 30.0, 6.0, panel());
+                    st.surface(p, PAD, y, cw, 30.0, st.radius.min(6.0), Depth::Raised);
                     p.text("Picture from the clipboard", &f.body, PAD + 10.0, y, cw - 60.0, 30.0, Align::Left, ink);
                     y += 34.0;
                 }
                 for (i, file) in self.files.iter().enumerate() {
-                    p.rrect(PAD, y, cw, 30.0, 6.0, panel());
+                    st.surface(p, PAD, y, cw, 30.0, st.radius.min(6.0), Depth::Raised);
                     let name = file
                         .file_name()
                         .map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -851,18 +853,18 @@ impl App for ToolWin {
                     let fx = PAD + LABEL_W;
                     let fw = cw - LABEL_W;
                     let focused = self.focus == Some(oi);
-                    p.rrect(fx, y, fw, 32.0, 6.0, Color::white(if focused { 0.10 } else { 0.06 }));
+                    p.rrect(fx, y, fw, 32.0, 6.0, if focused { st.field() } else { st.wash(0.06) });
                     if focused {
                         p.rrect(fx + 6.0, y + 30.0, fw - 12.0, 2.0, 1.0, accent);
                     }
                     if value.is_empty() {
-                        p.text(hint, &f.body, fx + 10.0, y, fw - 20.0, 32.0, Align::Left, Color::white(0.38));
+                        p.text(hint, &f.body, fx + 10.0, y, fw - 20.0, 32.0, Align::Left, st.ink(0.38));
                     } else {
                         p.text(&value, &f.body, fx + 10.0, y, fw - 20.0, 32.0, Align::Left, ink);
                     }
                     if focused {
                         let tw = p.measure(&value, &f.body).min(fw - 22.0);
-                        p.line(fx + 11.0 + tw, y + 8.0, fx + 11.0 + tw, y + 24.0, Color::white(0.85), 1.2);
+                        p.line(fx + 11.0 + tw, y + 8.0, fx + 11.0 + tw, y + 24.0, st.ink(0.85), 1.2);
                     }
                     kit.hit(fx, y, fw, 32.0, FIELD + oi as u32);
                     y += 42.0;
@@ -875,7 +877,7 @@ impl App for ToolWin {
         if self.running() {
             let (done, line) = self.progress.lock().map(|g| (g.done, g.line.clone())).unwrap_or((-1.0, String::new()));
             let bw = cw - 110.0;
-            p.rrect(PAD, y + 12.0, bw, 6.0, 3.0, Color::white(0.1));
+            p.rrect(PAD, y + 12.0, bw, 6.0, 3.0, st.wash(0.1));
             if done >= 0.0 {
                 p.rrect(PAD, y + 12.0, bw * done.clamp(0.0, 1.0), 6.0, 3.0, accent);
             } else {
@@ -952,14 +954,22 @@ impl App for ToolWin {
                         let lines: f32 =
                             t.lines().map(|l| (p.measure(l, &f.body) / tw).ceil().max(1.0)).sum::<f32>().max(1.0);
                         let th = lines * 19.0 + 4.0;
-                        p.rrect(PAD, y, cw, th + 20.0, 8.0, panel());
-                        p.text_wrap(t, &f.body, PAD + 12.0, y + 10.0, tw, th, Color::white(0.9));
+                        st.surface(p, PAD, y, cw, th + 20.0, st.radius.min(8.0), Depth::Raised);
+                        p.text_wrap(t, &f.body, PAD + 12.0, y + 10.0, tw, th, st.ink(0.9));
                         y += th + 30.0;
                     }
                 }
                 Err(e) => {
                     let lines = (p.measure(e, &f.body) / cw).ceil().max(1.0);
-                    p.text_wrap(e, &f.body, PAD, y, cw, lines * 19.0 + 4.0, Color(1.0, 0.55, 0.5, 1.0));
+                    p.text_wrap(
+                        e,
+                        &f.body,
+                        PAD,
+                        y,
+                        cw,
+                        lines * 19.0 + 4.0,
+                        if st.dark { Color(1.0, 0.55, 0.5, 1.0) } else { Color(0.75, 0.15, 0.1, 1.0) },
+                    );
                     y += lines * 19.0 + 14.0;
                 }
             }

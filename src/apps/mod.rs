@@ -28,12 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::appwin;
 use crate::gfx::{Align, Color, Fonts, Gfx, Painter};
 
-pub fn bg() -> Color {
-    crate::theme::app_bg()
-}
-
-pub fn panel() -> Color {
-    crate::theme::app_panel()
+/// The apps' look now (see `theme::app`): what each app draws with.
+pub fn style() -> crate::theme::AppStyle {
+    crate::theme::app()
 }
 
 /// What an app knows about its window.
@@ -89,6 +86,10 @@ pub trait App {
     fn wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
         false
     }
+    /// The pointer left the window; true to redraw.
+    fn leave(&mut self) -> bool {
+        false
+    }
     /// A child control's notification (WM_COMMAND).
     fn command(&mut self, id: u16, code: u16, ctx: &Ctx) {}
     fn size(&mut self, ctx: &Ctx) {}
@@ -104,9 +105,28 @@ pub trait App {
     fn dropped(&mut self, files: Vec<std::path::PathBuf>, ctx: &Ctx) -> bool {
         false
     }
-    /// A text box's colours (WM_CTLCOLOREDIT), if it has one.
+    /// A text box's colours (WM_CTLCOLOREDIT), if it has one: a brush of
+    /// `edit_colours`' background.
     fn edit_brush(&self) -> Option<windows::Win32::Graphics::Gdi::HBRUSH> {
         None
+    }
+    /// The apps' look changed while the window was open (Settings, or
+    /// Windows' light or dark mode): native controls to recolour.
+    fn restyled(&mut self, ctx: &Ctx) {}
+}
+
+/// A native text box's (text, background) as 0x00BBGGRR, in the apps' look:
+/// the background a solid stand-in for the field it sits in.
+pub fn edit_colours() -> (u32, u32) {
+    let s = style();
+    let solid = |c: Color| {
+        let u = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        (u(c.2) << 16) | (u(c.1) << 8) | u(c.0)
+    };
+    if s.dark {
+        (solid(Color(0.94, 0.94, 0.94, 1.0)), solid(Color(0.15, 0.15, 0.155, 1.0)))
+    } else {
+        (solid(Color(0.08, 0.08, 0.09, 1.0)), solid(Color(1.0, 1.0, 1.0, 1.0)))
     }
 }
 
@@ -125,8 +145,13 @@ pub enum Look {
     Plain,
     /// The accent colour (the main thing to do).
     Accent,
-    /// A filled grey key (Calculator's).
+    /// A raised key with the theme's edge (Calculator's digits).
     Key,
+    /// A quieter key, a faint fill (Calculator's operators).
+    Soft,
+    /// The one picked of a set (Paint's tool in use): a soft fill with a
+    /// short accent bar under it, as Windows 11 marks it.
+    Chosen,
     /// Red (to stop or delete).
     Danger,
 }
@@ -144,7 +169,8 @@ impl Kit {
         (self.hover == Some(id), self.pressed == Some(id) && self.hover == Some(id))
     }
 
-    /// A button: its plate, then `label` (and an icon glyph, if any) on it.
+    /// A button: its plate, then `label` (and an icon glyph, if any) on it,
+    /// in the apps' look (see `theme::app`).
     #[allow(clippy::too_many_arguments)]
     pub fn button(
         &mut self,
@@ -160,53 +186,76 @@ impl Kit {
         id: u32,
     ) {
         let (hot, down) = self.lit(id);
-        let accent = crate::theme::accent();
-        let r = (h / 2.0).min(8.0);
-        let fill = match look {
-            Look::Plain => Color::white(if down {
-                0.12
-            } else if hot {
-                0.08
-            } else {
-                0.0
-            }),
-            Look::Key => Color::white(if down {
-                0.08
-            } else if hot {
-                0.14
-            } else {
-                0.1
-            }),
-            Look::Accent => crate::theme::lighten(
-                accent,
-                if down {
-                    -0.0
+        let s = style();
+        let r = s.r(h, 8.0).max(if s.radius > 0.0 { 4.0 } else { 0.0 });
+        let inset = if down { 0.5 } else { 0.0 };
+        let (bx, by, bw, bh) = (x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset);
+        let ink = match look {
+            Look::Plain => {
+                let a = if down {
+                    0.04
                 } else if hot {
-                    0.12
+                    0.07
                 } else {
                     0.0
-                },
-            )
-            .alpha(if down { 0.8 } else { 0.95 }),
-            Look::Danger => Color(
-                0.82,
-                0.2,
-                0.17,
-                if down {
-                    0.8
-                } else if hot {
-                    1.0
-                } else {
-                    0.9
-                },
-            ),
+                };
+                if a > 0.0 {
+                    p.rrect(bx, by, bw, bh, r, s.wash(a));
+                }
+                s.ink(if down { 0.75 } else { 0.92 })
+            }
+            Look::Key => {
+                s.plate(p, bx, by, bw, bh, r, hot, down);
+                s.ink(if down { 0.75 } else { 0.95 })
+            }
+            Look::Soft => {
+                p.rrect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    r,
+                    s.wash(if down {
+                        0.02
+                    } else if hot {
+                        0.07
+                    } else {
+                        0.035
+                    }),
+                );
+                s.ink(if down { 0.7 } else { 0.9 })
+            }
+            Look::Accent => {
+                s.accent_plate(p, bx, by, bw, bh, r, hot, down);
+                s.on_accent
+            }
+            Look::Chosen => {
+                p.rrect(bx, by, bw, bh, r, s.wash(if hot { 0.1 } else { 0.075 }));
+                let line = p.px(1.0);
+                p.stroke_rrect(bx + line / 2.0, by + line / 2.0, bw - line, bh - line, r, s.line(), line);
+                let bar = (bw * 0.4).min(16.0);
+                p.rrect(x + (w - bar) / 2.0, y + h - 3.0, bar, 3.0, 1.5, s.accent);
+                s.ink(0.97)
+            }
+            Look::Danger => {
+                let red = Color(0.82, 0.2, 0.17, 1.0);
+                p.rrect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    r,
+                    if down {
+                        red.alpha(0.8)
+                    } else if hot {
+                        crate::theme::lighten(red, 0.08)
+                    } else {
+                        red
+                    },
+                );
+                Color::white(0.97)
+            }
         };
-        let inset = if down { 1.0 } else { 0.0 };
-        p.rrect(x + inset, y + inset, w - 2.0 * inset, h - 2.0 * inset, r, fill);
-        if matches!(look, Look::Key | Look::Plain) && hot {
-            p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r, Color::white(0.08), 1.0);
-        }
-        let ink = Color::white(0.95);
         let tw = if label.is_empty() { 0.0 } else { p.measure(label, &f.body) };
         let iw = if icon.is_some() { 16.0 } else { 0.0 };
         let gap = if icon.is_some() && !label.is_empty() { 8.0 } else { 0.0 };
@@ -227,21 +276,26 @@ impl Kit {
     #[allow(clippy::too_many_arguments)]
     pub fn round(&mut self, p: &Painter, f: &Fonts, cx: f32, cy: f32, r: f32, icon: u32, look: Look, id: u32) {
         let (hot, down) = self.lit(id);
-        let fill = match look {
-            Look::Accent => crate::theme::accent().alpha(if down { 0.8 } else { 0.95 }),
-            Look::Danger => Color(0.82, 0.2, 0.17, if hot { 1.0 } else { 0.9 }),
-            _ => Color::white(if down {
-                0.14
-            } else if hot {
-                0.12
-            } else {
-                0.07
-            }),
+        let s = style();
+        let rr = r - if down { 1.0 } else { 0.0 };
+        let (x, y) = (cx - rr, cy - rr);
+        let ink = match look {
+            Look::Accent => {
+                s.accent_plate(p, x, y, 2.0 * rr, 2.0 * rr, rr, hot, down);
+                s.on_accent
+            }
+            Look::Danger => {
+                p.circle(cx, cy, rr, Color(0.82, 0.2, 0.17, if hot { 1.0 } else { 0.9 }));
+                Color::white(0.97)
+            }
+            _ => {
+                s.plate(p, x, y, 2.0 * rr, 2.0 * rr, rr, hot, down);
+                s.ink(0.95)
+            }
         };
-        p.circle(cx, cy, r - if down { 1.0 } else { 0.0 }, fill);
         if let (Some(font), Some(c)) = (&f.icons, char::from_u32(icon)) {
-            let s = (r * 0.9).round();
-            p.text(&c.to_string(), font, cx - s / 2.0, cy - s / 2.0, s, s, Align::Center, Color::white(0.95));
+            let sz = (r * 0.9).round();
+            p.text(&c.to_string(), font, cx - sz / 2.0, cy - sz / 2.0, sz, sz, Align::Center, ink);
         }
         self.hit(cx - r, cy - r, 2.0 * r, 2.0 * r, id);
     }
@@ -278,10 +332,12 @@ fn paint(hwnd: HWND) {
             let _ = GetClientRect(hwnd, &mut r);
             let k = appwin::scale(hwnd);
             let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, bg()).is_ok() {
+            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, style().window).is_ok() {
                 {
                     let p = gfx.painter();
-                    host.app.draw(&p, &gfx.fonts, pw as f32 / k, ph as f32 / k, &mut host.kit);
+                    let (w, h) = (pw as f32 / k, ph as f32 / k);
+                    appwin::backdrop(&p, hwnd, w, h);
+                    host.app.draw(&p, &gfx.fonts, w, h, &mut host.kit);
                 }
                 let _ = gfx.end();
             }
@@ -305,6 +361,9 @@ fn paint(hwnd: HWND) {
 
 unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let c = ctx(hwnd);
+    if appwin::style_message(hwnd, m, wp, lp) {
+        with(|h| h.app.restyled(&c));
+    }
     match m {
         WM_PAINT => {
             paint(hwnd);
@@ -342,7 +401,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         0x02A3 => {
             // WM_MOUSELEAVE
-            if with(|h| h.kit.hover.take().is_some()) == Some(true) {
+            if with(|h| h.kit.hover.take().is_some() | h.app.leave()) == Some(true) {
                 appwin::redraw(hwnd);
             }
         }
@@ -418,8 +477,9 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             if let Some(Some(b)) = with(|h| h.app.edit_brush()) {
                 let dc = windows::Win32::Graphics::Gdi::HDC(wp.0 as *mut _);
-                windows::Win32::Graphics::Gdi::SetTextColor(dc, COLORREF(0x00F0F0F0));
-                windows::Win32::Graphics::Gdi::SetBkColor(dc, COLORREF(0x00222020));
+                let (text, back) = edit_colours();
+                windows::Win32::Graphics::Gdi::SetTextColor(dc, COLORREF(text));
+                windows::Win32::Graphics::Gdi::SetBkColor(dc, COLORREF(back));
                 return LRESULT(b.0 as isize);
             }
         }
@@ -461,6 +521,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// once the window exists.
 pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl FnOnce(&Ctx) -> Box<dyn App>) {
     appwin::init();
+    appwin::follow_style();
     let Ok(gfx) = Gfx::new() else { return };
     let Some(hwnd) = appwin::create(class, title, w, h, Some(proc)) else { return };
     appwin::identity(hwnd, aumid);

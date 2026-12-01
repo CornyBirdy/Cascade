@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Color(pub f32, pub f32, pub f32, pub f32);
 
 impl Color {

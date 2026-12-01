@@ -308,6 +308,19 @@ fn card_fill(lit: f32) -> Color {
     }
 }
 
+/// A card in `fill`: layered, a soft shadow under it and the theme's finish
+/// on it (a fine edge lit along the top for Acrylic, a sheen and a lit rim
+/// for Liquid Glass), so cards stand off the page; otherwise just the fill.
+fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color) {
+    if theme::layers() {
+        let mut s = theme::settings_style();
+        s.raised = fill;
+        s.surface(p, x, y, w, h, r, theme::Depth::Raised);
+    } else {
+        p.rrect(x, y, w, h, r, fill);
+    }
+}
+
 /// The settings window's backdrop, for a window inside it (the Lighting
 /// pane), so it sits on the same Mica: `w`×`h` layout units at scale `k`.
 pub(crate) fn paint_backdrop(p: &Painter, hwnd: HWND, k: f32, w: f32, h: f32) {
@@ -1799,7 +1812,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "app_layers",
                 "Layered surfaces in apps",
-                "Trial: Files, Settings and Cascade's other apps (Disk viewer, Calculator, Notepad, Paint and the rest) give each part its own tone, so they have depth. Off: flat colours. Apps already open pick it up the next time they open.",
+                "Trial: Files, Settings and Cascade's other apps (Disk viewer, Calculator, Notepad, Paint and the rest) give each part its own tone, so they have depth. Off: flat colours. Apps already open pick it up when you switch back to them.",
                 Toggle,
             ),
             row(
@@ -4161,6 +4174,10 @@ impl Settings {
                 // The backdrop: the wallpaper, blurred and darkened, as
                 // Windows 11's Settings sits on Mica.
                 self.backdrop(&p, cwin, chin);
+                // Layered: the page is a layer a step forward of the sidebar.
+                if theme::layers() && !self.in_setup() {
+                    theme::settings_style().content(&p, SIDEBAR, 0.0, cwin - SIDEBAR, chin);
+                }
                 if !self.in_setup() {
                     // Sidebar: the search box, then each page with its icon.
                     let (bx, by, bw, bh) = SEARCH_BOX;
@@ -4336,8 +4353,10 @@ impl Settings {
             p.rrect(x0, y, cw, h, 6.0, Color::white(0.025 + 0.03 * lit));
             p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color::white(0.06), 1.0);
         } else {
-            p.rrect(x0, y, cw, h, 6.0, card_fill(lit));
-            p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+            card(p, x0, y, cw, h, 6.0, card_fill(lit));
+            if !theme::layers() {
+                p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+            }
         }
         let text_w = self.text_w(i, r);
         // The gallery's title and description are the picked theme's.
@@ -5624,7 +5643,7 @@ impl Settings {
                     let held = self.pressed == Some(Hit::Pick(i, k));
                     // Lifts a little under the pointer, and settles back when pressed.
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
-                    p.rrect(x, y, w, h, 7.0, card_fill(if held { lit * 0.4 } else { lit }));
+                    card(p, x, y, w, h, 7.0, card_fill(if held { lit * 0.4 } else { lit }));
                     let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
                     let tone = k;
                     let page = *page;
@@ -5688,7 +5707,7 @@ impl Settings {
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
                     // "In use" eases over to the look just applied.
                     let on = self.fade(r.key, k, library::in_use(&look.values, get));
-                    p.rrect(x, y, w, h, 8.0, card_fill(if held { lit * 0.4 } else { lit }));
+                    card(p, x, y, w, h, 8.0, card_fill(if held { lit * 0.4 } else { lit }));
                     p.stroke_rrect(
                         x + 0.5,
                         y + 0.5,
@@ -5789,7 +5808,7 @@ impl Settings {
                     let (x, y) = cell(area, cols, w, h, k);
                     let lit = self.glow(Hit::Card(i, k, false)).max(self.glow(Hit::Card(i, k, true)));
                     let y = y - 2.0 * lit;
-                    p.rrect(x, y, w, h, 8.0, card_fill(lit));
+                    card(p, x, y, w, h, 8.0, card_fill(lit));
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.06 * lit), 1.0);
                     let pic = (w * 0.44).clamp(96.0, 150.0);
                     let t = self.play(Hit::Card(i, k, false)).max(self.play(Hit::Card(i, k, true)));
