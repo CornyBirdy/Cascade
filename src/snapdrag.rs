@@ -16,6 +16,11 @@
 //! maximised. On a portrait screen the layouts are stacked instead (top and
 //! bottom halves, thirds one above another, ...) and drawn tall.
 //!
+//! The preview grows out of the window and glides from zone to zone, the
+//! layouts drop down and fade in (their parts light up gently), and the
+//! window glides into its place when let go (`snapanim`), unless snap
+//! animation or Windows' Animation effects are off.
+//!
 //! While a window is being moved, a thread of its own follows the pointer
 //! (and stops the moment the button is let go); nothing runs otherwise.
 
@@ -29,7 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
-use crate::shellmode::{place, portrait, side, snapped, window_rect};
+use crate::shellmode::{portrait, side, snapped, window_rect};
 
 static ON: AtomicBool = AtomicBool::new(true);
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
@@ -142,10 +147,23 @@ struct Strip {
     hwnd: HWND,
     gfx: crate::gfx::Gfx,
     layer: crate::gfx::Layer,
-    rect: RECT,
-    k: f32,
+    /// The screen it's on (all of it) and its scaling.
+    on: Option<(RECT, f32)>,
     lit: Option<(usize, usize)>,
     shown: bool,
+    /// How far it has dropped in (0 gone, 1 there), and how lit each part is.
+    vis: f32,
+    glow: Vec<f32>,
+    /// What the last frame showed, so an unchanged one isn't drawn again.
+    drawn: Option<Drawn>,
+}
+
+/// What a frame of the strip showed: where, how far dropped in, what lit.
+type Drawn = (RECT, f32, Option<(usize, usize)>);
+
+/// Each layout part's place in `Strip::glow`.
+fn cells() -> impl Iterator<Item = (usize, usize)> {
+    LAYOUTS.iter().enumerate().flat_map(|(l, c)| (0..c.len()).map(move |c| (l, c)))
 }
 
 unsafe extern "system" fn strip_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -184,45 +202,90 @@ impl Strip {
             )
             .ok()?;
             let gfx = crate::gfx::Gfx::new().ok()?;
-            Some(Strip { hwnd, gfx, layer: Default::default(), rect: RECT::default(), k: 1.0, lit: None, shown: false })
+            let glow = vec![0.0; cells().count()];
+            Some(Strip {
+                hwnd,
+                gfx,
+                layer: Default::default(),
+                on: None,
+                lit: None,
+                shown: false,
+                vis: 0.0,
+                glow,
+                drawn: None,
+            })
         }
     }
 
-    /// Shows it on screen `m` with part `lit` lit (or hides it: `None`).
-    fn show(&mut self, on: Option<(RECT, f32)>, lit: Option<(usize, usize)>) {
-        let Some((m, k)) = on else {
+    /// Shows it on screen `on` with part `lit` lit, or hides it (`None`):
+    /// `dt` seconds on from the last call, eased in and out if `animate`.
+    fn show(&mut self, on: Option<(RECT, f32)>, lit: Option<(usize, usize)>, dt: f32, animate: bool) {
+        if let Some(o) = on {
+            // Onto another screen: it drops in there afresh.
+            if self.on.is_some_and(|was| was != o) {
+                self.vis = 0.0;
+            }
+            (self.on, self.lit) = (Some(o), lit);
+        }
+        // Drops in in about a sixth of a second, goes in a tenth.
+        self.vis = match (on.is_some(), animate) {
+            (true, true) => (self.vis + dt / 0.16).min(1.0),
+            (false, true) => (self.vis - dt / 0.10).max(0.0),
+            (true, false) => 1.0,
+            (false, false) => 0.0,
+        };
+        let follow = if animate { 1.0 - (-dt * 28.0).exp() } else { 1.0 };
+        for (i, cell) in cells().enumerate() {
+            let want = if on.is_some() && lit == Some(cell) { 1.0 } else { 0.0 };
+            let g = &mut self.glow[i];
+            *g += (want - *g) * follow;
+            if (want - *g).abs() < 0.01 {
+                *g = want;
+            }
+        }
+        let Some((m, k)) = self.on.filter(|_| self.vis > 0.0) else {
             if self.shown {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
-                self.shown = false;
+                (self.shown, self.drawn, self.on) = (false, None, None);
             }
             return;
         };
         let rect = strip_rect(m, k);
         let tall = portrait(m);
-        if self.shown && rect == self.rect && lit == self.lit {
+        let settled = self.glow.iter().all(|g| *g == 0.0 || *g == 1.0);
+        if self.shown && settled && self.drawn == Some((rect, self.vis, self.lit)) {
             return;
         }
-        (self.rect, self.k, self.lit) = (rect, k, lit);
+        self.drawn = Some((rect, self.vis, self.lit));
+        let e = crate::snapanim::ease(self.vis);
+        // It slides down from a little above as it fades in.
+        let drop = (-(1.0 - e) * 14.0 * k).round() as i32;
         let (pw, ph) = (rect.right - rect.left, rect.bottom - rect.top);
         let (w, h) = (pw as f32 / k, ph as f32 / k);
         let accent = crate::theme::accent();
+        let idle = crate::gfx::Color::white(0.16);
+        let mix = |g: f32| {
+            crate::gfx::Color(
+                idle.0 + (accent.0 - idle.0) * g,
+                idle.1 + (accent.1 - idle.1) * g,
+                idle.2 + (accent.2 - idle.2) * g,
+                idle.3 + (accent.3 - idle.3) * g,
+            )
+        };
         if self.gfx.begin(&mut self.layer, pw, ph, k).is_ok() {
             {
                 let p = self.gfx.painter();
                 p.rrect(0.0, 0.0, w, h, 12.0, crate::gfx::Color(0.13, 0.13, 0.14, 0.94));
                 p.stroke_rrect(0.5, 0.5, w - 1.0, h - 1.0, 12.0, crate::gfx::Color::white(0.10), 1.0);
-                for (l, cells) in LAYOUTS.iter().enumerate() {
-                    for c in 0..cells.len() {
-                        let (x, y, cw, ch) = cell_rect(l, c, tall);
-                        let on = lit == Some((l, c));
-                        let fill = if on { accent } else { crate::gfx::Color::white(0.16) };
-                        p.rrect(x, y, cw, ch, 4.0, fill);
-                    }
+                for (i, (l, c)) in cells().enumerate() {
+                    let (x, y, cw, ch) = cell_rect(l, c, tall);
+                    p.rrect(x, y, cw, ch, 4.0, mix(self.glow[i]));
                 }
             }
-            let _ = self.gfx.present(&self.layer, self.hwnd, POINT { x: rect.left, y: rect.top }, pw, ph, 255);
+            let at = POINT { x: rect.left, y: rect.top + drop };
+            let _ = self.gfx.present(&self.layer, self.hwnd, at, pw, ph, (255.0 * e) as u8);
         }
         if !self.shown {
             unsafe {
@@ -376,7 +439,13 @@ pub fn create(instance: HINSTANCE) {
     }
 }
 
-fn show_preview(r: Option<RECT>) {
+/// How see-through the preview is at its fullest (of 255).
+const PREVIEW_ALPHA: f32 = 70.0;
+
+/// Shows the preview over `r` (inset a little) at `alpha` (0 to 1 of its
+/// fullest), or hides it. From the dragging thread: it doesn't wait for the
+/// window's own thread.
+fn show_preview(r: Option<RECT>, alpha: f32) {
     let h = PREVIEW.load(Ordering::Acquire);
     if h == 0 {
         return;
@@ -387,20 +456,79 @@ fn show_preview(r: Option<RECT>) {
             Some(r) => {
                 // A small gap round it, at the screen's scaling.
                 let inset = (6.0 * scale_of(r)).round() as i32;
-                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                let a = (PREVIEW_ALPHA * alpha.clamp(0.0, 1.0)) as u8;
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), a, LWA_ALPHA);
+                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
                 let _ = SetWindowPos(
                     h,
                     Some(HWND_TOPMOST),
                     r.left + inset,
                     r.top + inset,
-                    r.right - r.left - 2 * inset,
-                    r.bottom - r.top - 2 * inset,
+                    (r.right - r.left - 2 * inset).max(1),
+                    (r.bottom - r.top - 2 * inset).max(1),
                     flags,
                 );
             }
             None => {
                 let _ = ShowWindow(h, SW_HIDE);
             }
+        }
+    }
+}
+
+/// The preview as it moves: it grows out of the window being dragged when a
+/// zone is reached, glides on to the next zone, and fades where it is when
+/// the pointer leaves them.
+#[derive(Default)]
+struct Preview {
+    /// Where it is now (left, top, right, bottom) and how faded in.
+    at: Option<[f32; 4]>,
+    alpha: f32,
+    shown: Option<(RECT, u8)>,
+}
+
+impl Preview {
+    /// `dt` seconds on: heading for `goal` (or fading), growing out of `from`
+    /// when it first appears.
+    fn tick(&mut self, goal: Option<RECT>, from: RECT, dt: f32, animate: bool) {
+        let f = |r: RECT| [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
+        let follow = if animate { 1.0 - (-dt * 20.0).exp() } else { 1.0 };
+        match goal {
+            Some(g) => {
+                let g = f(g);
+                let at = self.at.get_or_insert(if animate { f(from) } else { g });
+                for i in 0..4 {
+                    at[i] += (g[i] - at[i]) * follow;
+                    if (g[i] - at[i]).abs() < 0.5 {
+                        at[i] = g[i];
+                    }
+                }
+                self.alpha = if animate { (self.alpha + dt / 0.12).min(1.0) } else { 1.0 };
+            }
+            None => {
+                self.alpha = if animate { (self.alpha - dt / 0.12).max(0.0) } else { 0.0 };
+            }
+        }
+        let now = self.at.filter(|_| self.alpha > 0.0).map(|a| RECT {
+            left: a[0] as i32,
+            top: a[1] as i32,
+            right: a[2] as i32,
+            bottom: a[3] as i32,
+        });
+        if self.alpha <= 0.0 {
+            self.at = None;
+        }
+        let key = now.map(|r| (r, (self.alpha * 255.0) as u8));
+        if key != self.shown {
+            self.shown = key;
+            show_preview(now, self.alpha);
+        }
+    }
+
+    fn hide(&mut self) {
+        (self.at, self.alpha) = (None, 0.0);
+        if self.shown.take().is_some() {
+            show_preview(None, 0.0);
         }
     }
 }
@@ -423,12 +551,17 @@ pub fn on_start(window: HWND) {
         let mut zone: Option<(Zone, RECT)> = None;
         let mut strip: Option<Strip> = None;
         let mut strip_on = false;
+        let mut preview = Preview::default();
+        let animate = crate::snapanim::enabled();
+        let mut tick = std::time::Instant::now();
         // Until the button is let go (moving or resizing ends with it).
         while unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0 {
             // Its size changing means it's being resized, not moved: nothing to snap.
             if size(window_rect(w)) != size(start) {
                 break;
             }
+            let dt = tick.elapsed().as_secs_f32().min(0.05);
+            tick = std::time::Instant::now();
             let mut p = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut p);
@@ -453,20 +586,18 @@ pub fn on_start(window: HWND) {
                         strip = Strip::new();
                     }
                     if let Some(s) = strip.as_mut() {
-                        s.show(Some((m, k)), lit);
+                        s.show(Some((m, k)), lit, dt, animate);
                     }
                 } else if let Some(s) = strip.as_mut() {
-                    s.show(None, None);
+                    s.show(None, None, dt, animate);
                 }
             }
-            if now != zone {
-                zone = now;
-                show_preview(zone.map(|z| z.1));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            zone = now;
+            preview.tick(zone.map(|z| z.1), crate::shellmode::visible_rect(w), dt, animate);
+            std::thread::sleep(std::time::Duration::from_millis(if animate { 8 } else { 16 }));
         }
         drop(strip);
-        show_preview(None);
+        preview.hide();
         if let Some((z, to)) = zone {
             // Give Windows a moment: if it snapped the window itself, leave it so.
             std::thread::sleep(std::time::Duration::from_millis(60));
@@ -482,7 +613,7 @@ pub fn on_start(window: HWND) {
                     list.retain(|e| e.0 != window);
                     list.push((window, start, to));
                     drop(list);
-                    place(w, to);
+                    crate::snapanim::glide(w, to);
                 }
                 config::log(&format!("snap: dragged to {z:?}"));
             }

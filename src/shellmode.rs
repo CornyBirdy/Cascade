@@ -2056,6 +2056,12 @@ pub(crate) fn window_rect(h: HWND) -> RECT {
 /// What you see of window `h`: its rect without the invisible resize border
 /// Windows adds round it.
 pub(crate) fn visible_rect(h: HWND) -> RECT {
+    // Hidden under its picture while it glides into place: DWM's frame
+    // bounds aren't right then, but the border round it is as it was.
+    if let Some((l, t, r, b)) = crate::snapanim::insets(h) {
+        let w = window_rect(h);
+        return RECT { left: w.left + l, top: w.top + t, right: w.right - r, bottom: w.bottom - b };
+    }
     let mut r = RECT::default();
     let ok = unsafe {
         DwmGetWindowAttribute(
@@ -2173,7 +2179,7 @@ fn stretch() {
     }
     let v = visible_rect(h);
     remember(h, RECT { top: screen.work.top, bottom: screen.work.bottom, ..v });
-    place(h, RECT { top: screen.work.top, bottom: screen.work.bottom, ..v });
+    crate::snapanim::glide(h, RECT { top: screen.work.top, bottom: screen.work.bottom, ..v });
 }
 
 /// A quarter of `work`.
@@ -2246,7 +2252,7 @@ fn snap(dir: Snap) {
             };
             if let Some(target) = next {
                 remember(h, target);
-                place(h, target);
+                crate::snapanim::glide(h, target);
                 return;
             }
         }
@@ -2285,9 +2291,11 @@ fn snap_basic(dir: Snap) {
             };
             match was.filter(|e| near(visible_rect(h), e.2)) {
                 Some((_, before, _)) => {
-                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-                    let (w, ht) = (before.right - before.left, before.bottom - before.top);
-                    let _ = SetWindowPos(h, None, before.left, before.top, w, ht, flags);
+                    crate::snapanim::glide_to(h, before, || {
+                        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                        let (w, ht) = (before.right - before.left, before.bottom - before.top);
+                        let _ = SetWindowPos(h, None, before.left, before.top, w, ht, flags);
+                    });
                 }
                 None => {
                     let _ = ShowWindow(h, SW_MINIMIZE);
@@ -2325,7 +2333,12 @@ fn snap_basic(dir: Snap) {
             if let Some(e) = snapped().iter_mut().find(|e| e.0 == key) {
                 e.2 = target;
             }
-            place(h, target);
+            // Coming out of maximised, Windows has moved it already: no glide from there.
+            if zoomed {
+                place(h, target);
+            } else {
+                crate::snapanim::glide(h, target);
+            }
         }
     }
 }
@@ -2353,7 +2366,7 @@ fn move_screen(right: bool) {
             if let Some(e) = snapped().iter_mut().find(|e| e.0 == h.0 as isize) {
                 e.2 = target;
             }
-            place(h, target);
+            crate::snapanim::glide(h, target);
             return;
         }
     }
@@ -2369,11 +2382,17 @@ fn move_screen(right: bool) {
     let (w, ht) = (scale(r.right - r.left, fw, tw).min(tw), scale(r.bottom - r.top, fh, th).min(th));
     let x = (to.work.left + scale(r.left - from.work.left, fw, tw)).clamp(to.work.left, to.work.right - w);
     let y = (to.work.top + scale(r.top - from.work.top, fh, th)).clamp(to.work.top, to.work.bottom - ht);
-    unsafe {
+    let to = RECT { left: x, top: y, right: x + w, bottom: y + ht };
+    let apply = || unsafe {
         let _ = SetWindowPos(h, None, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
-        if zoomed {
+    };
+    if zoomed {
+        apply();
+        unsafe {
             let _ = ShowWindow(h, SW_MAXIMIZE);
         }
+    } else {
+        crate::snapanim::glide_to(h, to, apply);
     }
 }
 

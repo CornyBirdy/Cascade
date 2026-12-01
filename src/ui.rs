@@ -1519,6 +1519,7 @@ impl App {
         crate::tablet::configure(&self.cfg);
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
+        crate::snapanim::configure(self.cfg.snap_animation);
         crate::ducker::configure(self.cfg.ducker_params());
         desktops::watch();
         if self.cfg.launcher && self.cfg.start_show_recent {
@@ -3941,6 +3942,7 @@ impl App {
         crate::tablet::configure(&self.cfg);
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
+        crate::snapanim::configure(self.cfg.snap_animation);
         crate::ducker::configure(self.cfg.ducker_params());
         self.perf = Perf::new(self.cfg.perf_log);
         self.apply_calendar();

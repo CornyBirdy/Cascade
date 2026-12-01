@@ -1553,6 +1553,12 @@ fn rows(section: usize) -> Vec<Row> {
                 Toggle,
             ),
             row(
+                "snap_animation",
+                "Snap animation",
+                "Snapped windows glide into place (by dragging or with Win+arrows), and the snap preview and layouts ease in and out. Off, or with Windows' Animation effects off, they jump.",
+                Toggle,
+            ),
+            row(
                 "menu_animation",
                 "Menu animation",
                 "Cascade's menus (in Files and everywhere) fade and slide in, and their highlight glides to the row you point at. Off, they appear at once.",

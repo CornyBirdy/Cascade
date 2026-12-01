@@ -103,6 +103,9 @@ tablet_key11 = shift
 tablet_key12 = alt
 # Shell mode: drag a window to a screen edge or corner to snap it.
 snap_drag = true
+# Snapped windows glide into place, and the snap preview and layouts ease in
+# and out. Off (or Windows' Animation effects off), they jump.
+snap_animation = true
 # Auto ducker: while one app is making sound (Discord, with friends talking),
 # turn the others down, and bring them back a moment after it stops.
 ducker = false
@@ -426,6 +429,7 @@ pub struct Config {
     /// The tablet's 12 buttons (`tablet_key1` to `tablet_key12`).
     pub tablet_keys: Vec<String>,
     pub snap_drag: bool,
+    pub snap_animation: bool,
     pub ducker: bool,
     pub ducker_trigger: String,
     pub ducker_targets: String,
@@ -582,6 +586,7 @@ impl Default for Config {
             tablet_hold_click: true,
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
             snap_drag: true,
+            snap_animation: true,
             ducker: false,
             ducker_trigger: "Discord".into(),
             ducker_targets: String::new(),
@@ -891,6 +896,7 @@ impl Config {
                     }
                 }
                 "snap_drag" => set_b(&mut c.snap_drag),
+                "snap_animation" => set_b(&mut c.snap_animation),
                 "ducker" => set_b(&mut c.ducker),
                 "ducker_trigger" => c.ducker_trigger = v.trim_matches('"').to_string(),
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
@@ -1087,6 +1093,7 @@ impl Config {
                 tablet_key_index(k).map(|i| self.tablet_keys[i].clone()).unwrap_or_default()
             }
             "snap_drag" => b(self.snap_drag),
+            "snap_animation" => b(self.snap_animation),
             "ducker" => b(self.ducker),
             "ducker_trigger" => self.ducker_trigger.clone(),
             "ducker_targets" => self.ducker_targets.clone(),

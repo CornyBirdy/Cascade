@@ -43,6 +43,11 @@ const N: usize = 8;
 /// Room round the window for it to bend into (px).
 const MARGIN: i32 = 90;
 
+/// Whether a window is wobbling now (its real window hidden under its picture).
+pub(crate) fn busy() -> bool {
+    WINDOW.load(Ordering::Acquire) != 0
+}
+
 /// A window began moving (a drag by its title bar, or super drag).
 pub fn start(window: HWND) {
     if !ON.load(Ordering::Relaxed) || WINDOW.load(Ordering::Acquire) != 0 {
@@ -91,7 +96,7 @@ fn rect_of(h: HWND) -> RECT {
 }
 
 /// The window's picture now (BGRA, opaque), as big as its window rect.
-fn snapshot(h: HWND, w: i32, ht: i32) -> Option<Vec<u8>> {
+pub(crate) fn snapshot(h: HWND, w: i32, ht: i32) -> Option<Vec<u8>> {
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
@@ -202,7 +207,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// Hides the real window while its picture wobbles (or shows it again): an
 /// empty window region, which hides any window, those drawn on the GPU
 /// (browsers, Electron, WinUI) and see-through ones too, while it still moves.
-fn hide(h: HWND, hidden: bool) {
+pub(crate) fn hide(h: HWND, hidden: bool) {
     unsafe {
         if hidden {
             let empty = CreateRectRgn(0, 0, 0, 0);
