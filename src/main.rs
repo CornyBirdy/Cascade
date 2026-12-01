@@ -49,6 +49,7 @@ mod media;
 mod menu;
 mod mft;
 mod minanim;
+mod minmath;
 mod mixer;
 mod mouseedge;
 mod mousehook;

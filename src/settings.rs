@@ -1361,6 +1361,18 @@ fn rows(section: usize) -> Vec<Row> {
             row("animations", "Animations", "One switch for every animation below. Snapping also follows Windows' own Animation effects.", Toggle),
             row("motion_cards", "Each animation", "Point at one to see it, and switch it on or off.", Cards(Shelf::Motion)),
             row(
+                "min_look",
+                "Minimise style",
+                "Windows shrinks the window into its taskbar button; Mac pours it in like a genie. Point at one to see it.",
+                Tiles(Picker::MinStyle),
+            ),
+            row(
+                "restore_look",
+                "Restore style",
+                "How a minimised window comes back out of its button.",
+                Tiles(Picker::RestoreStyle),
+            ),
+            row(
                 "wobbly_strength",
                 "Wobbliness",
                 "How far windows bend and swing.",
@@ -5160,6 +5172,9 @@ impl Settings {
 
     /// Whether a card's picture is playing (the window keeps drawing then).
     fn playing(&self, get: &dyn Fn(&str) -> String) -> bool {
+        if let Some(Hit::Pick(i, _)) = self.hovered {
+            return matches!(self.rows().get(i).map(|r| r.ctl.clone()), Some(Ctl::Tiles(p)) if p.moves());
+        }
         let Some(Hit::Card(i, k, _)) = self.hovered else { return false };
         let rows = self.rows();
         let Some(Ctl::Cards(s)) = rows.get(i).map(|r| r.ctl.clone()) else { return false };
@@ -5395,7 +5410,8 @@ impl Settings {
                     p.rrect(x, y, w, h, 7.0, Color::white(0.03 + 0.03 * lit));
                     let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
                     p.clip(px, py, pw, ph);
-                    picker.draw(p, k, px, py, pw, ph, get, wall);
+                    let t = if picker.moves() { self.play(Hit::Pick(i, k)) } else { 0.0 };
+                    picker.draw(p, k, px, py, pw, ph, t, get, wall);
                     p.unclip();
                     if on {
                         p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 7.0, theme::accent(), 2.0);
