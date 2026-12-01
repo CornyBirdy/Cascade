@@ -16,7 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, Ctx, Kit, Look};
-use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::gfx::{Align, Fonts, Painter};
 
 const BAR: f32 = 96.0;
 /// From the picture: repaint it, toggle play, toggle fullscreen.
@@ -228,6 +228,14 @@ impl Player {
     }
 }
 
+/// A slider's thumb, as Windows 11's: a disc with the accent in its middle,
+/// which grows under the pointer.
+fn thumb(p: &Painter, st: &crate::theme::AppStyle, x: f32, y: f32, hot: bool) {
+    p.circle(x, y, 9.0, st.popup);
+    p.stroke_circle(x, y, 9.0, st.line(), 1.0);
+    p.circle(x, y, if hot { 6.0 } else { 4.5 }, st.accent);
+}
+
 const OPEN: u32 = 1;
 const PLAY: u32 = 2;
 const PREV: u32 = 3;
@@ -242,28 +250,25 @@ impl App for Player {
         if self.full {
             return;
         }
-        let accent = crate::theme::accent();
+        let st = super::style();
+        let accent = st.accent;
         let y0 = h - BAR;
-        p.rrect(0.0, y0, w, BAR, 0.0, crate::theme::app_sunken(Color(0.1, 0.1, 0.105, 1.0)));
+        // The controls on a card of their own, a step forward.
+        st.surface(p, 8.0, y0 + 4.0, w - 16.0, BAR - 12.0, st.r(BAR, 12.0), crate::theme::Depth::Overlay);
         // The seek bar, with the times either side.
         let (sx, sw) = (70.0, w - 140.0);
         let frac = if self.len > 0.0 { (self.pos / self.len) as f32 } else { 0.0 };
-        p.text(&hms(self.pos), &f.small, 8.0, y0 + 6.0, 56.0, 20.0, Align::Right, Color::white(0.7));
-        p.text(&hms(self.len), &f.small, w - 64.0, y0 + 6.0, 56.0, 20.0, Align::Left, Color::white(0.7));
-        p.rrect(sx, y0 + 14.0, sw, 4.0, 2.0, Color::white(0.15));
+        p.text(&hms(self.pos), &f.small, 8.0, y0 + 6.0, 56.0, 20.0, Align::Right, st.ink(0.7));
+        p.text(&hms(self.len), &f.small, w - 64.0, y0 + 6.0, 56.0, 20.0, Align::Left, st.ink(0.7));
+        p.rrect(sx, y0 + 14.0, sw, 4.0, 2.0, st.wash(0.15));
         p.rrect(sx, y0 + 14.0, sw * frac.clamp(0.0, 1.0), 4.0, 2.0, accent);
         let (hot, _) = kit.lit(SEEK);
-        p.circle(
-            sx + sw * frac.clamp(0.0, 1.0),
-            y0 + 16.0,
-            if hot || self.seeking { 8.0 } else { 6.0 },
-            Color::white(0.95),
-        );
+        thumb(p, &st, sx + sw * frac.clamp(0.0, 1.0), y0 + 16.0, hot || self.seeking);
         kit.hit(sx - 6.0, y0 + 4.0, sw + 12.0, 24.0, SEEK);
         // What's playing.
         let name = self.list.get(self.at).and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().into_owned());
         let title = self.error.clone().or(name).unwrap_or_else(|| "Open something to play".into());
-        p.text(&title, &f.body, 20.0, y0 + 36.0, w / 2.0 - 140.0, 48.0, Align::Left, Color::white(0.9));
+        p.text(&title, &f.body, 20.0, y0 + 36.0, w / 2.0 - 140.0, 48.0, Align::Left, st.ink(0.9));
         // The buttons, in the middle.
         let cx = w / 2.0;
         kit.round(p, f, cx - 56.0, y0 + 60.0, 18.0, 0xE892, Look::Plain, PREV);
@@ -282,12 +287,12 @@ impl App for Player {
             REPEAT,
         );
         if let (Some(font), Some(c)) = (&f.icons, char::from_u32(0xE767)) {
-            p.text(&c.to_string(), font, rx + 26.0, y0 + 52.0, 16.0, 16.0, Align::Center, Color::white(0.8));
+            p.text(&c.to_string(), font, rx + 26.0, y0 + 52.0, 16.0, 16.0, Align::Center, st.ink(0.8));
         }
         let (vx, vw) = (rx + 48.0, 110.0);
-        p.rrect(vx, y0 + 58.0, vw, 4.0, 2.0, Color::white(0.15));
+        p.rrect(vx, y0 + 58.0, vw, 4.0, 2.0, st.wash(0.15));
         p.rrect(vx, y0 + 58.0, vw * self.volume, 4.0, 2.0, accent);
-        p.circle(vx + vw * self.volume, y0 + 60.0, 6.0, Color::white(0.95));
+        thumb(p, &st, vx + vw * self.volume, y0 + 60.0, false);
         kit.hit(vx - 6.0, y0 + 48.0, vw + 12.0, 24.0, VOL);
         kit.round(p, f, w - 88.0, y0 + 60.0, 16.0, 0xE8E5, Look::Plain, OPEN);
         kit.round(p, f, w - 44.0, y0 + 60.0, 16.0, 0xE740, Look::Plain, FULL);

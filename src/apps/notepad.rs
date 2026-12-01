@@ -14,8 +14,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::{App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
 
-const BAR: f32 = 46.0;
-const FOOT: f32 = 26.0;
+const BAR: f32 = 50.0;
+const FOOT: f32 = 30.0;
+/// Space round the page, and inside it round the text.
+const GUTTER: f32 = 10.0;
+const PAD: f32 = 16.0;
+
+/// The page the text sits on: (x, y, w, h) in a window `w`×`h`.
+fn page(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let width = (w - 2.0 * GUTTER).max(40.0);
+    (GUTTER, BAR, width, (h - BAR - FOOT).max(40.0))
+}
 const ID_EDIT: u16 = 10;
 const EN_CHANGE: u16 = 0x0300;
 
@@ -71,6 +80,7 @@ impl Notepad {
             )
             .unwrap_or_default();
             SendMessageW(self.edit, 0x00C5, Some(WPARAM(0)), Some(LPARAM(0))); // EM_LIMITTEXT: no limit
+            self.theme_edit();
             self.set_font();
             self.place();
             let _ = SetFocus(Some(self.edit));
@@ -104,14 +114,26 @@ impl Notepad {
         }
     }
 
+    /// The text box, inside the page (see `draw`): in from the page's edge
+    /// by its padding, the scroll bar against its right side.
     fn place(&self) {
         let k = crate::appwin::scale(self.hwnd);
         let mut r = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut r);
-            let top = (BAR * k) as i32;
-            let bottom = r.bottom - (FOOT * k) as i32;
-            let _ = MoveWindow(self.edit, (8.0 * k) as i32, top, r.right - (8.0 * k) as i32, bottom - top, true);
+            let (w, h) = (r.right as f32 / k, r.bottom as f32 / k);
+            let (x, y, pw, ph) = page(w, h);
+            let (l, t) = (((x + PAD) * k) as i32, ((y + PAD * 0.75) * k) as i32);
+            let (rr, b) = (((x + pw - 2.0) * k) as i32, ((y + ph - 3.0) * k) as i32);
+            let _ = MoveWindow(self.edit, l, t, (rr - l).max(1), (b - t).max(1), true);
+        }
+    }
+
+    /// The text box's scroll bars light or dark, as the look is.
+    fn theme_edit(&self) {
+        let theme = if super::style().dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+        unsafe {
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(self.edit, theme, PCWSTR::null());
         }
     }
 
@@ -202,32 +224,58 @@ impl Notepad {
 
 impl App for Notepad {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
-        p.rrect(0.0, 0.0, w, BAR, 0.0, crate::theme::app_bar(Color(0.14, 0.14, 0.145, 1.0)));
+        let s = super::style();
+        // The command bar: file commands, then the view's, on the window's backdrop.
         let items: [(&str, u32, u32); 4] =
             [("New", 0xE710, 1), ("Open", 0xE8E5, 2), ("Save", 0xE74E, 3), ("Save as", 0xE792, 4)];
-        let mut x = 8.0;
+        let mut x = GUTTER;
         for (label, g, id) in items {
             let bw = p.measure(label, &f.body) + 44.0;
-            kit.button(p, f, x, 7.0, bw, 32.0, label, Some(g), Look::Plain, id);
+            kit.button(p, f, x, 9.0, bw, 32.0, label, Some(g), Look::Plain, id);
             x += bw + 2.0;
         }
-        p.line(x + 6.0, 14.0, x + 6.0, 32.0, Color::white(0.12), 1.0);
+        p.line(x + 6.0, 16.0, x + 6.0, 34.0, s.line(), 1.0);
         x += 14.0;
-        let wrap_label = if self.wrap { "Word wrap: on" } else { "Word wrap: off" };
-        let bw = p.measure(wrap_label, &f.body) + 44.0;
-        kit.button(p, f, x, 7.0, bw, 32.0, wrap_label, Some(0xE751), Look::Plain, 5);
-        x += bw + 2.0;
-        kit.button(p, f, x, 7.0, 34.0, 32.0, "", Some(0xE71F), Look::Plain, 6);
-        kit.button(p, f, x + 36.0, 7.0, 34.0, 32.0, "", Some(0xE8A3), Look::Plain, 7);
-        // The status line.
-        let (line, col) = self.caret();
-        let chars = unsafe { GetWindowTextLengthW(self.edit) };
-        p.rrect(0.0, h - FOOT, w, FOOT, 0.0, crate::theme::app_sunken(Color(0.14, 0.14, 0.145, 1.0)));
-        let status = format!(
-            "Ln {line}, Col {col}   \u{b7}   {chars} characters   \u{b7}   {}%   \u{b7}   UTF-8",
-            100 + self.zoom * 10
+        let look = if self.wrap { Look::Soft } else { Look::Plain };
+        let bw = p.measure("Word wrap", &f.body) + 44.0;
+        kit.button(p, f, x, 9.0, bw, 32.0, "Word wrap", Some(0xE751), look, 5);
+        // Zoom, at the right, with the zoom between its buttons.
+        let zx = w - GUTTER - 34.0 * 2.0 - 52.0;
+        kit.button(p, f, zx, 9.0, 34.0, 32.0, "", Some(0xE71F), Look::Plain, 6);
+        p.text(&format!("{}%", 100 + self.zoom * 10), &f.small, zx + 34.0, 9.0, 52.0, 32.0, Align::Center, s.ink(0.7));
+        kit.button(p, f, zx + 86.0, 9.0, 34.0, 32.0, "", Some(0xE8A3), Look::Plain, 7);
+        // The page: a solid sheet (the text box's own colour), with the theme's edge.
+        let (px, py, pw, ph) = page(w, h);
+        let r = s.r(ph, 8.0);
+        s.surface(p, px, py, pw, ph, r, crate::theme::Depth::Raised);
+        let (_, back) = super::edit_colours();
+        let solid = Color(
+            (back & 0xFF) as f32 / 255.0,
+            ((back >> 8) & 0xFF) as f32 / 255.0,
+            ((back >> 16) & 0xFF) as f32 / 255.0,
+            1.0,
         );
-        p.text(&status, &f.small, 14.0, h - FOOT, w - 28.0, FOOT, Align::Left, Color::white(0.55));
+        let line = p.px(1.0);
+        p.rrect(px + line, py + line, pw - 2.0 * line, ph - 2.0 * line, (r - line).max(0.0), solid);
+        // The status line, quiet, under the page.
+        let (ln, col) = self.caret();
+        let chars = unsafe { GetWindowTextLengthW(self.edit) };
+        let fy = h - FOOT;
+        let parts = [
+            format!("Ln {ln}, Col {col}"),
+            format!("{chars} characters"),
+            "UTF-8".to_string(),
+            "Windows (CRLF)".to_string(),
+        ];
+        let mut sx = GUTTER + 6.0;
+        for (i, t) in parts.iter().enumerate() {
+            if i > 0 {
+                p.line(sx, fy + 9.0, sx, fy + FOOT - 9.0, s.line(), 1.0);
+                sx += 12.0;
+            }
+            p.text(t, &f.small, sx, fy, 200.0, FOOT, Align::Left, s.ink(0.6));
+            sx += p.measure(t, &f.small) + 12.0;
+        }
     }
 
     fn press(&mut self, id: u32, ctx: &Ctx) {
@@ -316,6 +364,17 @@ impl App for Notepad {
     fn edit_brush(&self) -> Option<HBRUSH> {
         Some(self.brush)
     }
+
+    fn restyled(&mut self, _: &Ctx) {
+        unsafe {
+            let old = std::mem::replace(&mut self.brush, CreateSolidBrush(COLORREF(super::edit_colours().1)));
+            if !old.is_invalid() {
+                let _ = DeleteObject(old.into());
+            }
+            self.theme_edit();
+            let _ = InvalidateRect(Some(self.edit), None, true);
+        }
+    }
 }
 
 /// Ctrl+N, O and S typed in the text box go to the window as its own messages.
@@ -347,7 +406,7 @@ pub fn run(file: Option<String>) {
         let mut n = Notepad {
             edit: HWND::default(),
             font: HFONT::default(),
-            brush: unsafe { CreateSolidBrush(COLORREF(0x00222020)) },
+            brush: unsafe { CreateSolidBrush(COLORREF(super::edit_colours().1)) },
             path: None,
             dirty: false,
             wrap: true,

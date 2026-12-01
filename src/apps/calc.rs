@@ -6,9 +6,10 @@
 use windows::core::w;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use super::{panel, App, Ctx, Kit, Look};
-use crate::gfx::{Align, Color, Fonts, Painter};
+use super::{style, App, Ctx, Kit, Look};
+use crate::gfx::{Align, Fonts, Painter};
 use crate::smart::{eval, number};
+use crate::theme::Depth;
 
 /// A key: what it shows and what it does.
 #[derive(Clone, Copy)]
@@ -169,21 +170,22 @@ const HIST: u32 = 1000;
 impl App for Calc {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         self.keys.clear();
-        let accent = crate::theme::accent();
+        let st = style();
         // The history down the right, when there's room.
         let hist_w = if w > 620.0 { 260.0 } else { 0.0 };
         let cw = w - hist_w;
         let pad = 12.0;
         // The mode, the expression and the answer.
         let mode = if self.scientific { "Scientific" } else { "Standard" };
-        kit.button(p, f, pad, 8.0, 130.0, 32.0, mode, Some(0xE700), Look::Plain, 900);
+        kit.button(p, f, pad - 4.0, 8.0, 40.0, 36.0, "", Some(0xE700), Look::Plain, 900);
+        p.text(mode, &f.title, pad + 46.0, 8.0, cw - pad - 60.0, 36.0, Align::Left, st.ink(0.95));
         self.keys.push(K::Mode);
         let expr = if self.shown.is_some() {
             self.history.first().map(|h| format!("{} =", h.0)).unwrap_or_default()
         } else {
             self.expr.clone()
         };
-        p.text(&expr, &f.body, pad, 52.0, cw - 2.0 * pad, 24.0, Align::Right, Color::white(0.55));
+        p.text(&expr, &f.body, pad, 56.0, cw - 2.0 * pad, 24.0, Align::Right, st.ink(0.6));
         let big = match (&self.shown, self.preview()) {
             (Some(s), _) => s.clone(),
             (None, Some(v)) if !self.expr.is_empty() => v,
@@ -199,7 +201,7 @@ impl App for Calc {
                 (cw - 2.0 * pad) / 2.4,
                 36.0,
                 Align::Right,
-                Color::white(0.97),
+                st.ink(0.97),
             );
         });
         // The keys.
@@ -213,8 +215,8 @@ impl App for Calc {
         for r in STANDARD {
             rows.push(r.to_vec());
         }
-        let top = 150.0;
-        let gap = 4.0;
+        let top = 154.0;
+        let gap = 3.0;
         let kh = ((h - top - pad) / rows.len() as f32 - gap).max(30.0);
         let kw = (cw - 2.0 * pad - 3.0 * gap) / 4.0;
         for (ri, row) in rows.iter().enumerate() {
@@ -225,62 +227,51 @@ impl App for Calc {
                 let x = pad + ci as f32 * (kw + gap);
                 let y = top + ri as f32 * (kh + gap);
                 let digit = label.chars().all(|c| c.is_ascii_digit()) || *label == "." || *label == "\u{b1}";
+                // Digits stand out, raised; the rest sit back a step; = is the accent.
                 let look = match k {
                     K::Equals => Look::Accent,
                     _ if digit => Look::Key,
-                    _ => Look::Plain,
+                    _ => Look::Soft,
                 };
                 let id = self.keys.len() as u32;
-                if !digit && look == Look::Plain {
-                    p.rrect(x, y, kw, kh, 6.0, Color::white(0.05));
-                }
                 kit.button(p, f, x, y, kw, kh, label, None, look, id);
                 self.keys.push(*k);
             }
         }
-        // History.
+        // History, in a pane of its own down the right.
         if hist_w > 0.0 {
             let hx = cw;
-            p.rrect(hx, 0.0, hist_w, h, 0.0, panel());
-            p.text("History", &f.title, hx + 16.0, 12.0, hist_w - 70.0, 26.0, Align::Left, Color::white(0.92));
+            let r = st.r(h, 10.0);
+            st.surface(p, hx, 8.0, hist_w - 8.0, h - 16.0, r, Depth::Raised);
+            p.text("History", &f.title, hx + 16.0, 18.0, hist_w - 80.0, 26.0, Align::Left, st.ink(0.95));
             if !self.history.is_empty() {
-                kit.button(p, f, hx + hist_w - 44.0, 10.0, 32.0, 30.0, "", Some(0xE74D), Look::Plain, HIST - 1);
+                kit.button(p, f, hx + hist_w - 52.0, 16.0, 32.0, 30.0, "", Some(0xE74D), Look::Plain, HIST - 1);
             }
             if self.history.is_empty() {
                 p.text(
                     "There's no history yet",
                     &f.small,
                     hx + 16.0,
-                    52.0,
-                    hist_w - 32.0,
+                    58.0,
+                    hist_w - 40.0,
                     20.0,
                     Align::Left,
-                    Color::white(0.45),
+                    st.ink(0.5),
                 );
             }
             for (i, (e, v)) in self.history.iter().enumerate() {
-                let y = 52.0 + i as f32 * 58.0;
-                if y > h - 58.0 {
+                let y = 56.0 + i as f32 * 58.0;
+                if y > h - 66.0 {
                     break;
                 }
                 let (hot, _) = kit.lit(HIST + i as u32);
                 if hot {
-                    p.rrect(hx + 8.0, y, hist_w - 16.0, 54.0, 6.0, Color::white(0.06));
+                    p.rrect(hx + 6.0, y, hist_w - 20.0, 54.0, st.r(54.0, 6.0), st.wash(0.06));
                 }
-                p.text(
-                    &format!("{e} ="),
-                    &f.small,
-                    hx + 16.0,
-                    y + 6.0,
-                    hist_w - 32.0,
-                    18.0,
-                    Align::Right,
-                    Color::white(0.55),
-                );
-                p.text(v, &f.title, hx + 16.0, y + 24.0, hist_w - 32.0, 26.0, Align::Right, Color::white(0.95));
-                kit.hit(hx + 8.0, y, hist_w - 16.0, 54.0, HIST + i as u32);
+                p.text(&format!("{e} ="), &f.small, hx + 16.0, y + 6.0, hist_w - 40.0, 18.0, Align::Right, st.ink(0.6));
+                p.text(v, &f.title, hx + 16.0, y + 24.0, hist_w - 40.0, 26.0, Align::Right, st.ink(0.95));
+                kit.hit(hx + 6.0, y, hist_w - 20.0, 54.0, HIST + i as u32);
             }
-            let _ = accent;
         }
     }
 
