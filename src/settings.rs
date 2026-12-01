@@ -7,8 +7,9 @@
 //! the rest of Cascade; only the text boxes are native EDIT controls. Every
 //! change is written to config.ini and applied at once.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
 use windows::core::{w, Result, BOOL};
@@ -49,12 +50,51 @@ const NAV_H: f32 = 36.0;
 pub const ANIM_TIMER: usize = 77;
 /// How long a page takes to slide in.
 const PAGE_S: f32 = 0.30;
+/// Each row after the title starts sliding in this much after the one
+/// above it (up to `STAGGER_MOST` rows), so a page cascades in.
+const STAGGER_S: f32 = 0.018;
+const STAGGER_MOST: usize = 8;
+/// How long an on/off state (a selection ring, a pill) takes to ease over.
+const FADE_S: f32 = 0.16;
+/// `fade` slots for a row's own parts, apart from its items' numbers.
+const FADE_RESET: usize = 1000;
+const FADE_KNOB: usize = 1001;
+/// How long values read for drawing are kept (Windows' own settings are
+/// slow to read; they're read again after this, or when anything changes).
+const VALUES_S: f32 = 1.0;
 /// How long a row brought in by another setting takes to grow open.
 const GROW_S: f32 = 0.24;
 
 fn ease(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+/// Eases both ways alike (for states that turn on and off).
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Windows' "Animation effects" (off: reduce motion).
+fn windows_animates() -> bool {
+    let mut on = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut on as *mut BOOL as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    on.as_bool()
+}
+
+fn hash_of(v: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
 }
 
 /// Each page's icon in Windows' icon font (none: drawn instead).
@@ -1350,12 +1390,19 @@ fn rows(section: usize) -> Vec<Row> {
         8 => vec![],
         9 => vec![],
         page::HOME => vec![
-            row("looks", "Looks", "Pick one to start from. Applying a look asks which parts to take, and you can undo it.", Looks(false)),
+            row("looks", "Looks", "Whole setups to switch between any time. Applying one asks which parts to take, and you can undo it.", Looks(true)),
+            row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
             row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
             heading("h_yours", "Make it yours"),
             row("home_links", "", "", Links(&[("Taskbar", 3), ("Start menu", 4), ("Glass & colour", page::LOOK), ("Notch", 2), ("Motion", page::MOTION), ("Features", page::FEATURES)])),
             heading("h_suggested", "You might like"),
             row("suggested", "", "", Cards(Shelf::Suggested)),
+            row(
+                "setup_again",
+                "First-run setup",
+                "Home is where Settings opens from now on. The five-step welcome you saw at the start can be run again here.",
+                Button("Run setup"),
+            ),
         ],
         page::MOTION => vec![
             row("animations", "Animations", "One switch for every animation below. Snapping also follows Windows' own Animation effects.", Toggle),
@@ -2244,12 +2291,17 @@ enum Hit {
     SetupNext,
 }
 
+thread_local! {
+    /// Every setting's default (asked for each row on every frame).
+    static DEFAULTS: Config = Config::default();
+}
+
 /// The default for `key`, if the row should offer a reset button.
 fn default_of(key: &str) -> Option<String> {
     if matches!(key, "autostart" | "shell_mode" | "github_token" | "admin_helper") {
         return None;
     }
-    let d = Config::default().get(key);
+    let d = DEFAULTS.with(|c| c.get(key));
     (!d.is_empty() || matches!(key, "weather_location" | "weather_url")).then_some(d)
 }
 
@@ -2273,6 +2325,9 @@ pub enum Change {
     Many(Vec<(&'static str, String)>),
     Action(&'static str),
 }
+
+/// Something easing over: where it's drawn, and where it's going.
+type Eased = (f32, f32);
 
 pub struct Settings {
     pub hwnd: HWND,
@@ -2344,6 +2399,37 @@ pub struct Settings {
     hover_since: Instant,
     /// Whether a card's picture is playing (set as it's drawn; see `tick`).
     playing: std::cell::Cell<bool>,
+    /// Values read for drawing, and live descriptions (Windows' own
+    /// settings take a while to read): kept until something changes, or
+    /// for `VALUES_S`, rather than read for every row on every frame.
+    values: RefCell<HashMap<String, String>>,
+    descs: RefCell<HashMap<&'static str, Option<String>>>,
+    values_at: Cell<Instant>,
+    /// Whether the rows need picking and sizing again (something changed),
+    /// rather than on every frame of an animation.
+    fit_dirty: Cell<bool>,
+    /// The backdrop drawn once at the window's size, and what for.
+    backdrop_bmp: RefCell<Option<(u64, ID2D1Bitmap)>>,
+    /// Pictures of looks, links, tiles and cards, drawn once.
+    thumbs: RefCell<HashMap<u64, ID2D1Bitmap>>,
+    /// The wallpaper's bitmap, made once (for the render target it's for).
+    wall_bmp: RefCell<Option<(u32, ID2D1Bitmap)>>,
+    /// Whether things move: Animations on, and Windows' animation effects.
+    motion: Cell<bool>,
+    /// On/off states easing over (selection rings, pills, ticks): where
+    /// each is drawn (0 off, 1 on) and where it's going. By row key and item.
+    fades: RefCell<HashMap<(&'static str, usize), Eased>>,
+    /// Segmented buttons' highlight sliding to the picked option: where
+    /// it's drawn and where it's going (option numbers).
+    slides: RefCell<HashMap<&'static str, (f32, f32)>>,
+    /// What the pointer's holding down (drawn pressed).
+    pressed: Option<Hit>,
+    /// Which way the open page came in: 0 up from below, 1 from the right,
+    /// -1 from the left (setup's steps going forward and back).
+    page_dir: f32,
+    /// When the Apply box opened, and the box fading away after it closed.
+    apply_since: Instant,
+    apply_closing: Option<(ApplyBox, Instant)>,
 }
 
 /// The rows shown (see `shown`), their heights (descriptions wrap onto
@@ -2356,6 +2442,51 @@ struct Fit {
     segs: Vec<f32>,
     /// How many rows the closed fold is hiding.
     more: usize,
+    /// The rows themselves, and how far down each starts (with the gap
+    /// after it), so drawing and pointing needn't work them out again.
+    rows: Vec<Row>,
+    tops: Vec<f32>,
+    total: f32,
+}
+
+impl Fit {
+    /// Works out where each row starts from the heights.
+    fn place(&mut self) {
+        let mut at = 0.0;
+        self.tops = self
+            .heights
+            .iter()
+            .map(|h| {
+                let top = at;
+                at += h + ROW_GAP;
+                top
+            })
+            .collect();
+        self.total = at;
+    }
+}
+
+/// A gallery row's looks (built in, or saved), out of `library::all_looks`.
+struct LookList {
+    all: Rc<Vec<library::AnyLook>>,
+    from: usize,
+    to: usize,
+}
+
+impl LookList {
+    fn len(&self) -> usize {
+        self.to - self.from
+    }
+    fn get(&self, k: usize) -> Option<&library::AnyLook> {
+        (k < self.len()).then(|| &self.all[self.from + k])
+    }
+    fn iter(&self) -> impl Iterator<Item = &library::AnyLook> {
+        self.all[self.from..self.to].iter()
+    }
+    /// Look `k`'s place in `library::all_looks`.
+    fn index(&self, k: usize) -> usize {
+        self.from + k
+    }
 }
 
 fn edit_text(h: HWND) -> String {
@@ -2383,6 +2514,20 @@ impl Settings {
     fn go_to(&mut self, section: usize) {
         if section != self.section {
             self.page_since = Instant::now();
+            // Setup's steps come in from the side they're on.
+            self.page_dir = if self.in_setup() && (SETUP..SETUP + SETUP_STEPS).contains(&section) {
+                if section > self.section {
+                    1.0
+                } else {
+                    -1.0
+                }
+            } else {
+                0.0
+            };
+            // A new page's rings and pills start where they are (setup's
+            // step bars carry on over, stretching to the new step).
+            self.fades.borrow_mut().retain(|(key, _), _| *key == "setup_dot");
+            self.slides.borrow_mut().clear();
         }
         self.section = section;
         self.scroll = 0.0;
@@ -2410,9 +2555,155 @@ impl Settings {
         (NAV_TOP + nav_total() - self.ch).max(0.0)
     }
 
-    /// How far down the page is while it slides in.
-    fn page_dy(&self) -> f32 {
-        (1.0 - ease(self.page_since.elapsed().as_secs_f32() / PAGE_S)) * 26.0
+    /// How far in line `i` of the page is (0 the title, then its rows; 0
+    /// to 1, eased): each a moment after the one above, as the page comes in.
+    fn page_t(&self, i: usize) -> f32 {
+        if !self.motion.get() {
+            return 1.0;
+        }
+        let delay = i.min(STAGGER_MOST) as f32 * STAGGER_S;
+        ease((self.page_since.elapsed().as_secs_f32() - delay) / PAGE_S)
+    }
+
+    /// Whether the page is still coming in.
+    fn page_sliding(&self) -> bool {
+        self.motion.get() && self.page_since.elapsed().as_secs_f32() < PAGE_S + STAGGER_MOST as f32 * STAGGER_S
+    }
+
+    /// How far down line `i` is while the page slides in (up from below;
+    /// setup's steps come from the side instead, see `page_dx`).
+    fn page_dy(&self, i: usize) -> f32 {
+        if self.page_dir != 0.0 {
+            return 0.0;
+        }
+        (1.0 - self.page_t(i)) * 22.0
+    }
+
+    /// How far across line `i` is while one of setup's steps slides in.
+    fn page_dx(&self, i: usize) -> f32 {
+        self.page_dir * (1.0 - self.page_t(i)) * 56.0
+    }
+
+    /// Where the sidebar's marker is going.
+    fn nav_target(&self) -> f32 {
+        match self.section {
+            LIGHTING => nav_pos(page::LOOK).map_or(self.nav_mark, nav_y),
+            s => nav_pos(s).map_or(self.nav_mark, nav_y),
+        }
+    }
+
+    /// How far on/off state `on` of item `k` of row `key` is drawn (0 to 1):
+    /// it eases over when it changes (see `tick`), and starts where it is.
+    fn fade(&self, key: &'static str, k: usize, on: bool) -> f32 {
+        let to = on as u8 as f32;
+        let mut fades = self.fades.borrow_mut();
+        let e = fades.entry((key, k)).or_insert((to, to));
+        e.1 = to;
+        if !self.motion.get() {
+            e.0 = to;
+        }
+        smooth(e.0)
+    }
+
+    /// Where row `key`'s segmented highlight is drawn, sliding to option `to`.
+    fn slide(&self, key: &'static str, to: f32) -> f32 {
+        let mut slides = self.slides.borrow_mut();
+        let e = slides.entry(key).or_insert((to, to));
+        e.1 = to;
+        if !self.motion.get() {
+            e.0 = to;
+        }
+        e.0
+    }
+
+    /// Something changed: values are read again, and the rows picked and
+    /// sized again, on the next frame.
+    fn stale(&self) {
+        self.forget_values();
+        self.thumbs.borrow_mut().clear();
+        self.fit_dirty.set(true);
+    }
+
+    /// Values (and live descriptions) are read again when next asked for.
+    fn forget_values(&self) {
+        self.values.borrow_mut().clear();
+        self.descs.borrow_mut().clear();
+        self.values_at.set(Instant::now());
+    }
+
+    /// `get`, remembering what it said (see `values`).
+    fn cached<'a>(&'a self, get: &'a dyn Fn(&str) -> String) -> impl Fn(&str) -> String + 'a {
+        move |k: &str| {
+            if let Some(v) = self.values.borrow().get(k) {
+                return v.clone();
+            }
+            let v = get(k);
+            self.values.borrow_mut().insert(k.to_string(), v.clone());
+            v
+        }
+    }
+
+    /// Values read a while ago are read again (something outside may have
+    /// changed them). Only the values: pictures and sizes stay (anything
+    /// that changes them comes through `invalidate`), so this costs no
+    /// hitch in the middle of scrolling.
+    fn freshen(&self) {
+        if self.values_at.get().elapsed().as_secs_f32() > VALUES_S {
+            self.forget_values();
+        }
+    }
+
+    /// A live description that takes a while to work out (Windows' own,
+    /// the screens, what Cascade's using), kept as `values` are.
+    fn slow_desc(&self, key: &'static str) -> Option<String> {
+        if let Some(d) = self.descs.borrow().get(key) {
+            return d.clone();
+        }
+        let d = match key {
+            "screens_info" => Some(crate::mouseedge::info()),
+            "resources" => Some(crate::usage::summary()),
+            k if k.starts_with("win_") => crate::winset::desc(k),
+            _ => None,
+        };
+        self.descs.borrow_mut().insert(key, d.clone());
+        d
+    }
+
+    /// Draws a picture (a look's desktop, a link's, a card's) from a bitmap
+    /// of it made the first time, rather than drawing it all on every frame.
+    /// `key` tells pictures apart; they're made again when anything changes.
+    #[allow(clippy::too_many_arguments)]
+    fn thumb(&self, p: &Painter, key: u64, x: f32, y: f32, w: f32, h: f32, draw: impl FnOnce(&Painter, f32, f32)) {
+        let k = self.k;
+        let (pw, ph) = ((w * k).round() as u32, (h * k).round() as u32);
+        if pw == 0 || ph == 0 {
+            return;
+        }
+        let key = hash_of((key, pw, ph, p.generation()));
+        let found = self.thumbs.borrow().get(&key).cloned();
+        let bmp = match found {
+            Some(b) => b,
+            None => {
+                let Some(b) = p.snapshot(pw, ph, |q| draw(q, pw as f32 / k, ph as f32 / k)) else { return };
+                let mut thumbs = self.thumbs.borrow_mut();
+                if thumbs.len() >= 64 {
+                    thumbs.clear();
+                }
+                thumbs.insert(key, b.clone());
+                b
+            }
+        };
+        p.image_px(&bmp, x, y, 1.0);
+    }
+
+    /// Draws again: something's moving, nothing changed.
+    fn redraw(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+            if !self.animating.replace(true) {
+                SetTimer(Some(self.hwnd), ANIM_TIMER, 15, None);
+            }
+        }
     }
 
     /// How lit `h` is (0 to 1).
@@ -2440,9 +2731,11 @@ impl Settings {
     pub fn tick(&mut self) -> bool {
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.05);
         self.last_tick = Instant::now();
+        // With animations off (here, or Windows' animation effects) everything jumps.
+        let motion = self.motion.get();
         let follow = |v: &mut f32, to: f32, rate: f32| {
             *v += (to - *v) * (1.0 - (-dt * rate).exp());
-            if (to - *v).abs() < 0.3 {
+            if !motion || (to - *v).abs() < 0.3 {
                 *v = to;
             }
         };
@@ -2450,10 +2743,7 @@ impl Settings {
         let max = self.max_scroll();
         self.scroll_to = self.scroll_to.clamp(0.0, max);
         follow(&mut self.scroll, self.scroll_to, 16.0);
-        let mark = match self.section {
-            LIGHTING => nav_pos(page::LOOK).map_or(self.nav_mark, nav_y),
-            s => nav_pos(s).map_or(self.nav_mark, nav_y),
-        };
+        let mark = self.nav_target();
         follow(&mut self.nav_mark, mark, 18.0);
         let hovered = self.hovered;
         if let Some(h) = hovered {
@@ -2463,14 +2753,42 @@ impl Settings {
         }
         for (g, a) in &mut self.glow {
             let to = if Some(*g) == hovered { 1.0 } else { 0.0 };
-            *a = if to > *a { (*a + dt / 0.10).min(1.0) } else { (*a - dt / 0.18).max(0.0) };
+            *a = if !motion {
+                to
+            } else if to > *a {
+                (*a + dt / 0.10).min(1.0)
+            } else {
+                (*a - dt / 0.18).max(0.0)
+            };
         }
         self.glow.retain(|(g, a)| *a > 0.0 || Some(*g) == hovered);
+        let step = |pos: &mut f32, to: f32, secs: f32| {
+            *pos = if !motion {
+                to
+            } else if to > *pos {
+                (*pos + dt / secs).min(to)
+            } else {
+                (*pos - dt / secs).max(to)
+            };
+        };
         for (pos, to) in self.knobs.borrow_mut().values_mut() {
-            *pos = if *to > *pos { (*pos + dt / 0.16).min(*to) } else { (*pos - dt / 0.16).max(*to) };
+            step(pos, *to, 0.16);
         }
-        let sliding = self.page_since.elapsed().as_secs_f32() < PAGE_S;
-        let growing = self.appear.borrow().values().any(|t| t.elapsed().as_secs_f32() < GROW_S);
+        for (pos, to) in self.fades.borrow_mut().values_mut() {
+            step(pos, *to, FADE_S);
+        }
+        for (pos, to) in self.slides.borrow_mut().values_mut() {
+            *pos += (*to - *pos) * (1.0 - (-dt * 18.0).exp());
+            if !motion || (*to - *pos).abs() < 0.004 {
+                *pos = *to;
+            }
+        }
+        let sliding = self.page_sliding();
+        let growing = motion && self.appear.borrow().values().any(|t| t.elapsed().as_secs_f32() < GROW_S);
+        if !growing {
+            // Settled: offsets come straight from the sizes again (see `offset`).
+            self.appear.borrow_mut().clear();
+        }
         if before != self.scroll || sliding || growing {
             self.place_edits();
         }
@@ -2479,18 +2797,28 @@ impl Settings {
             self.hovered = None;
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
+        // The Apply box opening, or fading away once closed.
+        let apply_moving = motion && self.apply.is_some() && self.apply_since.elapsed().as_secs_f32() < APPLY_IN_S;
+        if self.apply_closing.as_ref().is_some_and(|(_, at)| !motion || at.elapsed().as_secs_f32() > APPLY_OUT_S) {
+            self.apply_closing = None;
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
         // The toast fading in or out (it waits in between without redrawing).
         let toast = self.toast.as_ref().map(|t| t.at.elapsed().as_secs_f32());
-        let fading = toast.is_some_and(|a| !(0.25..=TOAST_S - 0.45).contains(&a));
+        let fading = motion && toast.is_some_and(|a| !(0.25..=TOAST_S - 0.45).contains(&a));
         let busy = sliding
             || fading
+            || apply_moving
+            || self.apply_closing.is_some()
             || self.playing.get()
             || self.scroll != self.scroll_to
             || self.nav_mark != mark
             || self.glow.iter().any(|(g, a)| *a < 1.0 && Some(*g) == hovered || *a > 0.0 && Some(*g) != hovered)
             || self.knobs.borrow().values().any(|(p, t)| p != t)
+            || self.fades.borrow().values().any(|(p, t)| p != t)
+            || self.slides.borrow().values().any(|(p, t)| p != t)
             || self.pen_drag.is_some()
-            || self.appear.borrow().values().any(|t| t.elapsed().as_secs_f32() < GROW_S);
+            || growing;
         // With the pen's settings showing, the pen is followed (redrawn only as it moves).
         let watching = self.rows().iter().any(|r| matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad));
         let mut pen_moved = false;
@@ -2607,6 +2935,20 @@ impl Settings {
                 toast: None,
                 hover_since: Instant::now(),
                 playing: std::cell::Cell::new(false),
+                values: RefCell::default(),
+                descs: RefCell::default(),
+                values_at: Cell::new(Instant::now()),
+                fit_dirty: Cell::new(true),
+                backdrop_bmp: RefCell::new(None),
+                thumbs: RefCell::default(),
+                wall_bmp: RefCell::new(None),
+                motion: Cell::new(true),
+                fades: RefCell::default(),
+                slides: RefCell::default(),
+                pressed: None,
+                page_dir: 0.0,
+                apply_since: Instant::now(),
+                apply_closing: None,
             };
             s.apply_dpi(None);
             s.search_edit = CreateWindowExW(
@@ -2721,6 +3063,7 @@ impl Settings {
             return;
         }
         self.search = text;
+        let was = self.section;
         if self.search.is_empty() {
             if self.section == SEARCH {
                 self.section = self.before_search;
@@ -2734,7 +3077,11 @@ impl Settings {
         }
         self.scroll = 0.0;
         self.scroll_to = 0.0;
-        self.page_since = Instant::now();
+        // The results cascade in once, not again with every letter typed.
+        if self.section != was {
+            self.page_since = Instant::now();
+            self.page_dir = 0.0;
+        }
         self.hovered = None;
         self.sync_edits(get);
         self.invalidate();
@@ -2769,22 +3116,59 @@ impl Settings {
         }
         let mica = self.mica.borrow();
         let Some((_, w, h, px)) = mica.as_ref() else { return };
-        let Some(bmp) = p.bitmap(*w, *h, px) else { return };
         let mut origin = POINT::default();
         unsafe {
             let _ = ClientToScreen(self.hwnd, &mut origin);
         }
         let k = self.k;
-        p.image(
-            &bmp,
-            (screen.left - origin.x) as f32 / k,
-            (screen.top - origin.y) as f32 / k,
-            (screen.right - screen.left) as f32 / k,
-            (screen.bottom - screen.top) as f32 / k,
-            1.0,
-        );
-        // Mica's tint: the picture's colour only just showing through.
-        p.rrect(0.0, 0.0, cw, ch, 0.0, mica_tint());
+        // Stretching the picture over the window and tinting it is the
+        // costliest part of a frame, so it's done once for where the window
+        // is and how big, and the result is copied onto each frame.
+        let (pw, ph) = ((cw * k).ceil() as u32, (ch * k).ceil() as u32);
+        let key = hash_of((
+            origin.x,
+            origin.y,
+            pw,
+            ph,
+            (screen.left, screen.top, screen.right, screen.bottom),
+            theme::layers(),
+            k.to_bits(),
+            p.generation(),
+        ));
+        if let Some((_, bmp)) = self.backdrop_bmp.borrow().as_ref().filter(|(at, _)| *at == key) {
+            p.image_px(bmp, 0.0, 0.0, 1.0);
+            return;
+        }
+        let Some(src) = p.bitmap(*w, *h, px) else { return };
+        let draw = |q: &Painter| {
+            q.image(
+                &src,
+                (screen.left - origin.x) as f32 / k,
+                (screen.top - origin.y) as f32 / k,
+                (screen.right - screen.left) as f32 / k,
+                (screen.bottom - screen.top) as f32 / k,
+                1.0,
+            );
+            // Mica's tint: the picture's colour only just showing through.
+            q.rrect(0.0, 0.0, cw, ch, 0.0, mica_tint());
+        };
+        match p.snapshot(pw, ph, draw) {
+            Some(bmp) => {
+                p.image_px(&bmp, 0.0, 0.0, 1.0);
+                *self.backdrop_bmp.borrow_mut() = Some((key, bmp));
+            }
+            None => draw(p),
+        }
+    }
+
+    /// The wallpaper as a bitmap for the pictures (made once, see `library::wall_bitmap`).
+    fn wall(&self, p: &Painter) -> Option<ID2D1Bitmap> {
+        if let Some((_, b)) = self.wall_bmp.borrow().as_ref().filter(|(g, _)| *g == p.generation()) {
+            return Some(b.clone());
+        }
+        let b = library::wall_bitmap(p, self.hwnd)?;
+        *self.wall_bmp.borrow_mut() = Some((p.generation(), b.clone()));
+        Some(b)
     }
 
     /// The window moved: the backdrop stays where the wallpaper is.
@@ -2882,14 +3266,11 @@ impl Settings {
         }
     }
 
-    /// Redraws, and runs the animations until they settle.
+    /// Something changed (a setting, the page): draws again with values
+    /// read afresh (see `stale`); `redraw` is for movement only.
     pub fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
-            if !self.animating.replace(true) {
-                SetTimer(Some(self.hwnd), ANIM_TIMER, 15, None);
-            }
-        }
+        self.stale();
+        self.redraw();
     }
 
     fn content_w(&self) -> f32 {
@@ -2910,11 +3291,11 @@ impl Settings {
     /// settings as they were when last painted.
     fn rows(&self) -> Vec<Row> {
         let fit = self.fit.borrow();
-        let all = rows(self.section);
-        if fit.section != Some(self.section) {
-            return all;
+        if fit.section == Some(self.section) {
+            return fit.rows.clone();
         }
-        all.into_iter().filter(|r| fit.keys.contains(&r.key)).collect()
+        drop(fit);
+        rows(self.section)
     }
 
     /// How far the page is scrolled, kept in range when rows above the end
@@ -2924,7 +3305,7 @@ impl Settings {
     }
 
     fn row_y(&self, i: usize) -> f32 {
-        TOP + self.offset(i) - self.scroll() + self.page_dy()
+        TOP + self.offset(i) - self.scroll() + self.page_dy(i + 1)
     }
 
     /// Height of row `i` of the current section.
@@ -2938,6 +3319,9 @@ impl Settings {
 
     /// How far open row `key` is (1: fully; less while it grows in).
     fn grown(&self, key: &str) -> f32 {
+        if !self.motion.get() {
+            return 1.0;
+        }
         match self.appear.borrow().get(key) {
             Some(t) => ease(t.elapsed().as_secs_f32() / GROW_S),
             None => 1.0,
@@ -2948,6 +3332,9 @@ impl Settings {
     fn offset(&self, i: usize) -> f32 {
         let fit = self.fit.borrow();
         if fit.section == Some(self.section) {
+            if !self.motion.get() || self.appear.borrow().is_empty() {
+                return fit.tops.get(i).copied().unwrap_or(fit.total);
+            }
             return fit.heights.iter().zip(&fit.keys).take(i).map(|(h, k)| (h + ROW_GAP) * self.grown(k)).sum();
         }
         drop(fit);
@@ -3005,11 +3392,9 @@ impl Settings {
             }
         } else if r.key == "about" && build > 0 {
             format!("{} Build {build}.", r.desc)
-        } else if r.key == "screens_info" {
-            crate::mouseedge::info()
-        } else if r.key == "resources" {
-            crate::usage::summary()
-        } else if let Some(text) = r.key.starts_with("win_").then(|| crate::winset::desc(r.key)).flatten() {
+        } else if r.key == "screens_info" || r.key == "resources" {
+            self.slow_desc(r.key).unwrap_or_default()
+        } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
             text
         } else if let Some((text, warn)) = live_desc(r.key, get) {
             return (text.to_string(), if warn { WARN } else { Color::white(0.55) }, None);
@@ -3068,16 +3453,17 @@ impl Settings {
                 _ => CHOICE_W,
             })
             .collect();
-        let before = std::mem::replace(
-            &mut *self.fit.borrow_mut(),
-            Fit {
-                section: Some(self.section),
-                keys: rows.iter().map(|r| r.key).collect(),
-                heights: rows.iter().map(row_h).collect(),
-                segs,
-                more,
-            },
-        );
+        let mut fresh_fit = Fit {
+            section: Some(self.section),
+            keys: rows.iter().map(|r| r.key).collect(),
+            heights: rows.iter().map(row_h).collect(),
+            segs,
+            more,
+            rows: rows.clone(),
+            ..Fit::default()
+        };
+        fresh_fit.place();
+        let before = std::mem::replace(&mut *self.fit.borrow_mut(), fresh_fit);
         // Rows new to the page as it was (not a page just opened) grow open.
         if before.section == Some(self.section) {
             let fit = self.fit.borrow();
@@ -3091,7 +3477,7 @@ impl Settings {
                     appear.insert(k, now);
                 }
                 drop(appear);
-                self.invalidate();
+                self.redraw();
             }
         } else {
             self.appear.borrow_mut().clear();
@@ -3134,6 +3520,7 @@ impl Settings {
             .collect();
         let mut fit = self.fit.borrow_mut();
         fit.heights = heights;
+        fit.place();
         before.section != fit.section
             || before.keys != fit.keys
             || before.heights != fit.heights
@@ -3438,7 +3825,7 @@ impl Settings {
             if (at.0 - d.start.0).hypot(at.1 - d.start.1) > 4.0 {
                 d.moved = true;
             }
-            self.invalidate();
+            self.redraw();
             return;
         }
         if let Some(d) = &mut self.screen_drag {
@@ -3447,7 +3834,7 @@ impl Settings {
             if (at.0 - d.start.0).hypot(at.1 - d.start.1) > 4.0 {
                 d.moved = true;
             }
-            self.invalidate();
+            self.redraw();
             return;
         }
         if let Some((i, which, curve)) = self.pen_drag {
@@ -3457,32 +3844,39 @@ impl Settings {
             let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
             let moved = curve.moved(which, (lx - gx) / gw, (gy + gh - ly) / gh);
             self.pen_drag = Some((i, which, moved));
-            self.invalidate();
+            self.redraw();
             return;
         }
         if let Some((i, _)) = self.drag {
             if let Some(v) = self.slider_value(i, x) {
                 self.drag = Some((i, v));
-                self.invalidate();
+                self.redraw();
             }
             return;
         }
-        let h = self.hit(x, y, get);
+        // Pointing reads what drawing read (see `values`), not Windows afresh on every move.
+        self.freshen();
+        let h = {
+            let get = self.cached(get);
+            self.hit(x, y, &get)
+        };
         if h != self.hovered {
             self.hovered = h;
             self.hover_since = Instant::now();
-            self.invalidate();
+            self.redraw();
         }
     }
 
     pub fn on_leave(&mut self) {
         self.tracking = false;
         self.hovered = None;
-        self.invalidate();
+        self.pressed = None;
+        self.redraw();
     }
 
     pub fn on_down(&mut self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Change> {
         let hit = self.hit(x, y, get)?;
+        self.pressed = Some(hit);
         match hit {
             Hit::Pick(..)
             | Hit::LookDel(..)
@@ -3645,6 +4039,9 @@ impl Settings {
     }
 
     pub fn on_up(&mut self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        if self.pressed.take().is_some() {
+            self.redraw();
+        }
         if let Some((_, _, curve)) = self.pen_drag.take() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -3724,14 +4121,21 @@ impl Settings {
         } else {
             self.scroll_to = (self.scroll_to - step).clamp(0.0, self.max_scroll());
         }
-        self.invalidate();
+        self.redraw();
     }
 
     pub fn paint(&self, gfx: &mut Gfx, get: &dyn Fn(&str) -> String, build: u32) -> Result<()> {
         let mut ps = PAINTSTRUCT::default();
         let hdc = unsafe { BeginPaint(self.hwnd, &mut ps) };
         let (pw, ph) = ((self.cw * self.k).ceil() as i32, (self.ch * self.k).ceil() as i32);
-        if self.refit(get, build) {
+        // Values are read once and kept (see `values`); the rows are picked
+        // and sized again only when something changed, not on every frame.
+        self.freshen();
+        let cached = self.cached(get);
+        let get: &dyn Fn(&str) -> String = &cached;
+        self.motion.set(get("animations") != "false" && windows_animates());
+        if (self.fit_dirty.replace(false) || self.fit.borrow().section != Some(self.section)) && self.refit(get, build)
+        {
             self.place_edits();
         }
         self.place_lighting();
@@ -3806,8 +4210,10 @@ impl Settings {
                     }
                     // The marker beside the open page, gliding to it.
                     if nav_pos(self.section).is_some() || self.section == LIGHTING {
+                        // It stretches as it travels, as Windows 11's does.
                         let my = self.nav_mark - ns + NAV_H / 2.0;
-                        p.rrect(12.0, my - 8.0, 3.0, 16.0, 1.5, theme::accent());
+                        let mh = 16.0 + ((self.nav_target() - self.nav_mark).abs() * 0.4).min(20.0);
+                        p.rrect(12.0, my - mh / 2.0, 3.0, mh, 1.5, theme::accent());
                     }
                     p.unclip();
                     let foot = nav_y(NAV.len()) - ns + 8.0;
@@ -3828,17 +4234,16 @@ impl Settings {
                 // Content: the title, then the cards.
                 let x0 = self.x0();
                 let cw = self.content_w();
-                let dy = self.page_dy();
-                let fade = ease(self.page_since.elapsed().as_secs_f32() / PAGE_S);
                 let side = self.side();
-                let wall = library::wall_bitmap(&p, self.hwnd);
+                let wall = self.wall(&p);
                 let wall = wall.as_ref();
                 p.clip(side, 0.0, cwin - side, self.view_h());
+                let fade = self.page_t(0);
                 p.text(
                     self.title(),
                     &f.big,
-                    x0,
-                    30.0 - self.scroll() + dy,
+                    x0 + self.page_dx(0),
+                    30.0 - self.scroll() + self.page_dy(0),
                     cw,
                     48.0,
                     Align::Left,
@@ -3856,632 +4261,17 @@ impl Settings {
                     if grow < 1.0 {
                         p.clip(side, y, cwin - side, (h + ROW_GAP) * grow);
                     }
-                    if bare(&r.ctl) {
-                        self.paint_bare(&p, f, i, r, get, wall);
-                        if grow < 1.0 {
-                            p.unclip();
-                        }
-                        continue;
+                    // The page cascading in: each row fades and slides a moment after the one above.
+                    let t = self.page_t(i + 1);
+                    let dx = self.page_dx(i + 1);
+                    if dx != 0.0 {
+                        p.translate(dx, 0.0);
                     }
-                    if matches!(r.ctl, Ctl::Heading) {
-                        p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw, 24.0, Align::Left, Color::white(0.92));
-                        if grow < 1.0 {
-                            p.unclip();
-                        }
-                        continue;
-                    }
-                    let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6);
-                    // A card, as Windows 11's: a faint layer over the backdrop
-                    // with a hairline edge, a touch lighter under the pointer.
-                    if matches!(r.ctl, Ctl::More) {
-                        // The fold: a quieter card, as Windows' expanders.
-                        p.rrect(x0, y, cw, h, 6.0, Color::white(0.025 + 0.03 * lit));
-                        p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color::white(0.06), 1.0);
-                    } else {
-                        p.rrect(x0, y, cw, h, 6.0, card_fill(lit));
-                        p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
-                    }
-                    let text_w = self.text_w(i, r);
-                    // The gallery's title and description are the picked theme's.
-                    let picked = matches!(r.ctl, Ctl::Gallery)
-                        .then(|| theme::THEMES.iter().find(|t| t.key == get(r.key)))
-                        .flatten();
-                    let title = picked.map_or(r.title, |t| t.name);
-                    let (desc, tone, mark) = self.desc(r, get, build);
-                    if desc.is_empty() {
-                        p.text(
-                            title,
-                            &f.body,
-                            x0 + 18.0,
-                            y + (h - 20.0) / 2.0,
-                            text_w,
-                            20.0,
-                            Align::Left,
-                            Color::white(0.95),
-                        );
-                    } else {
-                        p.text(title, &f.body, x0 + 18.0, y + 13.0, text_w, 20.0, Align::Left, Color::white(0.95));
-                        let mut dx = x0 + 18.0;
-                        if let Some(ok) = mark {
-                            let (mx, my) = (dx + 5.0, y + 43.0);
-                            if ok {
-                                p.line(mx - 4.0, my, mx - 1.2, my + 3.0, tone, 1.6);
-                                p.line(mx - 1.2, my + 3.0, mx + 4.5, my - 3.5, tone, 1.6);
-                            } else {
-                                p.line(mx - 3.5, my - 3.5, mx + 3.5, my + 3.5, tone, 1.6);
-                                p.line(mx - 3.5, my + 3.5, mx + 3.5, my - 3.5, tone, 1.6);
-                            }
-                            dx += 15.0;
-                        }
-                        let dw = text_w - (dx - x0 - 18.0);
-                        if matches!(
-                            r.ctl,
-                            Ctl::Board(_)
-                                | Ctl::Gallery
-                                | Ctl::Arrange
-                                | Ctl::Accents(_)
-                                | Ctl::PenCurve
-                                | Ctl::PenPad
-                                | Ctl::Tiles(_)
-                                | Ctl::Chips(_)
-                        ) {
-                            p.text(&desc, &f.small, dx, y + 34.0, dw, 18.0, Align::Left, tone);
-                        } else {
-                            // Wrapped onto as many lines as the row was sized for.
-                            let lines = ((h - row_h(r)) / LINE_H).round() as usize + 1;
-                            p.text_wrap(&desc, &f.small, dx, y + 35.0, dw, lines as f32 * LINE_H + 2.0, tone);
-                        }
-                    }
-                    let (cx, cy, cwid, ch) = self.ctl_rect(i, &r.ctl);
-                    let hovered = self.hovered == Some(Hit::Row(i));
-                    match r.ctl {
-                        Ctl::Toggle => {
-                            let on = get(r.key) == "true";
-                            // The knob slides (see `tick`).
-                            let t = {
-                                let mut knobs = self.knobs.borrow_mut();
-                                let e = knobs.entry(r.key).or_insert((on as u8 as f32, on as u8 as f32));
-                                e.1 = on as u8 as f32;
-                                ease(e.0)
-                            };
-                            let lit = self.glow(Hit::Row(i));
-                            p.rrect(cx, cy, cwid, ch, ch / 2.0, theme::accent().alpha(t * (0.9 + 0.1 * lit)));
-                            p.stroke_rrect(
-                                cx + 0.5,
-                                cy + 0.5,
-                                cwid - 1.0,
-                                ch - 1.0,
-                                ch / 2.0,
-                                Color::white((0.6 + 0.2 * lit) * (1.0 - t)),
-                                1.0,
-                            );
-                            let kr = 5.0 + t + 0.8 * lit;
-                            let kx = cx + ch / 2.0 + (cwid - ch) * t;
-                            p.circle(kx, cy + ch / 2.0, kr, Color::white(0.8 + 0.2 * t));
-                            let label = if on { "On" } else { "Off" };
-                            p.text(
-                                label,
-                                &f.body,
-                                cx - 40.0,
-                                cy - 4.0,
-                                32.0,
-                                ch + 8.0,
-                                Align::Right,
-                                Color::white(0.85),
-                            );
-                        }
-                        Ctl::Slider { min, max, unit, .. } => {
-                            let v = match self.drag {
-                                Some((d, v)) if d == i => v,
-                                _ => get(r.key).parse::<f32>().unwrap_or(min),
-                            };
-                            let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
-                            let ty = cy + ch / 2.0;
-                            let knob = if hovered || self.drag.is_some_and(|(d, _)| d == i) { 9.0 } else { 7.5 };
-                            p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
-                            p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
-                            p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
-                            p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
-                        }
-                        Ctl::Text { .. } => {
-                            p.rrect(cx, cy, cwid, ch, 6.0, Color(0.17, 0.17, 0.17, 1.0));
-                            p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.12), 1.0);
-                        }
-                        Ctl::Choice(opts) => {
-                            let current = get(r.key);
-                            p.rrect(cx, cy, cwid, ch, 6.0, Color::white(0.06));
-                            p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.10), 1.0);
-                            let seg = self.seg_w(i);
-                            for (j, (value, label)) in opts.iter().enumerate() {
-                                let sx = cx + j as f32 * seg;
-                                let on = current == *value;
-                                if on {
-                                    p.rrect(sx + 3.0, cy + 3.0, seg - 6.0, ch - 6.0, 4.0, theme::accent());
-                                }
-                                let c = Color::white(if on { 1.0 } else { 0.75 });
-                                p.text(label, &f.body, sx, cy, seg, ch, Align::Center, c);
-                            }
-                        }
-                        Ctl::Button(label) => {
-                            // As Windows' buttons: neutral, lighter under the pointer.
-                            let lit = self.glow(Hit::Row(i));
-                            p.rrect(cx, cy, cwid, ch, 5.0, Color::white(0.06 + 0.035 * lit));
-                            p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
-                            p.text(label, &f.body, cx, cy, cwid, ch, Align::Center, Color::white(0.95));
-                        }
-                        Ctl::Pick => {
-                            // As Windows' drop-down boxes.
-                            let lit = self.glow(Hit::Row(i));
-                            p.rrect(cx, cy, cwid, ch, 5.0, Color::white(0.06 + 0.035 * lit));
-                            p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
-                            let value = get(r.key);
-                            let value = if value.is_empty() { "Choose\u{2026}".to_string() } else { value };
-                            p.text(&value, &f.label, cx + 12.0, cy, cwid - 36.0, ch, Align::Left, Color::white(0.9));
-                            // A small chevron: the list opens on a click.
-                            let (vx, vy) = (cx + cwid - 18.0, cy + ch / 2.0);
-                            p.line(vx - 4.0, vy - 2.0, vx, vy + 2.0, Color::white(0.6), 1.5);
-                            p.line(vx, vy + 2.0, vx + 4.0, vy - 2.0, Color::white(0.6), 1.5);
-                        }
-                        Ctl::Gallery => {
-                            let picked = get(r.key);
-                            for (k, t) in theme::THEMES.iter().enumerate() {
-                                let (sx, sy, sw) = swatch_rect((cx, cy, cwid, ch), k);
-                                let on = t.key == picked;
-                                let over = self.hovered == Some(Hit::Swatch(i, k));
-                                // A sample of the glass over a colourful backdrop,
-                                // in the colour settings below.
-                                theme::preview(&p, &theme::resolve(*t), sx, sy, sw, SWATCH_PREVIEW, 10.0);
-                                if on {
-                                    p.stroke_rrect(
-                                        sx - 3.0,
-                                        sy - 3.0,
-                                        sw + 6.0,
-                                        SWATCH_PREVIEW + 6.0,
-                                        13.0,
-                                        theme::accent(),
-                                        2.0,
-                                    );
-                                } else if over {
-                                    p.stroke_rrect(
-                                        sx - 2.5,
-                                        sy - 2.5,
-                                        sw + 5.0,
-                                        SWATCH_PREVIEW + 5.0,
-                                        12.5,
-                                        Color::white(0.35),
-                                        1.0,
-                                    );
-                                }
-                                let a = if on {
-                                    0.95
-                                } else if over {
-                                    0.85
-                                } else {
-                                    0.65
-                                };
-                                p.text(
-                                    t.name,
-                                    &f.small,
-                                    sx - 4.0,
-                                    sy + SWATCH_PREVIEW + 4.0,
-                                    sw + 8.0,
-                                    18.0,
-                                    Align::Center,
-                                    Color::white(a),
-                                );
-                            }
-                        }
-                        Ctl::Accents(windows) => {
-                            let picked =
-                                if windows { win_accent_index(&get(r.key)) } else { accent_index(&get(r.key)) };
-                            let area = (cx, cy, cwid, ch);
-                            let custom = if windows {
-                                theme::parse_accent(&get(r.key)).filter(|_| picked == Some(CUSTOM_DOT))
-                            } else {
-                                custom_accent(&get(r.key))
-                            };
-                            for k in 0..=CUSTOM_DOT {
-                                let (dx, dy) = dot_at(area, k);
-                                let colour = match k {
-                                    0 if windows => theme::accent(),
-                                    0 => theme::windows_accent(),
-                                    CUSTOM_DOT => match custom {
-                                        Some(c) => {
-                                            let f = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
-                                            Color(f(16), f(8), f(0), 1.0)
-                                        }
-                                        None => Color::white(0.10),
-                                    },
-                                    k => {
-                                        let c = theme::PALETTE[k - 1].0;
-                                        let f = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
-                                        Color(f(16), f(8), f(0), 1.0)
-                                    }
-                                };
-                                let over = self.hovered == Some(Hit::Accent(i, k));
-                                let on = picked == Some(k);
-                                let rad = DOT / 2.0 - if on { 3.0 } else { 0.0 } + if over && !on { 1.0 } else { 0.0 };
-                                p.circle(dx, dy, rad, colour);
-                                if on {
-                                    p.stroke_circle(dx, dy, DOT / 2.0 + 1.0, Color::white(0.95), 2.0);
-                                    // A tick in the middle.
-                                    let ink = Color(0.0, 0.0, 0.0, 0.75);
-                                    p.line(dx - 5.0, dy, dx - 1.5, dy + 3.5, ink, 2.0);
-                                    p.line(dx - 1.5, dy + 3.5, dx + 5.5, dy - 4.0, ink, 2.0);
-                                } else if k == CUSTOM_DOT {
-                                    // Any colour: a plus, opening the picker.
-                                    p.stroke_circle(dx, dy, DOT / 2.0 - 0.5, Color::white(0.35), 1.0);
-                                    let ink = Color::white(0.9);
-                                    p.line(dx - 6.0, dy, dx + 6.0, dy, ink, 1.6);
-                                    p.line(dx, dy - 6.0, dx, dy + 6.0, ink, 1.6);
-                                } else if k == 0 && windows {
-                                    // Cascade's accent: a notch on it.
-                                    p.rrect(dx - 6.0, dy - 2.5, 12.0, 5.0, 2.5, Color::white(0.9));
-                                } else if k == 0 {
-                                    // The Windows accent: Windows' four panes on it.
-                                    let ink = Color::white(0.9);
-                                    for (ox, oy) in [(-5.0, -5.0), (0.5, -5.0), (-5.0, 0.5), (0.5, 0.5)] {
-                                        p.rrect(dx + ox, dy + oy, 4.5, 4.5, 0.5, ink);
-                                    }
-                                }
-                            }
-                        }
-                        Ctl::Board(b) => {
-                            let area = (cx, cy, cwid, ch);
-                            let mut lanes = b.read(get);
-                            let drag = self.tile_drag.filter(|d| d.row == i && d.moved);
-                            // While a tile is dragged, the others make room where it would land.
-                            let target = drag.map(|d| {
-                                for lane in &mut lanes {
-                                    lane.retain(|&n| n != d.item);
-                                }
-                                drop_slot(area, &lanes, d.at.0, d.at.1)
-                            });
-                            let hidden = lanes.len() - 1;
-                            for (j, lane) in lanes.iter().enumerate() {
-                                let lr = lane_rect(area, j);
-                                p.rrect(
-                                    lr.0,
-                                    lr.1,
-                                    lr.2,
-                                    lr.3,
-                                    10.0,
-                                    Color::white(if j == hidden { 0.02 } else { 0.035 }),
-                                );
-                                p.stroke_rrect(
-                                    lr.0 + 0.5,
-                                    lr.1 + 0.5,
-                                    lr.2 - 1.0,
-                                    lr.3 - 1.0,
-                                    10.0,
-                                    Color::white(0.06),
-                                    1.0,
-                                );
-                                p.text(
-                                    b.lanes()[j],
-                                    &f.small,
-                                    lr.0 + 14.0,
-                                    lr.1,
-                                    LANE_LABEL - 14.0,
-                                    lr.3,
-                                    Align::Left,
-                                    Color::white(0.5),
-                                );
-                                let mut slot = 0;
-                                for (k, &item) in lane.iter().enumerate() {
-                                    if target == Some((j, k)) {
-                                        slot += 1;
-                                    }
-                                    let (tx, ty) = tile_rect(lr, slot);
-                                    let pressed = self.tile_drag.is_some_and(|d| d.row == i && d.item == item);
-                                    let hovered = self.hovered == Some(Hit::Tile(i, j, k));
-                                    let bg = if pressed {
-                                        0.16
-                                    } else if hovered {
-                                        0.12
-                                    } else {
-                                        0.075
-                                    };
-                                    let a = if j == hidden { 0.45 } else { 1.0 };
-                                    draw_tile(&p, f, item, b.label(item), tx, ty, bg, a);
-                                    slot += 1;
-                                }
-                                if let Some((_, tk)) = target.filter(|&(tj, _)| tj == j) {
-                                    let (tx, ty) = tile_rect(lr, tk);
-                                    p.rrect(tx, ty, TILE_W, TILE_H, 9.0, theme::accent().alpha(0.14));
-                                    p.stroke_rrect(
-                                        tx + 0.75,
-                                        ty + 0.75,
-                                        TILE_W - 1.5,
-                                        TILE_H - 1.5,
-                                        9.0,
-                                        theme::accent(),
-                                        1.5,
-                                    );
-                                } else if lane.is_empty() {
-                                    let hint = if j == hidden { "Nothing hidden" } else { "Drag one here" };
-                                    let (tx, _) = tile_rect(lr, 0);
-                                    p.text(hint, &f.small, tx, lr.1, 200.0, lr.3, Align::Left, Color::white(0.3));
-                                }
-                            }
-                            // The dragged tile follows the pointer, lifted a little.
-                            if let Some(d) = drag {
-                                let (tx, ty) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
-                                p.rrect(tx + 2.0, ty + 4.0, TILE_W, TILE_H, 9.0, Color(0.0, 0.0, 0.0, 0.35));
-                                p.rrect(tx, ty, TILE_W, TILE_H, 9.0, Color(0.20, 0.20, 0.22, 1.0));
-                                draw_tile(&p, f, d.item, b.label(d.item), tx, ty, 0.06, 1.0);
-                                p.stroke_rrect(
-                                    tx + 0.75,
-                                    ty + 0.75,
-                                    TILE_W - 1.5,
-                                    TILE_H - 1.5,
-                                    9.0,
-                                    theme::accent(),
-                                    1.5,
-                                );
-                            }
-                        }
-                        Ctl::Arrange => {
-                            let area = (cx, cy, cwid, ch);
-                            p.rrect(cx, cy, cwid, ch, 10.0, Color::white(0.025));
-                            p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 10.0, Color::white(0.06), 1.0);
-                            let (list, chosen) = crate::winset::display::arrangement();
-                            let rects: Vec<RECT> = list.iter().map(|(_, r)| *r).collect();
-                            let (px, boxes) = screen_boxes(area, &rects);
-                            let drag = self.screen_drag.filter(|d| d.row == i && d.moved);
-                            let screen = |p: &Painter,
-                                          j: usize,
-                                          (bx, by, bw, bh): (f32, f32, f32, f32),
-                                          lifted: bool| {
-                                let picked = j == chosen;
-                                let hovered = self.hovered == Some(Hit::Screen(i, j));
-                                let fill = if lifted {
-                                    Color(0.22, 0.22, 0.25, 1.0)
-                                } else if picked {
-                                    theme::accent().alpha(0.30)
-                                } else {
-                                    Color::white(if hovered { 0.12 } else { 0.08 })
-                                };
-                                if lifted {
-                                    p.rrect(bx + 3.0, by + 5.0, bw, bh, 6.0, Color(0.0, 0.0, 0.0, 0.35));
-                                }
-                                p.rrect(bx, by, bw, bh, 6.0, fill);
-                                let (edge, thick) =
-                                    if picked || lifted { (theme::accent(), 2.0) } else { (Color::white(0.22), 1.0) };
-                                p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0, edge, thick);
-                                p.text(
-                                    &(j + 1).to_string(),
-                                    &f.big,
-                                    bx,
-                                    by,
-                                    bw,
-                                    bh - 6.0,
-                                    Align::Center,
-                                    Color::white(0.95),
-                                );
-                                if bh > 70.0 {
-                                    let name = if j == 0 { format!("{} (main)", list[j].0) } else { list[j].0.clone() };
-                                    p.text(
-                                        &name,
-                                        &f.small,
-                                        bx + 6.0,
-                                        by + bh - 24.0,
-                                        bw - 12.0,
-                                        18.0,
-                                        Align::Center,
-                                        Color::white(0.7),
-                                    );
-                                }
-                            };
-                            for (j, b) in boxes.iter().enumerate() {
-                                if drag.is_some_and(|d| d.screen == j) {
-                                    continue;
-                                }
-                                screen(&p, j, *b, false);
-                            }
-                            if let Some(d) = drag {
-                                let (dx, dy) = (d.at.0 - d.start.0, d.at.1 - d.start.1);
-                                if let (Some(b), Some(me)) = (boxes.get(d.screen), rects.get(d.screen)) {
-                                    // Where it will land, outlined, under the one being dragged.
-                                    let (left, top) = (me.left + (dx * px) as i32, me.top + (dy * px) as i32);
-                                    if let Some((sx, sy)) = crate::winset::display::snap(&rects, d.screen, left, top) {
-                                        let (gx, gy) =
-                                            (b.0 + (sx - me.left) as f32 / px, b.1 + (sy - me.top) as f32 / px);
-                                        p.rrect(gx, gy, b.2, b.3, 6.0, theme::accent().alpha(0.12));
-                                        p.stroke_rrect(
-                                            gx + 0.75,
-                                            gy + 0.75,
-                                            b.2 - 1.5,
-                                            b.3 - 1.5,
-                                            6.0,
-                                            theme::accent().alpha(0.7),
-                                            1.5,
-                                        );
-                                    }
-                                    screen(&p, d.screen, (b.0 + dx, b.1 + dy, b.2, b.3), true);
-                                }
-                            }
-                        }
-                        Ctl::PenCurve => {
-                            let curve = match self.pen_drag {
-                                Some((d, _, c)) if d == i => c,
-                                _ => PenCurve::read(get),
-                            };
-                            let dragging = self.pen_drag.map(|(d, w, _)| (d == i).then_some(w)).unwrap_or(None);
-                            let (gx, gy, gw, gh) = curve_plot((cx, cy, cwid, ch));
-                            let at = |u: f32, v: f32| (gx + u * gw, gy + gh - v * gh);
-                            p.rrect(gx, gy, gw, gh, 6.0, Color::white(0.03));
-                            p.stroke_rrect(gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, 6.0, Color::white(0.07), 1.0);
-                            for q in 1..4 {
-                                let t = q as f32 / 4.0;
-                                p.line(gx + gw * t, gy + 1.0, gx + gw * t, gy + gh - 1.0, Color::white(0.04), 1.0);
-                                p.line(gx + 1.0, gy + gh * t, gx + gw - 1.0, gy + gh * t, Color::white(0.04), 1.0);
-                            }
-                            // Straight through, for comparison.
-                            let (ax, ay) = at(0.0, 0.0);
-                            let (bx, by) = at(1.0, 1.0);
-                            p.line(ax, ay, bx, by, Color::white(0.10), 1.0);
-                            // The curve.
-                            let accent = theme::accent();
-                            let n = 64;
-                            let mut last = at(0.0, curve.at(0.0));
-                            for q in 1..=n {
-                                let u = q as f32 / n as f32;
-                                let next = at(u, curve.at(u));
-                                p.line(last.0, last.1, next.0, next.1, accent, 2.2);
-                                last = next;
-                            }
-                            // The pen now.
-                            let live = crate::tablet::live();
-                            if live.near {
-                                let (lx, ly) = at(live.level.clamp(0.0, 1.0), live.pressure);
-                                p.line(lx, gy + 2.0, lx, gy + gh - 2.0, accent.alpha(0.35), 1.0);
-                                p.circle(lx, ly, 5.0, if live.touching { accent } else { Color::white(0.6) });
-                            }
-                            // The points to drag.
-                            for (j, &(u, v)) in curve.points().iter().enumerate() {
-                                let (px, py) = at(u, v);
-                                let big = dragging == Some(j as u8);
-                                p.circle(px, py, if big { 8.0 } else { 6.5 }, Color::white(0.95));
-                                p.stroke_circle(px, py, if big { 8.0 } else { 6.5 }, accent, 2.0);
-                            }
-                            p.text("Lighter", &f.small, gx, gy + gh + 1.0, 80.0, 15.0, Align::Left, Color::white(0.4));
-                            p.text(
-                                "Harder",
-                                &f.small,
-                                gx + gw - 80.0,
-                                gy + gh + 1.0,
-                                80.0,
-                                15.0,
-                                Align::Right,
-                                Color::white(0.4),
-                            );
-                            // What it's set to, and what the pen's doing.
-                            let tx = gx + gw + 24.0;
-                            let tw = (cx + cwid - tx).max(0.0);
-                            let feel = match curve.firmness {
-                                v if v < 0.75 => "Soft",
-                                v if v > 1.35 => "Firm",
-                                _ => "Even",
-                            };
-                            let lines = [
-                                ("Starts drawing at", format!("{:.0}%", curve.tip * 100.0)),
-                                ("Feel", format!("{feel} ({:.1}\u{d7})", curve.firmness)),
-                                ("Full pressure at", format!("{:.0}%", curve.full * 100.0)),
-                            ];
-                            for (k, (name, value)) in lines.iter().enumerate() {
-                                let ly = gy + 4.0 + k as f32 * 40.0;
-                                p.text(name, &f.small, tx, ly, tw, 16.0, Align::Left, Color::white(0.55));
-                                p.text(value, &f.body, tx, ly + 16.0, tw, 20.0, Align::Left, Color::white(0.92));
-                            }
-                            let now = if !live.near {
-                                "Bring the pen to the tablet to see its pressure.".to_string()
-                            } else if live.touching {
-                                format!(
-                                    "Pen: {:.0}% pressed, {:.0}% to apps",
-                                    live.level * 100.0,
-                                    live.pressure * 100.0
-                                )
-                            } else {
-                                format!("Pen: hovering ({:.0}%)", live.level * 100.0)
-                            };
-                            p.text_wrap(&now, &f.small, tx, gy + 128.0, tw, 40.0, accent);
-                        }
-                        Ctl::PenPad => {
-                            p.rrect(cx, cy, cwid, ch, 8.0, Color(0.0, 0.0, 0.0, 0.16));
-                            p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 8.0, Color::white(0.08), 1.0);
-                            p.clip(cx, cy.max(TOP - 8.0), cwid, ch);
-                            let pad = self.pad.borrow();
-                            if pad.is_empty() {
-                                p.text(
-                                    "Draw here with the pen",
-                                    &f.body,
-                                    cx,
-                                    cy,
-                                    cwid,
-                                    ch,
-                                    Align::Center,
-                                    Color::white(0.3),
-                                );
-                            }
-                            let ink = Color::white(0.92);
-                            for line in pad.iter() {
-                                for w in line.windows(2) {
-                                    let ((x1, y1, p1), (x2, y2, p2)) = (w[0], w[1]);
-                                    let width = 0.8 + 9.0 * (p1 + p2) / 2.0;
-                                    p.line(cx + x1, cy + y1, cx + x2, cy + y2, ink, width);
-                                    p.circle(cx + x2, cy + y2, width / 2.0, ink);
-                                }
-                                if let Some(&(x1, y1, p1)) = line.first() {
-                                    p.circle(cx + x1, cy + y1, (0.8 + 9.0 * p1) / 2.0, ink);
-                                }
-                            }
-                            // Where the pen is over the pad.
-                            let live = crate::tablet::live();
-                            if live.near {
-                                let mut pt = POINT { x: live.x, y: live.y };
-                                unsafe {
-                                    let _ = ScreenToClient(self.hwnd, &mut pt);
-                                }
-                                let (lx, ly) = (pt.x as f32 / self.k, pt.y as f32 / self.k);
-                                if lx >= cx && lx < cx + cwid && ly >= cy && ly < cy + ch {
-                                    p.stroke_circle(lx, ly, 3.0 + 6.0 * live.pressure, theme::accent(), 1.5);
-                                }
-                            }
-                            p.unclip();
-                            let (bx, by, bw, bh) = pad_clear((cx, cy, cwid, ch));
-                            let lit = self.glow(Hit::Row(i));
-                            p.rrect(bx, by, bw, bh, 5.0, Color::white(0.06 + 0.03 * lit));
-                            p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.08), 1.0);
-                            p.text("Clear", &f.body, bx, by, bw, bh, Align::Center, Color::white(0.9));
-                        }
-                        Ctl::Tiles(_) | Ctl::Chips(_) => self.paint_picks(&p, f, i, r, get, wall),
-                        Ctl::More => {
-                            let open = self.expanded.contains(&self.section);
-                            let label = if open {
-                                "Show fewer".to_string()
-                            } else {
-                                let n = self.fit.borrow().more;
-                                if n == 1 {
-                                    "1 more setting".to_string()
-                                } else {
-                                    format!("{n} more settings")
-                                }
-                            };
-                            let lit = self.glow(Hit::Row(i));
-                            p.text(
-                                &label,
-                                &f.small,
-                                cx - 150.0,
-                                y,
-                                140.0,
-                                h,
-                                Align::Right,
-                                Color::white(0.55 + 0.25 * lit),
-                            );
-                            let (vx, vy) = (cx + cwid / 2.0, cy + ch / 2.0);
-                            let d = if open { -1.0 } else { 1.0 };
-                            let c = Color::white(0.7 + 0.25 * lit);
-                            p.line(vx - 5.0, vy - 2.5 * d, vx, vy + 2.5 * d, c, 1.5);
-                            p.line(vx, vy + 2.5 * d, vx + 5.0, vy - 2.5 * d, c, 1.5);
-                        }
-                        Ctl::Note | Ctl::Heading | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {}
-                    }
-                    let value = match self.drag {
-                        Some((d, v)) if d == i => format!("{v}"),
-                        _ => get(r.key),
-                    };
-                    if changed(r, &value).is_some() {
-                        let (rx, ry, rs) = self.reset_rect(i, &r.ctl);
-                        let (cx, cy) = (rx + rs / 2.0, ry + rs / 2.0);
-                        if self.hovered == Some(Hit::Reset(i)) {
-                            p.circle(cx, cy, rs / 2.0, Color::white(0.10));
-                        }
-                        // A circular "undo" arrow.
-                        let c = Color::white(0.75);
-                        p.arc(cx, cy, 6.0, -0.6, 4.1, c, 1.5);
-                        let (ax, ay) = (cx + 6.0 * (-0.6f32).cos(), cy + 6.0 * (-0.6f32).sin());
-                        p.polygon(&[(ax - 3.5, ay - 2.0), (ax + 2.5, ay - 3.5), (ax + 1.0, ay + 2.5)], c);
+                    p.faded((t * 1.4).min(1.0), side, y - 6.0, cwin - side, h + 12.0, || {
+                        self.paint_row(&p, f, i, r, y, h, get, wall, build)
+                    });
+                    if dx != 0.0 {
+                        p.translate(0.0, 0.0);
                     }
                     if grow < 1.0 {
                         p.unclip();
@@ -4500,6 +4290,563 @@ impl Settings {
             let _ = EndPaint(self.hwnd, &ps);
         }
         r
+    }
+
+    /// Draws row `i` (at `y`, `h` high): its card, title and description, and its control.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_row(
+        &self,
+        p: &Painter,
+        f: &Fonts,
+        i: usize,
+        r: &Row,
+        y: f32,
+        h: f32,
+        get: &dyn Fn(&str) -> String,
+        wall: Option<&ID2D1Bitmap>,
+        build: u32,
+    ) {
+        let x0 = self.x0();
+        let cw = self.content_w();
+        if bare(&r.ctl) {
+            self.paint_bare(p, f, i, r, get, wall);
+            return;
+        }
+        if matches!(r.ctl, Ctl::Heading) {
+            p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw, 24.0, Align::Left, Color::white(0.92));
+            return;
+        }
+        let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6);
+        // A card, as Windows 11's: a faint layer over the backdrop
+        // with a hairline edge, a touch lighter under the pointer.
+        if matches!(r.ctl, Ctl::More) {
+            // The fold: a quieter card, as Windows' expanders.
+            p.rrect(x0, y, cw, h, 6.0, Color::white(0.025 + 0.03 * lit));
+            p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color::white(0.06), 1.0);
+        } else {
+            p.rrect(x0, y, cw, h, 6.0, card_fill(lit));
+            p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+        }
+        let text_w = self.text_w(i, r);
+        // The gallery's title and description are the picked theme's.
+        let picked =
+            matches!(r.ctl, Ctl::Gallery).then(|| theme::THEMES.iter().find(|t| t.key == get(r.key))).flatten();
+        let title = picked.map_or(r.title, |t| t.name);
+        let (desc, tone, mark) = self.desc(r, get, build);
+        if desc.is_empty() {
+            p.text(title, &f.body, x0 + 18.0, y + (h - 20.0) / 2.0, text_w, 20.0, Align::Left, Color::white(0.95));
+        } else {
+            p.text(title, &f.body, x0 + 18.0, y + 13.0, text_w, 20.0, Align::Left, Color::white(0.95));
+            let mut dx = x0 + 18.0;
+            if let Some(ok) = mark {
+                let (mx, my) = (dx + 5.0, y + 43.0);
+                if ok {
+                    p.line(mx - 4.0, my, mx - 1.2, my + 3.0, tone, 1.6);
+                    p.line(mx - 1.2, my + 3.0, mx + 4.5, my - 3.5, tone, 1.6);
+                } else {
+                    p.line(mx - 3.5, my - 3.5, mx + 3.5, my + 3.5, tone, 1.6);
+                    p.line(mx - 3.5, my + 3.5, mx + 3.5, my - 3.5, tone, 1.6);
+                }
+                dx += 15.0;
+            }
+            let dw = text_w - (dx - x0 - 18.0);
+            if matches!(
+                r.ctl,
+                Ctl::Board(_)
+                    | Ctl::Gallery
+                    | Ctl::Arrange
+                    | Ctl::Accents(_)
+                    | Ctl::PenCurve
+                    | Ctl::PenPad
+                    | Ctl::Tiles(_)
+                    | Ctl::Chips(_)
+            ) {
+                p.text(&desc, &f.small, dx, y + 34.0, dw, 18.0, Align::Left, tone);
+            } else {
+                // Wrapped onto as many lines as the row was sized for.
+                let lines = ((h - row_h(r)) / LINE_H).round() as usize + 1;
+                p.text_wrap(&desc, &f.small, dx, y + 35.0, dw, lines as f32 * LINE_H + 2.0, tone);
+            }
+        }
+        let (cx, cy, cwid, ch) = self.ctl_rect(i, &r.ctl);
+        let hovered = self.hovered == Some(Hit::Row(i));
+        match r.ctl {
+            Ctl::Toggle => {
+                let on = get(r.key) == "true";
+                // The knob slides (see `tick`).
+                let t = {
+                    let mut knobs = self.knobs.borrow_mut();
+                    let e = knobs.entry(r.key).or_insert((on as u8 as f32, on as u8 as f32));
+                    e.1 = on as u8 as f32;
+                    ease(e.0)
+                };
+                let lit = self.glow(Hit::Row(i));
+                let held = self.fade(r.key, FADE_KNOB, self.pressed == Some(Hit::Row(i)));
+                draw_switch(p, cx, cy, t, lit, held);
+                let label = if on { "On" } else { "Off" };
+                p.text(label, &f.body, cx - 40.0, cy - 4.0, 32.0, ch + 8.0, Align::Right, Color::white(0.85));
+            }
+            Ctl::Slider { min, max, unit, .. } => {
+                let v = match self.drag {
+                    Some((d, v)) if d == i => v,
+                    _ => get(r.key).parse::<f32>().unwrap_or(min),
+                };
+                let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
+                let ty = cy + ch / 2.0;
+                let knob = 7.5 + 1.5 * self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
+                p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
+                p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
+                p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
+                p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
+            }
+            Ctl::Text { .. } => {
+                p.rrect(cx, cy, cwid, ch, 6.0, Color(0.17, 0.17, 0.17, 1.0));
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.12), 1.0);
+            }
+            Ctl::Choice(opts) => {
+                let current = get(r.key);
+                p.rrect(cx, cy, cwid, ch, 6.0, Color::white(0.06));
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.10), 1.0);
+                let seg = self.seg_w(i);
+                // The highlight slides to the option picked.
+                let picked = opts.iter().position(|(v, _)| current == *v);
+                if let Some(j) = picked {
+                    let at = self.slide(r.key, j as f32);
+                    p.rrect(cx + at * seg + 3.0, cy + 3.0, seg - 6.0, ch - 6.0, 4.0, theme::accent());
+                }
+                for (j, (value, label)) in opts.iter().enumerate() {
+                    let sx = cx + j as f32 * seg;
+                    let on = current == *value;
+                    let c = Color::white(if on { 1.0 } else { 0.75 });
+                    p.text(label, &f.body, sx, cy, seg, ch, Align::Center, c);
+                }
+            }
+            Ctl::Button(label) => {
+                // As Windows' buttons: neutral, lighter under the pointer, dimmer held down.
+                let lit = self.glow(Hit::Row(i));
+                let held = self.pressed == Some(Hit::Row(i));
+                let fill = if held { 0.035 } else { 0.06 + 0.035 * lit };
+                p.rrect(cx, cy, cwid, ch, 5.0, Color::white(fill));
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
+                p.text(label, &f.body, cx, cy, cwid, ch, Align::Center, Color::white(if held { 0.75 } else { 0.95 }));
+            }
+            Ctl::Pick => {
+                // As Windows' drop-down boxes.
+                let lit = self.glow(Hit::Row(i));
+                let held = self.pressed == Some(Hit::Row(i));
+                p.rrect(cx, cy, cwid, ch, 5.0, Color::white(if held { 0.035 } else { 0.06 + 0.035 * lit }));
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
+                let value = get(r.key);
+                let value = if value.is_empty() { "Choose\u{2026}".to_string() } else { value };
+                p.text(&value, &f.label, cx + 12.0, cy, cwid - 36.0, ch, Align::Left, Color::white(0.9));
+                // A small chevron: the list opens on a click.
+                let (vx, vy) = (cx + cwid - 18.0, cy + ch / 2.0);
+                p.line(vx - 4.0, vy - 2.0, vx, vy + 2.0, Color::white(0.6), 1.5);
+                p.line(vx, vy + 2.0, vx + 4.0, vy - 2.0, Color::white(0.6), 1.5);
+            }
+            Ctl::Gallery => {
+                let picked = get(r.key);
+                for (k, t) in theme::THEMES.iter().enumerate() {
+                    let (sx, sy, sw) = swatch_rect((cx, cy, cwid, ch), k);
+                    let on = t.key == picked;
+                    let over = self.hovered == Some(Hit::Swatch(i, k));
+                    let ring = self.fade(r.key, k, on);
+                    let hover = self.glow(Hit::Swatch(i, k)) * (1.0 - ring);
+                    // A sample of the glass over a colourful backdrop,
+                    // in the colour settings below (drawn once, see `thumb`).
+                    self.thumb(p, hash_of((r.key, k)), sx, sy, sw, SWATCH_PREVIEW, |q, tw, th| {
+                        theme::preview(q, &theme::resolve(*t), 0.0, 0.0, tw, th, 10.0)
+                    });
+                    if ring > 0.0 {
+                        // The ring closes in round the one picked.
+                        let g = 3.0 + 3.0 * (1.0 - ring);
+                        p.stroke_rrect(
+                            sx - g,
+                            sy - g,
+                            sw + g * 2.0,
+                            SWATCH_PREVIEW + g * 2.0,
+                            10.0 + g,
+                            theme::accent().alpha(ring),
+                            2.0,
+                        );
+                    }
+                    if hover > 0.0 {
+                        p.stroke_rrect(
+                            sx - 2.5,
+                            sy - 2.5,
+                            sw + 5.0,
+                            SWATCH_PREVIEW + 5.0,
+                            12.5,
+                            Color::white(0.35 * hover),
+                            1.0,
+                        );
+                    }
+                    let a = if on {
+                        0.95
+                    } else if over {
+                        0.85
+                    } else {
+                        0.65
+                    };
+                    p.text(
+                        t.name,
+                        &f.small,
+                        sx - 4.0,
+                        sy + SWATCH_PREVIEW + 4.0,
+                        sw + 8.0,
+                        18.0,
+                        Align::Center,
+                        Color::white(a),
+                    );
+                }
+            }
+            Ctl::Accents(windows) => {
+                let picked = if windows { win_accent_index(&get(r.key)) } else { accent_index(&get(r.key)) };
+                let area = (cx, cy, cwid, ch);
+                let custom = if windows {
+                    theme::parse_accent(&get(r.key)).filter(|_| picked == Some(CUSTOM_DOT))
+                } else {
+                    custom_accent(&get(r.key))
+                };
+                for k in 0..=CUSTOM_DOT {
+                    let (dx, dy) = dot_at(area, k);
+                    let colour = match k {
+                        0 if windows => theme::accent(),
+                        0 => theme::windows_accent(),
+                        CUSTOM_DOT => match custom {
+                            Some(c) => {
+                                let f = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
+                                Color(f(16), f(8), f(0), 1.0)
+                            }
+                            None => Color::white(0.10),
+                        },
+                        k => {
+                            let c = theme::PALETTE[k - 1].0;
+                            let f = |s: u32| ((c >> s) & 0xFF) as f32 / 255.0;
+                            Color(f(16), f(8), f(0), 1.0)
+                        }
+                    };
+                    let on = picked == Some(k);
+                    // The picked dot shrinks into its ring; one pointed at swells a little.
+                    let ring = self.fade(r.key, k, on);
+                    let over = self.glow(Hit::Accent(i, k)) * (1.0 - ring);
+                    let rad = DOT / 2.0 - 3.0 * ring + over;
+                    p.circle(dx, dy, rad, colour);
+                    if ring > 0.0 {
+                        p.stroke_circle(dx, dy, DOT / 2.0 + 1.0, Color::white(0.95 * ring), 2.0);
+                        // A tick in the middle.
+                        let ink = Color(0.0, 0.0, 0.0, 0.75 * ring);
+                        p.line(dx - 5.0, dy, dx - 1.5, dy + 3.5, ink, 2.0);
+                        p.line(dx - 1.5, dy + 3.5, dx + 5.5, dy - 4.0, ink, 2.0);
+                    }
+                    if on {
+                        // The tick says it's picked.
+                    } else if k == CUSTOM_DOT {
+                        // Any colour: a plus, opening the picker.
+                        p.stroke_circle(dx, dy, DOT / 2.0 - 0.5, Color::white(0.35), 1.0);
+                        let ink = Color::white(0.9);
+                        p.line(dx - 6.0, dy, dx + 6.0, dy, ink, 1.6);
+                        p.line(dx, dy - 6.0, dx, dy + 6.0, ink, 1.6);
+                    } else if k == 0 && windows {
+                        // Cascade's accent: a notch on it.
+                        p.rrect(dx - 6.0, dy - 2.5, 12.0, 5.0, 2.5, Color::white(0.9));
+                    } else if k == 0 {
+                        // The Windows accent: Windows' four panes on it.
+                        let ink = Color::white(0.9);
+                        for (ox, oy) in [(-5.0, -5.0), (0.5, -5.0), (-5.0, 0.5), (0.5, 0.5)] {
+                            p.rrect(dx + ox, dy + oy, 4.5, 4.5, 0.5, ink);
+                        }
+                    }
+                }
+            }
+            Ctl::Board(b) => {
+                let area = (cx, cy, cwid, ch);
+                let mut lanes = b.read(get);
+                let drag = self.tile_drag.filter(|d| d.row == i && d.moved);
+                // While a tile is dragged, the others make room where it would land.
+                let target = drag.map(|d| {
+                    for lane in &mut lanes {
+                        lane.retain(|&n| n != d.item);
+                    }
+                    drop_slot(area, &lanes, d.at.0, d.at.1)
+                });
+                let hidden = lanes.len() - 1;
+                for (j, lane) in lanes.iter().enumerate() {
+                    let lr = lane_rect(area, j);
+                    p.rrect(lr.0, lr.1, lr.2, lr.3, 10.0, Color::white(if j == hidden { 0.02 } else { 0.035 }));
+                    p.stroke_rrect(lr.0 + 0.5, lr.1 + 0.5, lr.2 - 1.0, lr.3 - 1.0, 10.0, Color::white(0.06), 1.0);
+                    p.text(
+                        b.lanes()[j],
+                        &f.small,
+                        lr.0 + 14.0,
+                        lr.1,
+                        LANE_LABEL - 14.0,
+                        lr.3,
+                        Align::Left,
+                        Color::white(0.5),
+                    );
+                    let mut slot = 0;
+                    for (k, &item) in lane.iter().enumerate() {
+                        if target == Some((j, k)) {
+                            slot += 1;
+                        }
+                        let (tx, ty) = tile_rect(lr, slot);
+                        let pressed = self.tile_drag.is_some_and(|d| d.row == i && d.item == item);
+                        let hovered = self.hovered == Some(Hit::Tile(i, j, k));
+                        let bg = if pressed {
+                            0.16
+                        } else if hovered {
+                            0.12
+                        } else {
+                            0.075
+                        };
+                        let a = if j == hidden { 0.45 } else { 1.0 };
+                        draw_tile(p, f, item, b.label(item), tx, ty, bg, a);
+                        slot += 1;
+                    }
+                    if let Some((_, tk)) = target.filter(|&(tj, _)| tj == j) {
+                        let (tx, ty) = tile_rect(lr, tk);
+                        p.rrect(tx, ty, TILE_W, TILE_H, 9.0, theme::accent().alpha(0.14));
+                        p.stroke_rrect(tx + 0.75, ty + 0.75, TILE_W - 1.5, TILE_H - 1.5, 9.0, theme::accent(), 1.5);
+                    } else if lane.is_empty() {
+                        let hint = if j == hidden { "Nothing hidden" } else { "Drag one here" };
+                        let (tx, _) = tile_rect(lr, 0);
+                        p.text(hint, &f.small, tx, lr.1, 200.0, lr.3, Align::Left, Color::white(0.3));
+                    }
+                }
+                // The dragged tile follows the pointer, lifted a little.
+                if let Some(d) = drag {
+                    let (tx, ty) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
+                    p.rrect(tx + 2.0, ty + 4.0, TILE_W, TILE_H, 9.0, Color(0.0, 0.0, 0.0, 0.35));
+                    p.rrect(tx, ty, TILE_W, TILE_H, 9.0, Color(0.20, 0.20, 0.22, 1.0));
+                    draw_tile(p, f, d.item, b.label(d.item), tx, ty, 0.06, 1.0);
+                    p.stroke_rrect(tx + 0.75, ty + 0.75, TILE_W - 1.5, TILE_H - 1.5, 9.0, theme::accent(), 1.5);
+                }
+            }
+            Ctl::Arrange => {
+                let area = (cx, cy, cwid, ch);
+                p.rrect(cx, cy, cwid, ch, 10.0, Color::white(0.025));
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 10.0, Color::white(0.06), 1.0);
+                let (list, chosen) = crate::winset::display::arrangement();
+                let rects: Vec<RECT> = list.iter().map(|(_, r)| *r).collect();
+                let (px, boxes) = screen_boxes(area, &rects);
+                let drag = self.screen_drag.filter(|d| d.row == i && d.moved);
+                let screen = |p: &Painter, j: usize, (bx, by, bw, bh): (f32, f32, f32, f32), lifted: bool| {
+                    let picked = j == chosen;
+                    let hovered = self.hovered == Some(Hit::Screen(i, j));
+                    let fill = if lifted {
+                        Color(0.22, 0.22, 0.25, 1.0)
+                    } else if picked {
+                        theme::accent().alpha(0.30)
+                    } else {
+                        Color::white(if hovered { 0.12 } else { 0.08 })
+                    };
+                    if lifted {
+                        p.rrect(bx + 3.0, by + 5.0, bw, bh, 6.0, Color(0.0, 0.0, 0.0, 0.35));
+                    }
+                    p.rrect(bx, by, bw, bh, 6.0, fill);
+                    let (edge, thick) =
+                        if picked || lifted { (theme::accent(), 2.0) } else { (Color::white(0.22), 1.0) };
+                    p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0, edge, thick);
+                    p.text(&(j + 1).to_string(), &f.big, bx, by, bw, bh - 6.0, Align::Center, Color::white(0.95));
+                    if bh > 70.0 {
+                        let name = if j == 0 { format!("{} (main)", list[j].0) } else { list[j].0.clone() };
+                        p.text(
+                            &name,
+                            &f.small,
+                            bx + 6.0,
+                            by + bh - 24.0,
+                            bw - 12.0,
+                            18.0,
+                            Align::Center,
+                            Color::white(0.7),
+                        );
+                    }
+                };
+                for (j, b) in boxes.iter().enumerate() {
+                    if drag.is_some_and(|d| d.screen == j) {
+                        continue;
+                    }
+                    screen(p, j, *b, false);
+                }
+                if let Some(d) = drag {
+                    let (dx, dy) = (d.at.0 - d.start.0, d.at.1 - d.start.1);
+                    if let (Some(b), Some(me)) = (boxes.get(d.screen), rects.get(d.screen)) {
+                        // Where it will land, outlined, under the one being dragged.
+                        let (left, top) = (me.left + (dx * px) as i32, me.top + (dy * px) as i32);
+                        if let Some((sx, sy)) = crate::winset::display::snap(&rects, d.screen, left, top) {
+                            let (gx, gy) = (b.0 + (sx - me.left) as f32 / px, b.1 + (sy - me.top) as f32 / px);
+                            p.rrect(gx, gy, b.2, b.3, 6.0, theme::accent().alpha(0.12));
+                            p.stroke_rrect(
+                                gx + 0.75,
+                                gy + 0.75,
+                                b.2 - 1.5,
+                                b.3 - 1.5,
+                                6.0,
+                                theme::accent().alpha(0.7),
+                                1.5,
+                            );
+                        }
+                        screen(p, d.screen, (b.0 + dx, b.1 + dy, b.2, b.3), true);
+                    }
+                }
+            }
+            Ctl::PenCurve => {
+                let curve = match self.pen_drag {
+                    Some((d, _, c)) if d == i => c,
+                    _ => PenCurve::read(get),
+                };
+                let dragging = self.pen_drag.map(|(d, w, _)| (d == i).then_some(w)).unwrap_or(None);
+                let (gx, gy, gw, gh) = curve_plot((cx, cy, cwid, ch));
+                let at = |u: f32, v: f32| (gx + u * gw, gy + gh - v * gh);
+                p.rrect(gx, gy, gw, gh, 6.0, Color::white(0.03));
+                p.stroke_rrect(gx + 0.5, gy + 0.5, gw - 1.0, gh - 1.0, 6.0, Color::white(0.07), 1.0);
+                for q in 1..4 {
+                    let t = q as f32 / 4.0;
+                    p.line(gx + gw * t, gy + 1.0, gx + gw * t, gy + gh - 1.0, Color::white(0.04), 1.0);
+                    p.line(gx + 1.0, gy + gh * t, gx + gw - 1.0, gy + gh * t, Color::white(0.04), 1.0);
+                }
+                // Straight through, for comparison.
+                let (ax, ay) = at(0.0, 0.0);
+                let (bx, by) = at(1.0, 1.0);
+                p.line(ax, ay, bx, by, Color::white(0.10), 1.0);
+                // The curve.
+                let accent = theme::accent();
+                let n = 64;
+                let mut last = at(0.0, curve.at(0.0));
+                for q in 1..=n {
+                    let u = q as f32 / n as f32;
+                    let next = at(u, curve.at(u));
+                    p.line(last.0, last.1, next.0, next.1, accent, 2.2);
+                    last = next;
+                }
+                // The pen now.
+                let live = crate::tablet::live();
+                if live.near {
+                    let (lx, ly) = at(live.level.clamp(0.0, 1.0), live.pressure);
+                    p.line(lx, gy + 2.0, lx, gy + gh - 2.0, accent.alpha(0.35), 1.0);
+                    p.circle(lx, ly, 5.0, if live.touching { accent } else { Color::white(0.6) });
+                }
+                // The points to drag.
+                for (j, &(u, v)) in curve.points().iter().enumerate() {
+                    let (px, py) = at(u, v);
+                    let big = dragging == Some(j as u8);
+                    p.circle(px, py, if big { 8.0 } else { 6.5 }, Color::white(0.95));
+                    p.stroke_circle(px, py, if big { 8.0 } else { 6.5 }, accent, 2.0);
+                }
+                p.text("Lighter", &f.small, gx, gy + gh + 1.0, 80.0, 15.0, Align::Left, Color::white(0.4));
+                p.text("Harder", &f.small, gx + gw - 80.0, gy + gh + 1.0, 80.0, 15.0, Align::Right, Color::white(0.4));
+                // What it's set to, and what the pen's doing.
+                let tx = gx + gw + 24.0;
+                let tw = (cx + cwid - tx).max(0.0);
+                let feel = match curve.firmness {
+                    v if v < 0.75 => "Soft",
+                    v if v > 1.35 => "Firm",
+                    _ => "Even",
+                };
+                let lines = [
+                    ("Starts drawing at", format!("{:.0}%", curve.tip * 100.0)),
+                    ("Feel", format!("{feel} ({:.1}\u{d7})", curve.firmness)),
+                    ("Full pressure at", format!("{:.0}%", curve.full * 100.0)),
+                ];
+                for (k, (name, value)) in lines.iter().enumerate() {
+                    let ly = gy + 4.0 + k as f32 * 40.0;
+                    p.text(name, &f.small, tx, ly, tw, 16.0, Align::Left, Color::white(0.55));
+                    p.text(value, &f.body, tx, ly + 16.0, tw, 20.0, Align::Left, Color::white(0.92));
+                }
+                let now = if !live.near {
+                    "Bring the pen to the tablet to see its pressure.".to_string()
+                } else if live.touching {
+                    format!("Pen: {:.0}% pressed, {:.0}% to apps", live.level * 100.0, live.pressure * 100.0)
+                } else {
+                    format!("Pen: hovering ({:.0}%)", live.level * 100.0)
+                };
+                p.text_wrap(&now, &f.small, tx, gy + 128.0, tw, 40.0, accent);
+            }
+            Ctl::PenPad => {
+                p.rrect(cx, cy, cwid, ch, 8.0, Color(0.0, 0.0, 0.0, 0.16));
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 8.0, Color::white(0.08), 1.0);
+                p.clip(cx, cy.max(TOP - 8.0), cwid, ch);
+                let pad = self.pad.borrow();
+                if pad.is_empty() {
+                    p.text("Draw here with the pen", &f.body, cx, cy, cwid, ch, Align::Center, Color::white(0.3));
+                }
+                let ink = Color::white(0.92);
+                for line in pad.iter() {
+                    for w in line.windows(2) {
+                        let ((x1, y1, p1), (x2, y2, p2)) = (w[0], w[1]);
+                        let width = 0.8 + 9.0 * (p1 + p2) / 2.0;
+                        p.line(cx + x1, cy + y1, cx + x2, cy + y2, ink, width);
+                        p.circle(cx + x2, cy + y2, width / 2.0, ink);
+                    }
+                    if let Some(&(x1, y1, p1)) = line.first() {
+                        p.circle(cx + x1, cy + y1, (0.8 + 9.0 * p1) / 2.0, ink);
+                    }
+                }
+                // Where the pen is over the pad.
+                let live = crate::tablet::live();
+                if live.near {
+                    let mut pt = POINT { x: live.x, y: live.y };
+                    unsafe {
+                        let _ = ScreenToClient(self.hwnd, &mut pt);
+                    }
+                    let (lx, ly) = (pt.x as f32 / self.k, pt.y as f32 / self.k);
+                    if lx >= cx && lx < cx + cwid && ly >= cy && ly < cy + ch {
+                        p.stroke_circle(lx, ly, 3.0 + 6.0 * live.pressure, theme::accent(), 1.5);
+                    }
+                }
+                p.unclip();
+                let (bx, by, bw, bh) = pad_clear((cx, cy, cwid, ch));
+                let lit = self.glow(Hit::Row(i));
+                p.rrect(bx, by, bw, bh, 5.0, Color::white(0.06 + 0.03 * lit));
+                p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.08), 1.0);
+                p.text("Clear", &f.body, bx, by, bw, bh, Align::Center, Color::white(0.9));
+            }
+            Ctl::Tiles(_) | Ctl::Chips(_) => self.paint_picks(p, f, i, r, get, wall),
+            Ctl::More => {
+                let open = self.expanded.contains(&self.section);
+                let label = if open {
+                    "Show fewer".to_string()
+                } else {
+                    let n = self.fit.borrow().more;
+                    if n == 1 {
+                        "1 more setting".to_string()
+                    } else {
+                        format!("{n} more settings")
+                    }
+                };
+                let lit = self.glow(Hit::Row(i));
+                p.text(&label, &f.small, cx - 150.0, y, 140.0, h, Align::Right, Color::white(0.55 + 0.25 * lit));
+                let (vx, vy) = (cx + cwid / 2.0, cy + ch / 2.0);
+                let c = Color::white(0.7 + 0.25 * lit);
+                // The chevron turns over as the fold opens and closes.
+                let turn = self.fade(r.key, 0, open) * 180.0;
+                p.rotated(turn, vx, vy, || {
+                    p.line(vx - 5.0, vy - 2.5, vx, vy + 2.5, c, 1.5);
+                    p.line(vx, vy + 2.5, vx + 5.0, vy - 2.5, c, 1.5);
+                });
+            }
+            Ctl::Note | Ctl::Heading | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {}
+        }
+        let value = match self.drag {
+            Some((d, v)) if d == i => format!("{v}"),
+            _ => get(r.key),
+        };
+        // The reset button fades in once the setting is off its default, and out when back.
+        let shown = self.fade(r.key, FADE_RESET, changed(r, &value).is_some());
+        if shown > 0.0 {
+            let (rx, ry, rs) = self.reset_rect(i, &r.ctl);
+            let (cx, cy) = (rx + rs / 2.0, ry + rs / 2.0);
+            let lit = self.glow(Hit::Reset(i));
+            if lit > 0.0 {
+                p.circle(cx, cy, rs / 2.0, Color::white(0.10 * lit * shown));
+            }
+            // A circular "undo" arrow.
+            let c = Color::white(0.75 * shown);
+            p.arc(cx, cy, 6.0, -0.6, 4.1, c, 1.5);
+            let (ax, ay) = (cx + 6.0 * (-0.6f32).cos(), cy + 6.0 * (-0.6f32).sin());
+            p.polygon(&[(ax - 3.5, ay - 2.0), (ax + 2.5, ay - 3.5), (ax + 1.0, ay + 2.5)], c);
+        }
     }
 }
 
@@ -4526,6 +4873,9 @@ const APPLY_W: f32 = 660.0;
 const APPLY_PART_H: f32 = 44.0;
 /// How long a look's Undo is offered.
 const TOAST_S: f32 = 20.0;
+/// How long the Apply box takes to open, and to fade away.
+const APPLY_IN_S: f32 = 0.22;
+const APPLY_OUT_S: f32 = 0.14;
 /// How long a moving card's picture takes to play once.
 const PLAY_S: f32 = 2.4;
 
@@ -4625,26 +4975,49 @@ fn columns(w: f32, min: f32, most: usize) -> (usize, f32) {
     (cols, (w - GRID_GAP * (cols - 1) as f32) / cols as f32)
 }
 
+/// How tall "Your looks" is with none saved.
+const LOOKS_EMPTY_H: f32 = 56.0;
+
+/// Between colours `a` and `b`, `t` of the way.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
+}
+
+/// A saved look's delete button, in the corner of its card at (x, y), `w` wide: (x, y, size).
+fn look_del_rect(x: f32, y: f32, w: f32) -> (f32, f32, f32) {
+    (x + w - 40.0, y + 14.0, 26.0)
+}
+
 /// The Apply box: a look clicked in the gallery, and which of its parts to take.
 struct ApplyBox {
     look: usize,
     parts: [bool; 6],
 }
 
+/// A deleted look, to write back: its file's name, its name, its values.
+type SavedLook = (String, String, Vec<(&'static str, String)>);
+
 /// "Applied …", with what Undo puts back.
 struct Toast {
     text: String,
     undo: Vec<(&'static str, String)>,
+    /// A deleted look to write back (its file's name, its name, its values).
+    restore: Option<SavedLook>,
     at: Instant,
 }
 
-/// Draws a switch (as the rows' toggles are), `t` of the way on.
-fn draw_switch(p: &Painter, x: f32, y: f32, t: f32, lit: f32) {
+/// Draws a switch, `t` of the way on (eased), `lit` under the pointer and
+/// `held` down. As Windows 11's: the knob stretches as it travels, and
+/// while it's held.
+fn draw_switch(p: &Painter, x: f32, y: f32, t: f32, lit: f32, held: f32) {
     let (w, h) = (40.0, 20.0);
     p.rrect(x, y, w, h, h / 2.0, theme::accent().alpha(t * (0.9 + 0.1 * lit)));
     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h / 2.0, Color::white((0.6 + 0.2 * lit) * (1.0 - t)), 1.0);
     let kr = 5.0 + t + 0.8 * lit;
-    p.circle(x + h / 2.0 + (w - h) * t, y + h / 2.0, kr, Color::white(0.8 + 0.2 * t));
+    let stretch = 4.0 * t * (1.0 - t) * 4.0 + 3.0 * held;
+    // Stretched towards the side it's going to.
+    let kx = x + h / 2.0 + (w - h) * t - stretch * t;
+    p.rrect(kx - kr, y + h / 2.0 - kr, kr * 2.0 + stretch, kr * 2.0, kr, Color::white(0.8 + 0.2 * t));
 }
 
 impl Settings {
@@ -4737,13 +5110,12 @@ impl Settings {
         chips.iter().filter(|(k, _)| shown(self.section, k, get)).copied().collect()
     }
 
-    /// Looks for a gallery row (built-in only, or saved ones too).
-    fn looks(&self, builtin: bool) -> Vec<library::AnyLook> {
-        let mut all = library::all_looks();
-        if builtin {
-            all.truncate(library::LOOKS.len());
-        }
-        all
+    /// Looks for a gallery row: the built-in ones, or those saved.
+    fn looks(&self, builtin: bool) -> LookList {
+        let all = library::all_looks();
+        let n = library::LOOKS.len().min(all.len());
+        let (from, to) = if builtin { (0, n) } else { (n, all.len()) };
+        LookList { all, from, to }
     }
 
     /// Grid of a row's items: (columns, item width, item height).
@@ -4813,7 +5185,7 @@ impl Settings {
         let rows = n.div_ceil(cols.max(1));
         let top = if let Ctl::Cards(s) = r.ctl { self.shelf_top(s) } else { 0.0 };
         if n == 0 {
-            return top + 40.0;
+            return top + if matches!(r.ctl, Ctl::Looks(_)) { LOOKS_EMPTY_H } else { 40.0 };
         }
         top + rows as f32 * (h + GRID_GAP) - GRID_GAP
     }
@@ -4848,9 +5220,9 @@ impl Settings {
                 for k in 0..n {
                     let (x, y) = cell(area, cols, w, h, k);
                     if inside(x, y, w, h) {
-                        if let Ctl::Looks(b) = r.ctl {
-                            let saved = k >= library::LOOKS.len() && !b;
-                            if saved && inside(x + w - 34.0, y + 14.0, 22.0, 22.0) {
+                        if let Ctl::Looks(false) = r.ctl {
+                            let (dx, dy, ds) = look_del_rect(x, y, w);
+                            if inside(dx, dy, ds, ds) {
                                 return Some(Hit::LookDel(i, k));
                             }
                         }
@@ -4922,7 +5294,9 @@ impl Settings {
                         for (p, on) in parts.iter_mut().enumerate() {
                             *on = !library::part_hand_set(p, get) || library::part_matches(p, &look.values, get);
                         }
-                        self.apply = Some(ApplyBox { look: k, parts });
+                        self.apply = Some(ApplyBox { look: looks.index(k), parts });
+                        self.apply_since = Instant::now();
+                        self.apply_closing = None;
                         self.hovered = None;
                         self.invalidate();
                         None
@@ -4933,9 +5307,17 @@ impl Settings {
             Hit::LookDel(i, k) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let Ctl::Looks(b) = r.ctl else { return None };
-                if let Some(file) = self.looks(b).get(k).and_then(|l| l.file.clone()) {
-                    library::delete(&file);
-                }
+                let looks = self.looks(b);
+                let look = looks.get(k)?;
+                let file = look.file.clone()?;
+                // Kept for the toast's Undo, which writes it back.
+                let restore = file
+                    .file_stem()
+                    .map(|stem| (stem.to_string_lossy().into_owned(), look.name.clone(), look.values.clone()));
+                let text = format!("Deleted {}", look.name);
+                drop(looks);
+                library::delete(&file);
+                self.toast = Some(Toast { text, undo: Vec::new(), restore, at: Instant::now() });
                 self.fit.borrow_mut().section = None;
                 self.hovered = None;
                 self.invalidate();
@@ -4971,12 +5353,13 @@ impl Settings {
                 None
             }
             Hit::ApplyCancel => {
-                self.apply = None;
+                self.apply_closing = self.apply.take().map(|b| (b, Instant::now()));
                 self.invalidate();
                 None
             }
             Hit::ApplyOk => {
                 let b = self.apply.take()?;
+                self.apply_closing = Some((ApplyBox { look: b.look, parts: b.parts }, Instant::now()));
                 self.invalidate();
                 let looks = library::all_looks();
                 let look = looks.get(b.look)?;
@@ -4998,14 +5381,28 @@ impl Settings {
                 if look.file.as_ref().is_none_or(|f| f.file_stem().is_none_or(|s| s != "before")) {
                     let before: Vec<_> = library::look_keys().map(|k| (k, get(k))).collect();
                     library::save("before", &format!("Before {}", look.name), &before);
+                    // Saved looks are listed afresh: the fading box keeps showing this one.
+                    let (name, file) = (look.name.clone(), look.file.clone());
+                    if let Some((closing, _)) = &mut self.apply_closing {
+                        let all = library::all_looks();
+                        if let Some(j) = all.iter().position(|l| l.name == name && l.file == file) {
+                            closing.look = j;
+                        }
+                    }
                 }
                 self.fit.borrow_mut().section = None;
-                self.toast = Some(Toast { text: format!("Applied {}", look.name), undo, at: Instant::now() });
+                self.toast =
+                    Some(Toast { text: format!("Applied {}", look.name), undo, restore: None, at: Instant::now() });
                 Some(Change::Many(values))
             }
             Hit::Undo => {
                 let t = self.toast.take()?;
                 self.invalidate();
+                if let Some((file, name, values)) = t.restore {
+                    library::save(&file, &name, &values);
+                    self.fit.borrow_mut().section = None;
+                    return None;
+                }
                 Some(Change::Many(t.undo))
             }
             Hit::SetupBack => {
@@ -5060,11 +5457,16 @@ impl Settings {
             "look_save" => {
                 let name = library::save_current(get);
                 self.fit.borrow_mut().section = None;
-                self.toast = Some(Toast { text: format!("Saved as {name}"), undo: Vec::new(), at: Instant::now() });
+                self.toast = Some(Toast {
+                    text: format!("Saved as {name}"),
+                    undo: Vec::new(),
+                    restore: None,
+                    at: Instant::now(),
+                });
                 self.invalidate();
                 Some(None)
             }
-            "setup_run" => {
+            "setup_run" | "setup_again" => {
                 self.start_setup();
                 Some(None)
             }
@@ -5115,7 +5517,7 @@ impl Settings {
     /// The toast's Undo button (x, y, w, h), if there's one showing.
     fn undo_rect(&self) -> Option<(f32, f32, f32, f32)> {
         let t = self.toast.as_ref()?;
-        if t.undo.is_empty() {
+        if t.undo.is_empty() && t.restore.is_none() {
             return None;
         }
         let (x, y, w, h) = self.toast_rect();
@@ -5185,9 +5587,17 @@ impl Settings {
         match r.ctl {
             Ctl::Preview(start) => {
                 let (x, y, w, h) = area;
-                p.clip(x, y, w, h);
-                library::desk(p, x, y, w, h, get, &library::Desk { wall, start, bar: 1.3, ..library::Desk::default() });
-                p.unclip();
+                self.thumb(p, hash_of((r.key, start, wall.is_some())), x, y, w, h, |q, tw, th| {
+                    library::desk(
+                        q,
+                        0.0,
+                        0.0,
+                        tw,
+                        th,
+                        get,
+                        &library::Desk { wall, start, bar: 1.3, ..library::Desk::default() },
+                    );
+                });
                 p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color::white(0.10), 1.0);
                 p.text("Live preview", &f.small, x + 10.0, y + 8.0, 200.0, 16.0, Align::Left, Color::white(0.75));
             }
@@ -5196,88 +5606,136 @@ impl Settings {
                 for (k, (label, page)) in links.iter().enumerate() {
                     let (x, y) = cell(area, cols, w, h, k);
                     let lit = self.glow(Hit::Pick(i, k));
-                    p.rrect(x, y, w, h, 7.0, card_fill(lit));
+                    let held = self.pressed == Some(Hit::Pick(i, k));
+                    // Lifts a little under the pointer, and settles back when pressed.
+                    let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
+                    p.rrect(x, y, w, h, 7.0, card_fill(if held { lit * 0.4 } else { lit }));
                     let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
-                    p.clip(px, py, pw, ph);
                     let tone = k;
-                    match *page {
-                        3 => library::desk(
-                            p,
-                            px,
-                            py,
-                            pw,
-                            ph,
-                            get,
-                            &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
-                        ),
-                        4 => library::desk(
-                            p,
-                            px,
-                            py,
-                            pw,
-                            ph,
-                            get,
-                            &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
-                        ),
-                        2 => {
-                            library::wallpaper(p, px, py, pw, ph, wall, tone);
-                            library::notch(p, px, py, pw, ph, get, 2.2);
+                    let page = *page;
+                    self.thumb(p, hash_of((r.key, k, wall.is_some())), px, py, pw, ph, |q, pw, ph| {
+                        let (px, py) = (0.0, 0.0);
+                        match page {
+                            3 => library::desk(
+                                q,
+                                px,
+                                py,
+                                pw,
+                                ph,
+                                get,
+                                &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
+                            ),
+                            4 => library::desk(
+                                q,
+                                px,
+                                py,
+                                pw,
+                                ph,
+                                get,
+                                &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
+                            ),
+                            2 => {
+                                library::wallpaper(q, px, py, pw, ph, wall, tone);
+                                library::notch(q, px, py, pw, ph, get, 2.2);
+                            }
+                            page::MOTION => library::art(q, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
+                            page::FEATURES => library::art(q, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
+                            _ => {
+                                library::wallpaper(q, px, py, pw, ph, wall, tone);
+                                library::glass_panel(q, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
+                            }
                         }
-                        page::MOTION => library::art(p, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
-                        page::FEATURES => library::art(p, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
-                        _ => {
-                            library::wallpaper(p, px, py, pw, ph, wall, tone);
-                            library::glass_panel(p, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
-                        }
-                    }
-                    p.unclip();
+                    });
                     p.text(label, &f.body, x, y + h - 30.0, w, 26.0, Align::Center, Color::white(0.85 + 0.1 * lit));
                 }
             }
             Ctl::Looks(builtin) => {
                 let (cols, w, h) = self.grid(r, get);
-                for (k, look) in self.looks(builtin).iter().enumerate() {
+                let looks = self.looks(builtin);
+                if looks.len() == 0 {
+                    let (ax, ay, aw, _) = area;
+                    p.stroke_rrect(ax + 0.5, ay + 0.5, aw - 1.0, LOOKS_EMPTY_H - 1.0, 8.0, Color::white(0.10), 1.0);
+                    p.text(
+                        "Nothing saved yet. Save my current look, below, keeps how Cascade looks now.",
+                        &f.body,
+                        ax + 18.0,
+                        ay,
+                        aw - 36.0,
+                        LOOKS_EMPTY_H,
+                        Align::Left,
+                        Color::white(0.55),
+                    );
+                }
+                for (k, look) in looks.iter().enumerate() {
                     let (x, y) = cell(area, cols, w, h, k);
-                    let lit = self.glow(Hit::Pick(i, k));
-                    let current = library::in_use(&look.values, get);
-                    p.rrect(x, y, w, h, 8.0, card_fill(lit));
-                    if current {
-                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, theme::accent(), 1.5);
-                    } else {
-                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.1 * lit), 1.0);
+                    let lit = self.glow(Hit::Pick(i, k)).max(self.glow(Hit::LookDel(i, k)));
+                    let held = self.pressed == Some(Hit::Pick(i, k));
+                    let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
+                    // "In use" eases over to the look just applied.
+                    let on = self.fade(r.key, k, library::in_use(&look.values, get));
+                    p.rrect(x, y, w, h, 8.0, card_fill(if held { lit * 0.4 } else { lit }));
+                    p.stroke_rrect(
+                        x + 0.5,
+                        y + 0.5,
+                        w - 1.0,
+                        h - 1.0,
+                        8.0,
+                        Color::white((0.04 + 0.1 * lit) * (1.0 - on)),
+                        1.0,
+                    );
+                    if on > 0.0 {
+                        p.stroke_rrect(x + 0.75, y + 0.75, w - 1.5, h - 1.5, 8.0, theme::accent().alpha(on), 1.5);
                     }
                     let (px, py, pw, ph) = (x + 8.0, y + 8.0, w - 16.0, w * 0.56 - 8.0);
+                    let tone = looks.index(k);
                     let over = |key: &str| {
                         look.values.iter().find(|(s, _)| *s == key).map_or_else(|| get(key), |(_, v)| v.clone())
                     };
-                    library::desk(
-                        p,
-                        px,
-                        py,
-                        pw,
-                        ph,
-                        &over,
-                        &library::Desk { wall, tone: k, ..library::Desk::default() },
-                    );
-                    if current {
+                    self.thumb(p, hash_of((r.key, tone, &look.name, wall.is_some())), px, py, pw, ph, |q, tw, th| {
+                        library::desk(
+                            q,
+                            0.0,
+                            0.0,
+                            tw,
+                            th,
+                            &over,
+                            &library::Desk { wall, tone, ..library::Desk::default() },
+                        );
+                    });
+                    if on > 0.0 {
                         let label = if self.in_setup() { "Picked" } else { "In use" };
-                        p.rrect(px + 8.0, py + 8.0, 64.0, 20.0, 10.0, Color(0.04, 0.06, 0.09, 0.78));
-                        p.text(label, &f.label, px + 8.0, py + 8.0, 64.0, 20.0, Align::Center, theme::accent());
+                        p.rrect(px + 8.0, py + 8.0, 64.0, 20.0, 10.0, Color(0.04, 0.06, 0.09, 0.78 * on));
+                        p.text(
+                            label,
+                            &f.label,
+                            px + 8.0,
+                            py + 8.0,
+                            64.0,
+                            20.0,
+                            Align::Center,
+                            theme::accent().alpha(on),
+                        );
                     }
                     let ty = py + ph + 10.0;
                     p.text(&look.name, &f.title, x + 12.0, ty, w - 24.0, 20.0, Align::Left, Color::white(0.95));
                     p.text_wrap(&look.about, &f.small, x + 12.0, ty + 22.0, w - 24.0, 32.0, Color::white(0.6));
-                    if look.file.is_some()
-                        && !builtin
-                        && self
-                            .hovered
-                            .is_some_and(|h| matches!(h, Hit::Pick(a, b) | Hit::LookDel(a, b) if a == i && b == k))
-                    {
-                        let (dx, dy) = (x + w - 34.0, y + 14.0);
-                        let on = self.hovered == Some(Hit::LookDel(i, k));
-                        p.circle(dx + 11.0, dy + 11.0, 11.0, Color(0.0, 0.0, 0.0, if on { 0.8 } else { 0.6 }));
-                        p.line(dx + 7.0, dy + 7.0, dx + 15.0, dy + 15.0, Color::white(0.9), 1.4);
-                        p.line(dx + 15.0, dy + 7.0, dx + 7.0, dy + 15.0, Color::white(0.9), 1.4);
+                    if !builtin {
+                        // Delete, always there on your own looks (Undo in the toast brings one back).
+                        let (dx, dy, ds) = look_del_rect(x, y, w);
+                        let hot = self.glow(Hit::LookDel(i, k));
+                        p.rrect(dx, dy, ds, ds, 6.0, Color(0.0, 0.0, 0.0, 0.55));
+                        if hot > 0.0 {
+                            p.rrect(dx, dy, ds, ds, 6.0, Color(0.77, 0.17, 0.16, 0.9 * hot));
+                        }
+                        p.stroke_rrect(dx + 0.5, dy + 0.5, ds - 1.0, ds - 1.0, 6.0, Color::white(0.12), 1.0);
+                        match &f.icons {
+                            Some(font) => p.text("\u{E74D}", font, dx, dy, ds, ds, Align::Center, Color::white(0.92)),
+                            None => {
+                                let (cx, cy) = (dx + ds / 2.0, dy + ds / 2.0);
+                                p.line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, Color::white(0.9), 1.4);
+                                p.line(cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, Color::white(0.9), 1.4);
+                            }
+                        }
                     }
                 }
             }
@@ -5286,11 +5744,13 @@ impl Settings {
                 if s == Shelf::Features {
                     let labels = self.filters();
                     for (k, (px, py, pw)) in self.pills(&labels, area.0, area.1, area.2).into_iter().enumerate() {
-                        let on = self.filter == k;
+                        let on = self.fade(r.key, k, self.filter == k);
                         let lit = self.glow(Hit::Filter(i, k));
-                        let fill = if on { theme::accent() } else { Color::white(0.06 + 0.04 * lit) };
-                        p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, fill);
-                        let ink = if on { Color(0.03, 0.08, 0.14, 1.0) } else { Color::white(0.8) };
+                        p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, Color::white((0.06 + 0.04 * lit) * (1.0 - on)));
+                        if on > 0.0 {
+                            p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, theme::accent().alpha(on));
+                        }
+                        let ink = mix(Color::white(0.8), Color(0.03, 0.08, 0.14, 1.0), on);
                         p.text(labels[k], &f.body, px, py, pw, CHIP_H, Align::Center, ink);
                     }
                     top = self.shelf_top(s);
@@ -5313,11 +5773,25 @@ impl Settings {
                 for (k, c) in cards.iter().enumerate() {
                     let (x, y) = cell(area, cols, w, h, k);
                     let lit = self.glow(Hit::Card(i, k, false)).max(self.glow(Hit::Card(i, k, true)));
+                    let y = y - 2.0 * lit;
                     p.rrect(x, y, w, h, 8.0, card_fill(lit));
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.06 * lit), 1.0);
                     let pic = (w * 0.44).clamp(96.0, 150.0);
                     let t = self.play(Hit::Card(i, k, false)).max(self.play(Hit::Card(i, k, true)));
-                    library::art(p, f, c.art, x + 1.0, y + 1.0, w - 2.0, pic, t, get, wall);
+                    if t > 0.0 {
+                        library::art(p, f, c.art, x + 1.0, y + 1.0, w - 2.0, pic, t, get, wall);
+                    } else {
+                        // Still: drawn once (see `thumb`).
+                        self.thumb(
+                            p,
+                            hash_of((r.key, c.key, wall.is_some())),
+                            x + 1.0,
+                            y + 1.0,
+                            w - 2.0,
+                            pic,
+                            |q, tw, th| library::art(q, f, c.art, 0.0, 0.0, tw, th, 0.0, get, wall),
+                        );
+                    }
                     let ty = y + pic + 12.0;
                     p.text(c.name, &f.title, x + 14.0, ty, w - 28.0, 20.0, Align::Left, Color::white(0.95));
                     p.text_wrap(c.desc, &f.small, x + 14.0, ty + 24.0, w - 28.0, 46.0, Color::white(0.62));
@@ -5365,7 +5839,8 @@ impl Settings {
                             e.1 = on as u8 as f32;
                             ease(e.0)
                         };
-                        draw_switch(p, x + w - 54.0, fy + 12.0, tt, self.glow(Hit::Card(i, k, false)));
+                        let held = self.fade(c.key, FADE_KNOB, self.pressed == Some(Hit::Card(i, k, false)));
+                        draw_switch(p, x + w - 54.0, fy + 12.0, tt, self.glow(Hit::Card(i, k, false)), held);
                     }
                 }
             }
@@ -5391,18 +5866,27 @@ impl Settings {
                 for (k, (label, _)) in picker.options().iter().enumerate() {
                     let (x, y) = cell(area, cols, w, h, k);
                     let lit = self.glow(Hit::Pick(i, k));
-                    let on = picked == Some(k);
-                    p.rrect(x, y, w, h, 7.0, Color::white(0.03 + 0.03 * lit));
+                    let held = self.pressed == Some(Hit::Pick(i, k));
+                    // The ring moves over to the picture picked.
+                    let on = self.fade(r.key, k, picked == Some(k));
+                    p.rrect(x, y, w, h, 7.0, Color::white(if held { 0.02 } else { 0.03 + 0.03 * lit }));
                     let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
-                    p.clip(px, py, pw, ph);
-                    picker.draw(p, k, px, py, pw, ph, get, wall);
-                    p.unclip();
-                    if on {
-                        p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 7.0, theme::accent(), 2.0);
-                    } else {
-                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 7.0, Color::white(0.06 + 0.25 * lit), 1.0);
+                    self.thumb(p, hash_of((r.key, k, wall.is_some())), px, py, pw, ph, |q, tw, th| {
+                        picker.draw(q, k, 0.0, 0.0, tw, th, get, wall)
+                    });
+                    p.stroke_rrect(
+                        x + 0.5,
+                        y + 0.5,
+                        w - 1.0,
+                        h - 1.0,
+                        7.0,
+                        Color::white((0.06 + 0.25 * lit) * (1.0 - on)),
+                        1.0,
+                    );
+                    if on > 0.0 {
+                        p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 7.0, theme::accent().alpha(on), 2.0);
                     }
-                    let c = Color::white(if on { 0.98 } else { 0.7 + 0.2 * lit });
+                    let c = Color::white(0.7 + 0.2 * lit + (0.28 - 0.2 * lit) * on);
                     p.text(label, &f.body, x + 4.0, y + h - 30.0, w - 8.0, 26.0, Align::Center, c);
                 }
             }
@@ -5410,20 +5894,29 @@ impl Settings {
                 let chips = self.chips(c, get);
                 let labels: Vec<&str> = chips.iter().map(|(_, l)| *l).collect();
                 for (k, (x, y, w)) in self.pills(&labels, area.0, area.1, area.2).into_iter().enumerate() {
-                    let on = get(chips[k].0) == "true";
                     let lit = self.glow(Hit::Pick(i, k));
                     let a = theme::accent();
-                    if on {
-                        p.rrect(x, y, w, CHIP_H, CHIP_H / 2.0, Color(a.0, a.1, a.2, 0.18 + 0.06 * lit));
-                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, CHIP_H - 1.0, CHIP_H / 2.0, a, 1.0);
+                    // Fills with the accent as it's switched on, and empties as it's switched off.
+                    let on = self.fade(chips[k].0, 0, get(chips[k].0) == "true");
+                    p.rrect(x, y, w, CHIP_H, CHIP_H / 2.0, Color::white((0.05 + 0.04 * lit) * (1.0 - on)));
+                    p.stroke_rrect(
+                        x + 0.5,
+                        y + 0.5,
+                        w - 1.0,
+                        CHIP_H - 1.0,
+                        CHIP_H / 2.0,
+                        Color::white(0.12 * (1.0 - on)),
+                        1.0,
+                    );
+                    if on > 0.0 {
+                        p.rrect(x, y, w, CHIP_H, CHIP_H / 2.0, Color(a.0, a.1, a.2, (0.18 + 0.06 * lit) * on));
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, CHIP_H - 1.0, CHIP_H / 2.0, a.alpha(on), 1.0);
                         let (mx, my) = (x + 16.0, y + CHIP_H / 2.0);
-                        p.line(mx - 4.0, my, mx - 1.2, my + 3.0, Color::white(0.95), 1.6);
-                        p.line(mx - 1.2, my + 3.0, mx + 4.5, my - 3.5, Color::white(0.95), 1.6);
-                    } else {
-                        p.rrect(x, y, w, CHIP_H, CHIP_H / 2.0, Color::white(0.05 + 0.04 * lit));
-                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, CHIP_H - 1.0, CHIP_H / 2.0, Color::white(0.12), 1.0);
+                        let tick = Color::white(0.95 * on);
+                        p.line(mx - 4.0, my, mx - 1.2, my + 3.0, tick, 1.6);
+                        p.line(mx - 1.2, my + 3.0, mx + 4.5, my - 3.5, tick, 1.6);
                     }
-                    let ink = Color::white(if on { 0.98 } else { 0.68 });
+                    let ink = Color::white(0.68 + 0.3 * on);
                     p.text(labels[k], &f.body, x + 12.0, y, w - 12.0, CHIP_H, Align::Center, ink);
                 }
             }
@@ -5434,17 +5927,15 @@ impl Settings {
     /// Setup's step dots, and its bar of buttons.
     fn paint_setup(&self, p: &Painter, f: &Fonts) {
         let step = self.section - SETUP;
-        let total = SETUP_STEPS as f32 * 30.0 - 6.0;
-        for k in 0..SETUP_STEPS {
-            let x = (self.cw - total) / 2.0 + k as f32 * 30.0;
-            let c = if k == step {
-                theme::accent()
-            } else if k < step {
-                theme::accent().alpha(0.5)
-            } else {
-                Color::white(0.18)
-            };
-            p.rrect(x, 14.0, 24.0, 4.0, 2.0, c);
+        // The step you're on is a longer bar; it stretches over as you go.
+        let widths: Vec<f32> = (0..SETUP_STEPS).map(|k| 24.0 + 18.0 * self.fade("setup_dot", k, k == step)).collect();
+        let total = widths.iter().sum::<f32>() + (SETUP_STEPS - 1) as f32 * 6.0;
+        let mut x = (self.cw - total) / 2.0;
+        for (k, w) in widths.iter().enumerate() {
+            let now = (w - 24.0) / 18.0;
+            let done = if k < step { theme::accent().alpha(0.5) } else { Color::white(0.18) };
+            p.rrect(x, 14.0, *w, 4.0, 2.0, mix(done, theme::accent(), now));
+            x += w + 6.0;
         }
         let y = self.ch - SETUP_BAR;
         p.rrect(0.0, y, self.cw, SETUP_BAR, 0.0, Color(0.0, 0.0, 0.0, 0.18));
@@ -5477,21 +5968,54 @@ impl Settings {
     fn paint_over(&self, p: &Painter, f: &Fonts, get: &dyn Fn(&str) -> String, wall: Option<&ID2D1Bitmap>) {
         if let Some(t) = &self.toast {
             let age = t.at.elapsed().as_secs_f32();
-            let a = ease(age / 0.2) * (1.0 - ((age - TOAST_S + 0.4) / 0.4).clamp(0.0, 1.0));
+            let a = if self.motion.get() {
+                ease(age / 0.2) * (1.0 - ((age - TOAST_S + 0.4) / 0.4).clamp(0.0, 1.0))
+            } else {
+                1.0
+            };
+            // It rises into place as it fades in, and sinks as it goes.
             let (x, y, w, h) = self.toast_rect();
+            let y = y + (1.0 - a) * 12.0;
             p.rrect(x, y, w, h, 8.0, Color(0.18, 0.18, 0.21, 0.98 * a));
             p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.1 * a), 1.0);
             p.text(&t.text, &f.body, x + 16.0, y, w - 120.0, h, Align::Left, Color::white(0.95 * a));
             if let Some((ux, uy, uw, uh)) = self.undo_rect() {
+                let uy = uy + (1.0 - a) * 12.0;
                 let lit = self.glow(Hit::Undo);
                 p.rrect(ux, uy, uw, uh, 5.0, Color::white((0.08 + 0.05 * lit) * a));
                 p.text("Undo", &f.body, ux, uy, uw, uh, Align::Center, Color::white(0.95 * a));
             }
         }
-        let Some(b) = &self.apply else { return };
+        // The Apply box: it grows into place over a darkening window, and
+        // fades away once closed.
+        let motion = self.motion.get();
+        let (b, t) = match (&self.apply, &self.apply_closing) {
+            (Some(b), _) => (b, if motion { ease(self.apply_since.elapsed().as_secs_f32() / APPLY_IN_S) } else { 1.0 }),
+            (None, Some((b, at))) if motion => (b, 1.0 - ease(at.elapsed().as_secs_f32() / APPLY_OUT_S)),
+            _ => return,
+        };
+        if t <= 0.0 {
+            return;
+        }
+        p.rrect(0.0, 0.0, self.cw, self.ch, 0.0, Color(0.0, 0.0, 0.0, 0.5 * t));
+        let (x, y, w, h) = self.apply_rect();
+        let s = 0.94 + 0.06 * t;
+        p.faded(t, x - 4.0, y - 4.0, w + 8.0, h + 8.0, || {
+            p.scaled(s, x + w / 2.0, y + h / 2.0, || self.paint_apply(p, f, get, wall, b));
+        });
+    }
+
+    /// The Apply box's contents.
+    fn paint_apply(
+        &self,
+        p: &Painter,
+        f: &Fonts,
+        get: &dyn Fn(&str) -> String,
+        wall: Option<&ID2D1Bitmap>,
+        b: &ApplyBox,
+    ) {
         let looks = library::all_looks();
         let Some(look) = looks.get(b.look) else { return };
-        p.rrect(0.0, 0.0, self.cw, self.ch, 0.0, Color(0.0, 0.0, 0.0, 0.5));
         let (x, y, w, h) = self.apply_rect();
         p.rrect(x, y, w, h, 9.0, Color(0.165, 0.17, 0.19, 1.0));
         p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 9.0, Color::white(0.1), 1.0);
@@ -5533,13 +6057,18 @@ impl Settings {
             let lit = self.glow(Hit::ApplyPart(k));
             p.rrect(rx, ry, rw, APPLY_PART_H - 4.0, 5.0, Color::white(0.03 + 0.03 * lit));
             let (cx, cy) = (rx + 10.0, ry + 12.0);
-            if b.parts[k] {
-                p.rrect(cx, cy, 16.0, 16.0, 3.0, theme::accent());
-                let ink = Color(0.03, 0.08, 0.14, 1.0);
-                p.line(cx + 4.0, cy + 8.0, cx + 7.0, cy + 11.0, ink, 1.8);
-                p.line(cx + 7.0, cy + 11.0, cx + 12.5, cy + 4.5, ink, 1.8);
-            } else {
-                p.stroke_rrect(cx + 0.5, cy + 0.5, 15.0, 15.0, 3.0, Color::white(0.55), 1.0);
+            // The box fills and its tick draws in as it's ticked.
+            let on = self.fade("apply_part", k, b.parts[k]);
+            p.stroke_rrect(cx + 0.5, cy + 0.5, 15.0, 15.0, 3.0, Color::white(0.55 * (1.0 - on)), 1.0);
+            if on > 0.0 {
+                p.rrect(cx, cy, 16.0, 16.0, 3.0, theme::accent().alpha(on));
+                let ink = Color(0.03, 0.08, 0.14, on);
+                let a = (on * 2.0).min(1.0);
+                p.line(cx + 4.0, cy + 8.0, cx + 4.0 + 3.0 * a, cy + 8.0 + 3.0 * a, ink, 1.8);
+                let b2 = (on * 2.0 - 1.0).max(0.0);
+                if b2 > 0.0 {
+                    p.line(cx + 7.0, cy + 11.0, cx + 7.0 + 5.5 * b2, cy + 11.0 - 6.5 * b2, ink, 1.8);
+                }
             }
             let desc = if b.parts[k] { library::describe(k, &look.values) } else { "Keep yours".to_string() };
             p.text(name, &f.body, rx + 36.0, ry + 3.0, rw - 44.0, 18.0, Align::Left, Color::white(0.94));
@@ -5706,6 +6235,25 @@ mod tests {
         for k in library::SETUP_FEATURES {
             assert!(library::feature(k).is_some(), "{k} has no card");
         }
+    }
+
+    #[test]
+    fn rows_are_placed_one_under_another() {
+        let mut fit = Fit { heights: vec![68.0, 46.0, 52.0], ..Fit::default() };
+        fit.place();
+        assert_eq!(fit.tops, vec![0.0, 68.0 + ROW_GAP, 68.0 + 46.0 + 2.0 * ROW_GAP]);
+        assert_eq!(fit.total, 68.0 + 46.0 + 52.0 + 3.0 * ROW_GAP);
+    }
+
+    #[test]
+    fn home_keeps_built_in_and_saved_looks_apart() {
+        let home = rows(page::HOME);
+        assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true))));
+        assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(false))));
+        assert!(home.iter().any(|r| r.key == "setup_again"));
+        assert_eq!(mix(Color::white(0.0), Color::white(1.0), 0.5).3, 0.5);
+        assert_eq!(smooth(0.0), 0.0);
+        assert_eq!(smooth(1.0), 1.0);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
@@ -173,6 +174,7 @@ pub struct AnyLook {
 
 thread_local! {
     static SAVED: RefCell<Option<Vec<AnyLook>>> = const { RefCell::new(None) };
+    static ALL: RefCell<Option<Rc<Vec<AnyLook>>>> = const { RefCell::new(None) };
 }
 
 fn looks_dir() -> PathBuf {
@@ -216,33 +218,42 @@ fn read_saved() -> Vec<AnyLook> {
     out.into_iter().map(|(_, l)| l).collect()
 }
 
-/// Built-in looks, then saved ones.
-pub fn all_looks() -> Vec<AnyLook> {
-    let mut out: Vec<AnyLook> = LOOKS
-        .iter()
-        .map(|l| AnyLook {
-            name: l.name.to_string(),
-            about: l.about.to_string(),
-            values: with_defaults(&l.set.iter().map(|&(k, v)| (k, v.to_string())).collect::<Vec<_>>()),
-            file: None,
-        })
-        .collect();
-    SAVED.with(|s| {
-        let mut s = s.borrow_mut();
-        let saved = s.get_or_insert_with(read_saved);
-        out.extend(saved.iter().map(|l| AnyLook {
-            name: l.name.clone(),
-            about: l.about.clone(),
-            values: l.values.clone(),
-            file: l.file.clone(),
-        }));
-    });
-    out
+/// Built-in looks, then saved ones. Kept until the saved ones change (see
+/// `forget_saved`): it's asked for on every frame and every pointer move.
+pub fn all_looks() -> Rc<Vec<AnyLook>> {
+    ALL.with(|a| {
+        if let Some(all) = a.borrow().as_ref() {
+            return all.clone();
+        }
+        let mut out: Vec<AnyLook> = LOOKS
+            .iter()
+            .map(|l| AnyLook {
+                name: l.name.to_string(),
+                about: l.about.to_string(),
+                values: with_defaults(&l.set.iter().map(|&(k, v)| (k, v.to_string())).collect::<Vec<_>>()),
+                file: None,
+            })
+            .collect();
+        SAVED.with(|s| {
+            let mut s = s.borrow_mut();
+            let saved = s.get_or_insert_with(read_saved);
+            out.extend(saved.iter().map(|l| AnyLook {
+                name: l.name.clone(),
+                about: l.about.clone(),
+                values: l.values.clone(),
+                file: l.file.clone(),
+            }));
+        });
+        let all = Rc::new(out);
+        *a.borrow_mut() = Some(all.clone());
+        all
+    })
 }
 
 /// The saved looks changed on disk: read them again next time.
 pub fn forget_saved() {
     SAVED.with(|s| *s.borrow_mut() = None);
+    ALL.with(|a| *a.borrow_mut() = None);
 }
 
 /// Whether two values are the same setting (numbers compare as numbers).
