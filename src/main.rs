@@ -27,6 +27,7 @@ mod disktree;
 mod dock;
 mod drop;
 mod ducker;
+mod edges;
 mod emoji;
 mod fileindex;
 mod files;
@@ -43,6 +44,7 @@ mod lang;
 mod launcher;
 mod lens;
 mod lensmath;
+mod library;
 mod media;
 mod menu;
 mod mft;
@@ -77,6 +79,7 @@ mod sysmon;
 mod systray;
 mod tablet;
 mod theme;
+mod tools;
 mod ui;
 mod update;
 mod usage;
@@ -176,6 +179,10 @@ pub mod msg {
     pub const SNIP: u32 = WM_APP + 49;
     /// Win+arrow (wParam: the key, plus 0x100 with Shift), for the window in front.
     pub const WIN_ARROW: u32 = WM_APP + 50;
+    /// The Wi-Fi tool's reading (a boxed `(u32, Option<tools::wifi::Network>)`).
+    pub const TOOL: u32 = WM_APP + 51;
+    /// Open Start on its Tools page (from Tools' taskbar button).
+    pub const OPEN_TOOLS: u32 = WM_APP + 52;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -269,6 +276,26 @@ fn main() {
     }
     if let Some(file) = after("--player") {
         apps::player::run(file);
+        return;
+    }
+    // A tool's window (see `tools::win`): the tool, then any files to start with.
+    if let Some(i) = args.iter().position(|a| a == "--tool") {
+        match args.get(i + 1) {
+            Some(id) => tools::win::run(id, args[i + 2..].to_vec()),
+            // Tools' own taskbar button: Start, on its Tools page.
+            None => {
+                if let Some(main) = helper::main_window() {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(main),
+                            msg::OPEN_TOOLS,
+                            windows::Win32::Foundation::WPARAM(0),
+                            windows::Win32::Foundation::LPARAM(0),
+                        );
+                    }
+                }
+            }
+        }
         return;
     }
     if let Some(file) = after("--paint") {

@@ -255,8 +255,9 @@ pub struct Widgets {
     hovered: Option<Target>,
     tracking: bool,
     hits: Vec<(Target, f32, f32, f32, f32)>,
-    /// Screen x of the panel's right edge, and y of its bottom edge.
-    anchor: (i32, i32),
+    /// Where it opens: off the taskbar's inner side, its far end lined up
+    /// with the bar's (its right edge, or bottom on an upright taskbar).
+    anchor: crate::edges::Anchor,
     k: f32,
     acrylic: bool,
     /// The Tint slider.
@@ -428,7 +429,7 @@ impl Widgets {
             hovered: None,
             tracking: false,
             hits: Vec::new(),
-            anchor: (0, 0),
+            anchor: crate::edges::Anchor::default(),
             k: 1.0,
             acrylic: true,
             opacity: 0.55,
@@ -453,8 +454,8 @@ impl Widgets {
         self.dirty = true;
     }
 
-    /// Opens with its right edge at screen x `right`, just above `bottom`,
-    /// at most `max_h` screen pixels tall (two columns if one is too tall).
+    /// Opens at `anchor` (off the taskbar, wherever that is), at most
+    /// `max_h` screen pixels tall (two columns if one is too tall).
     /// `notifications` puts the Notifications card first.
     #[allow(clippy::too_many_arguments)]
     pub fn show(
@@ -463,8 +464,7 @@ impl Widgets {
         styles: &str,
         notifications: bool,
         columns: u32,
-        right: i32,
-        bottom: i32,
+        anchor: crate::edges::Anchor,
         max_h: i32,
         k: f32,
     ) {
@@ -480,7 +480,7 @@ impl Widgets {
         }
         self.columns = columns.clamp(1, 2) as usize;
         self.max_h = max_h as f32 / k;
-        self.anchor = (right, bottom);
+        self.anchor = anchor;
         self.k = k;
         self.open = true;
         self.hovered = None;
@@ -877,8 +877,9 @@ impl Widgets {
         }
         let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 16.0 * k) as i32;
-        let (x, y) = (self.anchor.0 - pw, self.anchor.1 - ph);
-        let pos = POINT { x, y: y + slide };
+        let POINT { x, y } = self.anchor.place(pw, ph, 0);
+        let (dx, dy) = self.anchor.slide(slide);
+        let pos = POINT { x: x + dx, y: y + dy };
         if self.open {
             crate::mousehook::set_rect(2, Some(RECT { left: x, top: y, right: x + pw, bottom: y + ph }));
         }

@@ -617,6 +617,10 @@ pub fn run() -> Result<()> {
         )?;
         APP.with(|c| *c.borrow_mut() = Some(app));
         with_app(|a| a.start());
+        // A new install opens Settings on its first-run setup.
+        if crate::config::take_first_run() {
+            msg::post(msg::OPEN_SETTINGS_AT, crate::settings::SETUP + 1, 0);
+        }
 
         let timer =
             CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
@@ -1018,6 +1022,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if let Some(m) = &mut a.clips {
                     m.set(*c);
                 }
+            });
+            return LRESULT(0);
+        }
+        msg::TOOL => {
+            let got = Box::from_raw(lp.0 as *mut (u32, Option<crate::tools::wifi::Network>));
+            with_app(move |a| {
+                let (generation, net) = *got;
+                a.launcher.set_wifi(generation, net);
+            });
+            return LRESULT(0);
+        }
+        msg::OPEN_TOOLS => {
+            with_app(|a| {
+                if !a.launcher.open {
+                    a.open_launcher();
+                }
+                a.launcher.open_tools(true);
             });
             return LRESULT(0);
         }
@@ -1513,13 +1534,17 @@ impl App {
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
         crate::superdrag::configure(self.cfg.super_drag);
-        crate::minanim::configure(self.cfg.min_animation);
-        crate::menu::configure(self.cfg.menu_animation);
-        crate::wobble::configure(self.cfg.wobbly, self.cfg.wobbly_strength, self.cfg.wobbly_friction);
+        crate::minanim::configure(self.cfg.min_animation && self.cfg.animations);
+        crate::menu::configure(self.cfg.menu_animation && self.cfg.animations);
+        crate::wobble::configure(
+            self.cfg.wobbly && self.cfg.animations,
+            self.cfg.wobbly_strength,
+            self.cfg.wobbly_friction,
+        );
         crate::tablet::configure(&self.cfg);
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
-        crate::snapanim::configure(self.cfg.snap_animation);
+        crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
         crate::ducker::configure(self.cfg.ducker_params());
         desktops::watch();
         if self.cfg.launcher && self.cfg.start_show_recent {
@@ -2607,9 +2632,9 @@ impl App {
                 if hwnd == self.hwnd {
                     shellmode::enforce_work_areas(shell::fullscreen_screen());
                 }
-                self.dock.refresh_bottom();
+                self.dock.refresh_place();
                 for d in &mut self.screens {
-                    d.refresh_bottom();
+                    d.refresh_place();
                 }
                 if hwnd == self.hwnd {
                     // A taskbar came or went: the notch keeps clear of it.
@@ -3936,13 +3961,17 @@ impl App {
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
         crate::superdrag::configure(self.cfg.super_drag);
-        crate::minanim::configure(self.cfg.min_animation);
-        crate::menu::configure(self.cfg.menu_animation);
-        crate::wobble::configure(self.cfg.wobbly, self.cfg.wobbly_strength, self.cfg.wobbly_friction);
+        crate::minanim::configure(self.cfg.min_animation && self.cfg.animations);
+        crate::menu::configure(self.cfg.menu_animation && self.cfg.animations);
+        crate::wobble::configure(
+            self.cfg.wobbly && self.cfg.animations,
+            self.cfg.wobbly_strength,
+            self.cfg.wobbly_friction,
+        );
         crate::tablet::configure(&self.cfg);
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
-        crate::snapanim::configure(self.cfg.snap_animation);
+        crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
         crate::ducker::configure(self.cfg.ducker_params());
         self.perf = Perf::new(self.cfg.perf_log);
         self.apply_calendar();
@@ -4069,15 +4098,19 @@ impl App {
         self.launcher.show(k, self.dock.pinned_apps());
     }
 
-    fn launcher_bottom(&self) -> i32 {
-        let d = self.pd();
-        if d.shown {
-            d.panel_top()
-        } else if self.pop == 0 {
-            shell::work_area().bottom
-        } else {
-            shell::work_area_of(d.monitor()).bottom
+    /// Where the Start menu opens: off the taskbar it was opened from (or
+    /// that taskbar's edge of the work area, while it isn't showing).
+    fn launcher_place(&self) -> crate::edges::Anchor {
+        let mut place = self.pd().anchor(crate::edges::Along::Middle, 0.0);
+        if !self.cfg.dock {
+            // No taskbar of Cascade's: above Windows' own, at the bottom.
+            place = crate::edges::Anchor::above(
+                crate::edges::Along::Middle,
+                shell::work_area_of(place.bounds).bottom,
+                place.bounds,
+            );
         }
+        place
     }
 
     fn launcher_action(&mut self, action: launcher::Action) {
@@ -5048,12 +5081,18 @@ impl App {
         self.pd_mut().set_held(true);
         let d = self.pd();
         let k = d.k();
-        let right = d.bar_rect().right;
-        let bottom = d.panel_top() - (8.0 * k) as i32;
-        let max_h = bottom - d.monitor().top - (8.0 * k) as i32;
+        // Off the bar's far end (its right, or the bottom of an upright one).
+        let anchor = d.anchor(crate::edges::Along::End(d.bar_end()), 8.0);
+        let max_h = if anchor.edge.side() {
+            // Beside an upright taskbar it can be as tall as the screen.
+            let m = anchor.bounds;
+            m.bottom - m.top - (16.0 * k) as i32
+        } else {
+            anchor.room() - (8.0 * k) as i32
+        };
         let notifications = self.cfg.widgets_notifications;
         let (panel, columns) = (&self.cfg.widgets_panel, self.cfg.widgets_columns);
-        self.widgets.show(panel, &self.cfg.widgets_style, notifications, columns, right, bottom, max_h, k);
+        self.widgets.show(panel, &self.cfg.widgets_style, notifications, columns, anchor, max_h, k);
         // The Clipboard card: read the history once the panel is in front
         // (Windows only hands it to the app in front).
         if self.widgets.shows_clipboard() {
@@ -5274,8 +5313,9 @@ impl App {
             return;
         }
         self.preview.hide();
-        let bottom = self.dock.panel_top() - (8.0 * self.dpi) as i32;
-        self.flyout.show(items, self.dock.tray_button_x(), bottom, self.dpi);
+        let d = &self.dock;
+        let anchor = d.anchor(crate::edges::Along::Centre(d.tray_button_at()), 8.0);
+        self.flyout.show(items, anchor, self.dpi);
     }
 
     fn handle_flyout(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -5334,14 +5374,14 @@ impl App {
         let d = self.pd();
         let k = d.k();
         let gap = (8.0 * k) as i32;
-        let (left, bottom, monitor) = if self.cfg.dock && d.visible() {
-            (d.start_x(), d.panel_top() - gap, d.monitor())
+        let anchor = if self.cfg.dock && d.visible() {
+            d.anchor(crate::edges::Along::Start(d.start_at()), 8.0)
         } else {
             let work = shell::work_area();
-            (work.left + gap, work.bottom - gap, self.monitor)
+            crate::edges::Anchor::above(crate::edges::Along::Start(work.left + gap), work.bottom - gap, self.monitor)
         };
         let laptop = battery().is_some();
-        self.quick.show(left, bottom, monitor, laptop, keyboard, k);
+        self.quick.show(anchor, laptop, keyboard, k);
     }
 
     /// The Win+V menu, by the text cursor in the app in front (or the pointer
@@ -5589,10 +5629,8 @@ impl App {
             return;
         }
         let (id, windows) = (app.id.clone(), app.windows.clone());
-        let x = d.app_screen_x(i);
-        let bottom = d.panel_top() - (6.0 * d.k()) as i32;
-        let (monitor, k) = (d.monitor(), d.k());
-        self.preview.show(&id, &windows, x, bottom, monitor, k);
+        let anchor = d.anchor(crate::edges::Along::Centre(d.app_at(i)), 6.0);
+        self.preview.show(&id, &windows, anchor, d.k());
     }
 
     /// After a rescan, keeps an open preview in sync with the app's windows.
@@ -5602,10 +5640,8 @@ impl App {
         match d.apps.iter().position(|a| a.id == id) {
             Some(i) if !d.apps[i].windows.is_empty() => {
                 let windows = d.apps[i].windows.clone();
-                let x = d.app_screen_x(i);
-                let bottom = d.panel_top() - (6.0 * d.k()) as i32;
-                let (monitor, k) = (d.monitor(), d.k());
-                self.preview.show(&id, &windows, x, bottom, monitor, k);
+                let anchor = d.anchor(crate::edges::Along::Centre(d.app_at(i)), 6.0);
+                self.preview.show(&id, &windows, anchor, d.k());
             }
             _ => self.preview.hide(),
         }
@@ -5888,12 +5924,11 @@ impl App {
         }
         if self.launcher.wants_frame() {
             fast |= self.launcher.step(dt);
-            let bottom = self.launcher_bottom();
+            let place = self.launcher_place();
             let d = self.pd();
-            let anchor = if d.shown { d.start_anchor() } else { None };
-            let monitor = if self.pop == 0 { self.monitor } else { d.monitor() };
+            let start = if d.shown { d.start_anchor() } else { None };
             let t = self.perf.start();
-            let _ = self.launcher.render(&mut self.gfx, &mut self.dock, monitor, bottom, anchor);
+            let _ = self.launcher.render(&mut self.gfx, &mut self.dock, place, start);
             self.perf.end(Surface::Launcher, t);
         }
         self.perf.flush();

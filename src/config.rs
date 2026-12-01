@@ -3,6 +3,15 @@
 
 use std::path::PathBuf;
 
+/// Whether this start wrote the config for the first time (a new install):
+/// Settings then opens on its first-run setup.
+static FIRST_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once, on the first start of a new install (see `FIRST_RUN`).
+pub fn take_first_run() -> bool {
+    FIRST_RUN.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 const DEFAULT: &str = "\
 # Cascade config. Edit, save, then right-click the notch or tray icon > Reload config.
 
@@ -47,6 +56,8 @@ notch_fullscreen = false
 battery_saver = false
 # Hold the Win key and drag a window by any part of it.
 super_drag = true
+# Every animation below at once (off: none of them, whatever they're set to).
+animations = true
 # Windows go into their taskbar button when minimised, and come back out of it.
 min_animation = true
 # Cascade's menus (in Files and everywhere) fade and slide in, and their highlight glides.
@@ -161,7 +172,9 @@ scale = 1.0
 
 # ---- Dock ----
 dock = true
-# Slide the dock away until the mouse touches the bottom edge.
+# Which edge of the screen the taskbar sits on: bottom, top, left or right.
+taskbar_edge = bottom
+# Slide the dock away until the mouse touches its edge of the screen.
 dock_autohide = false
 # Hide the Windows taskbar while the dock is on (restored when Cascade quits).
 hide_taskbar = true
@@ -211,6 +224,9 @@ taskbar_screens = all
 taskbar_screen_apps = all
 # The clock on the other screens' taskbars.
 taskbar_screen_clock = true
+# The edge the other screens' taskbars sit on: same (as the main one's,
+# taskbar_edge), bottom, top, left or right.
+taskbar_screen_edge = same
 
 # ---- Screens ----
 # Keep the pointer's height true when it crosses between screens of different
@@ -319,6 +335,10 @@ start_place_music = true
 start_place_videos = true
 start_place_network = true
 start_show_all_apps = true
+# Start's Tools page (its button at the top of Start, or Tab): picture, text,
+# developer, PDF, audio, video and PC tools. And tools in Start's search.
+start_show_tools = true
+start_search_tools = true
 # Typing in Start also answers sums (12*4), converts units (10 km to mi),
 # finds commands (lock, restart, bluetooth) and offers a web search with
 # google, bing, duckduckgo or none.
@@ -404,6 +424,8 @@ pub struct Config {
     pub notch_fullscreen: bool,
     pub battery_saver: bool,
     pub super_drag: bool,
+    /// The master switch over every animation (minimise, snap, menus, wobbly windows).
+    pub animations: bool,
     pub min_animation: bool,
     pub menu_animation: bool,
     pub wobbly: bool,
@@ -463,6 +485,8 @@ pub struct Config {
     pub taskbar_screens: String,
     pub taskbar_screen_apps: String,
     pub taskbar_screen_clock: bool,
+    pub taskbar_edge: String,
+    pub taskbar_screen_edge: String,
     pub taskbar_style: String,
     pub taskbar_align: String,
     pub taskbar_start: String,
@@ -525,6 +549,8 @@ pub struct Config {
     /// Sidebar shortcuts, in `PLACE_KEYS` order.
     pub start_places: [bool; 8],
     pub start_show_all_apps: bool,
+    pub start_show_tools: bool,
+    pub start_search_tools: bool,
     pub start_web_search: String,
     pub start_opacity: f32,
     pub focus_minutes: u32,
@@ -562,6 +588,7 @@ impl Default for Config {
             notch_fullscreen: false,
             battery_saver: false,
             super_drag: true,
+            animations: true,
             min_animation: true,
             menu_animation: true,
             wobbly: false,
@@ -620,6 +647,8 @@ impl Default for Config {
             taskbar_screens: "all".into(),
             taskbar_screen_apps: "all".into(),
             taskbar_screen_clock: true,
+            taskbar_edge: "bottom".into(),
+            taskbar_screen_edge: "same".into(),
             taskbar_style: "full".into(),
             taskbar_align: "center".into(),
             taskbar_start: "with_apps".into(),
@@ -655,6 +684,8 @@ impl Default for Config {
             start_show_cascade: true,
             start_places: [true; 8],
             start_show_all_apps: true,
+            start_show_tools: true,
+            start_search_tools: true,
             start_web_search: "google".into(),
             start_opacity: 0.55,
             alt_tab: true,
@@ -820,6 +851,7 @@ impl Config {
             Err(_) => {
                 let _ = std::fs::create_dir_all(dir());
                 let _ = std::fs::write(&path, DEFAULT);
+                FIRST_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
                 DEFAULT.to_string()
             }
         };
@@ -864,6 +896,7 @@ impl Config {
                 "notch_fullscreen" => set_b(&mut c.notch_fullscreen),
                 "battery_saver" => set_b(&mut c.battery_saver),
                 "super_drag" => set_b(&mut c.super_drag),
+                "animations" => set_b(&mut c.animations),
                 "min_animation" => set_b(&mut c.min_animation),
                 "menu_animation" => set_b(&mut c.menu_animation),
                 "wobbly" => set_b(&mut c.wobbly),
@@ -930,6 +963,10 @@ impl Config {
                 "taskbar_screens" if matches!(v, "all" | "main") => c.taskbar_screens = v.into(),
                 "taskbar_screen_apps" if matches!(v, "all" | "screen") => c.taskbar_screen_apps = v.into(),
                 "taskbar_screen_clock" => set_b(&mut c.taskbar_screen_clock),
+                "taskbar_edge" if matches!(v, "bottom" | "top" | "left" | "right") => c.taskbar_edge = v.into(),
+                "taskbar_screen_edge" if matches!(v, "same" | "bottom" | "top" | "left" | "right") => {
+                    c.taskbar_screen_edge = v.into()
+                }
                 "taskbar_style" if matches!(v, "full" | "floating") => c.taskbar_style = v.into(),
                 "taskbar_align" if matches!(v, "center" | "left") => c.taskbar_align = v.into(),
                 "taskbar_start" if matches!(v, "with_apps" | "left") => c.taskbar_start = v.into(),
@@ -961,6 +998,8 @@ impl Config {
                     }
                 }
                 "start_show_all_apps" => set_b(&mut c.start_show_all_apps),
+                "start_show_tools" => set_b(&mut c.start_show_tools),
+                "start_search_tools" => set_b(&mut c.start_search_tools),
                 "start_web_search" if matches!(v, "google" | "bing" | "duckduckgo" | "none") => {
                     c.start_web_search = v.into()
                 }
@@ -1067,6 +1106,7 @@ impl Config {
             "notch_fullscreen" => b(self.notch_fullscreen),
             "battery_saver" => b(self.battery_saver),
             "super_drag" => b(self.super_drag),
+            "animations" => b(self.animations),
             "min_animation" => b(self.min_animation),
             "menu_animation" => b(self.menu_animation),
             "wobbly" => b(self.wobbly),
@@ -1127,6 +1167,8 @@ impl Config {
             "taskbar_screens" => self.taskbar_screens.clone(),
             "taskbar_screen_apps" => self.taskbar_screen_apps.clone(),
             "taskbar_screen_clock" => b(self.taskbar_screen_clock),
+            "taskbar_edge" => self.taskbar_edge.clone(),
+            "taskbar_screen_edge" => self.taskbar_screen_edge.clone(),
             "taskbar_style" => self.taskbar_style.clone(),
             "taskbar_align" => self.taskbar_align.clone(),
             "taskbar_start" => self.taskbar_start.clone(),
@@ -1152,6 +1194,8 @@ impl Config {
             "start_show_cascade" => b(self.start_show_cascade),
             _ if place_index(key).is_some() => b(self.start_places[place_index(key).unwrap_or(0)]),
             "start_show_all_apps" => b(self.start_show_all_apps),
+            "start_show_tools" => b(self.start_show_tools),
+            "start_search_tools" => b(self.start_search_tools),
             "start_web_search" => self.start_web_search.clone(),
             "start_opacity" => self.start_opacity.to_string(),
             "taskbar_corners" => self.taskbar_corners.clone(),

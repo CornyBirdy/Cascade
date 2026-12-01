@@ -68,6 +68,11 @@ const RETRY: Duration = Duration::from_millis(750);
 /// change (the glass is left out of the copy, but Windows may still say
 /// the part it covers changed).
 const OWN: Duration = Duration::from_millis(100);
+/// How often what's behind the panes is worked out again in full from the
+/// newest screen copy while the screen keeps changing, so a change the copy
+/// didn't report (or reported as the glass's own) can't leave a pane showing
+/// something old for good.
+const FULL: Duration = Duration::from_millis(250);
 /// How often the screens are looked for again, at most.
 const REENUMERATE: Duration = Duration::from_secs(1);
 /// How many times in a row a pane asks its panel to draw again before
@@ -222,7 +227,10 @@ float4 ps_glass(float4 pos : SV_Position) : SV_Target {
     }
     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
     c = saturate(l + (c - l) * p3.x + light);
-    return float4(c * cover, cover);
+    // Where nothing behind is known yet, the glass fades out (the panel's
+    // own drawing shows over the screen) instead of drawing black.
+    float known = saturate(gr.a * 4.0);
+    return float4(c * cover * known, cover * known);
 }
 "#;
 
@@ -277,6 +285,8 @@ struct Tex {
 /// One graphics card: the device everything on its screens is drawn with.
 struct Gpu {
     luid: i64,
+    /// The card's name, for the log.
+    name: String,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     factory: IDXGIFactory2,
@@ -309,6 +319,12 @@ struct Output {
     own: Vec<(RECT, Instant)>,
     retry_at: Option<Instant>,
     idle_since: Option<Instant>,
+    /// When what's behind the panes was last worked out in full, and whether
+    /// it must be again at the next tick (a pane just came on).
+    full_at: Option<Instant>,
+    full_due: bool,
+    /// Whether this duplication's first picture was looked at (for the log).
+    checked: bool,
     /// It can't be duplicated (turned, or Windows says no): its panes fall back.
     unsupported: bool,
 }
@@ -605,6 +621,9 @@ fn new_output(name: [u16; 32], rect: RECT, gpu: usize, output: IDXGIOutput1, uns
         own: Vec::new(),
         retry_at: None,
         idle_since: None,
+        full_at: None,
+        full_due: false,
+        checked: false,
         unsupported,
     }
 }
@@ -671,8 +690,13 @@ fn make_gpu(code: &[Vec<u8>], adapter: &IDXGIAdapter1, luid: i64) -> Result<Gpu,
             ..Default::default()
         };
         device.CreateRasterizerState(&rd, Some(&mut raster)).map_err(|e| e.to_string())?;
+        let name = adapter
+            .GetDesc1()
+            .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string())
+            .unwrap_or_default();
         Ok(Gpu {
             luid,
+            name,
             device,
             ctx,
             factory,
@@ -1094,6 +1118,10 @@ fn show(
     refresh_active(s, content);
     // Start duplicating its screen, and draw now if there's something to draw from.
     s.outputs[oi].idle_since = None;
+    if !was {
+        // What's behind it is worked out afresh, not left from before.
+        s.outputs[oi].full_due = true;
+    }
     if s.outputs[oi].dup.is_none() {
         poll(s, oi);
         merge(s, oi);
@@ -1107,11 +1135,16 @@ fn show(
     // Its drawing isn't in yet: ask for another frame, a few times at most
     // (a panel that never presents through `gfx` would otherwise be asked forever).
     let mut again = false;
+    let mut gave_up = false;
     for c in s.contents.iter_mut().filter(|c| c.hwnd == content && c.gpu == gpu && !c.uploaded) {
         if c.asks < ASKS {
             c.asks += 1;
             again = true;
+            gave_up |= c.asks == ASKS;
         }
+    }
+    if gave_up {
+        s.log("a panel's drawing never came in (what's under it stays unknown)");
     }
     if s.panes[pi].gpu.is_none() {
         // Rendering found its card gone.
@@ -1254,6 +1287,7 @@ fn poll(s: &mut State, oi: usize) {
             Ok(d) => {
                 o.dup = Some(d);
                 o.fresh = true;
+                o.checked = false;
                 o.retry_at = None;
             }
             Err(e) => {
@@ -1271,6 +1305,15 @@ fn poll(s: &mut State, oi: usize) {
     }
     let o = &mut s.outputs[oi];
     let Some(dup) = o.dup.clone() else { return };
+    // A pane just came on: work out what's behind it from the copy as it is
+    // (it's always the whole screen), even if nothing changes on screen.
+    if o.full_due {
+        if let Some(f) = o.frame.as_ref() {
+            o.pending.push(RECT { left: 0, top: 0, right: f.w as i32, bottom: f.h as i32 });
+            o.full_at = Some(now);
+            o.full_due = false;
+        }
+    }
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut res: Option<IDXGIResource> = None;
     if let Err(e) = unsafe { dup.AcquireNextFrame(0, &mut info, &mut res) } {
@@ -1287,9 +1330,12 @@ fn poll(s: &mut State, oi: usize) {
         return;
     }
     let mut failed = None;
+    let mut note = None;
     let taken = (|| -> Option<()> {
-        // Only the pointer moved: nothing new on screen.
-        if info.LastPresentTime == 0 && !o.fresh {
+        // Only the pointer moved: nothing new on screen. A new duplication's
+        // first frame can be like this too, and its picture isn't the screen
+        // yet (it can be all black): wait for one that is, still fresh.
+        if info.LastPresentTime == 0 {
             return Some(());
         }
         let tex: ID3D11Texture2D = res.as_ref()?.cast().ok()?;
@@ -1322,28 +1368,41 @@ fn poll(s: &mut State, oi: usize) {
         o.own.retain(|&(_, at)| now.duration_since(at) < OWN);
         // About exactly where a pane just presented: the pane's own change.
         let own = |r: &RECT| o.own.iter().any(|&(p, _)| within(*r, grow(p, 2)) && within(p, grow(*r, 2)));
-        if o.fresh || changed.len() > 48 {
-            unsafe { gpu.ctx.CopyResource(&frame.tex, &tex) };
+        // The whole picture is copied every time (cheap on the card), so the
+        // copy is always the screen as it is now, whatever Windows said changed.
+        unsafe { gpu.ctx.CopyResource(&frame.tex, &tex) };
+        // Something other than the glass changed: then (at most every
+        // `FULL`) everything behind the panes is worked out again. Only the
+        // glass's own presents changing the screen never starts one, so a
+        // still screen costs nothing.
+        let foreign = changed.iter().any(|r| !own(r));
+        let full = o.full_due || (foreign && o.full_at.is_none_or(|t| now.duration_since(t) >= FULL));
+        if o.fresh || full || changed.len() > 48 {
             o.pending.push(whole);
+            o.full_at = Some(now);
+            o.full_due = false;
         } else {
             for r in changed {
                 let Some(r) = intersect(r, whole) else { continue };
-                // Copied either way (a panel's own window may have changed
-                // there too: see `remerge`), but only worked out again if
-                // it's not just the glass.
+                // Worked out again unless it's just the glass (a panel's own
+                // window changing there too is caught by `remerge`).
                 if !own(&r) {
                     o.pending.push(r);
                 }
-                let b = D3D11_BOX {
-                    left: r.left as u32,
-                    top: r.top as u32,
-                    front: 0,
-                    right: r.right as u32,
-                    bottom: r.bottom as u32,
-                    back: 1,
-                };
-                unsafe { gpu.ctx.CopySubresourceRegion(&frame.tex, 0, b.left, b.top, 0, &tex, 0, Some(&b)) };
             }
+        }
+        if !o.checked {
+            o.checked = true;
+            note = Some(match black_points(gpu, &frame.tex, &desc) {
+                Some(n) => format!(
+                    "screen copy {}x{} on {}: {n} of 9 points black{}",
+                    desc.Width,
+                    desc.Height,
+                    gpu.name,
+                    if n == 9 { " (the copy looks empty)" } else { "" }
+                ),
+                None => format!("screen copy {}x{} on {} ({:?})", desc.Width, desc.Height, gpu.name, desc.Format),
+            });
         }
         o.fresh = false;
         Some(())
@@ -1367,6 +1426,46 @@ fn poll(s: &mut State, oi: usize) {
     if let Some(what) = failed {
         s.log(&what);
         FELL.store(true, Ordering::Relaxed);
+    }
+    if let Some(what) = note {
+        s.log(&what);
+    }
+}
+
+/// How many of nine points spread over a screen copy are black (a copy
+/// that's all black is empty), or None if its format can't be read here.
+fn black_points(gpu: &Gpu, tex: &ID3D11Texture2D, desc: &D3D11_TEXTURE2D_DESC) -> Option<u32> {
+    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width < 6 || desc.Height < 6 {
+        return None;
+    }
+    let sd = D3D11_TEXTURE2D_DESC {
+        Width: 9,
+        Height: 1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: desc.Format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_STAGING,
+        BindFlags: 0,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        MiscFlags: 0,
+    };
+    unsafe {
+        let mut staging = None;
+        gpu.device.CreateTexture2D(&sd, None, Some(&mut staging)).ok()?;
+        let staging = staging?;
+        for i in 0..9u32 {
+            let x = desc.Width * (1 + 2 * (i % 3)) / 6;
+            let y = desc.Height * (1 + 2 * (i / 3)) / 6;
+            let b = D3D11_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+            gpu.ctx.CopySubresourceRegion(&staging, 0, i, 0, 0, tex, 0, Some(&b));
+        }
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        gpu.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
+        let px = std::slice::from_raw_parts(m.pData as *const u8, 36);
+        let black = px.chunks(4).filter(|p| p[0] < 8 && p[1] < 8 && p[2] < 8).count() as u32;
+        gpu.ctx.Unmap(&staging, 0);
+        Some(black)
     }
 }
 

@@ -46,6 +46,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotK
 use windows::Win32::UI::Shell::{IShellLinkW, ShellExecuteW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::edges::Edge;
 use crate::{config, msg, shell};
 
 // ------------------------------------------------------------- registry --
@@ -661,19 +662,41 @@ pub fn take_over() {
 
 // ------------------------------------------------------------ work area --
 
-/// (window, its screen, strip height): the space kept free along the bottom
-/// of each screen for a taskbar.
-static RESERVED: Mutex<Vec<(isize, RECT, i32)>> = Mutex::new(Vec::new());
+/// A strip kept free along an edge of a screen for a bar (a taskbar), as
+/// Explorer does for app bars.
+#[derive(Clone, Copy)]
+struct Strip {
+    hwnd: isize,
+    screen: RECT,
+    edge: Edge,
+    px: i32,
+}
 
-fn reserved() -> std::sync::MutexGuard<'static, Vec<(isize, RECT, i32)>> {
+/// Every bar's strip, in the order they were first reserved: bars on the
+/// same edge of a screen stack outwards in from it in this order.
+static RESERVED: Mutex<Vec<Strip>> = Mutex::new(Vec::new());
+
+fn reserved() -> std::sync::MutexGuard<'static, Vec<Strip>> {
     RESERVED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The work area `screen` should have: all of it, less the tallest strip
-/// reserved on it.
+/// How far in from `screen`'s `edge` the strips reserved before `hwnd`'s
+/// reach (all of them, for `None`).
+fn depth_before(list: &[Strip], screen: RECT, edge: Edge, hwnd: Option<isize>) -> i32 {
+    list.iter()
+        .take_while(|e| Some(e.hwnd) != hwnd)
+        .filter(|e| e.screen == screen && e.edge == edge)
+        .map(|e| e.px)
+        .sum()
+}
+
+/// The work area `screen` should have: all of it, less the strips reserved
+/// along each of its edges.
 fn wanted_work_area(screen: RECT) -> RECT {
-    let px = reserved().iter().filter(|e| e.1 == screen).map(|e| e.2).max().unwrap_or(0);
-    RECT { bottom: screen.bottom - px, ..screen }
+    let list = reserved();
+    [Edge::Bottom, Edge::Top, Edge::Left, Edge::Right]
+        .into_iter()
+        .fold(screen, |work, edge| edge.inset(work, depth_before(&list, screen, edge, None)))
 }
 
 /// Sets a screen's work area (where maximised windows go). `tell`: Windows
@@ -726,7 +749,8 @@ pub fn enforce_work_areas(skip: Option<RECT>) {
         return;
     }
     let screens: Vec<RECT> = {
-        let mut v: Vec<RECT> = reserved().iter().map(|e| e.1).collect();
+        let mut v: Vec<RECT> = reserved().iter().map(|e| e.screen).collect();
+        v.sort_by_key(|r| (r.left, r.top, r.right, r.bottom));
         v.dedup();
         v
     };
@@ -749,8 +773,8 @@ pub fn enforce_work_areas(skip: Option<RECT>) {
         }
         if work != wanted_work_area(screen) {
             config::log(&format!(
-                "shell mode: the work area of the screen at {},{} was reset (bottom {}); putting it back",
-                screen.left, screen.top, work.bottom
+                "shell mode: the work area of the screen at {},{} was reset ({},{} to {},{}); putting it back",
+                screen.left, screen.top, work.left, work.top, work.right, work.bottom
             ));
             apply_work_area(screen);
         }
@@ -758,7 +782,7 @@ pub fn enforce_work_areas(skip: Option<RECT>) {
 }
 
 /// Windows maximised while the work area was wrong stay over the taskbar
-/// when it's put right: brings their bottom edge up to the work area's
+/// when it's put right: brings their edges back inside the work area
 /// (keeping them maximised), as Explorer's taskbar does.
 fn refit_maximized(screen: RECT, work: RECT) {
     let own = unsafe { GetCurrentProcessId() };
@@ -779,41 +803,63 @@ fn refit_maximized(screen: RECT, work: RECT) {
                 continue;
             }
             let r = window_rect(h);
-            // A maximised window hangs over the work area by its frame on every side.
-            let frame = (work.top - r.top).max(0);
-            let bottom = work.bottom + frame;
-            if r.bottom > bottom {
+            // A maximised window hangs over the work area by its frame on
+            // every side; measured on a side no strip moved (the frame is
+            // the same all round), or from the window's own size.
+            let frame = [r.left - work.left, r.top - work.top, work.right - r.right, work.bottom - r.bottom]
+                .into_iter()
+                .map(|d| -d)
+                .filter(|&d| d > 0 && d < 32)
+                .min()
+                .unwrap_or(0);
+            let fit = RECT {
+                left: work.left - frame,
+                top: work.top - frame,
+                right: work.right + frame,
+                bottom: work.bottom + frame,
+            };
+            if r != fit && (r.left < fit.left || r.top < fit.top || r.right > fit.right || r.bottom > fit.bottom) {
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                let _ = SetWindowPos(h, None, r.left, r.top, r.right - r.left, bottom - r.top, flags);
+                let _ = SetWindowPos(h, None, fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top, flags);
             }
         }
     }
 }
 
-/// Keeps `px` along the bottom of `screen` free for taskbar `hwnd`, as
-/// Explorer does for app bars. Returns the strip.
-pub fn reserve(hwnd: HWND, screen: RECT, px: i32) -> RECT {
-    let before = {
+/// Keeps `px` along `edge` of `screen` free for bar `hwnd`, as Explorer
+/// does for app bars. Returns the strip: against the edge, or against the
+/// bars reserved on that edge before this one.
+pub fn reserve(hwnd: HWND, screen: RECT, edge: Edge, px: i32) -> RECT {
+    let id = hwnd.0 as isize;
+    let (before, depth, moved_in) = {
         let mut list = reserved();
-        let before = list.iter().find(|e| e.0 == hwnd.0 as isize).map(|e| e.1);
-        list.retain(|e| e.0 != hwnd.0 as isize);
-        list.push((hwnd.0 as isize, screen, px));
-        before
+        let before = list.iter().find(|e| e.hwnd == id).copied();
+        let strip = Strip { hwnd: id, screen, edge, px };
+        match list.iter_mut().find(|e| e.hwnd == id) {
+            // Keeps its place in the stack, even when it changes size or edge.
+            Some(e) => *e = strip,
+            None => list.push(strip),
+        }
+        let depth = depth_before(&list, screen, edge, Some(id));
+        (before, depth, before.is_none_or(|b| b.screen != screen || b.edge != edge || b.px != px))
     };
-    // The taskbar moved to another screen: give the old one its space back.
-    if let Some(old) = before.filter(|o| *o != screen) {
-        apply_work_area(old);
+    // The bar moved to another screen: give the old one its space back.
+    if let Some(old) = before.filter(|o| o.screen != screen) {
+        apply_work_area(old.screen);
     }
-    apply_work_area(screen);
-    RECT { top: screen.bottom - px, ..screen }
+    if moved_in {
+        apply_work_area(screen);
+    }
+    let line = edge.side_of(screen) + (edge.inward() * depth as f32) as i32;
+    edge.strip(screen, line, px)
 }
 
 /// Gives back the space `hwnd` had reserved.
 pub fn release(hwnd: HWND) {
     let screen = {
         let mut list = reserved();
-        let found = list.iter().find(|e| e.0 == hwnd.0 as isize).map(|e| e.1);
-        list.retain(|e| e.0 != hwnd.0 as isize);
+        let found = list.iter().find(|e| e.hwnd == hwnd.0 as isize).map(|e| e.screen);
+        list.retain(|e| e.hwnd != hwnd.0 as isize);
         found
     };
     if let Some(screen) = screen {

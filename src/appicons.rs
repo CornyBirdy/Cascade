@@ -278,6 +278,15 @@ fn design(id: &str) -> Option<Design> {
             (Circle(0.64, 0.33, 0.09), w),
             (Circle(0.64, 0.67, 0.09), w),
         ],
+        // A toolbox: its lid and handle, the box, and a latch.
+        "cascade.tools" => vec![
+            (Line(0.38, 0.22, 0.38, 0.30, 0.06), hex(0x8D99A3)),
+            (Line(0.62, 0.22, 0.62, 0.30, 0.06), hex(0x8D99A3)),
+            (Line(0.38, 0.20, 0.62, 0.20, 0.06), hex(0x8D99A3)),
+            (Box(0.08, 0.30, 0.84, 0.54, 0.07), hex(0xE53935)),
+            (Box(0.08, 0.30, 0.84, 0.16, 0.07), hex(0xC62828)),
+            (Box(0.44, 0.40, 0.12, 0.12, 0.02), hex(0xFFC83D)),
+        ],
         // A gear.
         "cascade.settings" => {
             let mut v = Vec::new();

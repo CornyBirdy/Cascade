@@ -534,7 +534,8 @@ pub struct Flyout {
     items: Vec<usize>,
     hovered: Option<usize>,
     tracking: bool,
-    anchor: (i32, i32),
+    /// Where it opens: off the taskbar, centred on the ^ button.
+    anchor: crate::edges::Anchor,
     k: f32,
     acrylic: bool,
     /// The Tint slider.
@@ -555,7 +556,7 @@ impl Flyout {
             items: Vec::new(),
             hovered: None,
             tracking: false,
-            anchor: (0, 0),
+            anchor: crate::edges::Anchor::default(),
             k: 1.0,
             acrylic: true,
             opacity: 0.55,
@@ -571,9 +572,9 @@ impl Flyout {
     }
 
     /// Opens centred on `x`, just above `bottom` (screen px).
-    pub fn show(&mut self, items: Vec<usize>, x: i32, bottom: i32, k: f32) {
+    pub fn show(&mut self, items: Vec<usize>, anchor: crate::edges::Anchor, k: f32) {
         self.items = items;
-        self.anchor = (x, bottom);
+        self.anchor = anchor;
         self.k = k;
         self.open = true;
         self.hovered = None;
@@ -675,8 +676,9 @@ impl Flyout {
         let (w, h) = self.size();
         let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 10.0 * k) as i32;
-        let (x, y) = (self.anchor.0 - pw / 2, self.anchor.1 - ph);
-        let pos = POINT { x, y: y + slide };
+        let POINT { x, y } = self.anchor.place(pw, ph, 0);
+        let (dx, dy) = self.anchor.slide(slide);
+        let pos = POINT { x: x + dx, y: y + dy };
         if self.open {
             crate::mousehook::set_rect(1, Some(RECT { left: x, top: y, right: x + pw, bottom: y + ph }));
         }

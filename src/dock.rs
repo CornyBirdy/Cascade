@@ -10,7 +10,9 @@ use std::sync::mpsc::Sender;
 
 use windows::core::{Result, BOOL, BSTR, GUID, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_NOSECONDS};
+use windows::Win32::Globalization::{
+    GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, TIME_NOSECONDS, TIME_NOTIMEMARKER,
+};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{MonitorFromRect, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST};
@@ -27,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::audio::BANDS;
 use crate::backdrop::Backdrop;
 use crate::config::{self, Config};
+use crate::edges::{self, Along, Anchor, Edge};
 use crate::gfx::{Align, Color, Fonts, Gfx, Layer, Painter};
 use crate::icons::{IconResult, ICON_SIZE};
 use crate::media::MediaInfo;
@@ -38,8 +41,10 @@ use crate::systray::Systray;
 use crate::theme;
 use crate::weather::Weather;
 
-/// Room above the bar for tooltips (transparent, click-through).
+/// Room above the bar for tooltips (transparent, click-through), or beside
+/// it on the left or right edge, where a name runs out sideways.
 const TIP_ROOM: f32 = 40.0;
+const TIP_SIDE: f32 = 260.0;
 const GAP: f32 = 4.0;
 const SEARCH_W: f32 = 112.0;
 /// The weather widget's icon, left of its text.
@@ -89,6 +94,17 @@ const DESK_DOT_GAP: f32 = 4.0;
 /// The desktops widget's numbered boxes (`desktops_style = numbers`).
 const DESK_NUM_W: f32 = 18.0;
 const DESK_NUM_GAP: f32 = 3.0;
+
+/// How long things are along an upright taskbar (on the left or right
+/// edge), where they're stacked and as wide as the bar: the clock (the time
+/// over a short date), the weather (its icon over the temperature), the
+/// music widget (the album art over the play button), and the stats (a
+/// label over a figure).
+const CLOCK_V: f32 = 40.0;
+const WEATHER_V: f32 = 48.0;
+const MUSIC_V: f32 = 66.0;
+const CHIP_STAT_V: f32 = 36.0;
+const CHIP_LANG_V: f32 = 28.0;
 
 /// How wide the desktops widget's numbered boxes are for `n` desktops.
 fn desk_nums_w(n: usize) -> f32 {
@@ -308,6 +324,8 @@ pub struct Status {
     pub battery: Option<(u8, bool)>,
 }
 
+/// A stretch along the bar: `x` from its start and `w` long (across a
+/// lying taskbar; down an upright one, on the left or right edge).
 #[derive(Clone, Copy, Default)]
 struct Span {
     x: f32,
@@ -323,11 +341,13 @@ impl Span {
     }
 }
 
-/// Last frame's layout, in layout units relative to the window.
+/// Last frame's layout, in layout units relative to the window. Spans run
+/// along the bar; `c0` to `c1` is the bar across it (its top and bottom on a
+/// lying taskbar, its left and right on an upright one).
 #[derive(Default)]
 struct Geo {
-    y0: f32,
-    y1: f32,
+    c0: f32,
+    c1: f32,
     start: Span,
     search: Option<Span>,
     apps: Vec<Span>,
@@ -339,7 +359,7 @@ struct Geo {
     right: Vec<(Chip, Span)>,
     status: Span,
     clock: Span,
-    /// Rounded panels (x0, x1) that get a blur behind them.
+    /// Rounded panels (from, to along the bar) that get a blur behind them.
     islands: Vec<(f32, f32)>,
 }
 
@@ -406,12 +426,20 @@ pub struct Dock {
 
     k: f32,
     monitor: RECT,
-    /// Bottom edge of the taskbar area, in screen pixels.
-    bottom: i32,
+    /// The edge of the screen it's on.
+    edge: Edge,
+    /// The outer side of the taskbar's area (screen pixels, across the bar):
+    /// the screen's edge, or the inner side of whatever else is on it.
+    line: i32,
+    /// Where along its edge it runs (screen pixels): left to right, or top
+    /// to bottom on the left and right edges.
+    span: (i32, i32),
 
     geo: Geo,
-    hover_x: Option<f32>,
+    /// Where the pointer is along the bar.
+    hover_at: Option<f32>,
     pub hovered: Option<Hot>,
+    /// What was pressed, and where along the bar (window pixels).
     pressed: Option<(Hot, i32)>,
     /// The app being dragged to a new place.
     dragging: Option<usize>,
@@ -658,6 +686,27 @@ fn restore_and_focus(h: HWND) {
     }
 }
 
+/// The clock for an upright taskbar: the time without AM or PM, over the
+/// day and month ("14:05" over "1 Dec").
+fn clock_text_short() -> (String, String) {
+    let mut t = [0u16; 64];
+    let mut d = [0u16; 64];
+    unsafe {
+        let nt =
+            GetTimeFormatEx(PCWSTR::null(), TIME_NOSECONDS | TIME_NOTIMEMARKER, None, PCWSTR::null(), Some(&mut t));
+        let nd = GetDateFormatEx(
+            PCWSTR::null(),
+            ENUM_DATE_FORMATS_FLAGS(0),
+            None,
+            windows::core::w!("d MMM"),
+            Some(&mut d),
+            PCWSTR::null(),
+        );
+        let s = |b: &[u16], n: i32| String::from_utf16_lossy(&b[..(n.max(1) - 1) as usize]);
+        (s(&t, nt), s(&d, nd))
+    }
+}
+
 fn clock_text() -> (String, String) {
     let mut t = [0u16; 64];
     let mut d = [0u16; 64];
@@ -723,6 +772,32 @@ fn chip_width(
     }
 }
 
+/// How long widget `c` is along an upright taskbar (`chip_width` on a
+/// lying one); `music` and `weather` only say whether there's anything to show.
+fn chip_len_v(c: Chip, music: bool, weather: bool, gpus: usize, desks: usize, desk_numbers: bool) -> Option<f32> {
+    match c {
+        Chip::Weather => weather.then_some(WEATHER_V),
+        Chip::Music => music.then_some(MUSIC_V),
+        Chip::Net => Some(CHIP_STAT_V),
+        Chip::Widgets => Some(WIDGETS_BTN_W),
+        Chip::Desktops if desk_numbers => (desks > 1).then(|| desk_nums_w(desks) + 16.0),
+        Chip::Desktops => (desks > 1).then(|| desk_dots_w(desks) + 16.0),
+        Chip::Lang => (crate::lang::layouts().len() > 1).then_some(CHIP_LANG_V),
+        Chip::Gpu if gpus > 0 => Some(CHIP_STAT_V * gpus as f32),
+        Chip::Cpu | Chip::Ram | Chip::Gpu => Some(CHIP_STAT_V),
+    }
+}
+
+/// A network speed short enough for an upright taskbar ("850K", "1.2M").
+fn short_speed(bytes_per_s: f64) -> String {
+    let kb = bytes_per_s / 1024.0;
+    if kb < 1000.0 {
+        format!("{kb:.0}K")
+    } else {
+        format!("{:.1}M", kb / 1024.0)
+    }
+}
+
 impl Dock {
     pub fn new(hwnd: HWND, trigger: HWND, icon_tx: Sender<String>, backdrops: Vec<Backdrop>) -> Self {
         let mut d = Self {
@@ -773,9 +848,11 @@ impl Dock {
             right_cfg: Vec::new(),
             k: 1.0,
             monitor: RECT::default(),
-            bottom: 0,
+            edge: Edge::Bottom,
+            line: 0,
+            span: (0, 0),
             geo: Geo::default(),
-            hover_x: None,
+            hover_at: None,
             hovered: None,
             pressed: None,
             dragging: None,
@@ -1030,6 +1107,16 @@ impl Dock {
             self.left_cfg.clear();
             self.right_cfg.clear();
         }
+        let edge = match cfg.taskbar_screen_edge.as_str() {
+            v if self.secondary && v != "same" => Edge::parse_or_bottom(v),
+            _ => Edge::parse_or_bottom(&cfg.taskbar_edge),
+        };
+        if edge != self.edge {
+            // A new place: nothing half-way through a drag or a slide carries over.
+            self.edge = edge;
+            self.pending_slides = None;
+            self.screen = RECT::default();
+        }
         self.monitor = monitor;
         self.k = k;
         for b in &self.backdrops {
@@ -1039,14 +1126,19 @@ impl Dock {
         if self.enabled && !self.autohide {
             let px = self.reserve_px(k);
             self.reserve_slot =
-                Some(shell::reserve_bottom(self.hwnd, monitor, px, &mut self.reserved, self.reserve_slot));
+                Some(edges::reserve(self.hwnd, monitor, self.edge, px, &mut self.reserved, self.reserve_slot));
         } else if self.reserved {
-            shell::unregister_appbar(self.hwnd);
+            edges::release(self.hwnd);
             self.reserved = false;
             self.reserve_slot = None;
         }
-        self.refresh_bottom();
+        self.refresh_place();
         self.apply_visible(true);
+    }
+
+    /// Standing upright, on the left or right edge.
+    fn vertical(&self) -> bool {
+        self.edge.side()
     }
 
     /// Screen strip kept free for the bar: the bar, the gap under it and the
@@ -1056,17 +1148,27 @@ impl Dock {
         ((self.bar_h + 2.0 * self.margin) * k).round() as i32
     }
 
-    /// Recomputes where the taskbar sits (after work-area changes).
-    pub fn refresh_bottom(&mut self) {
-        self.bottom = match self.reserve_slot {
-            Some(slot) => slot.bottom,
-            None if self.hide_taskbar => self.monitor.bottom,
-            // Above Windows' own taskbar on that screen, if it shows one.
-            None if self.secondary => shell::work_area_of(self.monitor).bottom.min(self.monitor.bottom),
-            None => {
-                let taskbar = shell::bottom_taskbar_top(self.monitor).unwrap_or(i32::MAX);
-                shell::work_area().bottom.min(self.monitor.bottom).min(taskbar)
+    /// Recomputes where the taskbar sits (after work-area changes): its
+    /// outer side against its strip, or (with no strip of its own) against
+    /// the edge of the work area, and where along the edge it runs.
+    pub fn refresh_place(&mut self) {
+        let m = self.monitor;
+        self.line = match self.reserve_slot {
+            Some(slot) => self.edge.side_of(slot),
+            None => edges::bar_line(m, self.edge, self.hide_taskbar),
+        };
+        self.span = if self.vertical() {
+            // Down the side between whatever holds the top and bottom (Windows'
+            // taskbar, a top bar), never shorter than half the screen.
+            let work = shell::work_area_of(m);
+            let (top, bottom) = (work.top.max(m.top), work.bottom.min(m.bottom));
+            if bottom - top >= (m.bottom - m.top) / 2 {
+                (top, bottom)
+            } else {
+                (m.top, m.bottom)
             }
+        } else {
+            (m.left, m.right)
         };
         self.dirty = true;
     }
@@ -1075,9 +1177,9 @@ impl Dock {
     pub fn reposition(&mut self) {
         if self.reserved {
             let px = self.reserve_px(self.k);
-            let slot = shell::reserve_bottom(self.hwnd, self.monitor, px, &mut self.reserved, self.reserve_slot);
+            let slot = edges::reserve(self.hwnd, self.monitor, self.edge, px, &mut self.reserved, self.reserve_slot);
             self.reserve_slot = Some(slot);
-            self.bottom = slot.bottom;
+            self.line = self.edge.side_of(slot);
             self.dirty = true;
         }
     }
@@ -1096,16 +1198,16 @@ impl Dock {
         self.shown = visible;
         unsafe {
             if visible && self.autohide {
+                // A thin strip along the edge: pushing the pointer into it brings the bar back.
+                let (a0, a1) = self.span;
+                let (x, y, w, h) = match self.edge {
+                    Edge::Bottom => (a0, self.line - 2, a1 - a0, 2),
+                    Edge::Top => (a0, self.line, a1 - a0, 2),
+                    Edge::Left => (self.line, a0, 2, a1 - a0),
+                    Edge::Right => (self.line - 2, a0, 2, a1 - a0),
+                };
                 let _ = SetLayeredWindowAttributes(self.trigger, COLORREF(0), 1, LWA_ALPHA);
-                let _ = SetWindowPos(
-                    self.trigger,
-                    Some(HWND_TOPMOST),
-                    self.monitor.left,
-                    self.bottom - 2,
-                    self.monitor.right - self.monitor.left,
-                    2,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
+                let _ = SetWindowPos(self.trigger, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             } else {
                 let _ = ShowWindow(self.trigger, SW_HIDE);
             }
@@ -1145,7 +1247,7 @@ impl Dock {
 
     pub fn shutdown(&mut self) {
         if self.reserved {
-            shell::unregister_appbar(self.hwnd);
+            edges::release(self.hwnd);
             self.reserved = false;
         }
         for b in &mut self.backdrops {
@@ -1212,7 +1314,7 @@ impl Dock {
 
     /// Slides the taskbar away if auto-hide is on and nothing holds it open.
     pub fn hide_if_idle(&mut self) -> bool {
-        if self.autohide && self.hover_x.is_none() && self.pressed.is_none() && !self.held {
+        if self.autohide && self.hover_at.is_none() && self.pressed.is_none() && !self.held {
             self.reveal.set(0.0);
             for b in &mut self.backdrops {
                 b.hide();
@@ -1303,14 +1405,48 @@ impl Dock {
     }
 
     /// How wide the status icons are: three slots, and the battery's charge
-    /// level after them if that's switched on.
+    /// level after them if that's switched on (under them, stacked on an
+    /// upright taskbar).
     fn status_width(&self, status: &Status) -> f32 {
-        let level = if self.battery_percent && status.battery.is_some() { BATTERY_PCT_W } else { 0.0 };
+        let shows_level = self.battery_percent && status.battery.is_some();
+        if self.vertical() {
+            let level = if shows_level { 16.0 } else { 0.0 };
+            return STATUS_ICON * self.status_icons(status) as f32 + 12.0 + level;
+        }
+        let level = if shows_level { BATTERY_PCT_W } else { 0.0 };
         STATUS_ICON * self.status_icons(status) as f32 + 12.0 + level
     }
 
-    /// Lays everything out for a window `ww` layout units wide. The same
-    /// padding is used between every island edge and what's inside it.
+    /// How long widget `c` is along the bar, if it shows.
+    fn chip_len(&self, c: Chip, music: Option<f32>, weather: Option<f32>, gpus: usize, desks: usize) -> Option<f32> {
+        if self.vertical() {
+            chip_len_v(c, music.is_some(), weather.is_some(), gpus, desks, self.desk_numbers)
+        } else {
+            chip_width(c, music, weather, gpus, self.gpu_col(), desks, self.desk_numbers)
+        }
+    }
+
+    /// Where the bar is across the window `wh` layout units deep: against
+    /// the screen's edge, with the room for tooltips on its inner side.
+    fn across(&self, wh: f32) -> (f32, f32) {
+        let m = self.margin;
+        match self.edge {
+            Edge::Bottom | Edge::Right => (wh - m - self.bar_h, wh - m),
+            Edge::Top | Edge::Left => (m, m + self.bar_h),
+        }
+    }
+
+    /// The window's size in layout units, along the bar and across it.
+    fn window_size(&self) -> (f32, f32) {
+        let along = (self.span.1 - self.span.0) as f32 / self.k;
+        let room = if self.vertical() { TIP_SIDE } else { TIP_ROOM };
+        (along, room + self.bar_h + self.margin)
+    }
+
+    /// Lays everything out along a window `ww` layout units long (and `wh`
+    /// across). The same padding is used between every island edge and
+    /// what's inside it. Along an upright taskbar the same order runs from
+    /// the top down, each thing as long as it needs stacked.
     fn layout(
         &self,
         ww: f32,
@@ -1326,8 +1462,9 @@ impl Dock {
         let b = self.button();
         let pad = self.edge();
         let m = self.margin;
-        let y1 = wh - m;
-        let y0 = y1 - self.bar_h;
+        let (c0, c1) = self.across(wh);
+        let vertical = self.vertical();
+        let (search_len, clock_len) = if vertical { (b, CLOCK_V) } else { (SEARCH_W, CLOCK_W) };
         // Start alone at the far left gets its own island; everything else
         // begins after it.
         let start_w = b + 2.0 * pad;
@@ -1335,7 +1472,7 @@ impl Dock {
 
         // Centre group: Start, search, apps.
         let slots: Vec<f32> = self.apps.iter().map(|a| (b + GAP) * a.presence.value.clamp(0.0, 1.0)).collect();
-        let search_w = if self.show_search { SEARCH_W + GAP } else { 0.0 };
+        let search_w = if self.show_search { search_len + GAP } else { 0.0 };
         let lead = if self.start_left { 0.0 } else { b + GAP };
         let group_w = (lead + search_w + slots.iter().sum::<f32>() - GAP).max(0.0);
 
@@ -1343,7 +1480,7 @@ impl Dock {
         let mut left = Vec::new();
         let mut lx = x0 + pad;
         for &c in &self.left_cfg {
-            if let Some(w) = chip_width(c, music, weather, gpus, self.gpu_col(), desks, self.desk_numbers) {
+            if let Some(w) = self.chip_len(c, music, weather, gpus, desks) {
                 left.push((c, Span { x: lx, w }));
                 lx += w + ITEM_GAP;
             }
@@ -1359,8 +1496,8 @@ impl Dock {
         let start = if self.start_left { Span { x: m + pad, w: b } } else { Span { x: gx, w: b } };
         let mut x = gx + lead;
         let search = self.show_search.then(|| {
-            let s = Span { x, w: SEARCH_W };
-            x += SEARCH_W + GAP;
+            let s = Span { x, w: search_len };
+            x += search_len + GAP;
             s
         });
         let mut apps = Vec::new();
@@ -1371,7 +1508,7 @@ impl Dock {
 
         // Right, from the edge in: clock, status, tray icons, ^.
         let mut rx = x1 - pad;
-        let clock = if self.show_clock { Span { x: rx - CLOCK_W, w: CLOCK_W } } else { Span { x: rx, w: 0.0 } };
+        let clock = if self.show_clock { Span { x: rx - clock_len, w: clock_len } } else { Span { x: rx, w: 0.0 } };
         rx = clock.x;
         let status_w = if self.show_status { self.status_width(status) } else { 0.0 };
         let status_span = Span { x: rx - status_w, w: status_w };
@@ -1389,7 +1526,7 @@ impl Dock {
         // Right side widgets, ending at the tray.
         let mut right = Vec::new();
         for &c in self.right_cfg.iter().rev() {
-            if let Some(w) = chip_width(c, music, weather, gpus, self.gpu_col(), desks, self.desk_numbers) {
+            if let Some(w) = self.chip_len(c, music, weather, gpus, desks) {
                 rx -= w;
                 right.push((c, Span { x: rx, w }));
                 rx -= ITEM_GAP;
@@ -1417,8 +1554,8 @@ impl Dock {
             islands.insert(0, (m, m + start_w));
         }
         Geo {
-            y0,
-            y1,
+            c0,
+            c1,
             start,
             search,
             apps,
@@ -1432,9 +1569,39 @@ impl Dock {
         }
     }
 
+    /// A point in the window (layout units) as (along the bar, across it).
+    fn to_bar(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.vertical() {
+            (y, x)
+        } else {
+            (x, y)
+        }
+    }
+
+    /// A rect given along the bar (from `a`, `len` long) and across it (from
+    /// `c`, `d` deep) as (x, y, w, h) in the window.
+    fn cell(&self, a: f32, len: f32, c: f32, d: f32) -> (f32, f32, f32, f32) {
+        if self.vertical() {
+            (c, a, d, len)
+        } else {
+            (a, c, len, d)
+        }
+    }
+
+    /// A point `a` along the bar and `c` across it, in the window.
+    fn at(&self, a: f32, c: f32) -> (f32, f32) {
+        if self.vertical() {
+            (c, a)
+        } else {
+            (a, c)
+        }
+    }
+
+    /// What's at window point (x, y), in layout units.
     fn hit(&self, x: f32, y: f32) -> Option<Hot> {
         let g = &self.geo;
-        if y < g.y0 || y > g.y1 {
+        let (x, y) = self.to_bar(x, y);
+        if y < g.c0 || y > g.c1 {
             return None;
         }
         if g.start.contains(x) {
@@ -1492,8 +1659,11 @@ impl Dock {
     /// Returns true when the hovered thing changed.
     pub fn on_move(&mut self, x: i32, y: i32) -> bool {
         self.track();
-        let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
-        self.hover_x = Some(lx);
+        let (wx, wy) = (x as f32 / self.k, y as f32 / self.k);
+        // From here on, `x` and `lx` are along the bar.
+        let x = if self.vertical() { y } else { x };
+        let lx = x as f32 / self.k;
+        self.hover_at = Some(lx);
         // Pulled sideways far enough, a press becomes a drag: an app (pinned
         // or running) among the apps, or a widget along the bar.
         if let Some((h, start)) = self.pressed {
@@ -1541,7 +1711,7 @@ impl Dock {
         let hovered = match (self.dragging, self.drag_chip) {
             (Some(i), _) => Some(Hot::App(i)),
             (_, Some(c)) => Some(c.hot()),
-            _ => self.hit(lx, ly),
+            _ => self.hit(wx, wy),
         };
         let changed = hovered != self.hovered;
         self.hovered = hovered;
@@ -1582,7 +1752,7 @@ impl Dock {
 
     /// Where the dragged app is drawn: under the pointer, kept among the apps.
     fn dragged_app_x(&self) -> Option<f32> {
-        let x = self.hover_x? - self.grab;
+        let x = self.hover_at? - self.grab;
         let mut shown = self.geo.apps.iter().filter(|s| s.w > 4.0).map(|s| s.x);
         let first = shown.next()?;
         let (lo, hi) = shown.fold((first, first), |(lo, hi), v| (lo.min(v), hi.max(v)));
@@ -1591,8 +1761,8 @@ impl Dock {
 
     /// Where the dragged widget, `w` wide, is drawn: under the pointer.
     fn dragged_chip_x(&self, w: f32) -> Option<f32> {
-        let ww = (self.monitor.right - self.monitor.left) as f32 / self.k;
-        Some((self.hover_x? - self.grab).clamp(0.0, (ww - w).max(0.0)))
+        let ww = self.window_size().0;
+        Some((self.hover_at? - self.grab).clamp(0.0, (ww - w).max(0.0)))
     }
 
     /// Where each app is drawn right now, by id.
@@ -1680,7 +1850,7 @@ impl Dock {
     pub fn on_leave(&mut self) {
         self.tracking = false;
         if self.pressed.is_none() {
-            self.hover_x = None;
+            self.hover_at = None;
             self.hovered = None;
         }
         self.dirty = true;
@@ -1699,7 +1869,7 @@ impl Dock {
             self.save_pinned();
         }
         self.tracking = false;
-        self.hover_x = None;
+        self.hover_at = None;
         self.hovered = None;
         self.dirty = true;
     }
@@ -1717,13 +1887,14 @@ impl Dock {
     /// land on whichever app used to be there (or nothing).
     pub fn on_down(&mut self, x: i32, y: i32) {
         let hit = self.hit(x as f32 / self.k, y as f32 / self.k);
+        let along = if self.vertical() { y } else { x };
         if hit != self.hovered {
             self.hovered = hit;
-            self.hover_x = Some(x as f32 / self.k);
+            self.hover_at = Some(along as f32 / self.k);
             self.dirty = true;
         }
         if let Some(h) = self.hovered {
-            self.pressed = Some((h, x));
+            self.pressed = Some((h, along));
             unsafe {
                 SetCapture(self.hwnd);
             }
@@ -1902,7 +2073,7 @@ impl Dock {
         moving |= self.music_w.step(dt);
         let centres: Vec<f32> = self.geo.apps.iter().map(|s| s.centre()).collect();
         for (i, a) in self.apps.iter_mut().enumerate() {
-            let target = match (self.hover_x, self.magnify > 0.0, centres.get(i)) {
+            let target = match (self.hover_at, self.magnify > 0.0, centres.get(i)) {
                 (Some(h), true, Some(c)) => {
                     let d = (h - c).abs() / (self.bar_h * 1.6);
                     if d < 1.0 {
@@ -1974,14 +2145,21 @@ impl Dock {
         let tray_px = (16.0 * k).round() as u32;
         let tray_icons: Vec<Option<ID2D1Bitmap>> = inline.iter().map(|&i| tray.bitmap(i, gfx, tray_px)).collect();
 
-        let mon_w = self.monitor.right - self.monitor.left;
-        let pw = mon_w;
-        let wh = TIP_ROOM + self.bar_h + self.margin;
-        let ph = (wh * k).ceil() as i32;
-        let ww = pw as f32 / k;
-        // Auto-hide fades the bar while it sinks a little.
+        // The window runs the length of the bar's span, with room for
+        // tooltips on its inner side.
+        let (ww, wh) = self.window_size();
+        let along_px = self.span.1 - self.span.0;
+        let across_px = (wh * k).ceil() as i32;
+        let vertical = self.vertical();
+        let (pw, ph) = if vertical { (across_px, along_px) } else { (along_px, across_px) };
+        // Auto-hide fades the bar while it sinks a little into its edge.
         let hidden_px = (14.0 * k * (1.0 - self.reveal.value.clamp(0.0, 1.0))) as i32;
-        let pos = POINT { x: self.monitor.left, y: self.bottom - ph + hidden_px };
+        let pos = match self.edge {
+            Edge::Bottom => POINT { x: self.span.0, y: self.line - ph + hidden_px },
+            Edge::Top => POINT { x: self.span.0, y: self.line - hidden_px },
+            Edge::Left => POINT { x: self.line - hidden_px, y: self.span.0 },
+            Edge::Right => POINT { x: self.line - pw + hidden_px, y: self.span.0 },
+        };
         // Only the music widget's bars moved: redraw and upload just that.
         let bars_only = std::mem::take(&mut self.bars_dirty) && !was_dirty && self.settled() && self.layer.ready();
         let same_place = self.screen == (RECT { left: pos.x, top: pos.y, right: pos.x + pw, bottom: pos.y + ph });
@@ -2037,11 +2215,14 @@ impl Dock {
         let islands: Vec<RECT> = g
             .islands
             .iter()
-            .map(|&(x0, x1)| RECT {
-                left: pos.x + (x0 * k).round() as i32,
-                top: pos.y + (g.y0 * k).round() as i32,
-                right: pos.x + (x1 * k).round() as i32,
-                bottom: pos.y + (g.y1 * k).round() as i32,
+            .map(|&(x0, x1)| {
+                let (x, y, w, h) = self.cell(x0, x1 - x0, g.c0, g.c1 - g.c0);
+                RECT {
+                    left: pos.x + (x * k).round() as i32,
+                    top: pos.y + (y * k).round() as i32,
+                    right: pos.x + ((x + w) * k).round() as i32,
+                    bottom: pos.y + ((y + h) * k).round() as i32,
+                }
             })
             .collect();
 
@@ -2050,14 +2231,19 @@ impl Dock {
             let p = gfx.painter();
             let f = &gfx.fonts;
             let r = self.radius;
-            let bh = g.y1 - g.y0;
+            // How deep the bar is (across it).
+            let bh = g.c1 - g.c0;
             for &(x0, x1) in &g.islands {
                 // Over the blur only the theme's wash (it also keeps the
                 // pixels clickable); without blur a solid panel.
-                theme::panel(&p, x0, g.y0, x1 - x0, bh, r, glass, self.opacity, 0.6 + 0.4 * self.opacity, 1.0);
+                let (x, y, w, h) = self.cell(x0, x1 - x0, g.c0, bh);
+                theme::panel(&p, x, y, w, h, r, glass, self.opacity, 0.6 + 0.4 * self.opacity, 1.0);
             }
             let b = self.button();
-            let by = g.y0 + (bh - b) / 2.0;
+            // Where the buttons start across the bar.
+            let by = g.c0 + (bh - b) / 2.0;
+            // Into the screen, across the bar (up on the bottom edge).
+            let inward = self.edge.inward();
             let pressed = self.pressed.map(|p| p.0);
             let dragged = self.dragging.map(Hot::App).or(self.drag_chip.map(Chip::hot));
             let hover_bg = |h: Hot| -> Option<Color> {
@@ -2071,24 +2257,39 @@ impl Dock {
                     None
                 }
             };
+            // A highlight `s` long along the bar, as deep as a button, `lift` in.
+            let highlight = |s: Span, lift: f32, c: Color| {
+                let (x, y, w, h) = self.cell(s.x, s.w, by + inward * lift, b);
+                p.rrect(x, y, w, h, 5.0, c);
+            };
 
             // Start.
             if let Some(c) = hover_bg(Hot::Start) {
-                p.rrect(g.start.x, by, g.start.w, b, 5.0, c);
+                highlight(g.start, 0.0, c);
             }
-            start_logo(&p, g.start.centre(), by + b / 2.0, self.icon * 0.92, 1.0);
+            let (sx, sy) = self.at(g.start.centre(), by + b / 2.0);
+            start_logo(&p, sx, sy, self.icon * 0.92, 1.0);
 
-            // Search.
+            // Search: a box with its label, or a round button on an upright taskbar.
             if let Some(s) = g.search {
                 let sh = (b - 8.0).min(34.0);
-                let sy = g.y0 + (bh - sh) / 2.0;
                 let a = if self.hovered == Some(Hot::Search) { 0.11 } else { 0.06 };
-                p.rrect(s.x, sy, s.w, sh, sh / 2.0, Color::white(a));
-                p.stroke_rrect(s.x + 0.5, sy + 0.5, s.w - 1.0, sh - 1.0, sh / 2.0, Color::white(0.07), 1.0);
-                let cy = sy + sh / 2.0;
-                p.stroke_circle(s.x + 18.0, cy - 1.0, 5.5, Color::white(0.75), 1.5);
-                p.line(s.x + 22.0, cy + 3.0, s.x + 25.5, cy + 6.5, Color::white(0.75), 1.5);
-                p.text("Search", &f.body, s.x + 32.0, sy, s.w - 36.0, sh, Align::Left, Color::white(0.75));
+                if vertical {
+                    let (cx, cy) = self.at(s.centre(), g.c0 + bh / 2.0);
+                    let (x, y) = (cx - sh / 2.0, cy - sh / 2.0);
+                    p.rrect(x, y, sh, sh, sh / 2.0, Color::white(a));
+                    p.stroke_rrect(x + 0.5, y + 0.5, sh - 1.0, sh - 1.0, sh / 2.0, Color::white(0.07), 1.0);
+                    p.stroke_circle(cx - 1.5, cy - 1.5, 5.5, Color::white(0.75), 1.5);
+                    p.line(cx + 2.5, cy + 2.5, cx + 6.0, cy + 6.0, Color::white(0.75), 1.5);
+                } else {
+                    let sy = g.c0 + (bh - sh) / 2.0;
+                    p.rrect(s.x, sy, s.w, sh, sh / 2.0, Color::white(a));
+                    p.stroke_rrect(s.x + 0.5, sy + 0.5, s.w - 1.0, sh - 1.0, sh / 2.0, Color::white(0.07), 1.0);
+                    let cy = sy + sh / 2.0;
+                    p.stroke_circle(s.x + 18.0, cy - 1.0, 5.5, Color::white(0.75), 1.5);
+                    p.line(s.x + 22.0, cy + 3.0, s.x + 25.5, cy + 6.5, Color::white(0.75), 1.5);
+                    p.text("Search", &f.body, s.x + 32.0, sy, s.w - 36.0, sh, Align::Left, Color::white(0.75));
+                }
             }
 
             // Apps.
@@ -2119,16 +2320,19 @@ impl Dock {
                     hover_bg(Hot::App(i))
                 };
                 if let Some(c) = bg {
-                    p.rrect(s.x, by, s.w, b, 5.0, c.alpha(presence));
+                    highlight(s, 0.0, c.alpha(presence));
                 }
                 let size = self.icon * (1.0 + self.magnify * a.mag.value) * presence;
-                let iy = by + (b - size) / 2.0 - 1.0 - a.bounce.value.max(0.0) * 6.0 - a.dip.value * 8.0 - lift;
+                // Nudged in from the line that marks it running, and hopping
+                // (or dipping) away from the edge.
+                let hop = 1.0 + a.bounce.value.max(0.0) * 6.0 + a.dip.value * 8.0 + lift;
+                let (ix, iy) = self.at(cx, by + b / 2.0 + inward * hop);
                 match app_icons.get(i).cloned().flatten() {
                     // Always pixel for pixel, so it's sharp.
-                    Some(bmp) => p.icon(&bmp, cx, iy + size / 2.0, presence),
+                    Some(bmp) => p.icon(&bmp, ix, iy, presence),
                     None => p.rrect(
-                        cx - size * 0.4,
-                        iy + size * 0.1,
+                        ix - size * 0.4,
+                        iy - size * 0.4,
                         size * 0.8,
                         size * 0.8,
                         size * 0.2,
@@ -2137,18 +2341,23 @@ impl Dock {
                 }
                 if running {
                     let c = if active { theme::accent() } else { Color::white(0.55) };
-                    let y = by + b - 3.0;
+                    // Along the button's side nearest the screen's edge.
+                    let y = if inward < 0.0 { by + b - 3.0 } else { by };
+                    let dash = |from: f32, len: f32, c: Color| {
+                        let (x, y, w, h) = self.cell(from, len, y, 3.0);
+                        p.rrect(x, y, w, h, 1.5, c);
+                    };
                     if a.windows.len() < 2 {
                         // One window: a single dash, long when it's the one in front.
                         let w = if active { 16.0 } else { 6.0 };
-                        p.rrect(cx - w / 2.0, y, w, 3.0, 1.5, c.alpha(presence));
+                        dash(cx - w / 2.0, w, c.alpha(presence));
                     } else {
                         // Several: a long dash and a short one after it, as Windows draws
                         // them, the pair centred under the icon.
                         let (long, short, gap) = if active { (12.0, 4.0, 2.5) } else { (6.0, 3.0, 2.0) };
                         let x = cx - (long + gap + short) / 2.0;
-                        p.rrect(x, y, long, 3.0, 1.5, c.alpha(presence));
-                        p.rrect(x + long + gap, y, short, 3.0, 1.5, c.alpha(presence * 0.75));
+                        dash(x, long, c.alpha(presence));
+                        dash(x + long + gap, short, c.alpha(presence * 0.75));
                     }
                 }
                 if self.hovered == Some(Hot::App(i)) && self.dragging.is_none() && presence > 0.9 {
@@ -2157,21 +2366,32 @@ impl Dock {
             }
 
             // Hidden icons (^), tray icons, status, clock.
+            let mid = g.c0 + bh / 2.0;
             if let Some(t) = g.tray {
                 if let Some(c) = hover_bg(Hot::Tray) {
-                    p.rrect(t.x, by, t.w, b, 5.0, c);
+                    highlight(t, 0.0, c);
                 }
-                let (tx, ty) = (t.centre(), g.y0 + bh / 2.0);
-                p.line(tx - 4.5, ty + 2.0, tx, ty - 2.5, Color::white(0.85), 1.4);
-                p.line(tx, ty - 2.5, tx + 4.5, ty + 2.0, Color::white(0.85), 1.4);
+                // The chevron points into the screen, where the flyout opens.
+                let (tx, ty) = self.at(t.centre(), mid);
+                let turn = match self.edge {
+                    Edge::Bottom => 0.0,
+                    Edge::Left => 90.0,
+                    Edge::Top => 180.0,
+                    Edge::Right => 270.0,
+                };
+                p.rotated(turn, tx, ty, || {
+                    p.line(tx - 4.5, ty + 2.0, tx, ty - 2.5, Color::white(0.85), 1.4);
+                    p.line(tx, ty - 2.5, tx + 4.5, ty + 2.0, Color::white(0.85), 1.4);
+                });
             }
             for (&(i, t), icon) in g.tray_icons.iter().zip(&tray_icons) {
                 if let Some(c) = hover_bg(Hot::TrayIcon(i)) {
-                    p.rrect(t.x, by, t.w, b, 5.0, c);
+                    highlight(t, 0.0, c);
                 }
+                let (tx, ty) = self.at(t.centre(), mid);
                 match icon {
-                    Some(bmp) => p.icon(bmp, t.centre(), g.y0 + bh / 2.0, 1.0),
-                    None => p.rrect(t.centre() - 7.0, g.y0 + bh / 2.0 - 7.0, 14.0, 14.0, 3.0, Color::white(0.15)),
+                    Some(bmp) => p.icon(bmp, tx, ty, 1.0),
+                    None => p.rrect(tx - 7.0, ty - 7.0, 14.0, 14.0, 3.0, Color::white(0.15)),
                 }
                 if self.hovered == Some(Hot::TrayIcon(i)) {
                     if let Some(icon) = tray.icons.get(i) {
@@ -2184,7 +2404,7 @@ impl Dock {
             }
 
             // Widgets, left and right side.
-            let mid_y = g.y0 + bh / 2.0;
+            let mid_y = mid;
             // The dragged one last, so it's drawn over the others.
             let mut chips: Vec<(Chip, Span)> = g.left.iter().chain(g.right.iter()).copied().collect();
             chips.sort_by_key(|(c, _)| self.drag_chip == Some(*c));
@@ -2196,7 +2416,6 @@ impl Dock {
                     _ => Span { x: s.x + self.chip_slide[chip as usize].value, w: s.w },
                 };
                 let lift = if lifted { LIFT } else { 0.0 };
-                let (by, mid_y) = (by - lift, mid_y - lift);
                 let hot = match chip {
                     Chip::Weather => Hot::Weather,
                     Chip::Widgets => Hot::Widgets,
@@ -2205,8 +2424,15 @@ impl Dock {
                 let hover =
                     hover_bg(hot).or_else(|| if chip == Chip::Music { hover_bg(Hot::MusicToggle) } else { None });
                 if let Some(c) = hover {
-                    p.rrect(s.x, by, s.w, b, 5.0, c);
+                    highlight(s, lift, c);
                 }
+                if vertical {
+                    // Stacked, as wide as the bar.
+                    let x0 = g.c0 + inward * lift;
+                    self.draw_chip_v(&p, f, chip, s, x0, bh, weather, wd);
+                    continue;
+                }
+                let mid_y = mid_y + inward * lift;
                 let st = wd.stats;
                 let grey = Color::white(0.55);
                 let white = Color::white(0.95);
@@ -2338,14 +2564,16 @@ impl Dock {
 
             if g.status.w > 0.0 {
                 if let Some(c) = hover_bg(Hot::Status) {
-                    p.rrect(g.status.x, by, g.status.w, b, 5.0, c);
+                    highlight(g.status, 0.0, c);
                 }
                 let white = Color::white(0.92);
                 // Whole pixels everywhere, so the thin strokes stay crisp at
-                // any display scale.
-                let mut x = p.snap(g.status.x + 6.0 + STATUS_ICON / 2.0);
-                let cy = p.snap(g.y0 + bh / 2.0);
+                // any display scale. Side by side, or stacked down an upright bar.
+                let first = p.snap(g.status.x + 6.0 + STATUS_ICON / 2.0);
+                let across = p.snap(g.c0 + bh / 2.0);
+                let centre = |n: usize| self.at(first + n as f32 * STATUS_ICON, across);
                 let sw = p.px(1.5);
+                let (x, cy) = centre(0);
                 match status.wifi {
                     Some(on) => {
                         let c = if on { white } else { Color::white(0.4) };
@@ -2365,9 +2593,9 @@ impl Dock {
                         p.line(lx + 3.0, fy, lx + 11.0, fy, white, sw);
                     }
                 }
-                x += STATUS_ICON;
+                let (x, cy) = centre(1);
                 crate::ui::speaker(&p, x, cy, 15.0, status.volume, status.muted, white);
-                x += STATUS_ICON;
+                let (x, cy) = centre(2);
                 if let Some((pct, charging)) = status.battery {
                     let sw = p.px(1.0);
                     let (bx, ty) = (p.snap_line(x - 8.0, sw), p.snap_line(cy - 4.5, sw));
@@ -2385,35 +2613,46 @@ impl Dock {
                         crate::ui::bolt(&p, bx + 7.5, ty + 4.5, 11.0, 1.0);
                     }
                     if self.battery_percent {
-                        p.text(
-                            &format!("{pct}%"),
-                            &f.small,
-                            bx + 21.0,
-                            cy - 8.0,
-                            BATTERY_PCT_W,
-                            16.0,
-                            Align::Left,
-                            white,
-                        );
+                        let text = format!("{pct}%");
+                        if vertical {
+                            // Under the battery.
+                            p.text(&text, &f.small, g.c0, cy + 8.0, bh, 16.0, Align::Center, white);
+                        } else {
+                            p.text(&text, &f.small, bx + 21.0, cy - 8.0, BATTERY_PCT_W, 16.0, Align::Left, white);
+                        }
                     }
                 }
             }
             if g.clock.w > 0.0 {
                 if let Some(c) = hover_bg(Hot::Clock) {
-                    p.rrect(g.clock.x, by, g.clock.w, b, 5.0, c);
+                    highlight(g.clock, 0.0, c);
                 }
-                let (time, date) = clock_text();
-                let cy = g.y0 + bh / 2.0;
-                p.text(&time, &f.small, g.clock.x, cy - 16.0, g.clock.w - 8.0, 16.0, Align::Right, Color::white(0.95));
-                p.text(&date, &f.small, g.clock.x, cy, g.clock.w - 8.0, 16.0, Align::Right, Color::white(0.95));
+                let c = Color::white(0.95);
+                if vertical {
+                    // The time over a short date, as wide as the bar.
+                    let (time, date) = clock_text_short();
+                    let y = g.clock.centre();
+                    p.text(&time, &f.small, g.c0, y - 16.0, bh, 16.0, Align::Center, c);
+                    p.text(&date, &f.small, g.c0, y, bh, 16.0, Align::Center, Color::white(0.7));
+                } else {
+                    let (time, date) = clock_text();
+                    let cy = g.c0 + bh / 2.0;
+                    p.text(&time, &f.small, g.clock.x, cy - 16.0, g.clock.w - 8.0, 16.0, Align::Right, c);
+                    p.text(&date, &f.small, g.clock.x, cy, g.clock.w - 8.0, 16.0, Align::Right, c);
+                }
             }
 
-            // Tooltip above the hovered app or tray icon.
+            // Tooltip off the hovered app or tray icon, on the bar's inner side.
             if let Some((cx, name)) = tip {
-                let tw = gfx.measure(&name, &f.body).min(ww - 20.0);
+                let room = if vertical { TIP_SIDE - 20.0 } else { ww - 20.0 };
+                let tw = gfx.measure(&name, &f.body).min(room);
                 let (lw, lh) = (tw + 20.0, 28.0);
-                let lx = (cx - lw / 2.0).clamp(4.0, ww - lw - 4.0);
-                let ly = g.y0 - lh - 8.0;
+                let (lx, ly) = match self.edge {
+                    Edge::Bottom => ((cx - lw / 2.0).clamp(4.0, ww - lw - 4.0), g.c0 - lh - 8.0),
+                    Edge::Top => ((cx - lw / 2.0).clamp(4.0, ww - lw - 4.0), g.c1 + 8.0),
+                    Edge::Left => (g.c1 + 8.0, (cx - lh / 2.0).clamp(4.0, ww - lh - 4.0)),
+                    Edge::Right => (g.c0 - lw - 8.0, (cx - lh / 2.0).clamp(4.0, ww - lh - 4.0)),
+                };
                 p.rrect(lx, ly, lw, lh, 6.0, Color(0.16, 0.16, 0.17, 0.97));
                 p.stroke_rrect(lx + 0.5, ly + 0.5, lw - 1.0, lh - 1.0, 6.0, Color::white(0.1), 1.0);
                 p.text(&name, &f.body, lx, ly, lw, lh, Align::Center, Color::white(0.95));
@@ -2433,6 +2672,133 @@ impl Dock {
             self.hide_window();
         }
         Ok(())
+    }
+
+    /// Widget `chip` on an upright taskbar, stacked in `s` down the bar and
+    /// across it from `x0`, `bw` wide: the same things as on a lying one,
+    /// over each other and shorter (the music widget is its album art over
+    /// the play button, the network speeds are short).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_chip_v(
+        &self,
+        p: &Painter,
+        f: &Fonts,
+        chip: Chip,
+        s: Span,
+        x0: f32,
+        bw: f32,
+        weather: Option<&Weather>,
+        wd: &WidgetData,
+    ) {
+        let st = wd.stats;
+        let grey = Color::white(0.55);
+        let white = Color::white(0.95);
+        let cx = x0 + bw / 2.0;
+        let mid = s.centre();
+        // A label over a figure, `y` down from the top of the widget.
+        let two = |top: &str, bottom: &str, top_c: Color, bottom_c: Color, y: f32| {
+            let font_b = if bottom.chars().count() > 5 { &f.small } else { &f.label };
+            p.text(top, &f.small, x0, y + 2.0, bw, 16.0, Align::Center, top_c);
+            p.text(bottom, font_b, x0, y + 18.0, bw, 16.0, Align::Center, bottom_c);
+        };
+        match chip {
+            Chip::Weather => {
+                let Some(wx) = weather else { return };
+                crate::ui::weather_icon(p, cx, s.x + 16.0, 24.0, wx.code, wx.day, 1.0);
+                let unit = if wx.fahrenheit { "F" } else { "C" };
+                let temp = format!("{:.0}\u{b0}{unit}", wx.temp);
+                p.text(&temp, &f.small, x0, s.x + 29.0, bw, 16.0, Align::Center, white);
+            }
+            Chip::Music => {
+                let Some(m) = wd.media else { return };
+                let art = 28.0;
+                let (ax, ay) = (cx - art / 2.0, s.x + 4.0);
+                match &wd.art {
+                    Some(bmp) => p.image(bmp, ax, ay, art, art, 1.0),
+                    None => p.rrect(ax, ay, art, art, 5.0, Color::white(0.12)),
+                }
+                // Play / pause, in the widget's last 30 (where a click toggles it).
+                let (by, c) = (s.x + s.w - 16.0, Color::white(0.92));
+                if self.hovered == Some(Hot::MusicToggle) {
+                    p.circle(cx, by, 12.0, Color::white(0.10));
+                }
+                if m.playing {
+                    p.rrect(cx - 4.5, by - 5.5, 3.2, 11.0, 1.0, c);
+                    p.rrect(cx + 1.3, by - 5.5, 3.2, 11.0, 1.0, c);
+                } else {
+                    p.polygon(&[(cx - 3.5, by - 6.0), (cx - 3.5, by + 6.0), (cx + 5.5, by)], c);
+                }
+            }
+            Chip::Desktops => {
+                // Down the bar: a box or a dot per desktop, the one you're on lit.
+                let (n, current) = wd.desks;
+                if self.desk_numbers {
+                    let mut y = mid - desk_nums_w(n) / 2.0;
+                    for i in 0..n {
+                        let on = i == current;
+                        let x = cx - DESK_NUM_W / 2.0;
+                        if on {
+                            p.rrect(x, y, DESK_NUM_W, DESK_NUM_W, 5.0, theme::accent());
+                        } else {
+                            let w = DESK_NUM_W - 1.0;
+                            p.stroke_rrect(x + 0.5, y + 0.5, w, w, 5.0, Color::white(0.35), 1.0);
+                        }
+                        let c = if on { Color::white(1.0) } else { Color::white(0.7) };
+                        p.text(&(i + 1).to_string(), &f.small, x, y, DESK_NUM_W, DESK_NUM_W, Align::Center, c);
+                        y += DESK_NUM_W + DESK_NUM_GAP;
+                    }
+                } else {
+                    let mut y = mid - desk_dots_w(n) / 2.0;
+                    for i in 0..n {
+                        let (dh, c) = if i == current {
+                            (DESK_CURRENT_W, theme::accent())
+                        } else {
+                            (DESK_DOT, Color::white(0.55))
+                        };
+                        p.rrect(cx - DESK_DOT / 2.0, y, DESK_DOT, dh, DESK_DOT / 2.0, c);
+                        y += dh + DESK_DOT_GAP;
+                    }
+                }
+            }
+            Chip::Lang => {
+                let name = crate::lang::short_name(crate::lang::current());
+                p.text(&name, &f.label, x0, mid - 10.0, bw, 20.0, Align::Center, white);
+            }
+            Chip::Widgets => {
+                let c = Color::white(0.85);
+                for (dx, dy) in [(-4.5, -4.5), (0.5, -4.5), (-4.5, 0.5), (0.5, 0.5)] {
+                    p.rrect(cx + dx, mid + dy, 4.0, 4.0, 1.2, c);
+                }
+            }
+            Chip::Cpu => two("CPU", &format!("{:.0}%", st.cpu), grey, white, s.x),
+            Chip::Ram => two("RAM", &format!("{:.0}%", st.ram), grey, white, s.x),
+            // One block per NVIDIA card, stacked: its number over its figure.
+            Chip::Gpu if !wd.gpus.is_empty() => {
+                let n = wd.gpus.len();
+                for (i, g) in wd.gpus.iter().enumerate() {
+                    let name = if n > 1 { format!("GPU{}", wd.gpu_first + i + 1) } else { "GPU".to_string() };
+                    let figure = match self.gpu_value {
+                        GpuValue::Load => g.load.map(|l| format!("{l:.0}%")),
+                        GpuValue::Memory => g.vram_used.map(|u| format!("{u:.1}G")),
+                        GpuValue::Power => g.power.map(|w| format!("{w:.0}W")),
+                    };
+                    let (figure, c) = match figure {
+                        Some(v) => (v, white),
+                        None => ("\u{2014}".to_string(), grey),
+                    };
+                    two(&name, &figure, grey, c, s.x + i as f32 * CHIP_STAT_V);
+                }
+            }
+            Chip::Gpu => match st.gpu {
+                Some(g) => two("GPU", &format!("{g:.0}%"), grey, white, s.x),
+                None => two("GPU", "\u{2014}", grey, grey, s.x),
+            },
+            Chip::Net => {
+                let (down, up) = (short_speed(st.down), short_speed(st.up));
+                p.text(&format!("\u{2193}{down}"), &f.small, x0, s.x + 2.0, bw, 16.0, Align::Center, white);
+                p.text(&format!("\u{2191}{up}"), &f.small, x0, s.x + 18.0, bw, 16.0, Align::Center, white);
+            }
+        }
     }
 
     /// The music widget at `s`: art, title and artist, the visualizer's bars
@@ -2482,6 +2848,10 @@ impl Dock {
     /// the island behind it and the widget, uploaded as that rect alone.
     /// False if there's no music widget on the last frame to redraw.
     fn render_bars(&mut self, gfx: &mut Gfx, wd: &WidgetData, pos: POINT, pw: i32, ph: i32) -> Result<bool> {
+        if self.vertical() {
+            // An upright taskbar's music widget has no bars: nothing to redraw.
+            return Ok(true);
+        }
         let g = &self.geo;
         let Some(&(_, s)) = g.left.iter().chain(g.right.iter()).find(|(c, _)| *c == Chip::Music) else {
             return Ok(false);
@@ -2490,9 +2860,9 @@ impl Dock {
             return Ok(false);
         };
         let k = self.k;
-        let bh = g.y1 - g.y0;
+        let bh = g.c1 - g.c0;
         let b = self.button();
-        let by = g.y0 + (bh - b) / 2.0;
+        let by = g.c0 + (bh - b) / 2.0;
         let part = RECT {
             left: ((s.x * k).floor() as i32).max(0),
             top: ((by * k).floor() as i32).max(0),
@@ -2509,7 +2879,7 @@ impl Dock {
             let g = &self.geo;
             // The same island and hover as in a full frame, so the pixels match.
             let r = self.radius;
-            theme::panel(&p, x0, g.y0, x1 - x0, bh, r, glass, self.opacity, 0.6 + 0.4 * self.opacity, 1.0);
+            theme::panel(&p, x0, g.c0, x1 - x0, bh, r, glass, self.opacity, 0.6 + 0.4 * self.opacity, 1.0);
             let pressed = self.pressed.map(|p| p.0);
             let hover = [Hot::Chip(Chip::Music), Hot::MusicToggle].into_iter().find_map(|h| {
                 if pressed == Some(h) {
@@ -2523,14 +2893,30 @@ impl Dock {
             if let Some(c) = hover {
                 p.rrect(s.x, by, s.w, b, 5.0, c);
             }
-            self.draw_music(&p, &gfx.fonts, s, g.y0 + bh / 2.0, wd);
+            self.draw_music(&p, &gfx.fonts, s, g.c0 + bh / 2.0, wd);
         }
         let alpha = (self.reveal.value.clamp(0.0, 1.0) * 255.0) as u8;
         gfx.present_part(&self.layer, self.hwnd, pos, pw, ph, alpha, part)?;
         Ok(true)
     }
 
-    /// Screen x of app `i`'s centre (for anchoring the preview).
+    /// A rect in the window (layout units, as `cell` gives) on the screen.
+    fn to_screen(&self, (x, y, w, h): (f32, f32, f32, f32)) -> RECT {
+        let k = self.k;
+        RECT {
+            left: self.screen.left + (x * k) as i32,
+            top: self.screen.top + (y * k) as i32,
+            right: self.screen.left + ((x + w) * k) as i32,
+            bottom: self.screen.top + ((y + h) * k) as i32,
+        }
+    }
+
+    /// A point along the bar (layout units) as a screen coordinate along its edge.
+    fn along_screen(&self, a: f32) -> i32 {
+        let start = if self.vertical() { self.screen.top } else { self.screen.left };
+        start + (a * self.k) as i32
+    }
+
     /// Where `window`'s button is on screen (pixels), for Windows to shrink
     /// the window into as it's minimised (and grow it out of as it comes
     /// back). None if it has no button here, or the taskbar isn't showing.
@@ -2541,57 +2927,73 @@ impl Dock {
         let root = unsafe { GetAncestor(window, GA_ROOTOWNER) };
         let i = self.apps.iter().position(|a| a.windows.contains(&window) || a.windows.contains(&root))?;
         let span = self.geo.apps.get(i).filter(|s| s.w > 4.0)?;
-        let (k, g) = (self.k, &self.geo);
-        Some(RECT {
-            left: self.screen.left + (span.x * k) as i32,
-            top: self.screen.top + (g.y0 * k) as i32,
-            right: self.screen.left + ((span.x + span.w) * k) as i32,
-            bottom: self.screen.top + (g.y1 * k) as i32,
-        })
-    }
-
-    pub fn app_screen_x(&self, i: usize) -> i32 {
-        let c = self.geo.apps.get(i).map(|s| s.centre()).unwrap_or(0.0);
-        self.screen.left + (c * self.k) as i32
+        let g = &self.geo;
+        Some(self.to_screen(self.cell(span.x, span.w, g.c0, g.c1 - g.c0)))
     }
 
     /// The bar in screen pixels (for the hidden tray window).
     pub fn bar_rect(&self) -> RECT {
         let g = &self.geo;
-        RECT {
-            left: self.screen.left + (self.margin * self.k) as i32,
-            top: self.screen.top + (g.y0 * self.k) as i32,
-            right: self.screen.right - (self.margin * self.k) as i32,
-            bottom: self.screen.top + (g.y1 * self.k) as i32,
+        let len = self.window_size().0;
+        self.to_screen(self.cell(self.margin, len - 2.0 * self.margin, g.c0, g.c1 - g.c0))
+    }
+
+    /// The bar's inner side (screen pixels, across it) where it sits fully
+    /// revealed, so a pop-up doesn't land on a bar that is still sliding in
+    /// from auto-hide.
+    fn inner_line(&self) -> i32 {
+        let k = self.k;
+        let sunk = (14.0 * k * (1.0 - self.reveal.value.clamp(0.0, 1.0))) as i32;
+        let g = &self.geo;
+        match self.edge {
+            Edge::Bottom => self.screen.top - sunk + (g.c0 * k) as i32,
+            Edge::Top => self.screen.top + sunk + (g.c1 * k) as i32,
+            Edge::Left => self.screen.left + sunk + (g.c1 * k) as i32,
+            Edge::Right => self.screen.left - sunk + (g.c0 * k) as i32,
         }
     }
 
-    /// Screen x of the Start button's left edge.
-    pub fn start_x(&self) -> i32 {
-        self.screen.left + (self.geo.start.x * self.k) as i32
+    /// Where a pop-up from the taskbar goes: `gap` layout units off the
+    /// bar's inner side, lined up `along` it. With the taskbar not showing,
+    /// against the edge of the work area on the taskbar's edge instead.
+    pub fn anchor(&self, along: Along, gap: f32) -> Anchor {
+        let line = if self.shown { self.inner_line() } else { self.edge.side_of(shell::work_area_of(self.monitor)) };
+        Anchor { edge: self.edge, line, along, bounds: self.monitor }.further((gap * self.k) as i32)
     }
 
-    /// Screen x of the ^ button's centre.
-    pub fn tray_button_x(&self) -> i32 {
-        let c = self.geo.tray.map(|t| t.centre()).unwrap_or(0.0);
-        self.screen.left + (c * self.k) as i32
+    /// Along the bar (screen pixels): the middle of app `i` (for the preview).
+    pub fn app_at(&self, i: usize) -> i32 {
+        self.along_screen(self.geo.apps.get(i).map(|s| s.centre()).unwrap_or(0.0))
     }
 
-    /// Screen y of the bar's top edge.
-    pub fn panel_top(&self) -> i32 {
-        // Where the bar sits fully revealed, so the Start menu doesn't land
-        // on a bar that is still sliding up from auto-hide.
-        let sunk = (14.0 * self.k * (1.0 - self.reveal.value.clamp(0.0, 1.0))) as i32;
-        self.screen.top - sunk + (self.geo.y0 * self.k) as i32
+    /// Along the bar: the Start button's start (its left edge, or top).
+    pub fn start_at(&self) -> i32 {
+        self.along_screen(self.geo.start.x)
     }
 
-    /// Screen x the Start menu should line up with (its left edge when the
-    /// taskbar is left-aligned), or None when centred.
+    /// Along the bar: the middle of the ^ button.
+    pub fn tray_button_at(&self) -> i32 {
+        self.along_screen(self.geo.tray.map(|t| t.centre()).unwrap_or(0.0))
+    }
+
+    /// Along the bar: its far end (right, or bottom), where the widgets panel lines up.
+    pub fn bar_end(&self) -> i32 {
+        let r = self.bar_rect();
+        if self.vertical() {
+            r.bottom
+        } else {
+            r.right
+        }
+    }
+
+    /// Along the bar: where the Start menu's start lines up (its left edge,
+    /// or top on an upright taskbar) when the taskbar is left-aligned (or
+    /// Start is alone at the far end), or None when centred.
     pub fn start_anchor(&self) -> Option<i32> {
         if self.start_left {
-            // The menu lines up with the Start button's island at the left edge.
-            return Some(self.screen.left + (self.margin * self.k) as i32);
+            // The menu lines up with the Start button's island at the far end.
+            return Some(self.along_screen(self.margin));
         }
-        self.left.then(|| self.screen.left + ((self.geo.start.x - 4.0).max(self.margin) * self.k) as i32)
+        self.left.then(|| self.along_screen((self.geo.start.x - 4.0).max(self.margin)))
     }
 }
