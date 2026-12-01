@@ -693,7 +693,7 @@ impl Paint {
 impl App for Paint {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         // The bar: file, tools, size, colours, undo, zoom.
-        p.rrect(0.0, 0.0, w, BAR, 0.0, Color(0.14, 0.14, 0.145, 1.0));
+        p.rrect(0.0, 0.0, w, BAR, 0.0, crate::theme::app_bar(Color(0.14, 0.14, 0.145, 1.0)));
         let mut x = 8.0;
         for (id, g) in [(T_NEW, 0xE710), (T_OPEN, 0xE8E5), (T_SAVE, 0xE74E), (T_SAVE_AS, 0xE792)] {
             kit.button(p, f, x, 14.0, 36.0, 36.0, "", Some(g), Look::Plain, id);

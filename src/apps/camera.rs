@@ -524,7 +524,7 @@ impl App for Camera {
             );
         }
         // The side: switch, mirror and timer up top; the shutter in the middle; the last shot below.
-        p.rrect(vw, 0.0, side, h, 0.0, Color(0.09, 0.09, 0.095, 1.0));
+        p.rrect(vw, 0.0, side, h, 0.0, crate::theme::app_sunken(Color(0.09, 0.09, 0.095, 1.0)));
         let cx = vw + side / 2.0;
         if self.list.len() > 1 {
             kit.round(p, f, cx, 40.0, 20.0, 0xE89E, Look::Plain, SWITCH);

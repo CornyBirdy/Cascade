@@ -244,7 +244,7 @@ impl App for Player {
         }
         let accent = crate::theme::accent();
         let y0 = h - BAR;
-        p.rrect(0.0, y0, w, BAR, 0.0, Color(0.1, 0.1, 0.105, 1.0));
+        p.rrect(0.0, y0, w, BAR, 0.0, crate::theme::app_sunken(Color(0.1, 0.1, 0.105, 1.0)));
         // The seek bar, with the times either side.
         let (sx, sw) = (70.0, w - 140.0);
         let frac = if self.len > 0.0 { (self.pos / self.len) as f32 } else { 0.0 };

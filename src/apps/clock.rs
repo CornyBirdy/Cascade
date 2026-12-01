@@ -9,7 +9,7 @@ use windows::core::w;
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::UI::WindowsAndMessaging::{FlashWindow, MB_ICONEXCLAMATION};
 
-use super::{App, Ctx, Kit, Look, PANEL};
+use super::{panel, App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -153,7 +153,7 @@ impl App for Clock {
         let accent = crate::theme::accent();
         // The side: the four parts.
         let side = 200.0;
-        p.rrect(0.0, 0.0, side, h, 0.0, Color(0.105, 0.105, 0.11, 1.0));
+        p.rrect(0.0, 0.0, side, h, 0.0, crate::theme::app_sunken(Color(0.105, 0.105, 0.11, 1.0)));
         for (i, (t, name, g)) in TABS.iter().enumerate() {
             let y = 16.0 + i as f32 * 42.0;
             let on = self.tab == *t;
@@ -187,7 +187,7 @@ impl App for Clock {
                     if tx + 210.0 > w || ty + 220.0 > h {
                         continue;
                     }
-                    p.rrect(tx, ty, 210.0, 220.0, 12.0, PANEL);
+                    p.rrect(tx, ty, 210.0, 220.0, 12.0, panel());
                     let (cx, cy) = (tx + 105.0, ty + 95.0);
                     let left = t.remaining();
                     let frac = left.as_secs_f32() / t.total.as_secs_f32().max(0.001);
@@ -286,7 +286,7 @@ impl App for Clock {
                     if y > h - 70.0 {
                         break;
                     }
-                    p.rrect(x, y, cw.min(520.0), 62.0, 10.0, PANEL);
+                    p.rrect(x, y, cw.min(520.0), 62.0, 10.0, panel());
                     let c = Color::white(if a.on { 0.96 } else { 0.45 });
                     p.text(&format!("{:02}:{:02}", a.hour, a.minute), &f.big, x + 18.0, y, 140.0, 62.0, Align::Left, c);
                     let tx = x + cw.min(520.0) - 110.0;
@@ -320,7 +320,7 @@ impl App for Clock {
                     if cy > h - 70.0 {
                         continue;
                     }
-                    p.rrect(cx, cy, 270.0, 66.0, 10.0, PANEL);
+                    p.rrect(cx, cy, 270.0, 66.0, 10.0, panel());
                     let m = (mins + off * 60.0).rem_euclid(1440.0) as u32;
                     p.text(city, &f.body, cx + 16.0, cy + 10.0, 150.0, 22.0, Align::Left, Color::white(0.9));
                     let diff = if *off >= 0.0 { format!("UTC+{off}") } else { format!("UTC{off}") };

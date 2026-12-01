@@ -40,7 +40,6 @@ const ROW_GAP: f32 = 4.0;
 const HEAD_H: f32 = 46.0;
 const COMPACT_H: f32 = 52.0;
 const TOP: f32 = 104.0;
-const BG: Color = Color(0.125, 0.125, 0.13, 1.0);
 const CARD: Color = Color(1.0, 1.0, 1.0, 0.048);
 /// The sidebar: a page's height.
 const NAV_H: f32 = 36.0;
@@ -215,8 +214,31 @@ fn mica_picture(screen: RECT) -> Option<Mica> {
     Some((screen, w as u32, h as u32, px))
 }
 
-/// Mica's tint over the wallpaper: Windows' dark grey, the picture only just there.
-const MICA_TINT: Color = Color(0.118, 0.118, 0.125, 0.93);
+/// Mica's tint over the wallpaper: Windows' dark grey, the picture only just
+/// there; layered, the backdrop's neutral tone with a little more picture.
+fn mica_tint() -> Color {
+    if theme::layers() {
+        theme::SURFACES_DARK.sunken.alpha(0.95)
+    } else {
+        Color(0.118, 0.118, 0.125, 0.93)
+    }
+}
+
+/// The window's own colour under everything.
+fn bg() -> Color {
+    theme::app_bg()
+}
+
+/// A settings card: a faint lift over the page, or (layered) the raised tone
+/// with a step more when `lit` by the pointer.
+fn card_fill(lit: f32) -> Color {
+    if theme::layers() {
+        let c = theme::SURFACES_DARK.raised;
+        Color(c.0 + 0.03 * lit, c.1 + 0.03 * lit, c.2 + 0.03 * lit, 1.0)
+    } else {
+        CARD.alpha(CARD.3 + 0.03 * lit)
+    }
+}
 
 /// The settings window's backdrop, for a window inside it (the Lighting
 /// pane), so it sits on the same Mica: `w`×`h` layout units at scale `k`.
@@ -235,7 +257,7 @@ pub(crate) fn paint_backdrop(p: &Painter, hwnd: HWND, k: f32, w: f32, h: f32) {
         (screen.bottom - screen.top) as f32 / k,
         1.0,
     );
-    p.rrect(0.0, 0.0, w, h, 0.0, MICA_TINT);
+    p.rrect(0.0, 0.0, w, h, 0.0, mica_tint());
 }
 
 /// A box blur of `radius` over BGRA pixels, across then down.
@@ -1608,9 +1630,9 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("cascade", "Files"), ("explorer", "File Explorer")]),
             ),
             row(
-                "files_layers",
-                "Layered surfaces in Files",
-                "Trial: the title bar, navigation pane, list, command bar and status bar each get their own tone, so Files has depth. Off: File Explorer's flat colours.",
+                "app_layers",
+                "Layered surfaces in apps",
+                "Trial: Files, Settings and Cascade's other apps (Disk viewer, Calculator, Notepad, Paint and the rest) give each part its own tone, so they have depth. Off: flat colours. Apps already open pick it up the next time they open.",
                 Toggle,
             ),
             row(
@@ -2577,7 +2599,7 @@ impl Settings {
             1.0,
         );
         // Mica's tint: the picture's colour only just showing through.
-        p.rrect(0.0, 0.0, cw, ch, 0.0, MICA_TINT);
+        p.rrect(0.0, 0.0, cw, ch, 0.0, mica_tint());
     }
 
     /// The window moved: the backdrop stays where the wallpaper is.
@@ -3439,7 +3461,8 @@ impl Settings {
         self.place_lighting();
         let (cwin, chin) = (self.cw, self.ch);
         let r = (|| {
-            gfx.begin_dc(hdc, pw, ph, self.k, BG)?;
+            theme::set_layers(get("app_layers") == "true");
+            gfx.begin_dc(hdc, pw, ph, self.k, bg())?;
             {
                 let p = gfx.painter();
                 let f = &gfx.fonts;
@@ -3540,7 +3563,7 @@ impl Settings {
                     let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6);
                     // A card, as Windows 11's: a faint layer over the backdrop
                     // with a hairline edge, a touch lighter under the pointer.
-                    p.rrect(x0, y, cw, h, 6.0, CARD.alpha(CARD.3 + 0.03 * lit));
+                    p.rrect(x0, y, cw, h, 6.0, card_fill(lit));
                     p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
                     let text_w = self.text_w(i, r);
                     // The gallery's title and description are the picked theme's.

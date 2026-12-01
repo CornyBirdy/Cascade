@@ -523,7 +523,7 @@ fn paint_chrome(e: &Editor, gfx: &mut crate::gfx::Gfx, dc: HDC, client: RECT) {
         let (w, h) = (pw as f32 / k, ph as f32 / k);
         let accent = crate::theme::accent();
         // The bar.
-        p.rrect(0.0, 0.0, w, BAR, 0.0, Color(0.125, 0.125, 0.13, 1.0));
+        p.rrect(0.0, 0.0, w, BAR, 0.0, crate::theme::app_bar(Color(0.125, 0.125, 0.13, 1.0)));
         p.line(0.0, BAR - 0.5, w, BAR - 0.5, Color::white(0.07), 1.0);
         let unit = |r: RECT| {
             (r.left as f32 / k, r.top as f32 / k, (r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k)
