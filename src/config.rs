@@ -103,6 +103,9 @@ tablet_key11 = shift
 tablet_key12 = alt
 # Shell mode: drag a window to a screen edge or corner to snap it.
 snap_drag = true
+# Snapped windows glide into place, and the snap preview and layouts ease in
+# and out. Off (or Windows' Animation effects off), they jump.
+snap_animation = true
 # Auto ducker: while one app is making sound (Discord, with friends talking),
 # turn the others down, and bring them back a moment after it stops.
 ducker = false
@@ -292,9 +295,10 @@ start_show_pinned = true
 # Instant file search: Start finds any file on the PC's NTFS drives as you
 # type, from the drives' own file tables (asks for permission once).
 file_index = false
-# Files (trial): give its parts depth with their own tones (title bar, navigation pane,
-# list, command bar, status bar), as layers. Off: File Explorer's flat colours.
-files_layers = true
+# Layered surfaces (trial): Cascade's apps (Files, Disk viewer, Calculator, Notepad,
+# Paint, Settings and the rest) give their parts depth with their own tones (title
+# bar, side and status bars, content, toolbars). Off: flat colours.
+app_layers = true
 # Where folders open: cascade (Cascade's Files) or explorer (File Explorer).
 file_manager = cascade
 # Pictures open in: auto (Cascade's viewer in shell mode, where Photos can't
@@ -426,6 +430,7 @@ pub struct Config {
     /// The tablet's 12 buttons (`tablet_key1` to `tablet_key12`).
     pub tablet_keys: Vec<String>,
     pub snap_drag: bool,
+    pub snap_animation: bool,
     pub ducker: bool,
     pub ducker_trigger: String,
     pub ducker_targets: String,
@@ -511,7 +516,7 @@ pub struct Config {
     pub start_show_recent: bool,
     pub start_show_pinned: bool,
     pub file_index: bool,
-    pub files_layers: bool,
+    pub app_layers: bool,
     pub file_manager: String,
     pub photo_viewer: String,
     pub start_show_profile: bool,
@@ -582,6 +587,7 @@ impl Default for Config {
             tablet_hold_click: true,
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
             snap_drag: true,
+            snap_animation: true,
             ducker: false,
             ducker_trigger: "Discord".into(),
             ducker_targets: String::new(),
@@ -641,7 +647,7 @@ impl Default for Config {
             start_show_recent: true,
             start_show_pinned: true,
             file_index: false,
-            files_layers: true,
+            app_layers: true,
             file_manager: "cascade".into(),
             photo_viewer: "auto".into(),
             start_show_profile: true,
@@ -891,6 +897,7 @@ impl Config {
                     }
                 }
                 "snap_drag" => set_b(&mut c.snap_drag),
+                "snap_animation" => set_b(&mut c.snap_animation),
                 "ducker" => set_b(&mut c.ducker),
                 "ducker_trigger" => c.ducker_trigger = v.trim_matches('"').to_string(),
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
@@ -942,7 +949,7 @@ impl Config {
                 "start_show_recent" => set_b(&mut c.start_show_recent),
                 "start_show_pinned" => set_b(&mut c.start_show_pinned),
                 "file_index" => set_b(&mut c.file_index),
-                "files_layers" => set_b(&mut c.files_layers),
+                "app_layers" | "files_layers" => set_b(&mut c.app_layers),
                 "file_manager" if matches!(v, "cascade" | "explorer") => c.file_manager = v.into(),
                 "photo_viewer" if matches!(v, "auto" | "cascade" | "windows") => c.photo_viewer = v.into(),
                 "start_show_profile" => set_b(&mut c.start_show_profile),
@@ -1087,6 +1094,7 @@ impl Config {
                 tablet_key_index(k).map(|i| self.tablet_keys[i].clone()).unwrap_or_default()
             }
             "snap_drag" => b(self.snap_drag),
+            "snap_animation" => b(self.snap_animation),
             "ducker" => b(self.ducker),
             "ducker_trigger" => self.ducker_trigger.clone(),
             "ducker_targets" => self.ducker_targets.clone(),
@@ -1135,7 +1143,7 @@ impl Config {
             "start_sidebar_compact" => b(self.start_sidebar_compact),
             "start_show_recent" => b(self.start_show_recent),
             "file_index" => b(self.file_index),
-            "files_layers" => b(self.files_layers),
+            "app_layers" => b(self.app_layers),
             "file_manager" => self.file_manager.clone(),
             "photo_viewer" => self.photo_viewer.clone(),
             "start_show_pinned" => b(self.start_show_pinned),

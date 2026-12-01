@@ -223,7 +223,7 @@ impl Pal {
             "AppsUseLightTheme",
         );
         let pal = if light == Some(0) { DARK } else { LIGHT };
-        if crate::config::Config::load().files_layers {
+        if crate::config::Config::load().app_layers {
             pal.layered()
         } else {
             pal
@@ -4084,7 +4084,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             with(|s| {
                 s.active = wp.0 & 0xFFFF != 0;
                 // Layered surfaces may have been switched in Settings meanwhile.
-                if crate::config::Config::load().files_layers != s.pal.layers {
+                if crate::config::Config::load().app_layers != s.pal.layers {
                     s.apply_theme();
                 }
                 appwin::redraw(s.hwnd);

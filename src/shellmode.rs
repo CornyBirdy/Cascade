@@ -1304,8 +1304,6 @@ pub fn init(instance: HINSTANCE, main: HWND) {
     }
     register_hotkeys(main);
     crate::snapdrag::create(instance);
-    // Windows' "Open with" box: without Explorer it lands off the screen.
-    crate::openwith::watch();
     signal_ready();
     ensure_guard();
     trial();
@@ -1584,6 +1582,11 @@ pub fn open(target: &str, admin: bool) {
         return;
     }
     if !admin && open_in_cascade(target) {
+        return;
+    }
+    // A file nothing is set to open: Windows' box would land in a corner.
+    if !admin && crate::openwith::unassociated(target) {
+        crate::openwith::pick(None, target);
         return;
     }
     if lower.starts_with("ms-settings:") {
@@ -2056,6 +2059,12 @@ pub(crate) fn window_rect(h: HWND) -> RECT {
 /// What you see of window `h`: its rect without the invisible resize border
 /// Windows adds round it.
 pub(crate) fn visible_rect(h: HWND) -> RECT {
+    // Hidden under its picture while it glides into place: DWM's frame
+    // bounds aren't right then, but the border round it is as it was.
+    if let Some((l, t, r, b)) = crate::snapanim::insets(h) {
+        let w = window_rect(h);
+        return RECT { left: w.left + l, top: w.top + t, right: w.right - r, bottom: w.bottom - b };
+    }
     let mut r = RECT::default();
     let ok = unsafe {
         DwmGetWindowAttribute(
@@ -2102,6 +2111,25 @@ fn half(work: RECT, left: bool) -> RECT {
         RECT { right: mid, ..work }
     } else {
         RECT { left: mid, ..work }
+    }
+}
+
+/// A screen standing on its end: taller than it is wide.
+pub(crate) fn portrait(r: RECT) -> bool {
+    r.bottom - r.top > r.right - r.left
+}
+
+/// The first or second half of `work` along its long side: left and right
+/// on a wide screen, top and bottom on one standing on its end.
+pub(crate) fn side(work: RECT, first: bool, tall: bool) -> RECT {
+    if !tall {
+        return half(work, first);
+    }
+    let mid = work.top + (work.bottom - work.top) / 2;
+    if first {
+        RECT { bottom: mid, ..work }
+    } else {
+        RECT { top: mid, ..work }
     }
 }
 
@@ -2154,7 +2182,7 @@ fn stretch() {
     }
     let v = visible_rect(h);
     remember(h, RECT { top: screen.work.top, bottom: screen.work.bottom, ..v });
-    place(h, RECT { top: screen.work.top, bottom: screen.work.bottom, ..v });
+    crate::snapanim::glide(h, RECT { top: screen.work.top, bottom: screen.work.bottom, ..v });
 }
 
 /// A quarter of `work`.
@@ -2190,13 +2218,23 @@ fn remember(h: HWND, target: RECT) {
 /// right halves (on to the next screen past the edge), up from a half to its
 /// top quarter and then maximised, down from a half to its bottom quarter
 /// and then back where it was (or minimised).
+///
+/// On a screen standing on its end, Left and Right give the top and bottom
+/// halves instead (as Windows does there), Up and Down step between them,
+/// Up from the top half maximises and Down from the bottom half puts it back.
 fn snap(dir: Snap) {
     // Halves and quarters first: a window in one moves on from there.
     if let Some(h) = front_window(WS_THICKFRAME) {
         if let (Some(screen), false) = (screen_of(h), unsafe { IsZoomed(h).as_bool() }) {
             let (w, v) = (screen.work, visible_rect(h));
             let at = |r: RECT| near(v, r);
+            let tall = portrait(screen.all);
+            // From a quarter out to the half it's in: the side one on a wide
+            // screen, the top or bottom one on a tall one.
+            let out = |left: bool, top: bool| if tall { side(w, top, true) } else { half(w, left) };
             let next = match dir {
+                Snap::Up if tall && at(side(w, false, true)) => Some(side(w, true, true)),
+                Snap::Down if tall && at(side(w, true, true)) => Some(side(w, false, true)),
                 Snap::Up if at(half(w, true)) => Some(quarter(w, true, true)),
                 Snap::Up if at(half(w, false)) => Some(quarter(w, false, true)),
                 Snap::Up if at(quarter(w, true, false)) => Some(half(w, true)),
@@ -2209,13 +2247,15 @@ fn snap(dir: Snap) {
                 Snap::Left if at(quarter(w, false, false)) => Some(quarter(w, true, false)),
                 Snap::Right if at(quarter(w, true, true)) => Some(quarter(w, false, true)),
                 Snap::Right if at(quarter(w, true, false)) => Some(quarter(w, false, false)),
-                Snap::Left if at(quarter(w, true, true)) || at(quarter(w, true, false)) => Some(half(w, true)),
-                Snap::Right if at(quarter(w, false, true)) || at(quarter(w, false, false)) => Some(half(w, false)),
+                Snap::Left if at(quarter(w, true, true)) => Some(out(true, true)),
+                Snap::Left if at(quarter(w, true, false)) => Some(out(true, false)),
+                Snap::Right if at(quarter(w, false, true)) => Some(out(false, true)),
+                Snap::Right if at(quarter(w, false, false)) => Some(out(false, false)),
                 _ => None,
             };
             if let Some(target) = next {
                 remember(h, target);
-                place(h, target);
+                crate::snapanim::glide(h, target);
                 return;
             }
         }
@@ -2254,9 +2294,11 @@ fn snap_basic(dir: Snap) {
             };
             match was.filter(|e| near(visible_rect(h), e.2)) {
                 Some((_, before, _)) => {
-                    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-                    let (w, ht) = (before.right - before.left, before.bottom - before.top);
-                    let _ = SetWindowPos(h, None, before.left, before.top, w, ht, flags);
+                    crate::snapanim::glide_to(h, before, || {
+                        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+                        let (w, ht) = (before.right - before.left, before.bottom - before.top);
+                        let _ = SetWindowPos(h, None, before.left, before.top, w, ht, flags);
+                    });
                 }
                 None => {
                     let _ = ShowWindow(h, SW_MINIMIZE);
@@ -2264,15 +2306,16 @@ fn snap_basic(dir: Snap) {
             }
         },
         Snap::Left | Snap::Right => {
+            // Left and right halves; top and bottom on a screen standing on its end.
             let left = dir == Snap::Left;
-            let mut target = half(screen.work, left);
+            let mut target = side(screen.work, left, portrait(screen.all));
             if !zoomed && near(visible_rect(h), target) {
                 // Already there: on to the facing half of the next screen that way.
                 let all = screens();
                 let Some(i) = all.iter().position(|s| s.all == screen.all) else { return };
                 let next = if left { i.checked_sub(1) } else { Some(i + 1) };
                 let Some(next) = next.and_then(|n| all.get(n)) else { return };
-                target = half(next.work, !left);
+                target = side(next.work, !left, portrait(next.all));
             } else {
                 if zoomed {
                     unsafe {
@@ -2293,7 +2336,12 @@ fn snap_basic(dir: Snap) {
             if let Some(e) = snapped().iter_mut().find(|e| e.0 == key) {
                 e.2 = target;
             }
-            place(h, target);
+            // Coming out of maximised, Windows has moved it already: no glide from there.
+            if zoomed {
+                place(h, target);
+            } else {
+                crate::snapanim::glide(h, target);
+            }
         }
     }
 }
@@ -2310,6 +2358,21 @@ fn move_screen(right: bool) {
     let Some(i) = all.iter().position(|s| s.all == from.all) else { return };
     let to = all[if right { (i + 1) % all.len() } else { (i + all.len() - 1) % all.len() }];
     let zoomed = unsafe { IsZoomed(h).as_bool() };
+    // A window in a half takes the same half over there, so a left half on a
+    // wide screen becomes the top half of a tall one, and back, rather than a
+    // squashed strip.
+    if !zoomed && unsafe { GetWindowLongW(h, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 } {
+        let v = visible_rect(h);
+        let from_tall = portrait(from.all);
+        if let Some(first) = [true, false].into_iter().find(|&f| near(v, side(from.work, f, from_tall))) {
+            let target = side(to.work, first, portrait(to.all));
+            if let Some(e) = snapped().iter_mut().find(|e| e.0 == h.0 as isize) {
+                e.2 = target;
+            }
+            crate::snapanim::glide(h, target);
+            return;
+        }
+    }
     if zoomed {
         unsafe {
             let _ = ShowWindow(h, SW_RESTORE);
@@ -2322,11 +2385,17 @@ fn move_screen(right: bool) {
     let (w, ht) = (scale(r.right - r.left, fw, tw).min(tw), scale(r.bottom - r.top, fh, th).min(th));
     let x = (to.work.left + scale(r.left - from.work.left, fw, tw)).clamp(to.work.left, to.work.right - w);
     let y = (to.work.top + scale(r.top - from.work.top, fh, th)).clamp(to.work.top, to.work.bottom - ht);
-    unsafe {
+    let to = RECT { left: x, top: y, right: x + w, bottom: y + ht };
+    let apply = || unsafe {
         let _ = SetWindowPos(h, None, x, y, w, ht, SWP_NOZORDER | SWP_NOACTIVATE);
-        if zoomed {
+    };
+    if zoomed {
+        apply();
+        unsafe {
             let _ = ShowWindow(h, SW_MAXIMIZE);
         }
+    } else {
+        crate::snapanim::glide_to(h, to, apply);
     }
 }
 

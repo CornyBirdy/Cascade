@@ -279,13 +279,13 @@ fn current_name(ext: &str) -> String {
 }
 
 /// An app that can open a type of file.
-struct Candidate {
-    progid: String,
-    name: String,
+pub(crate) struct Candidate {
+    pub(crate) progid: String,
+    pub(crate) name: String,
 }
 
 /// The apps Windows lists for `ext`: the ProgIDs and programs registered for it.
-fn candidates(ext: &str) -> Vec<Candidate> {
+pub(crate) fn candidates(ext: &str) -> Vec<Candidate> {
     let mut progids: Vec<String> = Vec::new();
     let mut add = |p: String| {
         let p = p.trim().to_string();
@@ -350,7 +350,7 @@ fn delete_choice(ext: &str) -> bool {
 }
 
 /// Makes `progid` what `ext` opens with. False if Windows wouldn't have it.
-fn set_choice(ext: &str, progid: &str) -> bool {
+pub(crate) fn set_choice(ext: &str, progid: &str) -> bool {
     let Some(sid) = crate::avatar::user_sid() else { return false };
     let key = user_choice_key(ext);
     let before = (reg_text(HKEY_CURRENT_USER, &key, "ProgId"), reg_text(HKEY_CURRENT_USER, &key, "Hash"));

@@ -44,7 +44,9 @@ use crate::gfx::{Align, Color, Fonts, Gfx, Painter};
 use crate::theme;
 
 /// The pane's background: the settings window's.
-const BG: Color = Color(0.125, 0.125, 0.13, 1.0);
+fn bg() -> Color {
+    crate::theme::app_bg()
+}
 /// A card, as Settings draws them: a faint layer over the backdrop.
 const PANEL: Color = Color(1.0, 1.0, 1.0, 0.045);
 const SIDE: f32 = 224.0;
@@ -1128,7 +1130,7 @@ impl State {
             let _ = GetClientRect(hwnd, &mut r);
             let k = appwin::scale(hwnd);
             let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, BG).is_ok() {
+            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, bg()).is_ok() {
                 {
                     let p = gfx.painter();
                     // Inside Settings: on the same backdrop as the rest of it.
@@ -1293,7 +1295,7 @@ impl State {
             Tab::Settings => self.draw_settings(ui, cx, cy, cw),
         }
         if t < 1.0 && !self.embedded {
-            p.rrect(x0 - 2.0, TOP, w - x0 + 2.0, h - TOP, 0.0, BG.alpha(1.0 - t));
+            p.rrect(x0 - 2.0, TOP, w - x0 + 2.0, h - TOP, 0.0, bg().alpha(1.0 - t));
         }
     }
 

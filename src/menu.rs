@@ -55,6 +55,20 @@ pub struct Item {
     pub sub: Vec<Entry>,
 }
 
+/// Every item's id and words, submenus' too (to tell what a picked id was).
+pub fn texts(entries: &[Entry]) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for e in entries {
+        if let Entry::Item(it) = e {
+            if it.id != 0 {
+                out.push((it.id, it.text.clone()));
+            }
+            out.extend(texts(&it.sub));
+        }
+    }
+    out
+}
+
 /// An item: `id` and `text`, enabled.
 pub fn item(id: usize, text: impl Into<String>) -> Entry {
     Entry::Item(Item { id, text: text.into(), enabled: true, ..Default::default() })

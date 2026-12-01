@@ -4,11 +4,22 @@
 //! let go. Explorer does this when it's the shell. If Windows has snapped the
 //! window itself by the time it's let go, it's left as Windows put it.
 //!
+//! A screen standing on its end (portrait) is split the other way, as Windows
+//! does there: the upper part of a side edge gives the top half, the lower
+//! part the bottom half, and the bottom edge gives the bottom half too. The
+//! corners still give quarters and the top still maximises.
+//!
 //! Dragged up to the top of the screen, Windows 11's snap layouts drop down
 //! from there: halves, thirds, two thirds and one, a wide middle, a half and
 //! two quarters, quarters. Let go over one of a layout's parts and the window
 //! takes that part; let go at the very top (not over the layouts) and it's
-//! maximised.
+//! maximised. On a portrait screen the layouts are stacked instead (top and
+//! bottom halves, thirds one above another, ...) and drawn tall.
+//!
+//! The preview grows out of the window and glides from zone to zone, the
+//! layouts drop down and fade in (their parts light up gently), and the
+//! window glides into its place when let go (`snapanim`), unless snap
+//! animation or Windows' Animation effects are off.
 //!
 //! While a window is being moved, a thread of its own follows the pointer
 //! (and stops the moment the button is let go); nothing runs otherwise.
@@ -23,7 +34,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
-use crate::shellmode::{place, snapped, window_rect};
+use crate::shellmode::{portrait, side, snapped, window_rect};
 
 static ON: AtomicBool = AtomicBool::new(true);
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
@@ -43,11 +54,16 @@ enum Zone {
     TopRight,
     BottomLeft,
     BottomRight,
+    /// The top or bottom half of a portrait screen.
+    TopHalf,
+    BottomHalf,
     /// A part of one of the snap layouts.
     Layout,
 }
 
-/// The snap layouts: each a set of parts (x, y, w, h as shares of the screen).
+/// The snap layouts: each a set of parts (x, y, w, h as shares of the screen),
+/// as they are on a wide screen. A portrait screen has them turned on their
+/// side (`part`).
 const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
     &[(0.0, 0.0, 2.0 / 3.0, 1.0), (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0)],
@@ -56,43 +72,65 @@ const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
     &[(0.0, 0.0, 0.5, 0.5), (0.5, 0.0, 0.5, 0.5), (0.0, 0.5, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
 ];
-/// One layout's picture in the strip, the gap round them, and the strip's
-/// distance from the top (layout units).
+/// One layout's picture in the strip (wide, as on a wide screen), the gap
+/// round them, and the strip's distance from the top (layout units).
 const THUMB: (f32, f32) = (76.0, 48.0);
 const PAD: f32 = 12.0;
 const STRIP_TOP: f32 = 10.0;
 
+/// Part `cell` of layout `l` on a screen that's `tall` or not: on a portrait
+/// screen the layout is turned on its side, so side-by-side parts stack.
+fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = LAYOUTS[l][cell];
+    if tall {
+        (y, x, h, w)
+    } else {
+        (x, y, w, h)
+    }
+}
+
+/// A layout's picture: wide, or tall on a portrait screen.
+fn thumb(tall: bool) -> (f32, f32) {
+    if tall {
+        (THUMB.1, THUMB.0)
+    } else {
+        THUMB
+    }
+}
+
 /// The strip of layouts on a screen `m` at scale `k`: (x, y, w, h) in pixels.
 fn strip_rect(m: RECT, k: f32) -> RECT {
-    let w = ((PAD + LAYOUTS.len() as f32 * (THUMB.0 + PAD)) * k) as i32;
-    let h = ((THUMB.1 + 2.0 * PAD) * k) as i32;
+    let (tw, th) = thumb(portrait(m));
+    let w = ((PAD + LAYOUTS.len() as f32 * (tw + PAD)) * k) as i32;
+    let h = ((th + 2.0 * PAD) * k) as i32;
     let x = m.left + (m.right - m.left - w) / 2;
     let y = m.top + (STRIP_TOP * k) as i32;
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 /// Part `cell` of layout `l`'s picture, in the strip (layout units from its corner).
-fn cell_rect(l: usize, cell: usize) -> (f32, f32, f32, f32) {
-    let (cx, cy, cw, ch) = LAYOUTS[l][cell];
-    let (x0, y0) = (PAD + l as f32 * (THUMB.0 + PAD), PAD);
+fn cell_rect(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
+    let (cx, cy, cw, ch) = part(l, cell, tall);
+    let (tw, th) = thumb(tall);
+    let (x0, y0) = (PAD + l as f32 * (tw + PAD), PAD);
     let g = 2.0;
-    (x0 + cx * THUMB.0 + g / 2.0, y0 + cy * THUMB.1 + g / 2.0, cw * THUMB.0 - g, ch * THUMB.1 - g)
+    (x0 + cx * tw + g / 2.0, y0 + cy * th + g / 2.0, cw * tw - g, ch * th - g)
 }
 
 /// The layout part under the pointer at `p` (screen px) in the strip at `strip`.
-fn cell_at(p: POINT, strip: RECT, k: f32) -> Option<(usize, usize)> {
+fn cell_at(p: POINT, strip: RECT, k: f32, tall: bool) -> Option<(usize, usize)> {
     let (x, y) = ((p.x - strip.left) as f32 / k, (p.y - strip.top) as f32 / k);
     (0..LAYOUTS.len()).find_map(|l| {
         (0..LAYOUTS[l].len()).find_map(|c| {
-            let (cx, cy, cw, ch) = cell_rect(l, c);
+            let (cx, cy, cw, ch) = cell_rect(l, c, tall);
             (x >= cx - 1.0 && x < cx + cw + 1.0 && y >= cy - 1.0 && y < cy + ch + 1.0).then_some((l, c))
         })
     })
 }
 
 /// Where part `cell` of layout `l` is on a screen whose free area is `work`.
-fn cell_target(l: usize, cell: usize, work: RECT) -> RECT {
-    let (x, y, w, h) = LAYOUTS[l][cell];
+fn cell_target(l: usize, cell: usize, work: RECT, tall: bool) -> RECT {
+    let (x, y, w, h) = part(l, cell, tall);
     let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
     let r = |v: f32| v.round() as i32;
     RECT {
@@ -109,10 +147,23 @@ struct Strip {
     hwnd: HWND,
     gfx: crate::gfx::Gfx,
     layer: crate::gfx::Layer,
-    rect: RECT,
-    k: f32,
+    /// The screen it's on (all of it) and its scaling.
+    on: Option<(RECT, f32)>,
     lit: Option<(usize, usize)>,
     shown: bool,
+    /// How far it has dropped in (0 gone, 1 there), and how lit each part is.
+    vis: f32,
+    glow: Vec<f32>,
+    /// What the last frame showed, so an unchanged one isn't drawn again.
+    drawn: Option<Drawn>,
+}
+
+/// What a frame of the strip showed: where, how far dropped in, what lit.
+type Drawn = (RECT, f32, Option<(usize, usize)>);
+
+/// Each layout part's place in `Strip::glow`.
+fn cells() -> impl Iterator<Item = (usize, usize)> {
+    LAYOUTS.iter().enumerate().flat_map(|(l, c)| (0..c.len()).map(move |c| (l, c)))
 }
 
 unsafe extern "system" fn strip_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -151,44 +202,90 @@ impl Strip {
             )
             .ok()?;
             let gfx = crate::gfx::Gfx::new().ok()?;
-            Some(Strip { hwnd, gfx, layer: Default::default(), rect: RECT::default(), k: 1.0, lit: None, shown: false })
+            let glow = vec![0.0; cells().count()];
+            Some(Strip {
+                hwnd,
+                gfx,
+                layer: Default::default(),
+                on: None,
+                lit: None,
+                shown: false,
+                vis: 0.0,
+                glow,
+                drawn: None,
+            })
         }
     }
 
-    /// Shows it on screen `m` with part `lit` lit (or hides it: `None`).
-    fn show(&mut self, on: Option<(RECT, f32)>, lit: Option<(usize, usize)>) {
-        let Some((m, k)) = on else {
+    /// Shows it on screen `on` with part `lit` lit, or hides it (`None`):
+    /// `dt` seconds on from the last call, eased in and out if `animate`.
+    fn show(&mut self, on: Option<(RECT, f32)>, lit: Option<(usize, usize)>, dt: f32, animate: bool) {
+        if let Some(o) = on {
+            // Onto another screen: it drops in there afresh.
+            if self.on.is_some_and(|was| was != o) {
+                self.vis = 0.0;
+            }
+            (self.on, self.lit) = (Some(o), lit);
+        }
+        // Drops in in about a sixth of a second, goes in a tenth.
+        self.vis = match (on.is_some(), animate) {
+            (true, true) => (self.vis + dt / 0.16).min(1.0),
+            (false, true) => (self.vis - dt / 0.10).max(0.0),
+            (true, false) => 1.0,
+            (false, false) => 0.0,
+        };
+        let follow = if animate { 1.0 - (-dt * 28.0).exp() } else { 1.0 };
+        for (i, cell) in cells().enumerate() {
+            let want = if on.is_some() && lit == Some(cell) { 1.0 } else { 0.0 };
+            let g = &mut self.glow[i];
+            *g += (want - *g) * follow;
+            if (want - *g).abs() < 0.01 {
+                *g = want;
+            }
+        }
+        let Some((m, k)) = self.on.filter(|_| self.vis > 0.0) else {
             if self.shown {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
-                self.shown = false;
+                (self.shown, self.drawn, self.on) = (false, None, None);
             }
             return;
         };
         let rect = strip_rect(m, k);
-        if self.shown && rect == self.rect && lit == self.lit {
+        let tall = portrait(m);
+        let settled = self.glow.iter().all(|g| *g == 0.0 || *g == 1.0);
+        if self.shown && settled && self.drawn == Some((rect, self.vis, self.lit)) {
             return;
         }
-        (self.rect, self.k, self.lit) = (rect, k, lit);
+        self.drawn = Some((rect, self.vis, self.lit));
+        let e = crate::snapanim::ease(self.vis);
+        // It slides down from a little above as it fades in.
+        let drop = (-(1.0 - e) * 14.0 * k).round() as i32;
         let (pw, ph) = (rect.right - rect.left, rect.bottom - rect.top);
         let (w, h) = (pw as f32 / k, ph as f32 / k);
         let accent = crate::theme::accent();
+        let idle = crate::gfx::Color::white(0.16);
+        let mix = |g: f32| {
+            crate::gfx::Color(
+                idle.0 + (accent.0 - idle.0) * g,
+                idle.1 + (accent.1 - idle.1) * g,
+                idle.2 + (accent.2 - idle.2) * g,
+                idle.3 + (accent.3 - idle.3) * g,
+            )
+        };
         if self.gfx.begin(&mut self.layer, pw, ph, k).is_ok() {
             {
                 let p = self.gfx.painter();
                 p.rrect(0.0, 0.0, w, h, 12.0, crate::gfx::Color(0.13, 0.13, 0.14, 0.94));
                 p.stroke_rrect(0.5, 0.5, w - 1.0, h - 1.0, 12.0, crate::gfx::Color::white(0.10), 1.0);
-                for (l, cells) in LAYOUTS.iter().enumerate() {
-                    for c in 0..cells.len() {
-                        let (x, y, cw, ch) = cell_rect(l, c);
-                        let on = lit == Some((l, c));
-                        let fill = if on { accent } else { crate::gfx::Color::white(0.16) };
-                        p.rrect(x, y, cw, ch, 4.0, fill);
-                    }
+                for (i, (l, c)) in cells().enumerate() {
+                    let (x, y, cw, ch) = cell_rect(l, c, tall);
+                    p.rrect(x, y, cw, ch, 4.0, mix(self.glow[i]));
                 }
             }
-            let _ = self.gfx.present(&self.layer, self.hwnd, POINT { x: rect.left, y: rect.top }, pw, ph, 255);
+            let at = POINT { x: rect.left, y: rect.top + drop };
+            let _ = self.gfx.present(&self.layer, self.hwnd, at, pw, ph, (255.0 * e) as u8);
         }
         if !self.shown {
             unsafe {
@@ -242,6 +339,23 @@ fn zone_at(p: POINT, m: RECT) -> Option<Zone> {
     let left = p.x <= m.left + EDGE;
     let right = p.x >= m.right - 1 - EDGE;
     let top = p.y <= m.top + EDGE;
+    if portrait(m) {
+        // Standing on its end: the side edges give the top or bottom half
+        // (whichever the pointer's nearer), and the bottom edge the bottom half.
+        let bottom = p.y >= m.bottom - 1 - EDGE;
+        return match (left || right, top, bottom) {
+            (true, _, _) if fy < CORNER => Some(if left { Zone::TopLeft } else { Zone::TopRight }),
+            (true, _, _) if fy > 1.0 - CORNER => Some(if left { Zone::BottomLeft } else { Zone::BottomRight }),
+            (true, _, _) => Some(if fy < 0.5 { Zone::TopHalf } else { Zone::BottomHalf }),
+            (_, true, _) if fx < CORNER => Some(Zone::TopLeft),
+            (_, true, _) if fx > 1.0 - CORNER => Some(Zone::TopRight),
+            (_, true, _) => Some(Zone::Top),
+            (_, _, true) if fx < CORNER => Some(Zone::BottomLeft),
+            (_, _, true) if fx > 1.0 - CORNER => Some(Zone::BottomRight),
+            (_, _, true) => Some(Zone::BottomHalf),
+            _ => None,
+        };
+    }
     match (left, right, top) {
         (true, _, _) if fy < CORNER => Some(Zone::TopLeft),
         (true, _, _) if fy > 1.0 - CORNER => Some(Zone::BottomLeft),
@@ -268,6 +382,8 @@ fn target(zone: Zone, work: RECT) -> RECT {
         Zone::TopRight => RECT { left: mx, bottom: my, ..work },
         Zone::BottomLeft => RECT { right: mx, top: my, ..work },
         Zone::BottomRight => RECT { left: mx, top: my, ..work },
+        Zone::TopHalf => side(work, true, true),
+        Zone::BottomHalf => side(work, false, true),
         Zone::Layout => work,
     }
 }
@@ -323,7 +439,13 @@ pub fn create(instance: HINSTANCE) {
     }
 }
 
-fn show_preview(r: Option<RECT>) {
+/// How see-through the preview is at its fullest (of 255).
+const PREVIEW_ALPHA: f32 = 70.0;
+
+/// Shows the preview over `r` (inset a little) at `alpha` (0 to 1 of its
+/// fullest), or hides it. From the dragging thread: it doesn't wait for the
+/// window's own thread.
+fn show_preview(r: Option<RECT>, alpha: f32) {
     let h = PREVIEW.load(Ordering::Acquire);
     if h == 0 {
         return;
@@ -332,21 +454,81 @@ fn show_preview(r: Option<RECT>) {
     unsafe {
         match r {
             Some(r) => {
-                let inset = 6;
-                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                // A small gap round it, at the screen's scaling.
+                let inset = (6.0 * scale_of(r)).round() as i32;
+                let a = (PREVIEW_ALPHA * alpha.clamp(0.0, 1.0)) as u8;
+                let _ = SetLayeredWindowAttributes(h, COLORREF(0), a, LWA_ALPHA);
+                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS;
                 let _ = SetWindowPos(
                     h,
                     Some(HWND_TOPMOST),
                     r.left + inset,
                     r.top + inset,
-                    r.right - r.left - 2 * inset,
-                    r.bottom - r.top - 2 * inset,
+                    (r.right - r.left - 2 * inset).max(1),
+                    (r.bottom - r.top - 2 * inset).max(1),
                     flags,
                 );
             }
             None => {
                 let _ = ShowWindow(h, SW_HIDE);
             }
+        }
+    }
+}
+
+/// The preview as it moves: it grows out of the window being dragged when a
+/// zone is reached, glides on to the next zone, and fades where it is when
+/// the pointer leaves them.
+#[derive(Default)]
+struct Preview {
+    /// Where it is now (left, top, right, bottom) and how faded in.
+    at: Option<[f32; 4]>,
+    alpha: f32,
+    shown: Option<(RECT, u8)>,
+}
+
+impl Preview {
+    /// `dt` seconds on: heading for `goal` (or fading), growing out of `from`
+    /// when it first appears.
+    fn tick(&mut self, goal: Option<RECT>, from: RECT, dt: f32, animate: bool) {
+        let f = |r: RECT| [r.left as f32, r.top as f32, r.right as f32, r.bottom as f32];
+        let follow = if animate { 1.0 - (-dt * 20.0).exp() } else { 1.0 };
+        match goal {
+            Some(g) => {
+                let g = f(g);
+                let at = self.at.get_or_insert(if animate { f(from) } else { g });
+                for i in 0..4 {
+                    at[i] += (g[i] - at[i]) * follow;
+                    if (g[i] - at[i]).abs() < 0.5 {
+                        at[i] = g[i];
+                    }
+                }
+                self.alpha = if animate { (self.alpha + dt / 0.12).min(1.0) } else { 1.0 };
+            }
+            None => {
+                self.alpha = if animate { (self.alpha - dt / 0.12).max(0.0) } else { 0.0 };
+            }
+        }
+        let now = self.at.filter(|_| self.alpha > 0.0).map(|a| RECT {
+            left: a[0] as i32,
+            top: a[1] as i32,
+            right: a[2] as i32,
+            bottom: a[3] as i32,
+        });
+        if self.alpha <= 0.0 {
+            self.at = None;
+        }
+        let key = now.map(|r| (r, (self.alpha * 255.0) as u8));
+        if key != self.shown {
+            self.shown = key;
+            show_preview(now, self.alpha);
+        }
+    }
+
+    fn hide(&mut self) {
+        (self.at, self.alpha) = (None, 0.0);
+        if self.shown.take().is_some() {
+            show_preview(None, 0.0);
         }
     }
 }
@@ -369,12 +551,17 @@ pub fn on_start(window: HWND) {
         let mut zone: Option<(Zone, RECT)> = None;
         let mut strip: Option<Strip> = None;
         let mut strip_on = false;
+        let mut preview = Preview::default();
+        let animate = crate::snapanim::enabled();
+        let mut tick = std::time::Instant::now();
         // Until the button is let go (moving or resizing ends with it).
         while unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0 {
             // Its size changing means it's being resized, not moved: nothing to snap.
             if size(window_rect(w)) != size(start) {
                 break;
             }
+            let dt = tick.elapsed().as_secs_f32().min(0.05);
+            tick = std::time::Instant::now();
             let mut p = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut p);
@@ -390,28 +577,27 @@ pub fn on_start(window: HWND) {
                 let over = p.x >= sr.left - 20 && p.x < sr.right + 20 && p.y < sr.bottom + (24.0 * k) as i32;
                 strip_on = near_top || (strip_on && over);
                 if strip_on {
-                    let lit = cell_at(p, sr, k);
+                    let tall = portrait(m);
+                    let lit = cell_at(p, sr, k, tall);
                     if let Some((l, c)) = lit {
-                        now = Some((Zone::Layout, cell_target(l, c, work)));
+                        now = Some((Zone::Layout, cell_target(l, c, work, tall)));
                     }
                     if strip.is_none() {
                         strip = Strip::new();
                     }
                     if let Some(s) = strip.as_mut() {
-                        s.show(Some((m, k)), lit);
+                        s.show(Some((m, k)), lit, dt, animate);
                     }
                 } else if let Some(s) = strip.as_mut() {
-                    s.show(None, None);
+                    s.show(None, None, dt, animate);
                 }
             }
-            if now != zone {
-                zone = now;
-                show_preview(zone.map(|z| z.1));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            zone = now;
+            preview.tick(zone.map(|z| z.1), crate::shellmode::visible_rect(w), dt, animate);
+            std::thread::sleep(std::time::Duration::from_millis(if animate { 8 } else { 16 }));
         }
         drop(strip);
-        show_preview(None);
+        preview.hide();
         if let Some((z, to)) = zone {
             // Give Windows a moment: if it snapped the window itself, leave it so.
             std::thread::sleep(std::time::Duration::from_millis(60));
@@ -427,7 +613,7 @@ pub fn on_start(window: HWND) {
                     list.retain(|e| e.0 != window);
                     list.push((window, start, to));
                     drop(list);
-                    place(w, to);
+                    crate::snapanim::glide(w, to);
                 }
                 config::log(&format!("snap: dragged to {z:?}"));
             }
@@ -455,11 +641,38 @@ mod tests {
         assert_eq!(target(Zone::Left, work), RECT { left: 0, top: 0, right: 960, bottom: 1032 });
         assert_eq!(target(Zone::BottomRight, work), RECT { left: 960, top: 516, right: 1920, bottom: 1032 });
         // The layouts: a third, and the strip's parts found under the pointer.
-        assert_eq!(cell_target(2, 1, work), RECT { left: 640, top: 0, right: 1280, bottom: 1032 });
+        assert_eq!(cell_target(2, 1, work, false), RECT { left: 640, top: 0, right: 1280, bottom: 1032 });
         let strip = strip_rect(m, 1.0);
-        let (x, y, cw, ch) = cell_rect(5, 3);
+        let (x, y, cw, ch) = cell_rect(5, 3, false);
         let p = POINT { x: strip.left + (x + cw / 2.0) as i32, y: strip.top + (y + ch / 2.0) as i32 };
-        assert_eq!(cell_at(p, strip, 1.0), Some((5, 3)));
-        assert_eq!(cell_at(POINT { x: strip.left + 2, y: strip.top + 2 }, strip, 1.0), None);
+        assert_eq!(cell_at(p, strip, 1.0, false), Some((5, 3)));
+        assert_eq!(cell_at(POINT { x: strip.left + 2, y: strip.top + 2 }, strip, 1.0, false), None);
+    }
+
+    #[test]
+    fn zones_on_a_portrait_screen() {
+        // A 1080x1920 screen standing on its end, to the right of a wide one.
+        let m = RECT { left: 1920, top: -420, right: 3000, bottom: 1500 };
+        let at = |x, y| zone_at(POINT { x, y }, m);
+        assert_eq!(at(1920, 300), Some(Zone::TopHalf));
+        assert_eq!(at(2999, 300), Some(Zone::TopHalf));
+        assert_eq!(at(1920, 900), Some(Zone::BottomHalf));
+        assert_eq!(at(2460, 1499), Some(Zone::BottomHalf));
+        assert_eq!(at(2460, -420), Some(Zone::Top));
+        assert_eq!(at(1920, -400), Some(Zone::TopLeft));
+        assert_eq!(at(2999, 1480), Some(Zone::BottomRight));
+        assert_eq!(at(1950, 1499), Some(Zone::BottomLeft));
+        assert_eq!(at(2460, 540), None);
+        let work = RECT { left: 1920, top: -420, right: 3000, bottom: 1452 };
+        assert_eq!(target(Zone::TopHalf, work), RECT { left: 1920, top: -420, right: 3000, bottom: 516 });
+        assert_eq!(target(Zone::BottomHalf, work), RECT { left: 1920, top: 516, right: 3000, bottom: 1452 });
+        // The layouts stand on their end too: thirds stack, and the strip fits.
+        assert_eq!(cell_target(2, 1, work, true), RECT { left: 1920, top: 204, right: 3000, bottom: 828 });
+        assert_eq!(cell_target(4, 0, work, true), RECT { left: 1920, top: -420, right: 3000, bottom: 516 });
+        let strip = strip_rect(m, 1.5);
+        assert!(strip.left >= m.left && strip.right <= m.right);
+        let (x, y, cw, ch) = cell_rect(1, 1, true);
+        let p = POINT { x: strip.left + ((x + cw / 2.0) * 1.5) as i32, y: strip.top + ((y + ch / 2.0) * 1.5) as i32 };
+        assert_eq!(cell_at(p, strip, 1.5, true), Some((1, 1)));
     }
 }

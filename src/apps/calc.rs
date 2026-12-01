@@ -6,7 +6,7 @@
 use windows::core::w;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use super::{App, Ctx, Kit, Look, PANEL};
+use super::{panel, App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::smart::{eval, number};
 
@@ -241,7 +241,7 @@ impl App for Calc {
         // History.
         if hist_w > 0.0 {
             let hx = cw;
-            p.rrect(hx, 0.0, hist_w, h, 0.0, PANEL);
+            p.rrect(hx, 0.0, hist_w, h, 0.0, panel());
             p.text("History", &f.title, hx + 16.0, 12.0, hist_w - 70.0, 26.0, Align::Left, Color::white(0.92));
             if !self.history.is_empty() {
                 kit.button(p, f, hx + hist_w - 44.0, 10.0, 32.0, 30.0, "", Some(0xE74D), Look::Plain, HIST - 1);

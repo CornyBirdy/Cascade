@@ -438,6 +438,8 @@ impl State {
             item(10, "Properties"),
         ];
         match show(self.hwnd, entries, Place::Cursor) {
+            // Without Explorer, Cascade's own list (Windows' box lands in a corner).
+            1 if crate::openwith::wanted() => crate::openwith::pick(Some(self.hwnd), &p),
             // Windows' "How do you want to open this file?" list, through the
             // shell's own entry point (the "openas" verb does nothing from here).
             1 => {
@@ -497,7 +499,7 @@ impl State {
                 return;
             }
             // The bar: name, size, where in the folder, zoom.
-            p.rrect(0.0, h - BAR_H, w, BAR_H, 0.0, Color(0.11, 0.11, 0.115, 1.0));
+            p.rrect(0.0, h - BAR_H, w, BAR_H, 0.0, crate::theme::app_sunken(Color(0.11, 0.11, 0.115, 1.0)));
             let name =
                 self.path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let dims = self.pic.as_ref().map(|p| format!("{} \u{d7} {}", p.full.0, p.full.1)).unwrap_or_default();

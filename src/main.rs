@@ -66,6 +66,7 @@ mod settings;
 mod shell;
 mod shellmode;
 mod smart;
+mod snapanim;
 mod snapdrag;
 mod snip;
 mod snipedit;

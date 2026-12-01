@@ -1229,6 +1229,7 @@ fn item_menu_(owner: HWND, paths: &[String]) {
                 let _ = c.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(i as isize));
             }
         });
+        let texts = crate::menu::texts(&entries);
         let id = ask_ui(crate::menu::compact(entries)) as u32;
         let mut buf = [0u8; 64];
         let verb_ok = id >= FIRST
@@ -1246,6 +1247,18 @@ fn item_menu_(owner: HWND, paths: &[String]) {
         // Rename only works in a folder view: the desktop does it itself (F2).
         if is(b"rename\0") {
             msg::post(msg::DESK_RENAME, 0, 0);
+            return;
+        }
+        // "Choose another app" (or a lone "Open with..."): without Explorer
+        // Windows' box lands in a corner of the screen, so Cascade's own.
+        let text = texts
+            .iter()
+            .find(|(i, _)| *i == id as usize)
+            .map(|(_, t)| t.replace('&', "").trim_end_matches(['.', '\u{2026}']).trim().to_lowercase())
+            .unwrap_or_default();
+        let open_as = is(b"openas\0") || text.starts_with("choose another app") || text == "open with";
+        if open_as && paths.len() == 1 && crate::openwith::wanted() {
+            crate::openwith::pick(Some(owner), &paths[0]);
             return;
         }
         // The shell's Delete expects Explorer's view to carry it out: Cascade does it.
