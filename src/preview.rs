@@ -161,7 +161,9 @@ impl Preview {
     }
 
     /// Shows previews of `windows` centred above `anchor_x`, ending at `bottom`.
-    pub fn show(&mut self, app: &str, windows: &[HWND], anchor_x: i32, bottom: i32, monitor: RECT, k: f32) {
+    /// Shows `app`'s windows at `anchor`: off the taskbar, centred on its button.
+    pub fn show(&mut self, app: &str, windows: &[HWND], anchor: crate::edges::Anchor, k: f32) {
+        let monitor = anchor.bounds;
         self.clear_thumbs();
         self.k = k;
         let max = (((monitor.right - monitor.left) as f32 / k - PAD) / (ITEM_W + PAD)).max(1.0) as usize;
@@ -177,14 +179,16 @@ impl Preview {
         }
         let width = PAD + self.items.len() as f32 * (ITEM_W + PAD);
         let (pw, ph) = ((width * k).round() as i32, (HEIGHT * k).round() as i32);
-        let x = (anchor_x - pw / 2).clamp(monitor.left + 4, (monitor.right - pw - 4).max(monitor.left));
-        let y = bottom - ph;
+        let POINT { x, y } = anchor.place(pw, ph, 4);
+        // Kept on the screen across the bar too (beside an upright one).
+        let x = x.clamp(monitor.left + 4, (monitor.right - pw - 4).max(monitor.left));
         self.size = (pw, ph);
         let was_up = self.app.is_some() && unsafe { IsWindowVisible(self.hwnd).as_bool() };
         self.app = Some(app.to_string());
         self.hovered = None;
         // Rises in from the taskbar, or glides over from the last app's.
-        let from = if was_up { self.at } else { (x, y + (RISE * k) as i32) };
+        let rise = anchor.slide((RISE * k) as i32);
+        let from = if was_up { self.at } else { (x + rise.0, y + rise.1) };
         self.moving = (from != (x, y)).then(|| (from, (x, y), std::time::Instant::now()));
         self.at = from;
         unsafe {

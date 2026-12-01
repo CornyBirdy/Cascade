@@ -27,6 +27,7 @@ mod disktree;
 mod dock;
 mod drop;
 mod ducker;
+mod edges;
 mod emoji;
 mod fileindex;
 mod files;

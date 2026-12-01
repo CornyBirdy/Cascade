@@ -1021,7 +1021,13 @@ fn rows(section: usize) -> Vec<Row> {
         ],
         3 => vec![
             row("taskbar_preview", "", "", Preview(false)),
-            row("dock", "Show the taskbar", "Cascade's taskbar along the bottom.", Toggle),
+            row("dock", "Show the taskbar", "Cascade's taskbar along an edge of the screen.", Toggle),
+            row(
+                "taskbar_edge",
+                "Position",
+                "Which edge of the screen it sits on. On the left or right it stands upright.",
+                Choice(&[("bottom", "Bottom"), ("top", "Top"), ("left", "Left"), ("right", "Right")]),
+            ),
             row("taskbar_layout", "Layout", "Its style, alignment and where the Start button sits, in one choice.", Tiles(Picker::TaskbarLayout)),
             row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are arranged on the Widgets page.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
             row("dock_icon_size", "Icon size", "Size of the app icons.", slider(16.0, 48.0, 1.0, Unit::Px)),
@@ -1031,7 +1037,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "Grow icons under the cursor (0 for the Windows look).",
                 slider(0.0, 1.0, 0.05, Unit::Percent),
             ),
-            row("dock_autohide", "Auto-hide", "Push the mouse to the bottom edge to show it.", Toggle),
+            row("dock_autohide", "Auto-hide", "Push the mouse to its edge of the screen to show it.", Toggle),
             row(
                 "taskbar_peek",
                 "Peek at windows",
@@ -1049,13 +1055,13 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "taskbar_align",
                 "Alignment",
-                "Where Start and your apps sit.",
+                "Where Start and your apps sit (Left is the top on an upright taskbar).",
                 Choice(&[("center", "Centre"), ("left", "Left")]),
             ),
             row(
                 "taskbar_start",
                 "Start button",
-                "With your apps (centre or left, as set above), or alone on its own island at the far left.",
+                "With your apps (centre or left, as set above), or alone on its own island at the far left (or top).",
                 Choice(&[("with_apps", "With the apps"), ("left", "Far left")]),
             ),
             row(
@@ -1099,6 +1105,18 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("all", "All windows"), ("screen", "That screen's")]),
             ),
             row("taskbar_screen_clock", "Clock on other screens", "The widgets and tray stay on the main screen.", Toggle),
+            row(
+                "taskbar_screen_edge",
+                "Position on other screens",
+                "The same edge as the main screen's taskbar, or another.",
+                Choice(&[
+                    ("same", "Same"),
+                    ("bottom", "Bottom"),
+                    ("top", "Top"),
+                    ("left", "Left"),
+                    ("right", "Right"),
+                ]),
+            ),
         ],
         4 => vec![
             row("start_preview", "", "", Preview(true)),
@@ -1982,7 +2000,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (3, "status_click") => on("show_status"),
         // Only a PC with a battery has a level to show.
         (3, "battery_percent") => on("show_status") && on("battery"),
-        (3, "taskbar_screen_apps" | "taskbar_screen_clock") => get("taskbar_screens") == "all",
+        (3, "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge") => get("taskbar_screens") == "all",
         // Start menu: the helper also serves Alt+Tab and the shortcuts.
         (4, "launcher" | "admin_helper") => true,
         (4, _) if !on("launcher") => false,
