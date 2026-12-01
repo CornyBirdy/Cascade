@@ -735,6 +735,13 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// What the search and address boxes are painted with (brush, text, background),
+    /// kept outside STATE: a context menu runs inside a borrow of it, and the
+    /// boxes repaint meanwhile (they'd fall back to white).
+    static EDIT_LOOK: std::cell::Cell<Option<(isize, COLORREF, COLORREF)>> = const { std::cell::Cell::new(None) };
+}
+
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.try_borrow_mut().ok()?.as_mut().map(f))
 }
@@ -2348,6 +2355,7 @@ impl State {
             if !old.is_invalid() {
                 let _ = DeleteObject(old.into());
             }
+            EDIT_LOOK.set(Some((self.brush.0 as isize, Pal::colorref(self.pal.text), Pal::colorref(self.pal.field))));
             for e in [self.addr, self.search] {
                 let _ = InvalidateRect(Some(e), None, true);
             }
@@ -4073,10 +4081,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_CTLCOLOREDIT => {
             let dc = HDC(wp.0 as *mut _);
-            if let Some((b, pal)) = with(|s| (s.brush, s.pal)) {
-                SetTextColor(dc, Pal::colorref(pal.text));
-                SetBkColor(dc, Pal::colorref(pal.field));
-                return LRESULT(b.0 as isize);
+            if let Some((b, text, bg)) = EDIT_LOOK.get() {
+                SetTextColor(dc, text);
+                SetBkColor(dc, bg);
+                return LRESULT(b);
             }
         }
         // Mica shows behind the tabs only while the window's in front, as in Explorer.
