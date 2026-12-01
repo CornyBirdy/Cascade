@@ -689,6 +689,34 @@ unsafe extern "system" fn win_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, ob
     }
 }
 
+/// One of Cascade's own windows began or ended a drag (see `apply_dock`):
+/// only its app windows wobble, never its panels.
+unsafe extern "system" fn own_move_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    if object != 0 || child != 0 {
+        return;
+    }
+    if event == EVENT_SYSTEM_MOVESIZEEND {
+        crate::wobble::release();
+        return;
+    }
+    if event != EVENT_SYSTEM_MOVESIZESTART {
+        return;
+    }
+    let mut class = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut class) as usize;
+    if matches!(String::from_utf16_lossy(&class[..n]).as_str(), "CascadeSettings" | "CascadeSnipEditor") {
+        crate::wobble::start(hwnd);
+    }
+}
+
 enum RightClick {
     General,
     App { id: String, name: String, pinned: bool, windows: usize },
@@ -1694,6 +1722,23 @@ impl App {
                     None,
                     Some(win_event),
                     0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            };
+            if !h.is_invalid() {
+                self.hooks.push(h);
+            }
+            // Cascade's own app windows (Settings, the snip editor) being
+            // dragged: the hooks above skip this process, so wobbly windows
+            // hear of these here (and nothing else does).
+            let h = unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_MOVESIZESTART,
+                    EVENT_SYSTEM_MOVESIZEEND,
+                    None,
+                    Some(own_move_event),
+                    windows::Win32::System::Threading::GetCurrentProcessId(),
                     0,
                     WINEVENT_OUTOFCONTEXT,
                 )
