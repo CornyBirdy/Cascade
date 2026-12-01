@@ -9,6 +9,11 @@
 //! part the bottom half, and the bottom edge gives the bottom half too. The
 //! corners still give quarters and the top still maximises.
 //!
+//! An edge another screen sits against (a portrait screen beside a wide one,
+//! say) catches the pointer a little further in, since the pointer runs on
+//! to the next screen instead of stopping there. Cascade's own windows
+//! (Settings, Files, the apps) snap the same way as everyone else's.
+//!
 //! Dragged up to the top of the screen, Windows 11's snap layouts drop down
 //! from there: halves, thirds, two thirds and one, a wide middle, a half and
 //! two quarters, quarters. Let go over one of a layout's parts and the window
@@ -330,19 +335,38 @@ fn scale_of(m: RECT) -> f32 {
 /// either end counts as its corner.
 const EDGE: i32 = 2;
 const CORNER: f32 = 0.18;
+/// How near an edge another screen sits against counts as at it (layout
+/// units): the pointer doesn't stop there but runs on to the next screen,
+/// so a strip a little wider catches it as it slows down at the edge.
+const SHARED_EDGE: f32 = 10.0;
 
-/// The zone for the pointer at `p` on a screen `m` (all of it).
-fn zone_at(p: POINT, m: RECT) -> Option<Zone> {
+/// How near each edge of screen `m` (left, top, right, bottom; px) counts as
+/// at it, beside the pointer at `p`: a little wider where another screen
+/// sits against it.
+fn bands(p: POINT, m: RECT, k: f32) -> [i32; 4] {
+    let wide = ((SHARED_EDGE * k).round() as i32).max(EDGE);
+    let beyond = [
+        POINT { x: m.left - 1, y: p.y },
+        POINT { x: p.x, y: m.top - 1 },
+        POINT { x: m.right, y: p.y },
+        POINT { x: p.x, y: m.bottom },
+    ];
+    beyond.map(|q| if unsafe { MonitorFromPoint(q, MONITOR_DEFAULTTONULL) }.is_invalid() { EDGE } else { wide })
+}
+
+/// The zone for the pointer at `p` on a screen `m` (all of it), with `band`
+/// (left, top, right, bottom; px) at each edge counting as at it.
+fn zone_at(p: POINT, m: RECT, band: [i32; 4]) -> Option<Zone> {
     let (w, h) = ((m.right - m.left) as f32, (m.bottom - m.top) as f32);
     let fy = (p.y - m.top) as f32 / h.max(1.0);
     let fx = (p.x - m.left) as f32 / w.max(1.0);
-    let left = p.x <= m.left + EDGE;
-    let right = p.x >= m.right - 1 - EDGE;
-    let top = p.y <= m.top + EDGE;
+    let left = p.x <= m.left + band[0];
+    let right = p.x >= m.right - 1 - band[2];
+    let top = p.y <= m.top + band[1];
     if portrait(m) {
         // Standing on its end: the side edges give the top or bottom half
         // (whichever the pointer's nearer), and the bottom edge the bottom half.
-        let bottom = p.y >= m.bottom - 1 - EDGE;
+        let bottom = p.y >= m.bottom - 1 - band[3];
         return match (left || right, top, bottom) {
             (true, _, _) if fy < CORNER => Some(if left { Zone::TopLeft } else { Zone::TopRight }),
             (true, _, _) if fy > 1.0 - CORNER => Some(if left { Zone::BottomLeft } else { Zone::BottomRight }),
@@ -566,7 +590,8 @@ pub fn on_start(window: HWND) {
             unsafe {
                 let _ = GetCursorPos(&mut p);
             }
-            let mut now = screen_at(p).and_then(|(m, work)| zone_at(p, m).map(|z| (z, target(z, work))));
+            let mut now = screen_at(p)
+                .and_then(|(m, work)| zone_at(p, m, bands(p, m, scale_of(m))).map(|z| (z, target(z, work))));
             // Near the top, away from the corners: the layouts drop down, and
             // stay while the pointer's over them.
             if let Some((m, work)) = screen_at(p) {
@@ -629,7 +654,7 @@ mod tests {
     #[test]
     fn zones_by_edge() {
         let m = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let at = |x, y| zone_at(POINT { x, y }, m);
+        let at = |x, y| zone_at(POINT { x, y }, m, [EDGE; 4]);
         assert_eq!(at(0, 540), Some(Zone::Left));
         assert_eq!(at(1919, 540), Some(Zone::Right));
         assert_eq!(at(960, 0), Some(Zone::Top));
@@ -653,7 +678,7 @@ mod tests {
     fn zones_on_a_portrait_screen() {
         // A 1080x1920 screen standing on its end, to the right of a wide one.
         let m = RECT { left: 1920, top: -420, right: 3000, bottom: 1500 };
-        let at = |x, y| zone_at(POINT { x, y }, m);
+        let at = |x, y| zone_at(POINT { x, y }, m, [EDGE; 4]);
         assert_eq!(at(1920, 300), Some(Zone::TopHalf));
         assert_eq!(at(2999, 300), Some(Zone::TopHalf));
         assert_eq!(at(1920, 900), Some(Zone::BottomHalf));
@@ -663,6 +688,12 @@ mod tests {
         assert_eq!(at(2999, 1480), Some(Zone::BottomRight));
         assert_eq!(at(1950, 1499), Some(Zone::BottomLeft));
         assert_eq!(at(2460, 540), None);
+        // Against the wide screen on its left, the edge catches the pointer a
+        // little further in (it would otherwise run on to the other screen).
+        let shared = |x, y| zone_at(POINT { x, y }, m, [15, EDGE, EDGE, EDGE]);
+        assert_eq!(shared(1932, 300), Some(Zone::TopHalf));
+        assert_eq!(shared(1932, 900), Some(Zone::BottomHalf));
+        assert_eq!(shared(1940, 1200), None);
         let work = RECT { left: 1920, top: -420, right: 3000, bottom: 1452 };
         assert_eq!(target(Zone::TopHalf, work), RECT { left: 1920, top: -420, right: 3000, bottom: 516 });
         assert_eq!(target(Zone::BottomHalf, work), RECT { left: 1920, top: 516, right: 3000, bottom: 1452 });
