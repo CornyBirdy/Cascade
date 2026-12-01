@@ -1,0 +1,1236 @@
+//! The window a file tool opens in (`cascade.exe --tool <id> [files]`): the
+//! files to work on (picked, dropped on it, or a picture pasted), the tool's
+//! few options, and Start. It runs on a thread of its own with a progress
+//! bar, and ends with the folder it wrote to and any text it read.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use windows::core::w;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use super::fetch::{self, Prog};
+use super::jobs::{self, Done, Job, Progress, Shared};
+use super::text;
+use crate::apps::{panel, App, Ctx, Kit, Look};
+use crate::gfx::{Align, Color, Fonts, Painter};
+
+/// What a tool works on.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Input {
+    /// Pictures Windows can open.
+    Pictures,
+    /// Files with these extensions (none: any file).
+    Files(&'static [&'static str]),
+    /// Files and folders (Zip).
+    Anything,
+    /// One folder.
+    Folder,
+    /// Nothing picked (a link typed, or the screen).
+    None,
+}
+
+/// One of a tool's options.
+pub enum Opt {
+    /// Pick one (the first is the default): (value, label).
+    Choice { key: &'static str, label: &'static str, items: &'static [(&'static str, &'static str)] },
+    /// Type something.
+    Text { key: &'static str, label: &'static str, hint: &'static str, default: &'static str },
+}
+
+pub struct Spec {
+    pub input: Input,
+    /// Takes more than one file.
+    pub multi: bool,
+    /// A picture can be pasted from the clipboard.
+    pub paste: bool,
+    pub opts: &'static [Opt],
+    /// The button that starts it.
+    pub go: &'static str,
+}
+
+const AUDIO: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "aiff", "mka"];
+const VIDEO: &[&str] =
+    &["mp4", "mkv", "mov", "avi", "webm", "wmv", "m4v", "flv", "ts", "mts", "m2ts", "3gp", "mpg", "mpeg"];
+const MEDIA: &[&str] = &[
+    "mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma", "aiff", "mka", "mp4", "mkv", "mov", "avi", "webm", "wmv",
+    "m4v", "flv", "ts", "mts", "m2ts", "3gp", "mpg", "mpeg",
+];
+const ARCHIVES: &[&str] = &["zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "cab", "iso", "lzh", "cpio"];
+
+const ENCODER: Opt = Opt::Choice {
+    key: "encoder",
+    label: "Encoder",
+    items: &[("cpu", "Processor"), ("nvenc", "NVIDIA"), ("qsv", "Intel"), ("amf", "AMD")],
+};
+const QUALITY: Opt = Opt::Choice {
+    key: "quality",
+    label: "Quality",
+    items: &[("high", "High"), ("medium", "Medium"), ("small", "Small")],
+};
+const START: Opt = Opt::Text { key: "start", label: "From", hint: "0:00", default: "0:00" };
+const END: Opt = Opt::Text { key: "end", label: "To", hint: "1:30 (blank: the end)", default: "" };
+
+const fn simple(input: Input, multi: bool, opts: &'static [Opt], go: &'static str) -> Spec {
+    Spec { input, multi, paste: false, opts, go }
+}
+
+/// The window of file tool `id`.
+pub fn spec(id: &str) -> Option<Spec> {
+    use Input::*;
+    Some(match id {
+        "resize" => simple(
+            Pictures,
+            true,
+            &[
+                Opt::Choice {
+                    key: "size",
+                    label: "Size",
+                    items: &[
+                        ("50%", "Half"),
+                        ("25%", "Quarter"),
+                        ("1920", "1920 px"),
+                        ("1280", "1280 px"),
+                        ("800", "800 px"),
+                        ("custom", "Other"),
+                    ],
+                },
+                Opt::Text { key: "custom", label: "Other size", hint: "1024, 75% or 800x600", default: "" },
+                Opt::Choice {
+                    key: "format",
+                    label: "Save as",
+                    items: &[("same", "Same as now"), ("jpg", "JPG"), ("png", "PNG")],
+                },
+            ],
+            "Resize",
+        ),
+        "convert-image" => simple(
+            Pictures,
+            true,
+            &[
+                Opt::Choice {
+                    key: "format",
+                    label: "Into",
+                    items: &[
+                        ("png", "PNG"),
+                        ("jpg", "JPG"),
+                        ("webp", "WebP"),
+                        ("bmp", "BMP"),
+                        ("tif", "TIFF"),
+                        ("gif", "GIF"),
+                    ],
+                },
+                Opt::Choice {
+                    key: "quality",
+                    label: "Quality",
+                    items: &[("0.92", "High"), ("0.8", "Medium"), ("0.6", "Small")],
+                },
+            ],
+            "Convert",
+        ),
+        "compress-image" => simple(
+            Pictures,
+            true,
+            &[
+                Opt::Choice {
+                    key: "strength",
+                    label: "Strength",
+                    items: &[("0.8", "Light"), ("0.68", "Medium"), ("0.5", "Strong")],
+                },
+                Opt::Choice {
+                    key: "max",
+                    label: "Largest side",
+                    items: &[("keep", "As it is"), ("2560", "2560 px"), ("1920", "1920 px"), ("1280", "1280 px")],
+                },
+            ],
+            "Compress",
+        ),
+        "strip-metadata" => simple(Pictures, true, &[], "Remove metadata"),
+        "rotate" => simple(
+            Pictures,
+            true,
+            &[Opt::Choice {
+                key: "turn",
+                label: "Turn",
+                items: &[("90", "Right"), ("270", "Left"), ("180", "Upside down"), ("h", "Mirror"), ("v", "Flip")],
+            }],
+            "Turn",
+        ),
+        "images-to-pdf" => simple(
+            Pictures,
+            true,
+            &[
+                Opt::Choice {
+                    key: "paper",
+                    label: "Pages",
+                    items: &[("fit", "Fit each picture"), ("a4", "A4"), ("letter", "Letter")],
+                },
+                Opt::Choice { key: "order", label: "Order", items: &[("added", "As added"), ("name", "By name")] },
+                Opt::Choice { key: "quality", label: "Quality", items: &[("0.9", "High"), ("0.75", "Smaller file")] },
+            ],
+            "Make PDF",
+        ),
+        "ocr" | "qr-read" => Spec { input: Pictures, multi: true, paste: true, opts: &[], go: "Read" },
+        "zip" => simple(
+            Anything,
+            true,
+            &[Opt::Choice {
+                key: "format",
+                label: "Kind",
+                items: &[("zip", "ZIP"), ("7z", "7z"), ("tar.gz", "TAR.GZ")],
+            }],
+            "Zip",
+        ),
+        "unzip" => simple(Files(ARCHIVES), true, &[], "Unzip"),
+        "pdf-merge" => simple(Files(&["pdf"]), true, &[], "Merge"),
+        "pdf-split" => simple(
+            Files(&["pdf"]),
+            true,
+            &[Opt::Text { key: "per", label: "Pages a file", hint: "1", default: "1" }],
+            "Split",
+        ),
+        "pdf-pages" => simple(
+            Files(&["pdf"]),
+            false,
+            &[
+                Opt::Choice {
+                    key: "action",
+                    label: "Do",
+                    items: &[("keep", "Keep only these"), ("drop", "Remove these"), ("rotate", "Turn these right")],
+                },
+                Opt::Text { key: "pages", label: "Pages", hint: "1-3, 5, 8-z (z is the last)", default: "" },
+            ],
+            "Make PDF",
+        ),
+        "md-to-pdf" => simple(Files(&["md", "markdown", "txt"]), true, &[], "Make PDF"),
+        "checksum" => simple(
+            Files(&[]),
+            true,
+            &[Opt::Text {
+                key: "compare",
+                label: "Compare with",
+                hint: "Paste the checksum it should have (optional)",
+                default: "",
+            }],
+            "Check",
+        ),
+        "duplicates" => simple(
+            Folder,
+            false,
+            &[Opt::Choice {
+                key: "action",
+                label: "Then",
+                items: &[("report", "Just list them"), ("recycle", "Recycle the extra copies")],
+            }],
+            "Find duplicates",
+        ),
+        "rename" => simple(
+            Files(&[]),
+            true,
+            &[
+                Opt::Text {
+                    key: "pattern",
+                    label: "New name",
+                    hint: "{name}, {n} for a number, {date}",
+                    default: "{name} {n}",
+                },
+                Opt::Text { key: "find", label: "Find", hint: "Text to change (optional)", default: "" },
+                Opt::Text { key: "replace", label: "Replace with", hint: "", default: "" },
+                Opt::Text { key: "start", label: "First number", hint: "1", default: "1" },
+            ],
+            "Rename",
+        ),
+        "convert-audio" => simple(
+            Files(MEDIA),
+            true,
+            &[
+                Opt::Choice {
+                    key: "format",
+                    label: "Into",
+                    items: &[
+                        ("mp3", "MP3"),
+                        ("m4a", "M4A"),
+                        ("wav", "WAV"),
+                        ("flac", "FLAC"),
+                        ("ogg", "OGG"),
+                        ("opus", "Opus"),
+                    ],
+                },
+                QUALITY,
+            ],
+            "Convert",
+        ),
+        "trim-audio" => simple(Files(AUDIO), true, &[START, END], "Trim"),
+        "extract-audio" => simple(
+            Files(VIDEO),
+            true,
+            &[
+                Opt::Choice {
+                    key: "format",
+                    label: "As",
+                    items: &[("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV"), ("flac", "FLAC")],
+                },
+                QUALITY,
+            ],
+            "Extract",
+        ),
+        "transcribe" => simple(
+            Files(MEDIA),
+            true,
+            &[
+                Opt::Choice {
+                    key: "language",
+                    label: "Language",
+                    items: &[
+                        ("auto", "Detect"),
+                        ("en", "English"),
+                        ("es", "Spanish"),
+                        ("fr", "French"),
+                        ("de", "German"),
+                        ("zh", "Chinese"),
+                        ("ja", "Japanese"),
+                    ],
+                },
+                Opt::Choice {
+                    key: "mode",
+                    label: "Write",
+                    items: &[("transcribe", "What's said"), ("translate", "In English")],
+                },
+                Opt::Choice { key: "output", label: "As", items: &[("txt", "Text"), ("srt", "Subtitles (SRT)")] },
+            ],
+            "Transcribe",
+        ),
+        "convert-video" => simple(
+            Files(VIDEO),
+            true,
+            &[
+                Opt::Choice {
+                    key: "format",
+                    label: "Into",
+                    items: &[("mp4", "MP4"), ("mkv", "MKV"), ("webm", "WebM"), ("mov", "MOV")],
+                },
+                ENCODER,
+            ],
+            "Convert",
+        ),
+        "compress-video" => simple(
+            Files(VIDEO),
+            true,
+            &[
+                Opt::Choice {
+                    key: "target",
+                    label: "Make it",
+                    items: &[
+                        ("some", "Smaller"),
+                        ("much", "Much smaller"),
+                        ("10", "Under 10 MB"),
+                        ("25", "Under 25 MB"),
+                        ("50", "Under 50 MB"),
+                    ],
+                },
+                ENCODER,
+            ],
+            "Compress",
+        ),
+        "trim-video" => simple(
+            Files(VIDEO),
+            true,
+            &[
+                START,
+                END,
+                Opt::Choice {
+                    key: "mode",
+                    label: "Cut",
+                    items: &[("fast", "Fast (nearest keyframe)"), ("exact", "Exact (re-encodes)")],
+                },
+            ],
+            "Trim",
+        ),
+        "merge-video" => simple(
+            Files(VIDEO),
+            true,
+            &[
+                Opt::Choice {
+                    key: "mode",
+                    label: "Clips",
+                    items: &[("fast", "Same camera (fast)"), ("re-encode", "Mixed (re-encode)")],
+                },
+                Opt::Choice {
+                    key: "height",
+                    label: "Size",
+                    items: &[("1080", "1080p"), ("720", "720p"), ("2160", "4K")],
+                },
+                ENCODER,
+            ],
+            "Merge",
+        ),
+        "gif" => simple(
+            Files(VIDEO),
+            false,
+            &[
+                START,
+                Opt::Text { key: "length", label: "Seconds", hint: "5", default: "5" },
+                Opt::Choice {
+                    key: "width",
+                    label: "Width",
+                    items: &[("480", "480 px"), ("320", "320 px"), ("640", "640 px"), ("800", "800 px")],
+                },
+                Opt::Choice {
+                    key: "fps",
+                    label: "Frames a second",
+                    items: &[("15", "15"), ("10", "10"), ("24", "24")],
+                },
+            ],
+            "Make GIF",
+        ),
+        "frames" => simple(
+            Files(VIDEO),
+            true,
+            &[
+                Opt::Choice {
+                    key: "every",
+                    label: "Take",
+                    items: &[
+                        ("1", "Every second"),
+                        ("0.2", "Every 5 seconds"),
+                        ("scene", "At each new scene"),
+                        ("all", "Every frame"),
+                    ],
+                },
+                Opt::Choice { key: "format", label: "As", items: &[("jpg", "JPG"), ("png", "PNG")] },
+            ],
+            "Extract",
+        ),
+        "download-video" => simple(
+            None,
+            false,
+            &[
+                Opt::Text { key: "url", label: "Link", hint: "Paste the video's link", default: "" },
+                Opt::Choice {
+                    key: "quality",
+                    label: "Quality",
+                    items: &[
+                        ("best", "Best"),
+                        ("1080", "1080p"),
+                        ("720", "720p"),
+                        ("480", "480p"),
+                        ("audio", "Sound only (MP3)"),
+                    ],
+                },
+            ],
+            "Download",
+        ),
+        "colour-picker" => simple(None, false, &[], "Pick from screen"),
+        _ => return Option::None,
+    })
+}
+
+// ------------------------------------------------------------------ app --
+
+const ADD: u32 = 1;
+const ADD_FOLDER: u32 = 2;
+const PASTE: u32 = 3;
+const CLEAR: u32 = 4;
+const GO: u32 = 5;
+const STOP: u32 = 6;
+const SHOW: u32 = 7;
+const COPY: u32 = 8;
+const FETCH: u32 = 9;
+const REMOVE: u32 = 100;
+const CHOICE: u32 = 1000;
+const FIELD: u32 = 5000;
+const COPY_ROW: u32 = 6000;
+
+/// Start picking a colour as soon as the window is up.
+const AUTO_PICK: u32 = WM_APP + 1;
+
+struct ToolWin {
+    tool: &'static super::Tool,
+    spec: Spec,
+    files: Vec<PathBuf>,
+    pasted: Option<super::wic::Img>,
+    opts: HashMap<&'static str, String>,
+    /// The text box being typed in.
+    focus: Option<usize>,
+    progress: Shared,
+    worker: Option<JoinHandle<Result<Done, String>>>,
+    /// A program being fetched (then the tool can run).
+    fetching: Option<JoinHandle<Result<(), String>>>,
+    result: Option<Result<Done, String>>,
+    /// Programs this tool still needs, worked out when the options change.
+    needs: Vec<Prog>,
+    /// The picked colour (Colour picker).
+    colour: Option<[u8; 3]>,
+    scroll: f32,
+    content_h: f32,
+    view_h: f32,
+}
+
+impl ToolWin {
+    fn running(&self) -> bool {
+        self.worker.is_some() || self.fetching.is_some()
+    }
+
+    fn accepts(&self, p: &std::path::Path) -> bool {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        match self.spec.input {
+            Input::Pictures => p.is_file() && super::wic::PICTURES.contains(&ext.as_str()),
+            Input::Files(exts) => p.is_file() && (exts.is_empty() || exts.contains(&ext.as_str())),
+            Input::Anything => p.exists(),
+            Input::Folder => p.is_dir(),
+            Input::None => false,
+        }
+    }
+
+    fn add(&mut self, paths: Vec<PathBuf>) -> usize {
+        let mut added = 0;
+        for p in paths {
+            if !self.accepts(&p) || self.files.contains(&p) {
+                continue;
+            }
+            if !self.spec.multi {
+                self.files.clear();
+            }
+            self.files.push(p);
+            added += 1;
+        }
+        if added > 0 {
+            self.result = None;
+        }
+        added
+    }
+
+    fn recheck(&mut self) {
+        self.needs = jobs::needs(self.tool.id, &self.opts);
+    }
+
+    fn filters(&self) -> Vec<(String, String)> {
+        let list = |exts: &[&str]| exts.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";");
+        match self.spec.input {
+            Input::Pictures => vec![("Pictures".into(), list(super::wic::PICTURES))],
+            Input::Files(e) if !e.is_empty() => {
+                vec![(format!("{} files", self.tool.name), list(e)), ("All files".into(), "*.*".into())]
+            }
+            _ => vec![("All files".into(), "*.*".into())],
+        }
+    }
+
+    fn start(&mut self, ctx: &Ctx) {
+        if self.running() {
+            return;
+        }
+        if self.tool.id == "colour-picker" {
+            self.pick(ctx);
+            return;
+        }
+        if self.spec.input != Input::None && self.files.is_empty() && self.pasted.is_none() {
+            self.result = Some(Err(match self.spec.input {
+                Input::Folder => "Choose a folder first".into(),
+                _ => "Add some files first".into(),
+            }));
+            return;
+        }
+        self.focus = None;
+        self.result = None;
+        self.progress = Arc::new(Mutex::new(Progress { done: -1.0, ..Default::default() }));
+        let job =
+            Job { tool: self.tool.id, files: self.files.clone(), opts: self.opts.clone(), pasted: self.pasted.clone() };
+        let p = self.progress.clone();
+        self.worker = Some(std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            jobs::run(&job, &p)
+        }));
+    }
+
+    fn fetch(&mut self) {
+        if self.running() || self.needs.is_empty() {
+            return;
+        }
+        self.progress = Arc::new(Mutex::new(Progress::default()));
+        let p = self.progress.clone();
+        let needs = self.needs.clone();
+        self.fetching = Some(std::thread::spawn(move || {
+            for prog in needs {
+                let label = format!("Downloading {}", prog.name());
+                jobs::say(&p, 0.0, label.clone());
+                let q = p.clone();
+                fetch::fetch(prog, &move |done, total| {
+                    let f = if total > 0 { done as f32 / total as f32 } else { -1.0 };
+                    jobs::say(&q, f, format!("{label}: {}", crate::appwin::size_text(done)));
+                })?;
+            }
+            Ok(())
+        }));
+    }
+
+    fn pick(&mut self, ctx: &Ctx) {
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_HIDE);
+        }
+        // Give the window a moment to go before the screen is captured.
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        if let Some(c) = super::picker::pick() {
+            self.colour = Some(c);
+            crate::shell::copy_text(&format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]));
+        }
+        unsafe {
+            let _ = ShowWindow(ctx.hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(ctx.hwnd);
+        }
+    }
+
+    fn pick_files(&mut self, folders: bool) {
+        let multi = self.spec.multi;
+        let filters = self.filters();
+        let picked = std::thread::spawn(move || choose(multi, folders, &filters)).join().unwrap_or_default();
+        self.add(picked);
+    }
+
+    fn colour_rows(&self) -> Vec<text::Out> {
+        self.colour.map(text::colour_values).unwrap_or_default()
+    }
+}
+
+/// Windows' Open box: files (or folders), one or many.
+fn choose(multi: bool, folders: bool, filters: &[(String, String)]) -> Vec<PathBuf> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::*;
+    let mut out = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else {
+            return out;
+        };
+        let names: Vec<(HSTRING, HSTRING)> =
+            filters.iter().map(|(a, b)| (HSTRING::from(a), HSTRING::from(b))).collect();
+        let specs: Vec<COMDLG_FILTERSPEC> = names
+            .iter()
+            .map(|(a, b)| COMDLG_FILTERSPEC { pszName: PCWSTR(a.as_ptr()), pszSpec: PCWSTR(b.as_ptr()) })
+            .collect();
+        if !folders {
+            let _ = dlg.SetFileTypes(&specs);
+        }
+        if let Ok(o) = dlg.GetOptions() {
+            let mut o = o | FOS_FORCEFILESYSTEM;
+            if multi {
+                o |= FOS_ALLOWMULTISELECT;
+            }
+            if folders {
+                o |= FOS_PICKFOLDERS;
+            }
+            let _ = dlg.SetOptions(o);
+        }
+        if dlg.Show(None).is_err() {
+            return out;
+        }
+        let Ok(items) = dlg.GetResults() else { return out };
+        let n = items.GetCount().unwrap_or(0);
+        for i in 0..n {
+            if let Ok(item) = items.GetItemAt(i) {
+                if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    if let Ok(s) = name.to_string() {
+                        out.push(PathBuf::from(s));
+                    }
+                    CoTaskMemFree(Some(name.0 as *const _));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Text on the clipboard.
+pub fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() || OpenClipboard(None).is_err() {
+            return Option::None;
+        }
+        let mut out = Option::None;
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+            let g = windows::Win32::Foundation::HGLOBAL(h.0);
+            let p = GlobalLock(g) as *const u16;
+            if !p.is_null() {
+                let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
+                let _ = GlobalUnlock(g);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+const PAD: f32 = 22.0;
+const LABEL_W: f32 = 120.0;
+
+impl App for ToolWin {
+    fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
+        self.view_h = h;
+        // Content can shrink (a result cleared, files removed): don't stay
+        // scrolled past its end.
+        self.scroll = self.scroll.min((self.content_h - h).max(0.0));
+        let ink = Color::white(0.95);
+        let dim = Color::white(0.6);
+        let accent = crate::theme::accent();
+        let cw = w - PAD * 2.0;
+        let mut y = PAD - self.scroll;
+
+        // Header: the tool's picture, name and what it does.
+        p.circle(PAD + 20.0, y + 20.0, 20.0, accent.alpha(0.9));
+        if let (Some(font), Some(c)) = (&f.icons, char::from_u32(self.tool.icon)) {
+            p.text(&c.to_string(), font, PAD, y, 40.0, 40.0, Align::Center, Color::white(1.0));
+        }
+        p.text(self.tool.name, &f.title, PAD + 54.0, y + 1.0, cw - 54.0, 22.0, Align::Left, ink);
+        p.text(self.tool.blurb, &f.small, PAD + 54.0, y + 22.0, cw - 54.0, 18.0, Align::Left, dim);
+        y += 60.0;
+
+        // A program to fetch first.
+        if !self.needs.is_empty() && self.fetching.is_none() {
+            let names: Vec<String> = self.needs.iter().map(|n| format!("{} ({})", n.name(), n.size())).collect();
+            let what: Vec<&str> = self.needs.iter().map(|n| n.what()).collect();
+            let msg = format!(
+                "This tool uses {}: {}. Cascade downloads it once into its own folder (%LOCALAPPDATA%\\Cascade\\Tools); nothing else on your PC changes, and you can delete that folder any time.",
+                names.join(" and "),
+                what.join("; ")
+            );
+            let lines = (p.measure(&msg, &f.body) / (cw - 24.0)).ceil().max(1.0) + 1.0;
+            let ph = lines * 19.0 + 60.0;
+            p.rrect(PAD, y, cw, ph, 8.0, panel());
+            p.text_wrap(&msg, &f.body, PAD + 12.0, y + 10.0, cw - 24.0, lines * 19.0, Color::white(0.88));
+            kit.button(
+                p,
+                f,
+                PAD + 12.0,
+                y + ph - 44.0,
+                200.0,
+                32.0,
+                "Download and continue",
+                Some(0xE896),
+                Look::Accent,
+                FETCH,
+            );
+            y += ph + 16.0;
+        }
+
+        // What it works on.
+        let input = self.spec.input;
+        if input != Input::None {
+            let heading = match input {
+                Input::Folder => "Folder",
+                Input::Pictures => "Pictures",
+                _ => "Files",
+            };
+            p.text(heading, &f.label, PAD, y, 200.0, 20.0, Align::Left, ink);
+            y += 26.0;
+            let rename = (self.tool.id == "rename").then(|| jobs::rename_plan(&self.files, &self.opts));
+            if self.files.is_empty() && self.pasted.is_none() {
+                p.rrect(PAD, y, cw, 70.0, 8.0, panel());
+                let hint = match input {
+                    Input::Folder => "Drop a folder here, or choose one",
+                    _ if self.spec.paste => "Drop pictures here, choose them, or paste one you copied",
+                    _ => "Drop files here, or choose them",
+                };
+                p.text(hint, &f.body, PAD, y, cw, 70.0, Align::Center, dim);
+                y += 80.0;
+            } else {
+                if self.pasted.is_some() {
+                    p.rrect(PAD, y, cw, 30.0, 6.0, panel());
+                    p.text("Picture from the clipboard", &f.body, PAD + 10.0, y, cw - 60.0, 30.0, Align::Left, ink);
+                    y += 34.0;
+                }
+                for (i, file) in self.files.iter().enumerate() {
+                    p.rrect(PAD, y, cw, 30.0, 6.0, panel());
+                    let name = file
+                        .file_name()
+                        .map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    let label = match &rename {
+                        Some(plan) => format!("{name}  \u{2192}  {}", plan.get(i).map_or("", |p| p.1.as_str())),
+                        None => name,
+                    };
+                    p.text(&label, &f.body, PAD + 10.0, y, cw - 140.0, 30.0, Align::Left, ink);
+                    if let Ok(m) = std::fs::metadata(file) {
+                        if m.is_file() {
+                            p.text(
+                                &crate::appwin::size_text(m.len()),
+                                &f.small,
+                                PAD,
+                                y,
+                                cw - 44.0,
+                                30.0,
+                                Align::Right,
+                                dim,
+                            );
+                        }
+                    }
+                    if !self.running() {
+                        kit.button(
+                            p,
+                            f,
+                            PAD + cw - 34.0,
+                            y + 3.0,
+                            28.0,
+                            24.0,
+                            "",
+                            Some(0xE711),
+                            Look::Plain,
+                            REMOVE + i as u32,
+                        );
+                    }
+                    y += 34.0;
+                }
+            }
+            if !self.running() {
+                let mut x = PAD;
+                let (label, icon) = match input {
+                    Input::Folder => ("Choose folder\u{2026}", 0xE8B7),
+                    _ => ("Add files\u{2026}", 0xE710),
+                };
+                kit.button(
+                    p,
+                    f,
+                    x,
+                    y,
+                    140.0,
+                    32.0,
+                    label,
+                    Some(icon),
+                    Look::Key,
+                    if input == Input::Folder { ADD_FOLDER } else { ADD },
+                );
+                x += 148.0;
+                if input == Input::Anything {
+                    kit.button(p, f, x, y, 140.0, 32.0, "Add folder\u{2026}", Some(0xE8B7), Look::Key, ADD_FOLDER);
+                    x += 148.0;
+                }
+                if self.spec.paste {
+                    kit.button(p, f, x, y, 140.0, 32.0, "Paste picture", Some(0xE77F), Look::Key, PASTE);
+                    x += 148.0;
+                }
+                if !self.files.is_empty() || self.pasted.is_some() {
+                    kit.button(p, f, x, y, 90.0, 32.0, "Clear", None, Look::Plain, CLEAR);
+                }
+                y += 46.0;
+            }
+        }
+
+        // Options.
+        for (oi, opt) in self.spec.opts.iter().enumerate() {
+            match opt {
+                Opt::Choice { key, label, items } => {
+                    let value = self.opts.get(key).cloned().unwrap_or_default();
+                    p.text(label, &f.body, PAD, y, LABEL_W, 32.0, Align::Left, dim);
+                    let mut x = PAD + LABEL_W;
+                    for (ii, (v, l)) in items.iter().enumerate() {
+                        let bw = p.measure(l, &f.body) + 26.0;
+                        if x + bw > PAD + cw && x > PAD + LABEL_W {
+                            x = PAD + LABEL_W;
+                            y += 38.0;
+                        }
+                        let look = if *v == value { Look::Accent } else { Look::Key };
+                        kit.button(p, f, x, y, bw, 32.0, l, None, look, CHOICE + oi as u32 * 20 + ii as u32);
+                        x += bw + 6.0;
+                    }
+                    y += 42.0;
+                }
+                Opt::Text { key, label, hint, .. } => {
+                    let value = self.opts.get(key).cloned().unwrap_or_default();
+                    p.text(label, &f.body, PAD, y, LABEL_W, 32.0, Align::Left, dim);
+                    let fx = PAD + LABEL_W;
+                    let fw = cw - LABEL_W;
+                    let focused = self.focus == Some(oi);
+                    p.rrect(fx, y, fw, 32.0, 6.0, Color::white(if focused { 0.10 } else { 0.06 }));
+                    if focused {
+                        p.rrect(fx + 6.0, y + 30.0, fw - 12.0, 2.0, 1.0, accent);
+                    }
+                    if value.is_empty() {
+                        p.text(hint, &f.body, fx + 10.0, y, fw - 20.0, 32.0, Align::Left, Color::white(0.38));
+                    } else {
+                        p.text(&value, &f.body, fx + 10.0, y, fw - 20.0, 32.0, Align::Left, ink);
+                    }
+                    if focused {
+                        let tw = p.measure(&value, &f.body).min(fw - 22.0);
+                        p.line(fx + 11.0 + tw, y + 8.0, fx + 11.0 + tw, y + 24.0, Color::white(0.85), 1.2);
+                    }
+                    kit.hit(fx, y, fw, 32.0, FIELD + oi as u32);
+                    y += 42.0;
+                }
+            }
+        }
+
+        // Start, or how it's going.
+        y += 4.0;
+        if self.running() {
+            let (done, line) = self.progress.lock().map(|g| (g.done, g.line.clone())).unwrap_or((-1.0, String::new()));
+            let bw = cw - 110.0;
+            p.rrect(PAD, y + 12.0, bw, 6.0, 3.0, Color::white(0.1));
+            if done >= 0.0 {
+                p.rrect(PAD, y + 12.0, bw * done.clamp(0.0, 1.0), 6.0, 3.0, accent);
+            } else {
+                // Can't tell how far: a piece that slides along.
+                let t =
+                    (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis())
+                        % 1600) as f32
+                        / 1600.0;
+                let seg = bw * 0.25;
+                let x0 = PAD + (bw + seg) * t - seg;
+                p.clip(PAD, y + 10.0, bw, 10.0);
+                p.rrect(x0, y + 12.0, seg, 6.0, 3.0, accent);
+                p.unclip();
+            }
+            kit.button(p, f, PAD + cw - 96.0, y, 96.0, 32.0, "Stop", None, Look::Key, STOP);
+            p.text(&line, &f.small, PAD, y + 24.0, bw, 20.0, Align::Left, dim);
+            y += 52.0;
+        } else if self.needs.is_empty() {
+            let icon = if self.tool.id == "colour-picker" { Some(0xEF3C) } else { Some(0xE768) };
+            kit.button(p, f, PAD, y, 180.0, 36.0, self.spec.go, icon, Look::Accent, GO);
+            y += 50.0;
+        }
+
+        // The colour picked.
+        let rows = self.colour_rows();
+        if let Some(c) = self.colour {
+            p.rrect(
+                PAD,
+                y,
+                64.0,
+                64.0 + 2.0 * 40.0,
+                10.0,
+                Color(c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0),
+            );
+            for (i, r) in rows.iter().enumerate() {
+                let ry = y + i as f32 * 48.0;
+                p.text(&r.label, &f.small, PAD + 80.0, ry, 80.0, 40.0, Align::Left, dim);
+                p.text(&r.show, &f.title, PAD + 130.0, ry, cw - 230.0, 40.0, Align::Left, ink);
+                kit.button(
+                    p,
+                    f,
+                    PAD + cw - 90.0,
+                    ry + 4.0,
+                    90.0,
+                    32.0,
+                    "Copy",
+                    Some(0xE8C8),
+                    Look::Key,
+                    COPY_ROW + i as u32,
+                );
+            }
+            y += 160.0;
+        }
+
+        // How it went.
+        if let Some(r) = &self.result {
+            match r {
+                Ok(done) => {
+                    p.text(&done.summary, &f.body, PAD, y, cw, 22.0, Align::Left, ink);
+                    y += 30.0;
+                    let mut x = PAD;
+                    if done.folder.is_some() {
+                        kit.button(p, f, x, y, 140.0, 32.0, "Show files", Some(0xE8B7), Look::Key, SHOW);
+                        x += 148.0;
+                    }
+                    if done.text.is_some() {
+                        kit.button(p, f, x, y, 120.0, 32.0, "Copy text", Some(0xE8C8), Look::Key, COPY);
+                    }
+                    if done.folder.is_some() || done.text.is_some() {
+                        y += 44.0;
+                    }
+                    if let Some(t) = &done.text {
+                        let tw = cw - 24.0;
+                        let lines: f32 =
+                            t.lines().map(|l| (p.measure(l, &f.body) / tw).ceil().max(1.0)).sum::<f32>().max(1.0);
+                        let th = lines * 19.0 + 4.0;
+                        p.rrect(PAD, y, cw, th + 20.0, 8.0, panel());
+                        p.text_wrap(t, &f.body, PAD + 12.0, y + 10.0, tw, th, Color::white(0.9));
+                        y += th + 30.0;
+                    }
+                }
+                Err(e) => {
+                    let lines = (p.measure(e, &f.body) / cw).ceil().max(1.0);
+                    p.text_wrap(e, &f.body, PAD, y, cw, lines * 19.0 + 4.0, Color(1.0, 0.55, 0.5, 1.0));
+                    y += lines * 19.0 + 14.0;
+                }
+            }
+        }
+        self.content_h = y + self.scroll + PAD;
+    }
+
+    fn press(&mut self, id: u32, ctx: &Ctx) {
+        if id != FIELD && !(FIELD..FIELD + 50).contains(&id) {
+            self.focus = None;
+        }
+        match id {
+            ADD => self.pick_files(false),
+            ADD_FOLDER => self.pick_files(true),
+            PASTE => {
+                if let Some(img) = super::wic::from_clipboard() {
+                    self.pasted = Some(img);
+                    self.result = None;
+                } else {
+                    self.result = Some(Err("There's no picture on the clipboard".into()));
+                }
+            }
+            CLEAR => {
+                self.files.clear();
+                self.pasted = None;
+                self.result = None;
+            }
+            GO => self.start(ctx),
+            STOP => {
+                if let Ok(g) = self.progress.lock() {
+                    g.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            SHOW => {
+                if let Some(Ok(Done { folder: Some(d), .. })) = &self.result {
+                    crate::shell::open(&d.to_string_lossy());
+                }
+            }
+            COPY => {
+                if let Some(Ok(Done { text: Some(t), .. })) = &self.result {
+                    crate::shell::copy_text(t);
+                }
+            }
+            FETCH => self.fetch(),
+            i if (REMOVE..REMOVE + 900).contains(&i) => {
+                let n = (i - REMOVE) as usize;
+                if n < self.files.len() {
+                    self.files.remove(n);
+                }
+            }
+            i if (CHOICE..CHOICE + 2000).contains(&i) => {
+                let (oi, ii) = (((i - CHOICE) / 20) as usize, ((i - CHOICE) % 20) as usize);
+                if let Some(Opt::Choice { key, items, .. }) = self.spec.opts.get(oi) {
+                    if let Some((v, _)) = items.get(ii) {
+                        self.opts.insert(key, v.to_string());
+                        self.recheck();
+                    }
+                }
+            }
+            i if (FIELD..FIELD + 50).contains(&i) => self.focus = Some((i - FIELD) as usize),
+            i if (COPY_ROW..COPY_ROW + 10).contains(&i) => {
+                if let Some(text::Out { run: text::Do::Copy(v), .. }) = self.colour_rows().get((i - COPY_ROW) as usize)
+                {
+                    crate::shell::copy_text(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn key(&mut self, vk: u16, ctx: &Ctx) -> bool {
+        const ENTER: u16 = 0x0D;
+        const ESC: u16 = 0x1B;
+        const TAB: u16 = 0x09;
+        const BACK: u16 = 0x08;
+        let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
+        match vk {
+            ENTER => {
+                self.focus = None;
+                self.start(ctx);
+                true
+            }
+            ESC if self.focus.is_some() => {
+                self.focus = None;
+                true
+            }
+            TAB => {
+                let fields: Vec<usize> = self
+                    .spec
+                    .opts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| matches!(o, Opt::Text { .. }))
+                    .map(|(i, _)| i)
+                    .collect();
+                if fields.is_empty() {
+                    return false;
+                }
+                let next = match self.focus.and_then(|f| fields.iter().position(|&x| x == f)) {
+                    Some(at) => fields[(at + 1) % fields.len()],
+                    None => fields[0],
+                };
+                self.focus = Some(next);
+                true
+            }
+            BACK => {
+                if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.spec.opts.get(i)) {
+                    if let Some(v) = self.opts.get_mut(key) {
+                        if ctrl {
+                            v.clear();
+                        } else {
+                            v.pop();
+                        }
+                    }
+                    self.result = None;
+                    return true;
+                }
+                false
+            }
+            0x56 if ctrl => {
+                // Ctrl+V: text into the box being typed in, else pictures or files.
+                if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.spec.opts.get(i)) {
+                    if let Some(t) = clipboard_text() {
+                        let line = t.lines().next().unwrap_or("").to_string();
+                        self.opts.entry(key).or_default().push_str(&line);
+                    }
+                } else if self.spec.paste {
+                    self.press(PASTE, ctx);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn char(&mut self, c: char, _: &Ctx) -> bool {
+        if c.is_control() {
+            return false;
+        }
+        if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.spec.opts.get(i)) {
+            self.opts.entry(key).or_default().push(c);
+            self.result = None;
+            return true;
+        }
+        false
+    }
+
+    fn tick_ms(&self) -> u32 {
+        if self.running() {
+            50
+        } else {
+            0
+        }
+    }
+
+    fn tick(&mut self, ctx: &Ctx) -> bool {
+        if self.worker.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = self.worker.take() {
+                self.result = Some(w.join().unwrap_or_else(|_| Err("The tool stopped unexpectedly".into())));
+                // Let the taskbar say it's done if the window is behind others.
+                unsafe {
+                    let fi = FLASHWINFO {
+                        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+                        hwnd: ctx.hwnd,
+                        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+                        uCount: 3,
+                        dwTimeout: 0,
+                    };
+                    let _ = FlashWindowEx(&fi);
+                }
+            }
+        }
+        if self.fetching.as_ref().is_some_and(|w| w.is_finished()) {
+            if let Some(w) = self.fetching.take() {
+                match w.join().unwrap_or_else(|_| Err("The download stopped unexpectedly".into())) {
+                    Ok(()) => self.result = None,
+                    Err(e) => self.result = Some(Err(format!("Couldn't download it: {e}"))),
+                }
+                self.recheck();
+            }
+        }
+        true
+    }
+
+    fn wheel(&mut self, delta: i32, _: &Ctx) -> bool {
+        let max = (self.content_h - self.view_h).max(0.0);
+        self.scroll = (self.scroll - delta as f32 / 120.0 * 48.0).clamp(0.0, max);
+        true
+    }
+
+    fn dropped(&mut self, files: Vec<PathBuf>, _: &Ctx) -> bool {
+        if self.running() {
+            return false;
+        }
+        let added = self.add(files);
+        if added == 0 && self.spec.input != Input::None {
+            self.result = Some(Err(format!("{} doesn't take those", self.tool.name)));
+        }
+        true
+    }
+
+    fn message(&mut self, m: u32, _: WPARAM, _: LPARAM, ctx: &Ctx) -> bool {
+        if m == AUTO_PICK {
+            self.pick(ctx);
+            return true;
+        }
+        false
+    }
+
+    fn closing(&mut self, _: &Ctx) -> bool {
+        if let Ok(g) = self.progress.lock() {
+            g.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+/// `cascade.exe --tool <id> [files...]`.
+pub fn run(id: &str, files: Vec<String>) {
+    let Some(tool) = super::get(id) else { return };
+    let Some(spec) = spec(id) else { return };
+    let h = match spec.input {
+        Input::None if id == "colour-picker" => 420,
+        _ => 620,
+    };
+    crate::apps::run(w!("CascadeTool"), tool.name, "Cascade.Tools", 600, h, move |ctx| {
+        let mut opts = HashMap::new();
+        for o in spec.opts {
+            match o {
+                Opt::Choice { key, items, .. } => {
+                    opts.insert(*key, items.first().map_or("", |i| i.0).to_string());
+                }
+                Opt::Text { key, default, .. } => {
+                    opts.insert(*key, default.to_string());
+                }
+            }
+        }
+        unsafe {
+            windows::Win32::UI::Shell::DragAcceptFiles(ctx.hwnd, spec.input != Input::None);
+            if id == "colour-picker" {
+                let _ = PostMessageW(Some(ctx.hwnd), AUTO_PICK, WPARAM(0), LPARAM(0));
+            }
+        }
+        let mut win = ToolWin {
+            tool,
+            spec,
+            files: Vec::new(),
+            pasted: None,
+            needs: Vec::new(),
+            opts,
+            focus: None,
+            progress: Arc::new(Mutex::new(Progress::default())),
+            worker: None,
+            fetching: None,
+            result: None,
+            colour: None,
+            scroll: 0.0,
+            content_h: 0.0,
+            view_h: 0.0,
+        };
+        win.add(files.into_iter().map(PathBuf::from).collect());
+        if id == "download-video" {
+            // Straight to the link box, with a copied link already in it.
+            win.focus = Some(0);
+            if let Some(link) = clipboard_text().map(|t| t.trim().to_string()) {
+                if link.starts_with("http") && !link.contains(char::is_whitespace) {
+                    win.opts.insert("url", link);
+                }
+            }
+        }
+        win.recheck();
+        Box::new(win)
+    });
+}

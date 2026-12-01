@@ -108,6 +108,10 @@ hmac = "0.12"
 hkdf = "0.12"
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
+md-5 = "0.10"
+sha1 = "0.10"
+qrcodegen = "1.8"
+rqrr = { version = "0.11", default-features = false }
 
 [build-dependencies]
 embed-resource = "3"

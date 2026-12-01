@@ -30,6 +30,8 @@ use crate::shell::Power;
 use crate::smart::{self, Answer};
 use crate::spring::Spring;
 use crate::theme;
+use crate::tools::{self, text as ttext};
+use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 /// Sidebar width (when shown), and the slim icon rail it shrinks to.
 const SIDE: f32 = 184.0;
@@ -45,6 +47,11 @@ const LIST_ROW: f32 = 34.0;
 const RESULT_ROW: f32 = 46.0;
 const RECENT_ROW: f32 = 46.0;
 const SIDE_ROW: f32 = 38.0;
+/// The Tools page: a tile's size, and where its grid starts (under the chips).
+const TILE_W: f32 = 96.0;
+const TILE_H: f32 = 86.0;
+const TOOLS_TOP: f32 = TOP + 66.0;
+const CAT_ROW: f32 = 30.0;
 
 /// The account picture's size in pixels (drawn at 28 layout units, so sharp up to 225% scaling).
 const AVATAR_PX: u32 = 64;
@@ -429,6 +436,52 @@ fn record_pick(query: &str, target: &str) {
     let _ = std::fs::write(picks_path(), text);
 }
 
+/// Reads the Wi-Fi network and its password on a thread (it can take a
+/// moment); posts `msg::TOOL` with a boxed `(generation, Option<Network>)`.
+fn spawn_wifi(generation: u32) {
+    std::thread::spawn(move || {
+        let net = tools::wifi::current();
+        let ptr = Box::into_raw(Box::new((generation, net)));
+        if !msg::post(msg::TOOL, 0, ptr as isize) {
+            drop(unsafe { Box::from_raw(ptr) });
+        }
+    });
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// The local time zone, in minutes east of UTC (from the clock's local and UTC times).
+fn local_offset_min() -> i32 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    use windows::Win32::System::Time::SystemTimeToFileTime;
+    unsafe {
+        let (local, utc) = (GetLocalTime(), GetSystemTime());
+        let (mut a, mut b) = (FILETIME::default(), FILETIME::default());
+        if SystemTimeToFileTime(&local, &mut a).is_err() || SystemTimeToFileTime(&utc, &mut b).is_err() {
+            return 0;
+        }
+        let t = |f: FILETIME| (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64;
+        // 100 ns ticks, rounded to the nearest minute.
+        ((t(a) - t(b)) as f64 / 600_000_000.0).round() as i32
+    }
+}
+
+/// A category's colour on the Tools page.
+fn cat_colour(c: tools::Cat) -> Color {
+    match c {
+        tools::Cat::Pictures => Color(0.25, 0.55, 0.95, 1.0),
+        tools::Cat::Text => Color(0.95, 0.68, 0.2, 1.0),
+        tools::Cat::Developer => Color(0.6, 0.45, 0.95, 1.0),
+        tools::Cat::Files => Color(0.15, 0.7, 0.65, 1.0),
+        tools::Cat::Audio => Color(0.93, 0.38, 0.6, 1.0),
+        tools::Cat::Video => Color(0.93, 0.33, 0.3, 1.0),
+        tools::Cat::Pc => Color(0.35, 0.75, 0.4, 1.0),
+    }
+}
+
 /// Lower is better; None = no match.
 fn score(name: &str, query: &str) -> Option<u32> {
     let n = name.to_lowercase();
@@ -503,6 +556,16 @@ pub enum Target {
     Burger,
     /// The expanded sidebar's backdrop (swallows clicks).
     SideBg,
+    /// The Tools button at the top of the home page (opens the Tools page).
+    ToolsButton,
+    /// Back from the Tools page, or from a tool.
+    ToolBack,
+    /// A category on the Tools page (scrolls to it).
+    ToolChip(usize),
+    /// A tool, by its place in `tools::TOOLS`: a tile, or a row while searching tools.
+    Tool(usize),
+    /// A row of the open tool's answers.
+    ToolRow(usize),
 }
 
 pub enum Action {
@@ -553,6 +616,8 @@ struct Geo {
     show_cascade: bool,
     places: [bool; 8],
     show_all: bool,
+    show_tools: bool,
+    search_tools: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -597,6 +662,8 @@ impl Geo {
             show_cascade: cfg.start_show_cascade,
             places: cfg.start_places,
             show_all,
+            show_tools: cfg.start_show_tools,
+            search_tools: cfg.start_search_tools,
         }
     }
 }
@@ -658,6 +725,19 @@ pub struct Launcher {
     exe: String,
     /// The account button's picture (where it's from, and the circle as BGRA), if there is one.
     avatar: Option<(String, Vec<u8>)>,
+    /// On the Tools page (instead of pinned, recent and all apps).
+    tools_page: bool,
+    /// The tool open in Start: the search box is its input, its answers the rows.
+    tool: Option<&'static tools::Tool>,
+    tool_rows: Vec<ttext::Out>,
+    /// The QR code the open tool shows (Make a QR code, Wi-Fi): its width and modules.
+    tool_qr: Option<(usize, Vec<bool>)>,
+    /// Bumped each time a tool opens, so a late answer from a thread is dropped.
+    tool_gen: u32,
+    /// The tools that match the search on the Tools page (places in `tools::TOOLS`).
+    tool_hits: Vec<usize>,
+    /// Windows' icon font, for the tools' pictures (made when first needed).
+    glyphs: Option<IDWriteTextFormat>,
     pub dirty: bool,
 }
 
@@ -728,6 +808,13 @@ impl Launcher {
             k: 1.0,
             exe: std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
             avatar: None,
+            tools_page: false,
+            tool: None,
+            tool_rows: Vec::new(),
+            tool_qr: None,
+            tool_gen: 0,
+            tool_hits: Vec::new(),
+            glyphs: None,
             dirty: false,
         }
     }
@@ -742,6 +829,10 @@ impl Launcher {
         self.radius = cfg.corner_radius();
         self.geo = Geo::new(cfg);
         self.web = cfg.start_web_search.clone();
+        if !cfg.start_show_tools {
+            self.tools_page = false;
+            self.tool = None;
+        }
         // The account button's picture, read again only when it changed.
         let source = if cfg.start_show_profile { crate::avatar::source(&cfg.profile_picture) } else { None };
         let key = source.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -834,6 +925,9 @@ impl Launcher {
         }
         self.query.clear();
         self.all_selected = false;
+        self.tools_page = false;
+        self.tool = None;
+        self.tool_qr = None;
         self.filter();
         self.reset_scroll();
         self.close_popups();
@@ -888,6 +982,21 @@ impl Launcher {
     }
 
     fn filter(&mut self) {
+        if self.tool.is_some() || self.tools_page {
+            if self.tool.is_some() {
+                self.tool_answers();
+            } else {
+                self.tool_hits = tools::find(&self.query)
+                    .into_iter()
+                    .filter_map(|t| tools::TOOLS.iter().position(|x| x.id == t.id))
+                    .collect();
+            }
+            self.selected = 0;
+            self.reset_scroll();
+            self.list_anim.snap(0.0);
+            self.list_anim.set(1.0);
+            return;
+        }
         let searching = self.searching();
         // Names that start a word count as one kind of match; within a kind
         // the apps you open most come first, then the closer matches.
@@ -956,8 +1065,41 @@ impl Launcher {
                     && !bottom.iter().any(|a| a.kind == smart::Kind::Command && same(&a.title, &s.title))
             })
             .collect();
+        // Tools after the apps: "tools" itself, a tool with words after it
+        // ("base64 hello"), then up to three found by name or job.
+        let mut found: Vec<Answer> = Vec::new();
+        if self.searching() && self.geo.show_tools && self.geo.search_tools {
+            let q = self.query.trim().to_lowercase();
+            if q.len() >= 4 && "tools".starts_with(&q) || q == "toolbox" {
+                found.push(Answer {
+                    kind: smart::Kind::Tool,
+                    title: "Tools".into(),
+                    detail: "Every tool, by kind".into(),
+                    run: smart::Run::Tool(""),
+                });
+            }
+            if let Some((t, rest)) = tools::with_input(&self.query).filter(|(_, r)| !r.is_empty()) {
+                found.push(Answer {
+                    kind: smart::Kind::Tool,
+                    title: format!("{} \u{201c}{rest}\u{201d}", t.name),
+                    detail: format!("Tool \u{203a} {}", t.cat.name()),
+                    run: smart::Run::Tool(t.id),
+                });
+            }
+            for t in tools::find(&self.query).into_iter().take(3) {
+                if !found.iter().any(|a| a.run == smart::Run::Tool(t.id)) {
+                    found.push(Answer {
+                        kind: smart::Kind::Tool,
+                        title: t.name.into(),
+                        detail: format!("Tool \u{203a} {}", t.cat.name()),
+                        run: smart::Run::Tool(t.id),
+                    });
+                }
+            }
+        }
         self.answers_top = top.len();
-        self.answers = top.into_iter().chain(settings).chain(self.files.iter().cloned()).chain(bottom).collect();
+        self.answers =
+            top.into_iter().chain(found).chain(settings).chain(self.files.iter().cloned()).chain(bottom).collect();
     }
 
     /// Files found for `generation`'s search (`msg::FILES`).
@@ -1023,8 +1165,7 @@ impl Launcher {
     /// Smoothly scrolls to `y` (clamped to the list).
     fn set_scroll(&mut self, y: f32) {
         let (top, bottom) = self.list_area();
-        let rows =
-            if self.searching() { self.result_rows() as f32 * RESULT_ROW } else { self.rows.len() as f32 * LIST_ROW };
+        let rows = self.content_height();
         let max = (rows - (bottom - top)).max(0.0);
         self.scroll_target = y.clamp(0.0, max);
         self.bar = 1.0;
@@ -1033,6 +1174,271 @@ impl Launcher {
 
     fn searching(&self) -> bool {
         !self.query.trim().is_empty()
+    }
+
+    /// How tall the scrolling list's contents are, for what's showing.
+    fn content_height(&self) -> f32 {
+        if self.tool.is_some() || (self.tools_page && self.searching()) {
+            self.row_count() as f32 * RESULT_ROW
+        } else if self.tools_page {
+            self.tools_layout().1
+        } else if self.searching() {
+            self.result_rows() as f32 * RESULT_ROW
+        } else {
+            self.rows.len() as f32 * LIST_ROW
+        }
+    }
+
+    /// Rows that can be picked with the arrow keys.
+    fn row_count(&self) -> usize {
+        if self.tool.is_some() {
+            self.tool_rows.len()
+        } else if self.tools_page {
+            if self.searching() {
+                self.tool_hits.len()
+            } else {
+                0
+            }
+        } else {
+            self.result_rows()
+        }
+    }
+
+    /// The Tools page's grid: each category's heading (its top, from the
+    /// top of the list) and its tools, and the height of the lot.
+    fn tools_layout(&self) -> (Vec<(tools::Cat, f32)>, f32, usize) {
+        let g = self.geo;
+        let cols = (((g.w - PAD - g.mx) / TILE_W) as usize).max(1);
+        let mut y = 0.0;
+        let mut cats = Vec::new();
+        for c in tools::Cat::ALL {
+            let n = tools::TOOLS.iter().filter(|t| t.cat == c).count();
+            cats.push((c, y));
+            y += CAT_ROW + n.div_ceil(cols) as f32 * TILE_H + 8.0;
+        }
+        (cats, y, cols)
+    }
+
+    /// Opens the Tools page (from its button, Tab, or Tools' taskbar button).
+    pub fn open_tools(&mut self, on: bool) {
+        if on && !self.geo.show_tools {
+            return;
+        }
+        self.tools_page = on;
+        self.tool = None;
+        self.tool_qr = None;
+        self.query.clear();
+        self.all_selected = false;
+        self.close_popups();
+        self.filter();
+        self.dirty = true;
+    }
+
+    /// Opens a tool: in Start for the ones that answer as you type, its own
+    /// window for the ones that work on files.
+    fn open_tool(&mut self, id: &str, input: Option<String>) -> Option<Action> {
+        if id.is_empty() {
+            self.open_tools(true);
+            return None;
+        }
+        let t = tools::get(id)?;
+        match t.kind {
+            tools::Kind::Open(target) => Some(self.launch(target.to_string())),
+            tools::Kind::Window => {
+                crate::appwin::launch(&["--tool", t.id]);
+                Some(Action::Close)
+            }
+            tools::Kind::Inline => {
+                self.tools_page = true;
+                self.tool = Some(t);
+                self.tool_qr = None;
+                self.tool_gen = self.tool_gen.wrapping_add(1);
+                self.close_popups();
+                // What you'd want it to work on is often what you just copied.
+                let takes_text = !matches!(t.id, "password" | "lorem" | "uuid" | "awake" | "wifi" | "time");
+                match input {
+                    Some(text) => {
+                        self.query = text;
+                        self.all_selected = false;
+                    }
+                    None => {
+                        let clip = if takes_text { crate::tools::win::clipboard_text() } else { None };
+                        match clip.filter(|c| !c.trim().is_empty() && c.len() <= 20_000) {
+                            Some(c) => {
+                                self.query = c;
+                                self.all_selected = true;
+                            }
+                            None => {
+                                self.query.clear();
+                                self.all_selected = false;
+                            }
+                        }
+                    }
+                }
+                if t.id == "wifi" {
+                    self.tool_rows = vec![ttext::Out {
+                        label: "Wi-Fi".into(),
+                        show: "Asking Windows for the network and its password\u{2026}".into(),
+                        run: ttext::Do::Info,
+                        swatch: None,
+                    }];
+                    spawn_wifi(self.tool_gen);
+                }
+                self.filter();
+                self.dirty = true;
+                None
+            }
+        }
+    }
+
+    /// Back from a tool to the Tools page.
+    fn close_tool(&mut self) {
+        self.tool = None;
+        self.tool_qr = None;
+        self.query.clear();
+        self.all_selected = false;
+        self.filter();
+        self.dirty = true;
+    }
+
+    /// The open tool's answers for what's in the search box.
+    fn tool_answers(&mut self) {
+        let Some(t) = self.tool else { return };
+        // Wi-Fi's rows and code come from its own thread, not from typing.
+        if t.id == "wifi" {
+            return;
+        }
+        let q = self.query.clone();
+        self.tool_qr = None;
+        self.tool_rows = match t.id {
+            "awake" => {
+                let mut rows = Vec::new();
+                if let Some(s) = tools::awake::status() {
+                    rows.push(ttext::Out::act("On", s, "awake-off"));
+                    rows[0].label = "Turn off".into();
+                }
+                rows.push(ttext::Out::act("Keep awake", "For 30 minutes", "awake-30"));
+                rows.push(ttext::Out::act("Keep awake", "For 1 hour", "awake-60"));
+                rows.push(ttext::Out::act("Keep awake", "For 2 hours", "awake-120"));
+                rows.push(ttext::Out::act("Keep awake", "Until I turn it off", "awake-0"));
+                rows
+            }
+            "qr" => {
+                if q.trim().is_empty() {
+                    vec![ttext::Out {
+                        label: "QR code".into(),
+                        show: "Type or paste a link or some text".into(),
+                        run: ttext::Do::Info,
+                        swatch: None,
+                    }]
+                } else {
+                    match ttext::qr(q.trim()) {
+                        Some(code) => {
+                            self.tool_qr = Some(code);
+                            vec![
+                                ttext::Out::act("Picture", "Copy the QR code", "qr-copy"),
+                                ttext::Out::act("Picture", "Save it as a PNG", "qr-save"),
+                            ]
+                        }
+                        None => vec![ttext::Out {
+                            label: "QR code".into(),
+                            show: "That's too long for a QR code".into(),
+                            run: ttext::Do::Info,
+                            swatch: None,
+                        }],
+                    }
+                }
+            }
+            id => {
+                let mut random = |b: &mut [u8]| {
+                    let _ = getrandom::getrandom(b);
+                };
+                let mut cx = ttext::Ctx { now_ms: now_ms(), offset_min: local_offset_min(), random: &mut random };
+                ttext::outputs(id, &q, &mut cx)
+            }
+        };
+    }
+
+    /// A Wi-Fi reading from its thread (`msg::TOOL`).
+    pub fn set_wifi(&mut self, generation: u32, net: Option<tools::wifi::Network>) {
+        if generation != self.tool_gen || self.tool.is_none_or(|t| t.id != "wifi") {
+            return;
+        }
+        let info = |label: &str, show: &str| ttext::Out {
+            label: label.into(),
+            show: show.into(),
+            run: ttext::Do::Info,
+            swatch: None,
+        };
+        self.tool_rows = match net {
+            None => vec![info("Wi-Fi", "You're not connected to a Wi-Fi network")],
+            Some(n) => {
+                let mut rows = vec![ttext::Out {
+                    label: "Network".into(),
+                    show: n.ssid.clone(),
+                    run: ttext::Do::Copy(n.ssid.clone()),
+                    swatch: None,
+                }];
+                match (&n.password, n.open) {
+                    (_, true) => rows.push(info("Password", "None: it's an open network")),
+                    (Some(p), _) => rows.push(ttext::Out {
+                        label: "Password".into(),
+                        show: p.clone(),
+                        run: ttext::Do::Copy(p.clone()),
+                        swatch: None,
+                    }),
+                    (None, _) => rows.push(info("Password", "Windows wouldn't say")),
+                }
+                if n.password.is_some() || n.open {
+                    let text = ttext::wifi_qr_text(&n.ssid, n.password.as_deref().unwrap_or(""), n.open);
+                    self.tool_qr = ttext::qr(&text);
+                    rows.push(info("QR code", "Scan it with a phone's camera to join"));
+                    rows.push(ttext::Out::act("Picture", "Copy the QR code", "qr-copy"));
+                    rows.push(ttext::Out::act("Picture", "Save it as a PNG", "qr-save"));
+                }
+                rows
+            }
+        };
+        self.selected = 0;
+        self.dirty = true;
+    }
+
+    /// What picking row `i` of the open tool does.
+    fn tool_row_action(&mut self, i: usize) -> Option<Action> {
+        let row = self.tool_rows.get(i)?.clone();
+        match row.run {
+            ttext::Do::Copy(v) => Some(Action::Copy(v)),
+            ttext::Do::Open(t) => Some(Action::Launch(t)),
+            ttext::Do::Info => None,
+            ttext::Do::Act(what) => {
+                if let Some(m) = what.strip_prefix("awake-") {
+                    match m.parse::<u32>() {
+                        Ok(min) => {
+                            tools::awake::start(min);
+                            crate::msg::note(tools::awake::status().unwrap_or_default());
+                        }
+                        Err(_) => {
+                            tools::awake::stop();
+                            crate::msg::note("The PC can sleep again");
+                        }
+                    }
+                    return Some(Action::Close);
+                }
+                let (n, dark) = self.tool_qr.clone()?;
+                let (side, px) = ttext::qr_pixels(n, &dark, 12);
+                let img = tools::wic::Img { w: side as u32, h: side as u32, px };
+                if what == "qr-copy" {
+                    tools::wic::to_clipboard(&img);
+                    crate::msg::note("QR code copied");
+                    Some(Action::Close)
+                } else {
+                    let dir = tools::output_folder("qr");
+                    let path = dir.join("QR code.png");
+                    tools::wic::save(&img, &path, tools::wic::Fmt::Png, 1.0).ok()?;
+                    Some(Action::Launch(path.to_string_lossy().into_owned()))
+                }
+            }
+        }
     }
 
     /// Rows while searching: the answers above the apps, the apps, the rest.
@@ -1056,6 +1462,7 @@ impl Launcher {
         Some(match &self.answers.get(j)?.run {
             smart::Run::Copy(text) => Action::Copy(text.clone()),
             smart::Run::Open(target) => Action::Launch(target.clone()),
+            smart::Run::Tool(_) => return None,
             smart::Run::Power(p) => Action::Power(match *p {
                 "lock" => Power::Lock,
                 "sleep" => Power::Sleep,
@@ -1064,6 +1471,15 @@ impl Launcher {
                 _ => Power::ShutDown,
             }),
         })
+    }
+
+    /// Picking answer `j`: a tool opens (with any words typed after its name), the rest act.
+    fn pick_answer(&mut self, j: usize) -> Option<Action> {
+        if let Some(smart::Run::Tool(id)) = self.answers.get(j).map(|a| a.run.clone()) {
+            let input = tools::with_input(&self.query).filter(|(t, r)| t.id == id && !r.is_empty()).map(|(_, r)| r);
+            return self.open_tool(id, input);
+        }
+        self.answer_action(j)
     }
 
     fn launch(&self, target: String) -> Action {
@@ -1121,10 +1537,19 @@ impl Launcher {
         const ESC: u16 = 0x1B;
         const UP: u16 = 0x26;
         const DOWN: u16 = 0x28;
+        const TAB: u16 = 0x09;
         match vk {
             ESC if self.power_open => self.open_power(false),
             ESC if self.jump_open => self.open_jump(false),
             ESC if self.side_open => self.open_side(false),
+            ESC | BACK if self.tool.is_some() && (vk == ESC || self.query.is_empty()) => self.close_tool(),
+            ESC if self.tools_page && !self.searching() => self.open_tools(false),
+            TAB if self.geo.show_tools && self.tool.is_none() => self.open_tools(!self.tools_page),
+            ENTER if self.tool.is_some() => return self.tool_row_action(self.selected),
+            ENTER if self.tools_page => {
+                let id = self.tool_hits.get(self.selected).and_then(|&i| tools::TOOLS.get(i)).map(|t| t.id)?;
+                return self.open_tool(id, None);
+            }
             ESC if self.searching() => {
                 self.query.clear();
                 self.all_selected = false;
@@ -1143,12 +1568,12 @@ impl Launcher {
             ENTER => {
                 return match self.result_at(self.selected).filter(|_| self.searching()) {
                     Some(Row::App(i)) => Some(self.launch(self.apps[i].target.clone())),
-                    Some(Row::Answer(j)) => self.answer_action(j),
+                    Some(Row::Answer(j)) => self.pick_answer(j),
                     _ => None,
                 };
             }
             UP => self.selected = self.selected.saturating_sub(1),
-            DOWN => self.selected = (self.selected + 1).min(self.result_rows().saturating_sub(1)),
+            DOWN => self.selected = (self.selected + 1).min(self.row_count().saturating_sub(1)),
             _ => return None,
         }
         self.keep_selected_visible();
@@ -1157,7 +1582,7 @@ impl Launcher {
     }
 
     fn keep_selected_visible(&mut self) {
-        if !self.searching() {
+        if self.row_count() == 0 || (!self.searching() && self.tool.is_none()) {
             return;
         }
         let (top, bottom) = self.list_area();
@@ -1251,7 +1676,30 @@ impl Launcher {
             }
             Target::Pinned(i) => self.pinned.get(i).map(|p| self.launch(p.0.clone())),
             Target::App(i) => self.apps.get(i).map(|a| self.launch(a.target.clone())),
-            Target::Answer(j) => self.answer_action(j),
+            Target::Answer(j) => self.pick_answer(j),
+            Target::ToolsButton => {
+                self.open_tools(true);
+                None
+            }
+            Target::ToolBack => {
+                if self.tool.is_some() {
+                    self.close_tool();
+                } else {
+                    self.open_tools(false);
+                }
+                None
+            }
+            Target::ToolChip(c) => {
+                if let Some((_, y)) = self.tools_layout().0.get(c) {
+                    self.set_scroll(*y);
+                }
+                None
+            }
+            Target::Tool(i) => {
+                let id = tools::TOOLS.get(i)?.id;
+                self.open_tool(id, None)
+            }
+            Target::ToolRow(i) => self.tool_row_action(i),
             Target::Recent(i) => self.recent.get(i).map(|r| Action::Launch(r.path.clone())),
             Target::Place(i) => Some(Action::Launch(PLACES[i].1.to_string())),
             Target::Profile => Some(Action::Launch("ms-settings:yourinfo".into())),
@@ -1270,6 +1718,9 @@ impl Launcher {
 
     /// Top and bottom of the scrolling list, in layout units.
     fn list_area(&self) -> (f32, f32) {
+        if self.tools_page && self.tool.is_none() && !self.searching() {
+            return (TOOLS_TOP, self.geo.h - PAD);
+        }
         (TOP + 30.0, self.geo.h - PAD)
     }
 
@@ -1351,7 +1802,12 @@ impl Launcher {
         let screen = RECT { left: pos.x, top: pos.y, right: pos.x + pw, bottom: pos.y + ph };
 
         // Icons for what is on screen (loaded lazily through the dock's cache).
-        let searching = self.searching();
+        // (The Tools page and an open tool draw their own.)
+        let searching = self.searching() && !self.tools_page && self.tool.is_none();
+        let tools_shown = self.tools_page || self.tool.is_some();
+        if tools_shown && self.glyphs.is_none() {
+            self.glyphs = gfx.icon_font(22.0);
+        }
         let (top, list_bottom) = self.list_area();
         let row_h = if searching { RESULT_ROW } else { LIST_ROW };
         let first = (self.scroll / row_h) as usize;
@@ -1375,7 +1831,7 @@ impl Launcher {
                 Row::Letter(_) => None,
             });
         }
-        let (pinned_icons, recent_icons): (Vec<_>, Vec<_>) = if searching {
+        let (pinned_icons, recent_icons): (Vec<_>, Vec<_>) = if searching || tools_shown {
             (Vec::new(), Vec::new())
         } else {
             (
@@ -1414,7 +1870,14 @@ impl Launcher {
             p.stroke_circle(sx + 22.0, 36.0, 5.5, Color::white(0.65), 1.5);
             p.line(sx + 26.0, 40.0, sx + 30.0, 44.0, Color::white(0.65), 1.5);
             if self.query.is_empty() {
-                p.text("Search for apps", &f.body, sx + 40.0, 18.0, sw - 60.0, sh, Align::Left, Color::white(0.45));
+                let hint = match self.tool {
+                    Some(t) if !t.hint.is_empty() => t.hint,
+                    Some(t) => t.blurb,
+                    None if self.tools_page => "Search tools",
+                    None if g.show_tools && g.search_tools => "Search for apps and tools",
+                    None => "Search for apps",
+                };
+                p.text(hint, &f.body, sx + 40.0, 18.0, sw - 60.0, sh, Align::Left, Color::white(0.45));
                 p.line(sx + 39.0, 28.0, sx + 39.0, 46.0, Color::white(0.8), 1.2);
             } else {
                 let tw = gfx.measure(&self.query, &f.body).min(sw - 62.0);
@@ -1444,7 +1907,9 @@ impl Launcher {
                 }
             };
 
-            if searching {
+            if tools_shown {
+                self.draw_tools(&p, f, top, list_bottom);
+            } else if searching {
                 p.text("Best matches", &f.label, g.mx + 4.0, TOP, 300.0, 22.0, Align::Left, Color::white(0.9));
                 p.clip(g.mx - 6.0, top, g.w - PAD - g.mx + 6.0, list_bottom - top);
                 for (vi, (&(row, item), icon)) in visible.iter().zip(&row_icons).enumerate() {
@@ -1465,7 +1930,31 @@ impl Launcher {
                             if selected {
                                 p.rrect(x, y + 14.0, 3.0, RESULT_ROW - 28.0, 1.5, theme::accent().alpha(e));
                             }
+                            let tool = match &a.run {
+                                smart::Run::Tool(id) => {
+                                    Some(tools::get(id).map_or((0xE90F, None), |t| (t.icon, Some(t.cat))))
+                                }
+                                _ => None,
+                            };
                             match icon {
+                                _ if tool.is_some() => {
+                                    let (glyph, cat) = tool.unwrap_or((0xE90F, None));
+                                    let c = cat.map_or(theme::accent(), cat_colour);
+                                    p.rrect(g.mx + 9.0, y + 9.0, 28.0, 28.0, 7.0, c.alpha(0.25 * e));
+                                    if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(glyph)) {
+                                        let (cx, cy) = (g.mx + 23.0, y + RESULT_ROW / 2.0);
+                                        p.text(
+                                            &ch.to_string(),
+                                            font,
+                                            cx - 8.0,
+                                            cy - 8.0,
+                                            16.0,
+                                            16.0,
+                                            Align::Center,
+                                            Color::white(0.95 * e),
+                                        );
+                                    }
+                                }
                                 Some(_) => {
                                     draw_icon(&p, icon.as_ref(), g.mx + 8.0, y + (RESULT_ROW - 30.0) / 2.0, 30.0, e)
                                 }
@@ -1539,6 +2028,33 @@ impl Launcher {
                 p.unclip();
                 draw_bar(self.result_rows() as f32 * RESULT_ROW, g.w - 8.0);
             } else {
+                // The Tools button, top right of the first column (where
+                // Windows 11 has its All apps button).
+                if g.show_tools {
+                    let bw = 84.0;
+                    let bx = if g.mid { g.mx + g.cols as f32 * CELL_W - bw } else { g.w - PAD - bw };
+                    let t = Target::ToolsButton;
+                    let hot = self.hovered == Some(t);
+                    p.rrect(bx, TOP - 2.0, bw, 26.0, 13.0, Color::white(if hot { 0.13 } else { 0.07 }));
+                    p.stroke_rrect(bx + 0.5, TOP - 1.5, bw - 1.0, 25.0, 12.5, Color::white(0.08), 1.0);
+                    if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(0xE90F)) {
+                        p.text(
+                            &ch.to_string(),
+                            font,
+                            bx + 7.0,
+                            TOP + 3.0,
+                            16.0,
+                            16.0,
+                            Align::Center,
+                            Color::white(0.9),
+                        );
+                    }
+                    p.text("Tools", &f.small, bx + 28.0, TOP - 2.0, bw - 40.0, 26.0, Align::Left, Color::white(0.92));
+                    let (cx, cy) = (bx + bw - 13.0, TOP + 11.0);
+                    p.line(cx - 2.0, cy - 4.0, cx + 2.0, cy, Color::white(0.7), 1.3);
+                    p.line(cx + 2.0, cy, cx - 2.0, cy + 4.0, Color::white(0.7), 1.3);
+                    self.hits.push((t, bx, TOP - 2.0, bw, 26.0));
+                }
                 // Pinned.
                 let grid_y = TOP + 28.0;
                 if g.show_pinned {
@@ -1882,6 +2398,279 @@ impl Launcher {
     }
 }
 
+impl Launcher {
+    /// The Tools page (categories and tiles, or the tools that match the
+    /// search), or the tool that's open: its answers, and its QR code.
+    fn draw_tools(&mut self, p: &Painter, f: &crate::gfx::Fonts, top: f32, bottom: f32) {
+        let g = self.geo;
+        let ripple = self.list_anim.value;
+        let ease = |n: usize| {
+            let t = (ripple * 1.9 - n.min(10) as f32 * 0.09).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let accent = theme::accent();
+        let cw = g.w - PAD - g.mx;
+        let glyph = |p: &Painter, font: Option<&IDWriteTextFormat>, code: u32, cx: f32, cy: f32, s: f32, c: Color| {
+            if let (Some(font), Some(ch)) = (font, char::from_u32(code)) {
+                p.text(&ch.to_string(), font, cx - s, cy - s, s * 2.0, s * 2.0, Align::Center, c);
+            }
+        };
+
+        // Back, and where you are.
+        let back = Target::ToolBack;
+        if self.hovered == Some(back) {
+            p.circle(g.mx + 9.0, TOP + 11.0, 13.0, Color::white(0.1));
+        }
+        p.line(g.mx + 11.0, TOP + 5.0, g.mx + 5.0, TOP + 11.0, Color::white(0.85), 1.5);
+        p.line(g.mx + 5.0, TOP + 11.0, g.mx + 11.0, TOP + 17.0, Color::white(0.85), 1.5);
+        self.hits.push((back, g.mx - 4.0, TOP - 2.0, 26.0, 26.0));
+        let title = self.tool.map_or("Tools", |t| t.name);
+        p.text(title, &f.label, g.mx + 28.0, TOP, 260.0, 22.0, Align::Left, Color::white(0.92));
+        if let Some(t) = self.tool {
+            p.text(t.blurb, &f.small, g.mx + 200.0, TOP, cw - 200.0, 22.0, Align::Right, Color::white(0.5));
+        }
+
+        // A row of the open tool, or of the tools found.
+        let row_at = |n: usize, e: f32| top + n as f32 * RESULT_ROW - self.scroll + (1.0 - e) * 14.0;
+        let bar = |p: &Painter, total: f32| {
+            let view = bottom - top;
+            let a = (self.bar * 2.0).min(1.0) * 0.3;
+            if a > 0.01 && total > view {
+                let bh = (view * view / total).max(24.0);
+                let by = top + self.scroll / (total - view) * (view - bh);
+                p.rrect(g.w - 8.0, by, 3.0, bh, 1.5, Color::white(a));
+            }
+        };
+
+        if let Some(tool) = self.tool {
+            let mut x0 = g.mx - 6.0;
+            if let Some((n, dark)) = &self.tool_qr {
+                // The QR code, black on white with its quiet border, left of the rows.
+                let size = (bottom - top - 8.0).min(232.0).min(cw * 0.45);
+                let (qx, qy) = (g.mx, top + 4.0);
+                let e = ease(0);
+                p.rrect(qx, qy, size, size, 10.0, Color(1.0, 1.0, 1.0, e));
+                let m = size / (*n as f32 + 8.0);
+                let ink = Color(0.0, 0.0, 0.0, e);
+                for y in 0..*n {
+                    let mut x = 0;
+                    while x < *n {
+                        if dark[y * n + x] {
+                            let start = x;
+                            while x < *n && dark[y * n + x] {
+                                x += 1;
+                            }
+                            let px = qx + (start as f32 + 4.0) * m;
+                            p.rrect(px, qy + (y as f32 + 4.0) * m, (x - start) as f32 * m + 0.3, m + 0.3, 0.0, ink);
+                        } else {
+                            x += 1;
+                        }
+                    }
+                }
+                x0 = g.mx + size + 14.0;
+            }
+            let w = g.w - PAD - x0 + 6.0;
+            p.clip(x0, top, w, bottom - top);
+            for (i, row) in self.tool_rows.iter().enumerate() {
+                let e = ease(i);
+                let y = row_at(i, e);
+                if y + RESULT_ROW < top || y > bottom {
+                    continue;
+                }
+                let t = Target::ToolRow(i);
+                let pickable = row.run != ttext::Do::Info;
+                let selected = pickable && i == self.selected;
+                if pickable && (self.hovered == Some(t) || selected) {
+                    p.rrect(
+                        x0,
+                        y + 2.0,
+                        w,
+                        RESULT_ROW - 4.0,
+                        6.0,
+                        Color::white(if selected { 0.10 } else { 0.06 } * e),
+                    );
+                }
+                if selected {
+                    p.rrect(x0, y + 14.0, 3.0, RESULT_ROW - 28.0, 1.5, accent.alpha(e));
+                }
+                let (cx, cy) = (x0 + 29.0, y + RESULT_ROW / 2.0);
+                match row.swatch {
+                    Some([r, gg, b]) => {
+                        let c = Color(r as f32 / 255.0, gg as f32 / 255.0, b as f32 / 255.0, e);
+                        p.rrect(cx - 13.0, cy - 13.0, 26.0, 26.0, 7.0, c);
+                        p.stroke_rrect(cx - 12.5, cy - 12.5, 25.0, 25.0, 6.5, Color::white(0.2 * e), 1.0);
+                    }
+                    None => {
+                        let code = match row.run {
+                            ttext::Do::Copy(_) => 0xE8C8,
+                            ttext::Do::Open(_) => 0xE8A7,
+                            ttext::Do::Act(_) => tool.icon,
+                            ttext::Do::Info => 0xE946,
+                        };
+                        glyph(
+                            p,
+                            f.icons.as_ref(),
+                            code,
+                            cx,
+                            cy,
+                            8.0,
+                            Color::white(if pickable { 0.85 } else { 0.5 } * e),
+                        );
+                    }
+                }
+                let lw = (w * 0.3).min(170.0);
+                let font = if row.show.chars().count() < 28 && pickable { &f.title } else { &f.body };
+                let ink = Color::white(if pickable { 0.95 } else { 0.6 } * e);
+                p.text(&row.show, font, x0 + 56.0, y, w - 56.0 - lw - 12.0, RESULT_ROW, Align::Left, ink);
+                p.text(
+                    &row.label,
+                    &f.small,
+                    x0 + w - lw - 10.0,
+                    y,
+                    lw,
+                    RESULT_ROW,
+                    Align::Right,
+                    Color::white(0.5 * e),
+                );
+                if pickable {
+                    let (vy0, vy1) = (y.max(top), (y + RESULT_ROW).min(bottom));
+                    if vy1 > vy0 {
+                        self.hits.push((t, x0, vy0, w, vy1 - vy0));
+                    }
+                }
+            }
+            p.unclip();
+            bar(p, self.tool_rows.len() as f32 * RESULT_ROW);
+            return;
+        }
+
+        if self.searching() {
+            let w = cw + 6.0;
+            p.clip(g.mx - 6.0, top, w, bottom - top);
+            for (n, &i) in self.tool_hits.iter().enumerate() {
+                let Some(tool) = tools::TOOLS.get(i) else { continue };
+                let e = ease(n);
+                let y = row_at(n, e);
+                if y + RESULT_ROW < top || y > bottom {
+                    continue;
+                }
+                let t = Target::Tool(i);
+                let selected = n == self.selected;
+                if self.hovered == Some(t) || selected {
+                    p.rrect(
+                        g.mx - 6.0,
+                        y + 2.0,
+                        w,
+                        RESULT_ROW - 4.0,
+                        6.0,
+                        Color::white(if selected { 0.10 } else { 0.06 } * e),
+                    );
+                }
+                if selected {
+                    p.rrect(g.mx - 6.0, y + 14.0, 3.0, RESULT_ROW - 28.0, 1.5, accent.alpha(e));
+                }
+                p.rrect(g.mx + 9.0, y + 9.0, 28.0, 28.0, 7.0, cat_colour(tool.cat).alpha(0.25 * e));
+                glyph(p, f.icons.as_ref(), tool.icon, g.mx + 23.0, y + RESULT_ROW / 2.0, 8.0, Color::white(0.95 * e));
+                p.text(tool.name, &f.body, g.mx + 50.0, y, cw * 0.45, RESULT_ROW, Align::Left, Color::white(0.95 * e));
+                let detail = format!("{}  \u{b7}  {}", tool.blurb, tool.cat.name());
+                p.text(
+                    &detail,
+                    &f.small,
+                    g.mx + 50.0 + cw * 0.45,
+                    y,
+                    cw * 0.55 - 56.0,
+                    RESULT_ROW,
+                    Align::Right,
+                    Color::white(0.5 * e),
+                );
+                let (vy0, vy1) = (y.max(top), (y + RESULT_ROW).min(bottom));
+                if vy1 > vy0 {
+                    self.hits.push((t, g.mx - 6.0, vy0, w, vy1 - vy0));
+                }
+            }
+            if self.tool_hits.is_empty() {
+                p.text("No tools found", &f.body, g.mx, top + 10.0, cw, 30.0, Align::Left, Color::white(0.5 * ease(0)));
+            }
+            p.unclip();
+            bar(p, self.tool_hits.len() as f32 * RESULT_ROW);
+            return;
+        }
+
+        // The categories, as chips that jump to them.
+        let (cats, total, cols) = self.tools_layout();
+        let current = cats.iter().rposition(|(_, y)| *y <= self.scroll_target + 1.0).unwrap_or(0);
+        let mut x = g.mx;
+        let chip_y = TOP + 30.0;
+        for (ci, (c, _)) in cats.iter().enumerate() {
+            let label = c.name();
+            let w = p.measure(label, &f.small) + 22.0;
+            if x + w > g.w - PAD {
+                break;
+            }
+            let t = Target::ToolChip(ci);
+            let on = ci == current;
+            let fill =
+                if on { accent.alpha(0.85) } else { Color::white(if self.hovered == Some(t) { 0.13 } else { 0.06 }) };
+            p.rrect(x, chip_y, w, 24.0, 12.0, fill);
+            p.text(label, &f.small, x, chip_y, w, 24.0, Align::Center, Color::white(0.95));
+            self.hits.push((t, x, chip_y, w, 24.0));
+            x += w + 6.0;
+        }
+
+        // The tiles, a category at a time.
+        let tw = cw / cols as f32;
+        p.clip(g.mx - 6.0, top, cw + 12.0, bottom - top);
+        let mut shown = 0;
+        for (c, cy0) in &cats {
+            let y0 = top + cy0 - self.scroll;
+            if y0 + CAT_ROW > top && y0 < bottom {
+                p.text(c.name(), &f.label, g.mx + 4.0, y0, 200.0, CAT_ROW - 6.0, Align::Left, Color::white(0.9));
+            }
+            for (k, (i, tool)) in tools::TOOLS.iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
+                let (col, row) = (k % cols, k / cols);
+                let (tx, ty) = (g.mx + col as f32 * tw, y0 + CAT_ROW + row as f32 * TILE_H);
+                if ty + TILE_H < top || ty > bottom {
+                    continue;
+                }
+                let e = ease(shown);
+                shown += 1;
+                let t = Target::Tool(i);
+                if self.hovered == Some(t) {
+                    p.rrect(tx + 2.0, ty, tw - 4.0, TILE_H - 4.0, 8.0, Color::white(0.07));
+                }
+                let lift = (1.0 - e) * 8.0;
+                let (cx, cy) = (tx + tw / 2.0, ty + 28.0 + lift);
+                p.rrect(cx - 20.0, cy - 20.0, 40.0, 40.0, 11.0, cat_colour(tool.cat).alpha(0.24 * e));
+                glyph(p, self.glyphs.as_ref(), tool.icon, cx, cy, 20.0, Color::white(0.95 * e));
+                // The name, on two lines if it needs them.
+                let ink = Color::white(0.9 * e);
+                let room = tw - 8.0;
+                let ny = ty + 52.0 + lift;
+                if p.measure(tool.name, &f.small) <= room {
+                    p.text(tool.name, &f.small, tx + 4.0, ny, room, 16.0, Align::Center, ink);
+                } else {
+                    let mid = tool.name.len() / 2;
+                    let cut = tool
+                        .name
+                        .match_indices(' ')
+                        .map(|(i, _)| i)
+                        .min_by_key(|i| (*i as i64 - mid as i64).abs())
+                        .unwrap_or(mid);
+                    let (a, b) = tool.name.split_at(cut);
+                    p.text(a.trim(), &f.small, tx + 4.0, ny - 1.0, room, 15.0, Align::Center, ink);
+                    p.text(b.trim(), &f.small, tx + 4.0, ny + 13.0, room, 15.0, Align::Center, ink);
+                }
+                let (vy0, vy1) = (ty.max(top), (ty + TILE_H - 4.0).min(bottom));
+                if vy1 > vy0 {
+                    self.hits.push((t, tx + 2.0, vy0, tw - 4.0, vy1 - vy0));
+                }
+            }
+        }
+        p.unclip();
+        bar(p, total);
+    }
+}
+
 /// The little picture beside a search answer, centred on (cx, cy).
 fn answer_glyph(p: &Painter, kind: smart::Kind, cx: f32, cy: f32, c: Color) {
     match kind {
@@ -1917,7 +2706,7 @@ fn answer_glyph(p: &Painter, kind: smart::Kind, cx: f32, cy: f32, c: Color) {
             p.line(cx + 2.0, cy - 9.0, cx + 2.0, cy - 4.0, c, 1.2);
             p.line(cx + 2.0, cy - 4.0, cx + 7.0, cy - 4.0, c, 1.2);
         }
-        smart::Kind::Setting => {
+        smart::Kind::Setting | smart::Kind::Tool => {
             draw_glyph(p, Glyph::Gear, cx, cy, c);
         }
         smart::Kind::Web => {
