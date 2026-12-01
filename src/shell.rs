@@ -1010,8 +1010,8 @@ pub fn open(target: &str) {
     open_from(None, target);
 }
 
-/// `open`, for a window that asked: a file nothing is set to open gets
-/// Windows' "Open with" list over it, not in a corner of the screen.
+/// `open`, for a window that asked: without Explorer, a file nothing is set
+/// to open gets Cascade's "Open with" over that window (see `openwith`).
 pub fn open_from(owner: Option<HWND>, target: &str) {
     // One of Cascade's own apps, as the taskbar knows it.
     if let Some((_, flag, _)) = target.strip_prefix("cascade-app:").and_then(crate::appwin::own_app) {
@@ -1019,10 +1019,13 @@ pub fn open_from(owner: Option<HWND>, target: &str) {
         return;
     }
     // A file from a window of ours: opened on a thread of its own with that
-    // window as its owner, so a file nothing is set to open gets "Open with"
-    // over it (shell mode would open it ownerless).
+    // window as its owner.
     if let Some(o) = owner.filter(|_| std::path::Path::new(target).is_file()) {
         if crate::shellmode::open_in_cascade(target) {
+            return;
+        }
+        if crate::openwith::wanted() && crate::openwith::unassociated(target) {
+            crate::openwith::pick(Some(o), target);
             return;
         }
         let (target, o) = (target.to_string(), o.0 as isize);
@@ -1198,10 +1201,14 @@ pub fn open_file(path: &std::path::Path) {
     open_file_from(None, path);
 }
 
-/// Opens a file from `owner`'s window: for a file nothing is set to open,
-/// Windows' "How do you want to open this file?" then comes up over that
-/// window (with no owner it ends up in a corner of the screen).
+/// Opens a file from `owner`'s window; without Explorer, a file nothing is
+/// set to open gets Cascade's "Open with" over it (see `openwith`).
 pub fn open_file_from(owner: Option<HWND>, path: &std::path::Path) {
+    let text = path.to_string_lossy();
+    if crate::openwith::wanted() && crate::openwith::unassociated(&text) {
+        crate::openwith::pick(owner, &text);
+        return;
+    }
     unsafe {
         let _ = ShellExecuteW(owner, w!("open"), &HSTRING::from(path.as_os_str()), None, None, SW_SHOWNORMAL);
     }

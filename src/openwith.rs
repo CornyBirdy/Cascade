@@ -1,235 +1,270 @@
-//! Windows' "Open with" box ("How do you want to open this file?"), in shell
-//! mode.
+//! "Open with", Cascade's own, for when Explorer isn't the shell.
 //!
-//! The box is OpenWith.exe's, not Cascade's. With Explorer as the shell it
-//! comes up in the middle of the screen; without Explorer it comes up at the
-//! screen's top-left corner, almost all of it above and left of the screen,
-//! so only the corner with "Just once" shows. Giving it an owner window when
-//! opening the file doesn't change that (Windows doesn't place it from the
-//! window that asked), and it is opened from places Cascade doesn't control
-//! too (an app's own "Open with", a file with nothing set to open it).
+//! Windows' "How do you want to open this file?" box (OpenWith.exe) is a
+//! window in one of Windows' special layers, which Explorer places. With
+//! Cascade as the shell nothing places it: it comes up in the top-left
+//! corner of the screen, almost all of it off the edge, and Cascade can't
+//! reliably find it to move it (ordinary window lists leave such windows out).
 //!
-//! So shell mode watches for it instead: when one of OpenWith.exe's windows
-//! shows, comes to the front, or moves (it can grow, with "More apps"), and
-//! what you see of it isn't on a screen, it's put in the middle of the screen
-//! you were working on. Once you move it yourself it's left alone.
-//!
-//! All of it runs on one thread of its own that only wakes for those events.
+//! So without Explorer, a file nothing is set to open, and "Choose another
+//! app", get this menu instead, centred over the window that asked: the apps
+//! Windows suggests for the file, the rest under More apps, any of them as
+//! the type's app from now on under "Always use for .ext files", and "Look
+//! for another app on this PC". The app list and opening the file come from
+//! Windows (`SHAssocEnumHandlers`), as its own box gets them; setting the
+//! type's app is Settings > Default apps' own way (`winset::defaults`).
 
-use std::cell::RefCell;
-use std::ffi::c_void;
-
-use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
-use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::System::Com::{CoTaskMemFree, IDataObject};
+use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER};
+use windows::Win32::UI::Shell::{
+    AssocQueryStringW, BHID_DataObject, IAssocHandler, IShellItem, SHAssocEnumHandlers, SHCreateItemFromParsingName,
+    ASSOCF_INIT_IGNOREUNKNOWN, ASSOCF_NOTRUNCATE, ASSOCSTR_COMMAND, ASSOC_FILTER, ASSOC_FILTER_NONE,
+    ASSOC_FILTER_RECOMMENDED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
 
 use crate::config;
 
-const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
-const EVENT_SYSTEM_MOVESIZESTART: u32 = 0x000A;
-const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
-const EVENT_OBJECT_SHOW: u32 = 0x8002;
-const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
-const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
-
-/// How many times one box is put back on the screen, at most.
-const MAX_MOVES: u32 = 12;
-
-#[derive(Default)]
-struct State {
-    /// The last window in front that wasn't the box: the box goes on its screen.
-    last_front: isize,
-    /// The OpenWith.exe being followed as it moves, and those hooks.
-    followed: Option<(u32, Vec<HWINEVENTHOOK>)>,
-    /// Boxes put back on screen, and how many times (to log each once, and
-    /// to give up on one that keeps putting itself back off the screen).
-    placed: Vec<(isize, u32)>,
-    /// Boxes you've moved yourself: left where you put them.
-    moved_by_you: Vec<isize>,
+/// Whether Cascade's picker stands in for Windows' box: Explorer isn't the
+/// shell (asked each time: this also runs in Files' own process).
+pub fn wanted() -> bool {
+    !crate::shellmode::explorer_is_shell()
 }
 
-thread_local! {
-    static STATE: RefCell<State> = RefCell::new(State::default());
-}
-
-/// Starts watching (shell mode, once at startup).
-pub fn watch() {
-    std::thread::spawn(|| unsafe {
-        // The events come to this thread, as messages, for as long as it pumps them.
-        let flags = WINEVENT_OUTOFCONTEXT;
-        for (lo, hi) in [
-            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
-            (EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
-        ] {
-            if SetWinEventHook(lo, hi, None, Some(on_event), 0, 0, flags).is_invalid() {
-                config::log(&format!("open with: couldn't watch for event {lo:#x}"));
-            }
-        }
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    });
-}
-
-unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, h: HWND, object: i32, child: i32, _: u32, _: u32) {
-    // OBJID_WINDOW / CHILDID_SELF: the window itself, not a part of it.
-    if object != 0 || child != 0 || h.is_invalid() || GetAncestor(h, GA_ROOT) != h {
-        return;
+/// Whether `path` is a file that nothing is set to open (Windows would show
+/// its box for it).
+pub fn unassociated(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    if !p.is_file() {
+        return false;
     }
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(h, Some(&mut pid));
-    let ours = pid == GetCurrentProcessId();
-    if ours || !is_open_with(pid) {
-        if event == EVENT_SYSTEM_FOREGROUND && IsWindowVisible(h).as_bool() {
-            STATE.with_borrow_mut(|s| s.last_front = h.0 as isize);
-        }
-        return;
+    let ext = match p.extension() {
+        Some(e) => format!(".{}", e.to_string_lossy()),
+        // No extension at all: Windows asks.
+        None => return true,
+    };
+    let mut buf = [0u16; 2048];
+    let mut len = buf.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN | ASSOCF_NOTRUNCATE,
+            ASSOCSTR_COMMAND,
+            &HSTRING::from(ext.as_str()),
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    };
+    if found.is_err() {
+        // A Store app's type has no command, only a ProgID: it's set.
+        let choice = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\{ext}\\UserChoice");
+        let set = |v: Option<String>| v.is_some_and(|p| !p.trim().is_empty());
+        return !set(crate::winset::reg_text(HKEY_CURRENT_USER, &choice, "ProgId"))
+            && !set(crate::winset::reg_text(HKEY_CLASSES_ROOT, &ext, ""));
     }
-    match event {
-        EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND => {
-            STATE.with_borrow_mut(|s| {
-                if !s.moved_by_you.contains(&(h.0 as isize)) {
-                    s.moved_by_you.push(h.0 as isize);
-                }
-            });
-        }
-        _ => {
-            follow(pid);
-            keep_on_screen(h);
-        }
-    }
+    let command =
+        String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1).min(buf.len())]).to_ascii_lowercase();
+    command.trim().is_empty() || command.contains("openwith.exe")
 }
 
-/// Whether process `pid` is Windows' OpenWith.exe.
-fn is_open_with(pid: u32) -> bool {
-    pid != 0 && crate::dock::process_path(pid).is_some_and(|p| p.to_ascii_lowercase().ends_with("\\openwith.exe"))
+/// The type's extension (".osv"), or "" when the file has none.
+fn ext_of(path: &str) -> String {
+    std::path::Path::new(path)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default()
 }
 
-/// Hears that OpenWith.exe's windows move or are dragged (it re-places its
-/// box as it grows), from now on. Only one is followed at a time: each file
-/// opened this way starts a new one.
-fn follow(pid: u32) {
-    STATE.with_borrow_mut(|s| {
-        if s.followed.as_ref().is_some_and(|(p, _)| *p == pid) {
-            return;
-        }
-        if let Some((_, old)) = s.followed.take() {
-            for h in old {
-                unsafe {
-                    let _ = UnhookWinEvent(h);
-                }
-            }
-        }
-        // Boxes of the last one are gone with it.
-        let alive = |h: isize| unsafe { IsWindow(Some(HWND(h as *mut c_void))).as_bool() };
-        s.placed.retain(|&(h, _)| alive(h));
-        s.moved_by_you.retain(|&h| alive(h));
-        // Its own moves (it re-places the box as it grows), and drags by you.
-        let flags = WINEVENT_OUTOFCONTEXT;
-        let mut hooks = Vec::new();
-        for (lo, hi) in [
-            (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
-            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
-        ] {
-            let hook = unsafe { SetWinEventHook(lo, hi, None, Some(on_event), pid, 0, flags) };
-            if !hook.is_invalid() {
-                hooks.push(hook);
-            }
-        }
-        s.followed = Some((pid, hooks));
-    });
+/// An app Windows offers for a file.
+struct App {
+    handler: IAssocHandler,
+    /// What it's called ("Notepad").
+    name: String,
+    /// Its program (or, for a Store app, Windows' name for it).
+    program: String,
 }
 
-/// Puts box `h` in the middle of the screen you were working on, if what you
-/// see of it isn't all on a screen now.
-fn keep_on_screen(h: HWND) {
+unsafe fn take(p: PWSTR) -> String {
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as *const _));
+    s
+}
+
+/// The apps Windows lists for `ext` (".txt", or "" for a file with no extension).
+fn apps(ext: &str, filter: ASSOC_FILTER) -> Vec<App> {
+    let mut out: Vec<App> = Vec::new();
     unsafe {
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() || IsZoomed(h).as_bool() {
-            return;
+        let key = if ext.is_empty() { HSTRING::from(".") } else { HSTRING::from(ext) };
+        let Ok(list) = SHAssocEnumHandlers(&key, filter) else { return out };
+        loop {
+            let mut one: [Option<IAssocHandler>; 1] = [None];
+            let mut got = 0u32;
+            if list.Next(&mut one, Some(&mut got)).is_err() || got == 0 {
+                break;
+            }
+            let Some(handler) = one[0].take() else { break };
+            let name = handler.GetUIName().map(|p| take(p)).unwrap_or_default();
+            let program = handler.GetName().map(|p| take(p)).unwrap_or_default();
+            if name.trim().is_empty() || out.iter().any(|a| a.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            out.push(App { handler, name, program });
         }
     }
-    let key = h.0 as isize;
-    let (last_front, times, yours) = STATE.with_borrow(|s| {
-        let times = s.placed.iter().find(|p| p.0 == key).map_or(0, |p| p.1);
-        (s.last_front, times, s.moved_by_you.contains(&key))
+    out
+}
+
+/// Where the menu goes: the middle of `owner` (Files, say), or of the
+/// window in front.
+fn middle_of(owner: Option<HWND>) -> POINT {
+    let h = owner.filter(|h| !h.is_invalid()).unwrap_or_else(|| unsafe { GetForegroundWindow() });
+    let mut r = RECT::default();
+    if !h.is_invalid() && unsafe { GetWindowRect(h, &mut r) }.is_ok() && r.left > -10000 {
+        return POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 3 };
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+    }
+    pt
+}
+
+/// Shows the picker for `path` on a thread of its own and opens the file
+/// with what's picked. `owner`: the window it goes over.
+pub fn pick(owner: Option<HWND>, path: &str) {
+    let path = path.to_string();
+    let owner = owner.map(|h| h.0 as isize);
+    std::thread::spawn(move || unsafe {
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
+        let owner = owner.map(|h| HWND(h as *mut _));
+        run(owner, &path);
+        windows::Win32::System::Ole::OleUninitialize();
     });
-    // Moved by you, or it keeps going back off the screen (don't fight it).
-    if yours || times >= MAX_MOVES {
-        return;
-    }
-    let first = times == 0;
-    let win = crate::shellmode::window_rect(h);
-    let vis = crate::shellmode::visible_rect(h);
-    let (w, ht) = (vis.right - vis.left, vis.bottom - vis.top);
-    // Not a helper window of its (the box is hundreds of pixels each way).
-    if w < 120 || ht < 80 {
-        return;
-    }
-    // Where it is now: all of it on the screen it's mostly on? Then it's
-    // where Windows (or you) meant it to be.
-    if let Some(here) = work_area(unsafe { MonitorFromRect(&vis, MONITOR_DEFAULTTONEAREST) }) {
-        let inside =
-            vis.left >= here.left && vis.top >= here.top && vis.right <= here.right && vis.bottom <= here.bottom;
-        if inside {
-            return;
+}
+
+const ALWAYS: usize = 1000;
+const BROWSE: usize = 9001;
+
+fn run(owner: Option<HWND>, path: &str) {
+    use crate::menu::{self, Entry, Place};
+    let ext = ext_of(path);
+    let file = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    // Windows' suggestions first, then everything else it knows can open files.
+    let mut all = apps(&ext, ASSOC_FILTER_RECOMMENDED);
+    let suggested = all.len();
+    for a in apps(&ext, ASSOC_FILTER_NONE) {
+        if !all.iter().any(|b| b.name.eq_ignore_ascii_case(&a.name)) {
+            all.push(a);
         }
     }
-    let Some(to) = target_monitor(last_front).and_then(work_area) else { return };
-    if w > to.right - to.left || ht > to.bottom - to.top {
-        if first {
-            config::log(&format!("open with: the box ({w}x{ht}) is bigger than the screen; left where it is"));
-        }
-        return;
+    all[suggested..].sort_by_key(|a| a.name.to_lowercase());
+    // With no suggestions, the first few of the rest stand in for them.
+    let top = if suggested > 0 { suggested } else { all.len().min(6) };
+    let item = |id: usize, a: &App| menu::item(id, a.name.as_str());
+
+    let mut entries = vec![Entry::Header(format!("Open {file} with"))];
+    entries.extend(all[..top].iter().enumerate().map(|(i, a)| item(i + 1, a)));
+    if all.len() > top {
+        let more = all[top..].iter().enumerate().map(|(i, a)| item(top + i + 1, a)).collect();
+        entries.push(menu::sub("More apps", more));
     }
-    let x = to.left + (to.right - to.left - w) / 2;
-    let y = to.top + (to.bottom - to.top - ht) / 2;
-    // The window rect includes an invisible resize border round what you see.
-    let (nx, ny) = (x - (vis.left - win.left), y - (vis.top - win.top));
-    let ok = unsafe { SetWindowPos(h, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) }.is_ok();
-    STATE.with_borrow_mut(|s| match s.placed.iter_mut().find(|p| p.0 == key) {
-        Some(p) => p.1 += 1,
-        None => s.placed.push((key, 1)),
-    });
-    if first {
-        let mut class = [0u16; 128];
-        let n = unsafe { GetClassNameW(h, &mut class) } as usize;
-        config::log(&format!(
-            "open with: \"{}\" box was at {},{} ({w}x{ht}), off the screen; moved to {x},{y}: {ok}",
-            String::from_utf16_lossy(&class[..n]),
-            vis.left,
-            vis.top,
+    entries.push(Entry::Separator);
+    if !ext.is_empty() && !all.is_empty() {
+        let always = all.iter().enumerate().map(|(i, a)| item(ALWAYS + i + 1, a)).collect();
+        entries.push(menu::sub(format!("Always use for {ext} files"), always));
+    }
+    entries.push(menu::item(BROWSE, "Look for another app on this PC\u{2026}"));
+
+    let picked = menu::show(owner.unwrap_or_default(), entries, Place::Centre(middle_of(owner)));
+    match picked {
+        0 => {}
+        BROWSE => browse(path, &ext),
+        n if n > ALWAYS => {
+            if let Some(a) = all.get(n - ALWAYS - 1) {
+                always(&ext, a);
+                open(path, a);
+            }
+        }
+        n => {
+            if let Some(a) = all.get(n - 1) {
+                open(path, a);
+            }
+        }
+    }
+}
+
+/// Opens `path` with `app`, as Windows' box does.
+fn open(path: &str, app: &App) {
+    let ok = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(path), None)
+            .and_then(|item| item.BindToHandler::<_, IDataObject>(None, &BHID_DataObject))
+            .and_then(|data| app.handler.Invoke(&data))
+    };
+    config::log(&format!("open with: {path} with {} ({}): {ok:?}", app.name, app.program));
+}
+
+/// Makes `app` what `ext` files open with from now on.
+fn always(ext: &str, app: &App) {
+    let Some(progid) = progid_for(ext, app) else {
+        config::log(&format!("open with: no way to make {} the app for {ext}", app.name));
+        crate::winset::tell(format!(
+            "Cascade couldn't make {} the app for {ext} files. It's opening this one anyway.",
+            app.name
+        ));
+        return;
+    };
+    if !crate::winset::defaults::set_choice(ext, &progid) {
+        crate::winset::tell(format!(
+            "Windows wouldn't let Cascade make {} the app for {ext} files. It's opening this one anyway.",
+            app.name
         ));
     }
 }
 
-/// The screen the box should go on: the one with the window you were
-/// working in (Files, say), or else the one with the pointer.
-fn target_monitor(last_front: isize) -> Option<HMONITOR> {
-    unsafe {
-        let front = HWND(last_front as *mut c_void);
-        if last_front != 0 && IsWindow(Some(front)).as_bool() && !IsIconic(front).as_bool() {
-            let r = crate::shellmode::visible_rect(front);
-            // Not one parked off the screen.
-            if r.left > -10000 {
-                return Some(MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST));
-            }
-        }
-        let mut pt = POINT::default();
-        GetCursorPos(&mut pt).ok()?;
-        Some(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+/// The ProgID Windows knows `app` by for `ext`: one registered for the type
+/// with the same name, else `Applications\<program>.exe` (registered for
+/// you, as Windows' own box does, when it isn't yet).
+fn progid_for(ext: &str, app: &App) -> Option<String> {
+    if let Some(c) =
+        crate::winset::defaults::candidates(ext).into_iter().find(|c| c.name.eq_ignore_ascii_case(&app.name))
+    {
+        return Some(c.progid);
     }
-}
-
-/// A screen's work area: all of it but the taskbar.
-fn work_area(mon: HMONITOR) -> Option<RECT> {
-    if mon.is_invalid() {
+    let program = std::path::Path::new(&app.program);
+    let is_exe = program.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) && program.is_absolute();
+    if !is_exe {
         return None;
     }
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool().then_some(mi.rcWork)
+    register_program(program)
+}
+
+/// `Applications\<name>.exe` for `program`, adding its open command for you
+/// when Windows doesn't have one.
+fn register_program(program: &std::path::Path) -> Option<String> {
+    let exe = program.file_name()?.to_string_lossy().into_owned();
+    let key = format!("Applications\\{exe}\\shell\\open\\command");
+    if crate::winset::reg_text(HKEY_CLASSES_ROOT, &key, "").is_none() {
+        let command = format!("\"{}\" \"%1\"", program.display());
+        if !crate::winset::set_reg_text(HKEY_CURRENT_USER, &format!("Software\\Classes\\{key}"), "", &command) {
+            return None;
+        }
+    }
+    Some(format!("Applications\\{exe}"))
+}
+
+/// "Look for another app on this PC": a program, picked in Windows' Open box,
+/// opens the file (Windows' box offers it next time too).
+fn browse(path: &str, ext: &str) {
+    let Some(program) = crate::shell::choose_file("Open with", &[("Programs", "*.exe")]) else { return };
+    let ok = crate::shell::launch(&program.to_string_lossy(), &format!("\"{path}\""), false);
+    config::log(&format!("open with: {path} with {}: {ok}", program.display()));
+    // Listed for the type from now on, as Windows does.
+    if let (false, Some(exe)) = (ext.is_empty(), program.file_name()) {
+        if register_program(&program).is_some() {
+            let list = format!("Software\\Classes\\{ext}\\OpenWithList\\{}", exe.to_string_lossy());
+            let _ = crate::winset::set_reg_text(HKEY_CURRENT_USER, &list, "", "");
+        }
+    }
 }

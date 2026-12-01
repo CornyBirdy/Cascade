@@ -438,6 +438,8 @@ impl State {
             item(10, "Properties"),
         ];
         match show(self.hwnd, entries, Place::Cursor) {
+            // Without Explorer, Cascade's own list (Windows' box lands in a corner).
+            1 if crate::openwith::wanted() => crate::openwith::pick(Some(self.hwnd), &p),
             // Windows' "How do you want to open this file?" list, through the
             // shell's own entry point (the "openas" verb does nothing from here).
             1 => {
