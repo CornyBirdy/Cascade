@@ -12,6 +12,8 @@ pub enum Run {
     Open(String),
     /// "lock", "sleep", "signout", "restart" or "shutdown".
     Power(&'static str),
+    /// Open one of Start's tools (see `tools`); "" for the Tools page.
+    Tool(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -24,6 +26,8 @@ pub enum Kind {
     File,
     /// One of Cascade's settings pages (Windows' settings among them).
     Setting,
+    /// One of Start's tools.
+    Tool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

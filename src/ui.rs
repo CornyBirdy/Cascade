@@ -1025,6 +1025,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             });
             return LRESULT(0);
         }
+        msg::TOOL => {
+            let got = Box::from_raw(lp.0 as *mut (u32, Option<crate::tools::wifi::Network>));
+            with_app(move |a| {
+                let (generation, net) = *got;
+                a.launcher.set_wifi(generation, net);
+            });
+            return LRESULT(0);
+        }
+        msg::OPEN_TOOLS => {
+            with_app(|a| {
+                if !a.launcher.open {
+                    a.open_launcher();
+                }
+                a.launcher.open_tools(true);
+            });
+            return LRESULT(0);
+        }
         msg::FILES => {
             let found = Box::from_raw(lp.0 as *mut (u32, Vec<(String, String)>));
             with_app(move |a| a.launcher.set_files(found.0, found.1));

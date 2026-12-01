@@ -1130,6 +1130,13 @@ fn rows(section: usize) -> Vec<Row> {
             row("start_show_pinned", "Pinned apps", "The grid of pinned apps at the top.", Toggle),
             row("start_show_recent", "Recent files", "Under the pinned apps.", Toggle),
             row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
+            row(
+                "start_show_tools",
+                "Tools",
+                "A Tools page in Start (its button at the top, or Tab): pictures, text, PDF, audio, video and PC tools.",
+                Toggle,
+            ),
+            row("start_search_tools", "Tools in search", "Typing a tool's name or job (resize, qr, json) offers it.", Toggle),
             row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
             row(
                 "start_sidebar_compact",

@@ -100,6 +100,10 @@ pub trait App {
     fn closing(&mut self, ctx: &Ctx) -> bool {
         true
     }
+    /// Files were dropped on the window (after `DragAcceptFiles`); true to redraw.
+    fn dropped(&mut self, files: Vec<std::path::PathBuf>, ctx: &Ctx) -> bool {
+        false
+    }
     /// A text box's colours (WM_CTLCOLOREDIT), if it has one.
     fn edit_brush(&self) -> Option<windows::Win32::Graphics::Gdi::HBRUSH> {
         None
@@ -418,6 +422,22 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 windows::Win32::Graphics::Gdi::SetBkColor(dc, COLORREF(0x00222020));
                 return LRESULT(b.0 as isize);
             }
+        }
+        WM_DROPFILES => {
+            use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+            let drop = HDROP(wp.0 as *mut _);
+            let n = DragQueryFileW(drop, u32::MAX, None);
+            let mut files = Vec::new();
+            for i in 0..n {
+                let mut buf = vec![0u16; 1024];
+                let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                files.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+            DragFinish(drop);
+            if with(|h| h.app.dropped(files, &c)) == Some(true) {
+                appwin::redraw(hwnd);
+            }
+            return LRESULT(0);
         }
         WM_CLOSE => {
             if with(|h| h.app.closing(&c)) == Some(false) {
