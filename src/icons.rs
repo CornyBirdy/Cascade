@@ -7,7 +7,10 @@ use windows::core::{Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Foundation::SIZE;
-use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    HBITMAP,
+};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, FILE_FLAGS_AND_ATTRIBUTES,
@@ -95,9 +98,7 @@ pub(crate) unsafe fn load_icon(item: &IShellItem, wic: &IWICImagingFactory) -> R
     let hbmp = factory
         .GetImage(size, SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0))
         .or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK))?;
-    let result = wic
-        .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha)
-        .and_then(|bmp| to_pixels(wic, &bmp));
+    let result = from_hbitmap(wic, hbmp).and_then(|bmp| to_pixels(wic, &bmp));
     let _ = DeleteObject(hbmp.into());
     result
 }
@@ -312,6 +313,67 @@ unsafe fn own_icon(wic: &IWICImagingFactory) -> Result<Vec<u8>> {
     result
 }
 
+/// A bitmap the shell handed over (IShellItemImageFactory::GetImage) as a
+/// premultiplied WIC bitmap, whatever kind of alpha it came with.
+///
+/// The shell isn't consistent: icons come premultiplied, but a thumbnail
+/// (a folder's preview above all) can come with straight alpha, its
+/// see-through pixels still holding a colour, often white. Taken as
+/// premultiplied, those pixels add their colour to whatever is behind them
+/// (Direct2D draws a = 0 with a colour as light, not as nothing), which is
+/// the white square round a folder. So the bits are read and judged: any
+/// pixel brighter than its own alpha can't be premultiplied, so the whole
+/// picture is straight and gets premultiplied here; one with no alpha at
+/// all (plain RGB) is made opaque.
+pub(crate) unsafe fn from_hbitmap(wic: &IWICImagingFactory, hbmp: HBITMAP) -> Result<IWICBitmap> {
+    let mut bm = BITMAP::default();
+    if GetObjectW(hbmp.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0
+        || bm.bmWidth <= 0
+        || bm.bmHeight <= 0
+    {
+        return Err(E_FAIL.into());
+    }
+    let (w, h) = (bm.bmWidth, bm.bmHeight);
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut px = vec![0u8; w as usize * h as usize * 4];
+    let screen = GetDC(None);
+    let rows = GetDIBits(screen, hbmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+    ReleaseDC(None, screen);
+    if rows != h {
+        return Err(E_FAIL.into());
+    }
+    fix_alpha(&mut px);
+    wic.CreateBitmapFromMemory(w as u32, h as u32, &GUID_WICPixelFormat32bppPBGRA, w as u32 * 4, &px)
+}
+
+/// Makes BGRA pixels of unknown alpha into proper premultiplied ones (see
+/// `from_hbitmap`).
+pub(crate) fn fix_alpha(px: &mut [u8]) {
+    let pixels = px.as_chunks_mut::<4>().0;
+    if pixels.iter().all(|p| p[3] == 0) {
+        if pixels.iter().any(|p| p[0] | p[1] | p[2] != 0) {
+            pixels.iter_mut().for_each(|p| p[3] = 255);
+        }
+    } else if pixels.iter().any(|p| p[0].max(p[1]).max(p[2]) > p[3]) {
+        for p in pixels.iter_mut() {
+            let a = p[3] as u32;
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 /// Scales a bitmap to ICON_SIZE square, premultiplied BGRA.
 pub(crate) unsafe fn to_pixels(wic: &IWICImagingFactory, bmp: &IWICBitmap) -> Result<Vec<u8>> {
     to_pixels_sized(wic, bmp, ICON_SIZE)
@@ -440,7 +502,33 @@ unsafe fn file_description(path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::largest_icon;
+    use super::{fix_alpha, largest_icon};
+
+    #[test]
+    fn straight_alpha_is_premultiplied() {
+        // A see-through white pixel and a half-see-through white one, straight alpha.
+        let mut px = vec![255, 255, 255, 0, 255, 255, 255, 128];
+        fix_alpha(&mut px);
+        assert_eq!(px, vec![0, 0, 0, 0, 128, 128, 128, 128]);
+    }
+
+    #[test]
+    fn premultiplied_is_left_alone() {
+        let mut px = vec![0, 0, 0, 0, 100, 60, 20, 128, 255, 255, 255, 255];
+        let was = px.clone();
+        fix_alpha(&mut px);
+        assert_eq!(px, was);
+    }
+
+    #[test]
+    fn no_alpha_is_opaque() {
+        let mut px = vec![10, 20, 30, 0, 0, 0, 0, 0];
+        fix_alpha(&mut px);
+        assert_eq!(px, vec![10, 20, 30, 255, 0, 0, 0, 255]);
+        let mut empty = vec![0u8; 8];
+        fix_alpha(&mut empty);
+        assert_eq!(empty, vec![0u8; 8]);
+    }
 
     #[test]
     fn reads_icon_sizes_from_a_dll() {

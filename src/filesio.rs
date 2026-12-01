@@ -9,7 +9,7 @@ use std::sync::Mutex;
 
 use windows::core::{Interface, HSTRING, PWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
+use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Com::*;
@@ -588,7 +588,9 @@ unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> O
         let flags = if thumb { SIIGBF_BIGGERSIZEOK } else { SIIGBF_ICONONLY };
         factory.GetImage(size, flags).or_else(|_| factory.GetImage(size, SIIGBF_BIGGERSIZEOK)).ok()?
     };
-    let r = wic.CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), WICBitmapUsePremultipliedAlpha).ok().and_then(|b| {
+    // Read as the shell really drew it: a folder preview's see-through
+    // corners can come with straight alpha and a white colour in them.
+    let r = crate::icons::from_hbitmap(wic, hbmp).ok().and_then(|b| {
         if thumb {
             crate::icons::to_pixels_fit(wic, &b, px).ok()
         } else {
