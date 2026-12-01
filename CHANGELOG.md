@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-01
+
+**New**
+- **Snapping on vertical (portrait) monitors**: in shell mode, a screen that's taller than it's wide is now split top and bottom instead of into thin left and right strips, as Windows does there. Dragging a window to a side edge snaps it to the top or bottom half (whichever end of the edge the pointer is nearer), the bottom edge gives the bottom half, the corners still give quarters and the top still maximises. The snap layouts that drop down from the top are drawn tall on such a screen and stack their parts (top and bottom halves, thirds one above another, and so on). Win+Left and Win+Right give the top and bottom halves there (and carry on to the next screen past the end), Win+Up and Win+Down step between them, Up from the top half maximises and Down from the bottom half puts the window back. Win+Shift+Left or Right moves a snapped half to the same half of the other screen, so a left half on a wide monitor becomes the top half of a portrait one and back. Each screen is judged on its own, so mixed setups work, and the preview's gap follows the screen's scaling.
+
 ## 2026-11-29
 
 **New**
