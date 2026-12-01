@@ -3,6 +3,15 @@
 
 use std::path::PathBuf;
 
+/// Whether this start wrote the config for the first time (a new install):
+/// Settings then opens on its first-run setup.
+static FIRST_RUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// True once, on the first start of a new install (see `FIRST_RUN`).
+pub fn take_first_run() -> bool {
+    FIRST_RUN.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 const DEFAULT: &str = "\
 # Cascade config. Edit, save, then right-click the notch or tray icon > Reload config.
 
@@ -47,6 +56,8 @@ notch_fullscreen = false
 battery_saver = false
 # Hold the Win key and drag a window by any part of it.
 super_drag = true
+# Every animation below at once (off: none of them, whatever they're set to).
+animations = true
 # Windows go into their taskbar button when minimised, and come back out of it.
 min_animation = true
 # Cascade's menus (in Files and everywhere) fade and slide in, and their highlight glides.
@@ -404,6 +415,8 @@ pub struct Config {
     pub notch_fullscreen: bool,
     pub battery_saver: bool,
     pub super_drag: bool,
+    /// The master switch over every animation (minimise, snap, menus, wobbly windows).
+    pub animations: bool,
     pub min_animation: bool,
     pub menu_animation: bool,
     pub wobbly: bool,
@@ -562,6 +575,7 @@ impl Default for Config {
             notch_fullscreen: false,
             battery_saver: false,
             super_drag: true,
+            animations: true,
             min_animation: true,
             menu_animation: true,
             wobbly: false,
@@ -820,6 +834,7 @@ impl Config {
             Err(_) => {
                 let _ = std::fs::create_dir_all(dir());
                 let _ = std::fs::write(&path, DEFAULT);
+                FIRST_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
                 DEFAULT.to_string()
             }
         };
@@ -864,6 +879,7 @@ impl Config {
                 "notch_fullscreen" => set_b(&mut c.notch_fullscreen),
                 "battery_saver" => set_b(&mut c.battery_saver),
                 "super_drag" => set_b(&mut c.super_drag),
+                "animations" => set_b(&mut c.animations),
                 "min_animation" => set_b(&mut c.min_animation),
                 "menu_animation" => set_b(&mut c.menu_animation),
                 "wobbly" => set_b(&mut c.wobbly),
@@ -1067,6 +1083,7 @@ impl Config {
             "notch_fullscreen" => b(self.notch_fullscreen),
             "battery_saver" => b(self.battery_saver),
             "super_drag" => b(self.super_drag),
+            "animations" => b(self.animations),
             "min_animation" => b(self.min_animation),
             "menu_animation" => b(self.menu_animation),
             "wobbly" => b(self.wobbly),

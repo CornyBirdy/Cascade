@@ -617,6 +617,10 @@ pub fn run() -> Result<()> {
         )?;
         APP.with(|c| *c.borrow_mut() = Some(app));
         with_app(|a| a.start());
+        // A new install opens Settings on its first-run setup.
+        if crate::config::take_first_run() {
+            msg::post(msg::OPEN_SETTINGS_AT, crate::settings::SETUP + 1, 0);
+        }
 
         let timer =
             CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
@@ -1513,13 +1517,17 @@ impl App {
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
         crate::superdrag::configure(self.cfg.super_drag);
-        crate::minanim::configure(self.cfg.min_animation);
-        crate::menu::configure(self.cfg.menu_animation);
-        crate::wobble::configure(self.cfg.wobbly, self.cfg.wobbly_strength, self.cfg.wobbly_friction);
+        crate::minanim::configure(self.cfg.min_animation && self.cfg.animations);
+        crate::menu::configure(self.cfg.menu_animation && self.cfg.animations);
+        crate::wobble::configure(
+            self.cfg.wobbly && self.cfg.animations,
+            self.cfg.wobbly_strength,
+            self.cfg.wobbly_friction,
+        );
         crate::tablet::configure(&self.cfg);
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
-        crate::snapanim::configure(self.cfg.snap_animation);
+        crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
         crate::ducker::configure(self.cfg.ducker_params());
         desktops::watch();
         if self.cfg.launcher && self.cfg.start_show_recent {
@@ -3936,13 +3944,17 @@ impl App {
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
         crate::superdrag::configure(self.cfg.super_drag);
-        crate::minanim::configure(self.cfg.min_animation);
-        crate::menu::configure(self.cfg.menu_animation);
-        crate::wobble::configure(self.cfg.wobbly, self.cfg.wobbly_strength, self.cfg.wobbly_friction);
+        crate::minanim::configure(self.cfg.min_animation && self.cfg.animations);
+        crate::menu::configure(self.cfg.menu_animation && self.cfg.animations);
+        crate::wobble::configure(
+            self.cfg.wobbly && self.cfg.animations,
+            self.cfg.wobbly_strength,
+            self.cfg.wobbly_friction,
+        );
         crate::tablet::configure(&self.cfg);
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
-        crate::snapanim::configure(self.cfg.snap_animation);
+        crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
         crate::ducker::configure(self.cfg.ducker_params());
         self.perf = Perf::new(self.cfg.perf_log);
         self.apply_calendar();

@@ -43,6 +43,7 @@ mod lang;
 mod launcher;
 mod lens;
 mod lensmath;
+mod library;
 mod media;
 mod menu;
 mod mft;

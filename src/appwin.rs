@@ -197,7 +197,7 @@ pub fn init() {
     crate::theme::set(&cfg.theme);
     crate::theme::set_accent(&cfg.accent, cfg.accent_glass);
     crate::theme::refresh_accent();
-    crate::menu::configure(cfg.menu_animation);
+    crate::menu::configure(cfg.menu_animation && cfg.animations);
 }
 
 // ------------------------------------------- a frame with no title bar --
