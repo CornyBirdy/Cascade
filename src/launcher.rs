@@ -1306,16 +1306,19 @@ impl Launcher {
         moving
     }
 
-    /// Draws the launcher above `bottom` (screen px) on `monitor`: centred,
-    /// or with its left edge at `anchor` when the taskbar is left-aligned.
+    /// Draws the launcher at `place` (off the taskbar, whichever edge it's
+    /// on, with `place.bounds` the screen): centred along the bar, or with
+    /// its start (left edge, or top beside an upright taskbar) at `start`
+    /// when the taskbar is left-aligned.
     pub fn render(
         &mut self,
         gfx: &mut Gfx,
         dock: &mut Dock,
-        monitor: RECT,
-        bottom: i32,
-        anchor: Option<i32>,
+        place: crate::edges::Anchor,
+        start: Option<i32>,
     ) -> Result<()> {
+        use crate::edges::Along;
+        let monitor = place.bounds;
         self.dirty = false;
         let g = self.geo;
         if !self.window_visible {
@@ -1333,15 +1336,16 @@ impl Launcher {
         let k = self.k;
         let (pw, ph) = ((g.w * k).ceil() as i32, (g.h * k).ceil() as i32);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 28.0 * k) as i32;
-        let centred = monitor.left + (monitor.right - monitor.left - pw) / 2;
-        let x = match (self.position, anchor) {
-            (Position::Center, _) | (Position::Auto, None) => centred,
-            (Position::Left, _) => monitor.left + (12.0 * k) as i32,
-            (Position::Auto, Some(ax)) => ax.clamp(monitor.left, monitor.right - pw),
+        let (lo, _) = place.edge.along(monitor);
+        let along = match (self.position, start) {
+            (Position::Center, _) | (Position::Auto, None) => Along::Middle,
+            (Position::Left, _) => Along::Start(lo + (12.0 * k) as i32),
+            (Position::Auto, Some(a)) => Along::Start(a),
         };
-        let x = x.clamp(monitor.left, (monitor.right - pw).max(monitor.left));
-        let y = (bottom - ph - (12.0 * k) as i32).max(monitor.top);
-        let pos = POINT { x, y: y + slide };
+        let place = crate::edges::Anchor { along, ..place }.further((12.0 * k) as i32);
+        let POINT { x, y } = place.place(pw, ph, 0);
+        let (dx, dy) = place.slide(slide);
+        let pos = POINT { x: x + dx, y: y + dy };
         if self.open {
             crate::mousehook::set_rect(0, Some(RECT { left: x, top: y, right: x + pw, bottom: y + ph }));
         }

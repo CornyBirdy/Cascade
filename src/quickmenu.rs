@@ -232,7 +232,8 @@ pub struct QuickMenu {
     tracking: bool,
     /// Screen x of the menu's left edge and y of its bottom edge, and the
     /// screen it has to stay on.
-    anchor: (i32, i32),
+    /// Where it opens: off the taskbar, lined up with the Start button.
+    anchor: crate::edges::Anchor,
     bounds: RECT,
     k: f32,
     acrylic: bool,
@@ -253,7 +254,7 @@ impl QuickMenu {
             reveal: Spring::new(0.0, 600.0, 44.0),
             nav: Nav::default(),
             tracking: false,
-            anchor: (0, 0),
+            anchor: crate::edges::Anchor::default(),
             bounds: RECT::default(),
             k: 1.0,
             acrylic: true,
@@ -273,9 +274,9 @@ impl QuickMenu {
     /// Opens with its left edge at screen x `left` and its bottom at
     /// `bottom`, kept on `bounds`. `keyboard` highlights the first item
     /// (opened with Win+X rather than a click).
-    pub fn show(&mut self, left: i32, bottom: i32, bounds: RECT, laptop: bool, keyboard: bool, k: f32) {
-        self.anchor = (left, bottom);
-        self.bounds = bounds;
+    pub fn show(&mut self, anchor: crate::edges::Anchor, laptop: bool, keyboard: bool, k: f32) {
+        self.anchor = anchor;
+        self.bounds = anchor.bounds;
         self.nav = Nav { laptop, power_open: false, sel: keyboard.then_some(0) };
         self.k = k;
         self.open = true;
@@ -394,10 +395,13 @@ impl QuickMenu {
         let (pw, ph) = ((W * k).ceil() as i32, (h * k).ceil() as i32);
         let b = self.bounds;
         let edge = (8.0 * k) as i32;
-        let x = self.anchor.0.min(b.right - pw - edge).max(b.left + edge);
-        let y = (self.anchor.1 - ph).max(b.top + edge);
+        let POINT { x, y } = self.anchor.place(pw, ph, edge);
+        // Kept clear of the screen's edges across the bar too.
+        let x = x.min(b.right - pw - edge).max(b.left + edge);
+        let y = y.min(b.bottom - ph - edge).max(b.top + edge);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 10.0 * k) as i32;
-        let pos = POINT { x, y: y + slide };
+        let (dx, dy) = self.anchor.slide(slide);
+        let pos = POINT { x: x + dx, y: y + dy };
         if self.open {
             crate::mousehook::set_rect(4, Some(RECT { left: x, top: y, right: x + pw, bottom: y + ph }));
         }

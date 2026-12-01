@@ -633,66 +633,6 @@ pub fn restore_taskbar() {
     let _ = std::fs::remove_file(marker);
 }
 
-/// Reserves a strip at the bottom of the primary monitor for `hwnd` (like the
-/// taskbar does) so maximised windows stop above it. Returns the granted rect.
-/// `current` is the rect granted last time; if nothing changed the shell is
-/// left alone, so position-change notifications can't feed back into a loop.
-pub fn reserve_bottom(hwnd: HWND, monitor: RECT, height: i32, registered: &mut bool, current: Option<RECT>) -> RECT {
-    // As the shell there's no Explorer to ask: Cascade keeps the space free itself.
-    if crate::shellmode::active() {
-        *registered = true;
-        return crate::shellmode::reserve(hwnd, monitor, height);
-    }
-    let mut abd = APPBARDATA {
-        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-        hWnd: hwnd,
-        uCallbackMessage: msg::APPBAR,
-        uEdge: ABE_BOTTOM,
-        rc: RECT { top: monitor.bottom - height, ..monitor },
-        ..Default::default()
-    };
-    unsafe {
-        if !*registered {
-            *registered = SHAppBarMessage(ABM_NEW, &mut abd) != 0;
-        }
-        SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-        // Windows 11 does not always move the proposed rect clear of the
-        // taskbar, so make sure the dock ends above a visible bottom taskbar.
-        if let Some(top) = bottom_taskbar_top(monitor) {
-            abd.rc.bottom = abd.rc.bottom.min(top);
-        }
-        abd.rc.top = abd.rc.bottom - height;
-        if current == Some(abd.rc) {
-            return abd.rc;
-        }
-        SHAppBarMessage(ABM_SETPOS, &mut abd);
-    }
-    abd.rc
-}
-
-/// Top edge of the main taskbar if it is showing along the bottom of
-/// `monitor` (not hidden by Cascade and not set to auto-hide).
-pub fn bottom_taskbar_top(monitor: RECT) -> Option<i32> {
-    let tray = *taskbars().first()?;
-    unsafe {
-        if !IsWindowVisible(tray).as_bool() {
-            return None;
-        }
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
-        if SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 & ABS_AUTOHIDE != 0 {
-            return None;
-        }
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: tray, ..Default::default() };
-        if SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) == 0 {
-            return None;
-        }
-        let r = abd.rc;
-        let at_bottom = r.bottom >= monitor.bottom - 2 && r.top > monitor.top + (monitor.bottom - monitor.top) / 2;
-        let on_monitor = r.left < monitor.right && r.right > monitor.left;
-        (at_bottom && on_monitor).then_some(r.top)
-    }
-}
-
 pub fn work_area() -> RECT {
     let mut r = RECT::default();
     unsafe {

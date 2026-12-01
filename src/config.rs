@@ -161,7 +161,9 @@ scale = 1.0
 
 # ---- Dock ----
 dock = true
-# Slide the dock away until the mouse touches the bottom edge.
+# Which edge of the screen the taskbar sits on: bottom, top, left or right.
+taskbar_edge = bottom
+# Slide the dock away until the mouse touches its edge of the screen.
 dock_autohide = false
 # Hide the Windows taskbar while the dock is on (restored when Cascade quits).
 hide_taskbar = true
@@ -211,6 +213,9 @@ taskbar_screens = all
 taskbar_screen_apps = all
 # The clock on the other screens' taskbars.
 taskbar_screen_clock = true
+# The edge the other screens' taskbars sit on: same (as the main one's,
+# taskbar_edge), bottom, top, left or right.
+taskbar_screen_edge = same
 
 # ---- Screens ----
 # Keep the pointer's height true when it crosses between screens of different
@@ -463,6 +468,8 @@ pub struct Config {
     pub taskbar_screens: String,
     pub taskbar_screen_apps: String,
     pub taskbar_screen_clock: bool,
+    pub taskbar_edge: String,
+    pub taskbar_screen_edge: String,
     pub taskbar_style: String,
     pub taskbar_align: String,
     pub taskbar_start: String,
@@ -620,6 +627,8 @@ impl Default for Config {
             taskbar_screens: "all".into(),
             taskbar_screen_apps: "all".into(),
             taskbar_screen_clock: true,
+            taskbar_edge: "bottom".into(),
+            taskbar_screen_edge: "same".into(),
             taskbar_style: "full".into(),
             taskbar_align: "center".into(),
             taskbar_start: "with_apps".into(),
@@ -930,6 +939,10 @@ impl Config {
                 "taskbar_screens" if matches!(v, "all" | "main") => c.taskbar_screens = v.into(),
                 "taskbar_screen_apps" if matches!(v, "all" | "screen") => c.taskbar_screen_apps = v.into(),
                 "taskbar_screen_clock" => set_b(&mut c.taskbar_screen_clock),
+                "taskbar_edge" if matches!(v, "bottom" | "top" | "left" | "right") => c.taskbar_edge = v.into(),
+                "taskbar_screen_edge" if matches!(v, "same" | "bottom" | "top" | "left" | "right") => {
+                    c.taskbar_screen_edge = v.into()
+                }
                 "taskbar_style" if matches!(v, "full" | "floating") => c.taskbar_style = v.into(),
                 "taskbar_align" if matches!(v, "center" | "left") => c.taskbar_align = v.into(),
                 "taskbar_start" if matches!(v, "with_apps" | "left") => c.taskbar_start = v.into(),
@@ -1127,6 +1140,8 @@ impl Config {
             "taskbar_screens" => self.taskbar_screens.clone(),
             "taskbar_screen_apps" => self.taskbar_screen_apps.clone(),
             "taskbar_screen_clock" => b(self.taskbar_screen_clock),
+            "taskbar_edge" => self.taskbar_edge.clone(),
+            "taskbar_screen_edge" => self.taskbar_screen_edge.clone(),
             "taskbar_style" => self.taskbar_style.clone(),
             "taskbar_align" => self.taskbar_align.clone(),
             "taskbar_start" => self.taskbar_start.clone(),
