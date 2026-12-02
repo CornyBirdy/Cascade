@@ -4,6 +4,16 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-03
+
+**New**
+- **Signing in looks better** (untested on Windows): when Cascade starts after you sign in, its parts come in instead of popping up. The taskbar rises out of its edge with its apps popping in one after another, the notch drops in, and the desktop icons fade up column by column, all within about a second. Settings > Motion has a **Signing in** card and four styles to pick from pictures (point at one to see it play): **Rise** (just that), **Focus** (the wallpaper starts softly blurred and comes into focus as everything comes in), **Lift** (Cascade's lock, with the clock, lifts away) and **Fade** (everything fades up from black). *When unlocking too* (`login_unlock`, on) plays it each time you come back from the lock screen as well: the cover is put up while Windows' lock screen is showing, so it's already there when the desktop comes back, with no flash. **Play it now** shows it without signing out. Focus, Lift and Fade cover the desktop at sign-in only in shell mode (with Explorer as the shell its desktop is already up by the time Cascade starts, so only the parts come in then); on unlocking they work either way. The Glass dock look signs in with Lift, Quiet with Fade and Playful with Focus. `login_animation`, `login_style = rise | focus | lift | fade`. It's off with *Animations* off or Windows' *Animation effects* off.
+- **Lock screen page** (Settings > Lock screen, untested on Windows):
+  - **Cascade's lock**: Lock in Start, Win+X and the power menu now first brings up Cascade's lock (your wallpaper softened, with a big clock), and Windows locks a third of a second later. With *When unlocking too* on, it's what you see go when you come back. Pick its **Clock** from pictures: *Centre* (as Windows 11), *Stacked* (big hours over minutes), *Corner* (as Windows 10) or none (`lock_animation`, `lock_clock`). Win+L is Windows' own key, so it locks straight away as before.
+  - **Windows' lock screen picture** can follow your wallpaper (`lock_picture = wallpaper`): it's set again whenever the wallpaper changes. *Your own picture* now sets it for you only, the way Windows' Settings does, with no permission prompt (it used to set one for the whole PC, which Windows then shows as "managed by your organisation" and which hid any picture set in Windows' Settings). If that older whole-PC picture is there, the page says so and **Clear** takes it away.
+  - **Skip the lock screen**: straight to signing in, without the picture to dismiss first (Windows' own policy; Pro, Enterprise and Education follow it, Home ignores it; asks for permission).
+  - Windows' lock and sign-in screens themselves are drawn by Windows (Winlogon), not the shell: their clock and layout can't be changed by Cascade or any other program without replacing how you sign in, which Cascade won't do.
+
 ## 2026-12-02
 
 **Fixed**

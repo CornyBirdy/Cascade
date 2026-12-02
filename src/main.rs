@@ -39,12 +39,15 @@ mod helper;
 mod http;
 mod icons;
 mod ics;
+mod intro;
+mod intromath;
 mod keyhook;
 mod lang;
 mod launcher;
 mod lens;
 mod lensmath;
 mod library;
+mod lockscreen;
 mod media;
 mod menu;
 mod mft;
@@ -184,6 +187,8 @@ pub mod msg {
     pub const TOOL: u32 = WM_APP + 51;
     /// Open Start on its Tools page (from Tools' taskbar button).
     pub const OPEN_TOOLS: u32 = WM_APP + 52;
+    /// The sign-in or unlock animation moved on (see `intro`): draw the parts.
+    pub const INTRO: u32 = WM_APP + 53;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 

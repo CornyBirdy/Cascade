@@ -32,6 +32,7 @@ use crate::config::{self, Config};
 use crate::edges::{self, Along, Anchor, Edge};
 use crate::gfx::{Align, Color, Fonts, Gfx, Layer, Painter};
 use crate::icons::{IconResult, ICON_SIZE};
+use crate::intromath::{Part, Pose};
 use crate::media::MediaInfo;
 use crate::nvml::Gpu;
 use crate::shell;
@@ -2127,10 +2128,15 @@ impl Dock {
         // While magnified (or fading in) they get a bitmap of their own at the
         // size they're drawn, in steps of two pixels, instead of stretching one.
         let icon_px = (self.icon * k).round() as u32;
+        // Signing in: the bar rises out of its edge and its apps pop in (see `intro`).
+        let napps = self.apps.len();
+        let intro = crate::intro::pose(Part::Taskbar).unwrap_or(Pose::REST);
+        let pops: Vec<Pose> =
+            (0..napps).map(|i| crate::intro::pose(Part::Icon(i, napps)).unwrap_or(Pose::REST)).collect();
         let app_icons: Vec<Option<ID2D1Bitmap>> = (0..self.apps.len())
             .map(|i| {
                 let a = &self.apps[i];
-                let scale = (1.0 + self.magnify * a.mag.value) * a.presence.value.clamp(0.0, 1.0);
+                let scale = (1.0 + self.magnify * a.mag.value) * a.presence.value.clamp(0.0, 1.0) * pops[i].scale;
                 let px = if (scale - 1.0).abs() < 0.01 {
                     icon_px
                 } else {
@@ -2153,7 +2159,8 @@ impl Dock {
         let vertical = self.vertical();
         let (pw, ph) = if vertical { (across_px, along_px) } else { (along_px, across_px) };
         // Auto-hide fades the bar while it sinks a little into its edge.
-        let hidden_px = (14.0 * k * (1.0 - self.reveal.value.clamp(0.0, 1.0))) as i32;
+        let hidden_px = (14.0 * k * (1.0 - self.reveal.value.clamp(0.0, 1.0))) as i32
+            + (intro.lift * (self.bar_h + self.margin * 2.0 + 10.0) * k) as i32;
         let pos = match self.edge {
             Edge::Bottom => POINT { x: self.span.0, y: self.line - ph + hidden_px },
             Edge::Top => POINT { x: self.span.0, y: self.line - hidden_px },
@@ -2211,7 +2218,7 @@ impl Dock {
 
         // Blur behind each island, just under this window (placed once the
         // frame is presented). Also while the bar sinks or rises: it follows.
-        let glass = self.acrylic && self.reveal.value > theme::GLASS_FROM;
+        let glass = self.acrylic && self.reveal.value * intro.alpha > theme::GLASS_FROM;
         let islands: Vec<RECT> = g
             .islands
             .iter()
@@ -2300,7 +2307,8 @@ impl Dock {
             for i in order {
                 let Some(a) = self.apps.get(i) else { continue };
                 let Some(s) = g.apps.get(i).copied() else { continue };
-                let presence = a.presence.value.clamp(0.0, 1.0);
+                let pop = pops.get(i).copied().unwrap_or(Pose::REST);
+                let presence = a.presence.value.clamp(0.0, 1.0) * pop.alpha;
                 if s.w < 2.0 {
                     continue;
                 }
@@ -2322,10 +2330,10 @@ impl Dock {
                 if let Some(c) = bg {
                     highlight(s, 0.0, c.alpha(presence));
                 }
-                let size = self.icon * (1.0 + self.magnify * a.mag.value) * presence;
+                let size = self.icon * (1.0 + self.magnify * a.mag.value) * presence * pop.scale;
                 // Nudged in from the line that marks it running, and hopping
-                // (or dipping) away from the edge.
-                let hop = 1.0 + a.bounce.value.max(0.0) * 6.0 + a.dip.value * 8.0 + lift;
+                // (or dipping) away from the edge (or rising from it, signing in).
+                let hop = 1.0 + a.bounce.value.max(0.0) * 6.0 + a.dip.value * 8.0 + lift - pop.lift * 10.0;
                 let (ix, iy) = self.at(cx, by + b / 2.0 + inward * hop);
                 match app_icons.get(i).cloned().flatten() {
                     // Always pixel for pixel, so it's sharp.
@@ -2658,7 +2666,7 @@ impl Dock {
                 p.text(&name, &f.body, lx, ly, lw, lh, Align::Center, Color::white(0.95));
             }
         }
-        let alpha = (self.reveal.value.clamp(0.0, 1.0) * 255.0) as u8;
+        let alpha = (self.reveal.value.clamp(0.0, 1.0) * intro.alpha * 255.0) as u8;
         gfx.present(&self.layer, self.hwnd, pos, pw, ph, alpha)?;
         for (i, b) in self.backdrops.iter_mut().enumerate() {
             match islands.get(i) {

@@ -114,6 +114,11 @@ impl Layer {
         self.surface = None;
     }
 
+    /// The device context holding its pixels (none before the first frame).
+    pub fn dc(&self) -> Option<HDC> {
+        self.surface.as_ref().map(|s| s.dc)
+    }
+
     /// Whether it holds the last frame (so part of it can be redrawn).
     pub fn ready(&self) -> bool {
         self.surface.is_some()
@@ -643,6 +648,11 @@ impl Painter<'_> {
 
     pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, width: f32) {
         unsafe { self.rt.DrawLine(pt(x0, y0), pt(x1, y1), self.brush(c), width, None) };
+    }
+
+    /// Cascade's font at `size` (see `Gfx::font`), for text at sizes `Fonts` hasn't got.
+    pub fn font(&self, size: f32, semibold: bool) -> Option<IDWriteTextFormat> {
+        self.gfx.font(size, semibold)
     }
 
     pub fn image(&self, bmp: &ID2D1Bitmap, x: f32, y: f32, w: f32, h: f32, alpha: f32) {

@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::config::Config;
 use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::intromath;
 use crate::minmath;
 use crate::theme;
 
@@ -79,6 +80,8 @@ pub const PARTS: [(&str, &[&str]); 6] = [
             "menu_animation",
             "wobbly",
             "alt_tab_style",
+            "login_animation",
+            "login_style",
         ],
     ),
 ];
@@ -116,6 +119,7 @@ pub const LOOKS: [Look; 6] = [
             ("notch_style", "notch"),
             ("min_style", "mac"),
             ("restore_style", "mac"),
+            ("login_style", "lift"),
         ],
     },
     Look {
@@ -130,6 +134,7 @@ pub const LOOKS: [Look; 6] = [
             ("taskbar_left", ""),
             ("taskbar_right", ""),
             ("min_animation", "false"),
+            ("login_style", "fade"),
         ],
     },
     Look {
@@ -165,6 +170,7 @@ pub const LOOKS: [Look; 6] = [
             ("dock_magnify", "0.6"),
             ("lip_visualizer", "true"),
             ("wobbly", "true"),
+            ("login_style", "focus"),
         ],
     },
 ];
@@ -427,6 +433,9 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
             if on("wobbly") {
                 out.push("wobbly windows".into());
             }
+            if on("animations") && on("login_animation") && v("login_style") != "rise" {
+                out.push(format!("signs in with {}", v("login_style")));
+            }
             out.push(format!("Alt+Tab as {}", v("alt_tab_style")));
         }
     }
@@ -454,6 +463,10 @@ pub enum Picker {
     MinStyle,
     /// How they come back.
     RestoreStyle,
+    /// How Cascade comes in after signing in (see `intromath`).
+    LoginStyle,
+    /// The clock on Cascade's lock.
+    LockClock,
 }
 
 pub type Opt = (&'static str, &'static [(&'static str, &'static str)]);
@@ -551,6 +564,18 @@ impl Picker {
             Picker::RestoreStyle => {
                 &[("Windows", &[("restore_style", "windows")]), ("Mac", &[("restore_style", "mac")])]
             }
+            Picker::LoginStyle => &[
+                ("Rise", &[("login_style", "rise")]),
+                ("Focus", &[("login_style", "focus")]),
+                ("Lift", &[("login_style", "lift")]),
+                ("Fade", &[("login_style", "fade")]),
+            ],
+            Picker::LockClock => &[
+                ("Centre", &[("lock_clock", "centre")]),
+                ("Stacked", &[("lock_clock", "stacked")]),
+                ("Corner", &[("lock_clock", "corner")]),
+                ("No clock", &[("lock_clock", "off")]),
+            ],
         }
     }
 
@@ -570,7 +595,7 @@ impl Picker {
 
     /// Whether its pictures move (and are played while the pointer's on one).
     pub fn moves(self) -> bool {
-        matches!(self, Picker::MinStyle | Picker::RestoreStyle)
+        matches!(self, Picker::MinStyle | Picker::RestoreStyle | Picker::LoginStyle)
     }
 
     /// Draws option `k` in (x, y, w, h), `t` (0 to 1) through its
@@ -623,6 +648,14 @@ impl Picker {
                 let k = if t == 0.0 { 0.45 } else { minimise_demo_k(t, into) };
                 minimise_scene(p, x, y, w, h, get, wall, 5, style, into, k);
             }
+            Picker::LoginStyle => {
+                let style = intromath::Style::parse(&over("login_style"));
+                login_scene(p, x, y, w, h, get, wall, 2, style, login_demo_secs(t));
+            }
+            Picker::LockClock => {
+                let clock = intromath::Clock::parse(&over("lock_clock"));
+                lock_scene(p, x, y, w, h, wall, 2, clock, 0.0);
+            }
         }
     }
 }
@@ -659,6 +692,8 @@ pub enum Art {
     Screens,
     Lights,
     Popup,
+    /// Signing in: the taskbar, notch and icons coming in.
+    Login,
 }
 
 /// Which shelf a feature sits on.
@@ -883,7 +918,7 @@ pub const FEATURES: [Card; 23] = [
 ];
 
 /// The animations, as cards on the Motion page.
-pub const MOTION: [Card; 4] = [
+pub const MOTION: [Card; 5] = [
     card(
         "min_animation",
         "Minimise",
@@ -912,6 +947,15 @@ pub const MOTION: [Card; 4] = [
         Art::Menu,
     ),
     card("wobbly", "Wobbly windows", "Windows bend like jelly while you drag them.", 0, &[], page::MOTION, Art::Wobble),
+    card(
+        "login_animation",
+        "Signing in",
+        "The taskbar, notch and desktop icons come in when you sign in or unlock.",
+        0,
+        &[],
+        page::MOTION,
+        Art::Login,
+    ),
 ];
 
 /// The features first-run setup offers.
@@ -1582,6 +1626,10 @@ pub fn art(
             wallpaper(p, x, y, w, h, wall, tone);
             switcher(p, x, y, w, h, get);
         }
+        Art::Login => {
+            let style = intromath::Style::parse(&get("login_style"));
+            login_scene(p, x, y, w, h, get, wall, tone, style, login_demo_secs(t));
+        }
         Art::Desktops | Art::Popup => {
             wallpaper(p, x, y, w, h, wall, tone);
             let n = 3;
@@ -1786,7 +1834,108 @@ fn smooth(t: f32) -> f32 {
 
 /// Whether a card's picture moves (and is played while the pointer's on it).
 pub fn moves(a: Art) -> bool {
-    matches!(a, Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu)
+    matches!(a, Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login)
+}
+
+/// How far into the sign-in animation a picture `t` through its demo is
+/// (seconds): a still moment first, then the animation at its real pace.
+/// Still (`t` 0), it's caught part way, so the styles tell apart.
+fn login_demo_secs(t: f32) -> f32 {
+    if t == 0.0 {
+        0.3
+    } else {
+        t * crate::settings::PLAY_S - 0.35
+    }
+}
+
+/// The wallpaper, softened (several faint copies a little apart: the
+/// miniatures' stand-in for the real cover's blur).
+fn soft_wallpaper(p: &Painter, x: f32, y: f32, w: f32, h: f32, wall: Option<&ID2D1Bitmap>, tone: usize) {
+    wallpaper(p, x, y, w, h, wall, tone);
+    let Some(b) = wall else { return };
+    p.clip(x, y, w, h);
+    let s = (w / 256.0).max(h / 144.0) * 1.08;
+    let (bw, bh) = (256.0 * s, 144.0 * s);
+    let d = w * 0.025;
+    for (ox, oy) in [(-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d), (-d, -d), (d, d), (-d, d), (d, -d)] {
+        p.image(b, x + (w - bw) / 2.0 + ox, y + (h - bh) / 2.0 + oy, bw, bh, 0.22);
+    }
+    p.unclip();
+}
+
+/// Cascade's lock in miniature: the soft wallpaper, darker, with the clock
+/// as `clock` sets it, `lift` of the way up (the Lift style's cover going).
+#[allow(clippy::too_many_arguments)]
+fn lock_scene(
+    p: &Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    wall: Option<&ID2D1Bitmap>,
+    tone: usize,
+    clock: intromath::Clock,
+    lift: f32,
+) {
+    let y = y - lift * h;
+    soft_wallpaper(p, x, y, w, h, wall, tone);
+    p.rrect(x, y, w, h, 0.0, Color(0.0, 0.0, 0.0, 0.3));
+    crate::intro::draw_clock(p, clock, "10:30", "Wednesday 2 December", x, y, w, h);
+}
+
+/// A desktop signing in, `secs` seconds into the animation in `style`: the
+/// very timing the screen uses (`intromath`), so the picture plays what
+/// signing in will do.
+#[allow(clippy::too_many_arguments)]
+fn login_scene(
+    p: &Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    get: Get,
+    wall: Option<&ID2D1Bitmap>,
+    tone: usize,
+    style: intromath::Style,
+    secs: f32,
+) {
+    use intromath::Part;
+    p.clip(x, y, w, h);
+    wallpaper(p, x, y, w, h, wall, tone);
+    // The desktop's icons, two columns of three.
+    let s = h * 0.085;
+    for c in 0..2 {
+        let q = intromath::pose(style, Part::DeskIcons(c), secs);
+        for r in 0..3 {
+            let ix = x + w * 0.035 + c as f32 * s * 1.7;
+            let iy = y + h * 0.07 + r as f32 * s * 1.7 + q.lift * h * 0.04;
+            p.rrect(ix, iy, s, s, s * 0.24, ICONS[(c * 3 + r) % ICONS.len()].alpha(0.92 * q.alpha));
+        }
+    }
+    let shown = |key: &str| if key == "dock_autohide" { "false".to_string() } else { get(key) };
+    if get("notch") == "true" {
+        let q = intromath::pose(style, Part::Notch, secs);
+        p.faded(q.alpha, x, y, w, h, || notch(p, x, y - q.lift * h * 0.1, w, h, &shown, 1.4));
+    }
+    let q = intromath::pose(style, Part::Taskbar, secs);
+    p.faded(q.alpha, x, y, w, h, || {
+        taskbar(p, x, y + q.lift * h * 0.16, w, h, &shown, 1.6);
+    });
+    let (a, lift) = intromath::cover(style, secs);
+    if a > 0.0 {
+        p.faded(a, x, y, w, h, || match style {
+            intromath::Style::Focus => {
+                soft_wallpaper(p, x, y, w, h, wall, tone);
+                p.rrect(x, y, w, h, 0.0, Color(0.0, 0.0, 0.0, 0.12));
+            }
+            intromath::Style::Lift => {
+                let clock = intromath::Clock::parse(&get("lock_clock"));
+                lock_scene(p, x, y, w, h, wall, tone, clock, lift);
+            }
+            _ => p.rrect(x, y, w, h, 0.0, Color(0.0, 0.0, 0.0, 1.0)),
+        });
+    }
+    p.unclip();
 }
 
 #[cfg(test)]
@@ -1823,6 +1972,8 @@ mod tests {
             Picker::Corners,
             Picker::MinStyle,
             Picker::RestoreStyle,
+            Picker::LoginStyle,
+            Picker::LockClock,
         ] {
             assert!(p.picked(&get).is_some(), "{p:?} has no option for the defaults");
         }

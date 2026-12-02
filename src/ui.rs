@@ -134,6 +134,7 @@ const PBT_APMRESUMESUSPEND: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 /// Sent for a session's lock, unlock and so on (see `WTSRegisterSessionNotification`).
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WTS_SESSION_LOCK: usize = 7;
 const WTS_SESSION_UNLOCK: usize = 8;
 const WTS_CONSOLE_CONNECT: usize = 1;
 const WM_DEVICECHANGE: u32 = 0x0219;
@@ -1064,6 +1065,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             });
             return LRESULT(0);
         }
+        msg::INTRO => {
+            with_app(|a| a.intro_dirty());
+            return LRESULT(0);
+        }
         msg::OPEN_TOOLS => {
             with_app(|a| {
                 if !a.launcher.open {
@@ -1259,6 +1264,11 @@ fn when(e: &ics::Event, now: i64) -> String {
     } else {
         format!("{day} {}", time_at(e.start))
     }
+}
+
+/// The time and the long date now, as the taskbar's clock has them (for Cascade's lock).
+pub(crate) fn clock_now() -> (String, String) {
+    clock(false)
 }
 
 fn clock(seconds: bool) -> (String, String) {
@@ -1580,6 +1590,10 @@ impl App {
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
         crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
+        crate::intro::configure(&self.cfg);
+        // Before the taskbar and notch first draw, so they come in rather than pop up.
+        crate::intro::play_login();
+        crate::lockscreen::configure(&self.cfg.lock_picture);
         crate::ducker::configure(self.cfg.ducker_params());
         desktops::watch();
         if self.cfg.launcher && self.cfg.start_show_recent {
@@ -1619,6 +1633,7 @@ impl App {
 
     fn shutdown(&mut self) {
         keyhook::configure(false, false, 0);
+        crate::intro::cancel();
         // Windows' own minimise animation back, as it was.
         crate::minanim::release();
         crate::winset::stop();
@@ -2686,6 +2701,10 @@ impl App {
                 }
                 return Some(LRESULT(0));
             }
+            WM_SETTINGCHANGE if hwnd == self.hwnd && wp.0 as u32 == SPI_SETDESKWALLPAPER.0 => {
+                // Windows' lock screen picture may follow it (`lock_picture`).
+                crate::lockscreen::wallpaper_changed();
+            }
             WM_SETTINGCHANGE if wp.0 as u32 == SPI_SETWORKAREA.0 => {
                 if hwnd == self.hwnd {
                     shellmode::enforce_work_areas(shell::fullscreen_screen());
@@ -2765,6 +2784,12 @@ impl App {
             // Windows' brightness setting changes as soon as the keys are
             // pressed, well before the WMI event comes in.
             WM_WTSSESSION_CHANGE => {
+                if wp.0 == WTS_SESSION_LOCK {
+                    crate::intro::on_lock();
+                }
+                if wp.0 == WTS_SESSION_UNLOCK {
+                    crate::intro::on_unlock();
+                }
                 if wp.0 == WTS_SESSION_UNLOCK || wp.0 == WTS_CONSOLE_CONNECT {
                     self.after_wake();
                 }
@@ -4034,6 +4059,10 @@ impl App {
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
         crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
+        crate::intro::configure(&self.cfg);
+        if self.cfg.lock_picture != old.lock_picture {
+            crate::lockscreen::configure(&self.cfg.lock_picture);
+        }
         crate::ducker::configure(self.cfg.ducker_params());
         self.perf = Perf::new(self.cfg.perf_log);
         self.apply_calendar();
@@ -5800,6 +5829,19 @@ impl App {
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
             || self.widgets.wants_frame()
             || self.switcher.wants_frame()
+            || crate::intro::animating()
+    }
+
+    /// The sign-in animation moved on: every part it moves draws again.
+    fn intro_dirty(&mut self) {
+        self.dirty = true;
+        self.dock.dirty = true;
+        for d in &mut self.screens {
+            d.dirty = true;
+        }
+        if let Some(d) = &mut self.deskicons {
+            d.dirty = true;
+        }
     }
 
     /// Steps the springs, draws, and returns how long to wait for the next frame.
@@ -5830,6 +5872,9 @@ impl App {
         }
 
         self.sync_pins();
+        if crate::intro::animating() {
+            self.intro_dirty();
+        }
         let mut fast = false;
         if self.notch_wants() {
             fast |= self.w.step(dt);
@@ -6058,12 +6103,23 @@ impl App {
         let centre = (m0 as f32 + self.cfg.notch_position * (m1 - m0) as f32).round() as i32;
         // Kept on the screen: near an end it grows away from the corner.
         let centre = centre.clamp(m0 + half, (m1 - half).max(m0 + half));
-        let (pos, pw, ph) = match edge {
+        let (mut pos, pw, ph) = match edge {
             Edge::Top => (POINT { x: centre - half, y: area.top }, pa, pd),
             Edge::Bottom => (POINT { x: centre - half, y: area.bottom - pd }, pa, pd),
             Edge::Left => (POINT { x: area.left, y: centre - half }, pd, pa),
             Edge::Right => (POINT { x: area.right - pd, y: centre - half }, pd, pa),
         };
+        // Signing in: it drops in out of its edge (see `intro`).
+        let intro = crate::intro::pose(crate::intromath::Part::Notch).unwrap_or(crate::intromath::Pose::REST);
+        if intro.lift > 0.0 {
+            let out = (intro.lift * (pd as f32 + 6.0 * k)) as i32;
+            match edge {
+                Edge::Top => pos.y -= out,
+                Edge::Bottom => pos.y += out,
+                Edge::Left => pos.x -= out,
+                Edge::Right => pos.x += out,
+            }
+        }
         if self.pinned {
             let r = RECT { left: pos.x, top: pos.y, right: pos.x + pw, bottom: pos.y + ph };
             crate::mousehook::set_rect(3, Some(r));
@@ -6102,7 +6158,7 @@ impl App {
         // Glass the whole time, also while the notch opens and closes (the
         // blur follows the panel frame by frame; see `Backdrop::track`).
         let blurred = lip && self.notch_blur;
-        let glass = blurred.then(|| {
+        let glass = (blurred && intro.alpha > theme::GLASS_FROM).then(|| {
             let px = |v: f32| (v * k).round() as i32;
             let body = RECT {
                 left: pos.x + px(bx),
@@ -6177,7 +6233,7 @@ impl App {
                 p.unclip();
             }
         }
-        let shown = self.gfx.present(&self.layer, self.hwnd, pos, pw, ph, 255);
+        let shown = self.gfx.present(&self.layer, self.hwnd, pos, pw, ph, (intro.alpha * 255.0).round() as u8);
         // After the frame is on its way, so the two windows move together.
         if let Some((rect, shape)) = glass {
             if self.notch_backdrop.track(rect, shape, self.hwnd) {

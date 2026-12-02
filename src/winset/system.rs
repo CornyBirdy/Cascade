@@ -303,19 +303,32 @@ pub fn get(key: &str) -> Option<String> {
             "SYSTEM\\CurrentControlSet\\Control\\Terminal Server",
             "fDenyTSConnections",
         ) == Some(0)),
+        "win_no_lock_screen" => b(reg_dword(HKEY_LOCAL_MACHINE, NO_LOCK, "NoLockScreen") == Some(1)),
         _ => return None,
     })
 }
+
+/// Where Windows' "Do not display the lock screen" policy lives.
+const NO_LOCK: &str = "SOFTWARE\\Policies\\Microsoft\\Windows\\Personalization";
 
 pub fn desc(key: &str) -> Option<String> {
     Some(match key {
         "win_account" => account(),
+        "win_lockscreen" if crate::lockscreen::machine_picture() => if crate::lockscreen::machine_picture_is_ours() {
+            "A picture set for the whole PC (by Cascade's old button) is showing instead of yours: clear it below."
+        } else {
+            "Your work or school sets the lock screen picture on this PC, so yours won't show."
+        }
+        .into(),
         _ => return None,
     })
 }
 
-pub fn shown(_key: &str) -> Option<bool> {
-    None
+pub fn shown(key: &str) -> Option<bool> {
+    match key {
+        "win_lockscreen_clear" => Some(crate::lockscreen::machine_picture_is_ours()),
+        _ => None,
+    }
 }
 
 /// Runs a machine-wide change as administrator (Windows asks), off the window's thread.
@@ -367,6 +380,14 @@ pub fn set(key: &str, v: &str) -> Option<()> {
             "set time zone automatically",
             format!("reg add \"HKLM\\{TZ_AUTO}\" /v Start /t REG_DWORD /d {} /f", if on { 3 } else { 4 }),
         ),
+        "win_no_lock_screen" => admin(
+            "skip the lock screen",
+            if on {
+                format!("reg add \"HKLM\\{NO_LOCK}\" /v NoLockScreen /t REG_DWORD /d 1 /f")
+            } else {
+                format!("reg delete \"HKLM\\{NO_LOCK}\" /v NoLockScreen /f")
+            },
+        ),
         "win_rdp" => admin(
             "remote desktop",
             format!(
@@ -412,22 +433,13 @@ pub fn action(key: &str, owner: HWND) -> Option<()> {
             crate::shell::launch("netplwiz.exe", "", false);
         }
         "win_diskmap" => crate::appwin::launch(&["--disk"]),
-        "win_lock" => unsafe {
-            let _ = windows::Win32::System::Shutdown::LockWorkStation();
-        },
+        "win_lock" => crate::shell::power(crate::shell::Power::Lock),
         "win_lockscreen" => {
-            // Windows keeps the lock screen picture as a machine-wide setting (as its Settings' service does).
-            crate::shell::off_thread(|| {
-                let filters = [("Pictures", "*.jpg;*.jpeg;*.png;*.bmp"), ("All files", "*.*")];
-                let Some(path) = crate::shell::choose_file("Choose a lock screen picture", &filters) else { return };
-                let p = path.to_string_lossy().replace('"', "");
-                let key = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PersonalizationCSP";
-                let r = super::run_admin(&format!(
-                    "reg add \"{key}\" /v LockScreenImagePath /t REG_SZ /d \"{p}\" /f & reg add \"{key}\" /v LockScreenImageUrl /t REG_SZ /d \"{p}\" /f & reg add \"{key}\" /v LockScreenImageStatus /t REG_DWORD /d 1 /f"
-                ));
-                config::log(&format!("look: lock screen picture {p}: {r:?}"));
-            });
+            // For you only, as Windows' Settings sets it (no permission needed; see `lockscreen`).
+            crate::lockscreen::choose(super::changed);
         }
+        "win_lockscreen_clear" => crate::lockscreen::clear_machine_picture(),
+        "win_lockscreen_now" => crate::lockscreen::sync(true),
         "win_env" => {
             crate::shell::launch("rundll32.exe", "sysdm.cpl,EditEnvironmentVariables", false);
         }

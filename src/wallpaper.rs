@@ -124,7 +124,7 @@ pub fn set_fit(f: Fit) {
 /// The picture to show: Windows' setting, or the copy of the last picture
 /// on screen when the setting names a file that's gone (or names none at
 /// all). None for a plain colour.
-fn picture() -> Option<PathBuf> {
+pub(crate) fn picture() -> Option<PathBuf> {
     let set = reg_text(DESKTOP_KEY, "WallPaper");
     if let Some(p) = &set {
         if p.trim().is_empty() {

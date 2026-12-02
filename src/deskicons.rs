@@ -774,7 +774,11 @@ impl DeskIcons {
         let k = self.k;
         let (pw, ph) = (self.screen.right - self.screen.left, self.screen.bottom - self.screen.top);
         let (w, h) = (pw as f32 / k, ph as f32 / k);
-        let part = self.damage(icons);
+        // Signing in: the icons fade up column by column (see `intro`), so
+        // every frame is drawn whole until they're in.
+        let rows = self.rows().max(1);
+        let intro = crate::intro::pose(crate::intromath::Part::DeskIcons(0)).is_some();
+        let part = if intro { None } else { self.damage(icons) };
         if part.is_some_and(|r| r.right <= r.left || r.bottom <= r.top) {
             return Ok(());
         }
@@ -789,7 +793,18 @@ impl DeskIcons {
             // pointer (a fully clear pixel would let it through).
             p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 1.0 / 255.0));
             for (i, item) in self.items.iter().enumerate().filter(|_| icons) {
+                let pose = if intro {
+                    crate::intro::pose(crate::intromath::Part::DeskIcons(i / rows))
+                        .unwrap_or(crate::intromath::Pose::REST)
+                } else {
+                    crate::intromath::Pose::REST
+                };
+                if pose.alpha <= 0.0 {
+                    continue;
+                }
+                let a = pose.alpha;
                 let (x, y) = self.cell(i);
+                let y = y + pose.lift * 14.0;
                 let selected = self.sel.get(i) == Some(&true);
                 let hovered = Some(i) == self.hovered;
                 if selected || hovered {
@@ -806,13 +821,13 @@ impl DeskIcons {
                 }
                 let (cx, cy) = (x + CELL_W / 2.0, y + 8.0 + ICON / 2.0);
                 match &self.bitmaps[i] {
-                    Some(b) => p.image(b, cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, 1.0),
-                    None => p.rrect(cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, 8.0, Color::white(0.2)),
+                    Some(b) => p.image(b, cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, a),
+                    None => p.rrect(cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, 8.0, Color::white(0.2 * a)),
                 }
                 // The name, two lines at most, with a shadow so it reads over any wallpaper.
                 let (tx, ty, tw, th) = (x + 4.0, y + 12.0 + ICON, CELL_W - 8.0, CELL_H - ICON - 16.0);
-                p.text_wrap(&item.name, &f.small, tx + 1.0, ty + 1.0, tw, th, Color(0.0, 0.0, 0.0, 0.8));
-                p.text_wrap(&item.name, &f.small, tx, ty, tw, th, Color::white(0.97));
+                p.text_wrap(&item.name, &f.small, tx + 1.0, ty + 1.0, tw, th, Color(0.0, 0.0, 0.0, 0.8 * a));
+                p.text_wrap(&item.name, &f.small, tx, ty, tw, th, Color::white(0.97 * a));
             }
             // The rubber band.
             if let Some((a, b, _)) = &self.band {

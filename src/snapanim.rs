@@ -35,7 +35,7 @@ pub fn configure(on: bool) {
 }
 
 /// Windows' "Animation effects" (reduce motion when off).
-fn windows_animates() -> bool {
+pub(crate) fn windows_animates() -> bool {
     let mut on = BOOL(1);
     unsafe {
         let _ = SystemParametersInfoW(

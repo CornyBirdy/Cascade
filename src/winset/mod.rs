@@ -548,7 +548,9 @@ pub fn page_for(uri: &str) -> Option<usize> {
         "typing",
     ]) {
         page::DEVICES
-    } else if has(&["personalization", "colors", "themes", "lockscreen"]) {
+    } else if has(&["lockscreen"]) {
+        page::LOCK
+    } else if has(&["personalization", "colors", "themes"]) {
         page::LOOK
     } else if has(&["appsfeatures", "installed-apps", "startupapps", "defaultapps", "optionalfeatures"]) {
         page::APPS

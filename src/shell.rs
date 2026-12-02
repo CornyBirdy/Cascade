@@ -881,7 +881,10 @@ pub fn power(action: Power) {
     unsafe {
         match action {
             Power::Lock => {
-                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+                // Cascade's lock comes up first, then it has Windows lock (see `intro`).
+                if !crate::intro::lock() {
+                    let _ = windows::Win32::System::Shutdown::LockWorkStation();
+                }
             }
             Power::Sleep => {
                 let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);

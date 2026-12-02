@@ -37,6 +37,7 @@ Everything about the look is on that one page:
 - **Accent colour:** the highlights (the app in front, toggles, progress, today) in your Windows accent colour (the default, and followed when you change it), or one picked from Windows' own palette of accent colours (`accent = windows` or `#RRGGBB`).
 - **Accent colour on the glass:** tints the taskbar, Start menu, panels and the lip with it too, as Windows' *Show accent colour on Start and taskbar* does (`accent_glass`). Off, the glass is plain grey.
 - **Glass:** **Blur**, **Corners**, **Tint** (taskbar, panels and the lip), **Start menu tint**, and **Edge**: how strongly the glass's edge catches the light, from 0% (no outline at all) to 200% (`theme_edge`).
+- **Signing in and locking:** after you sign in (and, if you like, each time you unlock) the taskbar rises in, its apps pop in one by one, the notch drops in and the desktop icons fade up, optionally under the wallpaper coming into focus, Cascade's lock lifting away, or a fade from black (Settings → Motion → *Signing in*; `login_style`). Lock from Cascade and its own lock (blurred wallpaper, a clock in the style you pick) comes up just before Windows locks (Settings → Lock screen; `lock_animation`, `lock_clock`). Windows' lock screen picture can follow your wallpaper (`lock_picture = wallpaper`). Windows' own lock and sign-in screens are left to Windows.
 
 The themes there used to be (Windows Glass, Frosted, Tinted, Translucent, Rosé Pine, Neon, Obsidian, Clean Slate) are gone; a config naming one gets Acrylic.
 

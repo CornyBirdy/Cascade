@@ -122,6 +122,7 @@ fn nav_icon(i: usize) -> Option<char> {
         24 => 0xE80F, // Home
         25 => 0xE768, // Play
         26 => 0xE734, // Star
+        27 => 0xE785, // Unlock
         22 => 0xEA18, // Shield
         23 => 0xE770, // System
         _ => return None,
@@ -135,7 +136,7 @@ const LINE_H: f32 = 15.0;
 /// Most lines a description wraps to.
 const MAX_LINES: usize = 3;
 
-pub const SECTIONS: [&str; 27] = [
+pub const SECTIONS: [&str; 28] = [
     "General",
     "Appearance",
     "Notch",
@@ -165,6 +166,7 @@ pub const SECTIONS: [&str; 27] = [
     "Home",
     "Motion",
     "Features",
+    "Lock screen",
 ];
 
 /// The pages for Windows' own settings, by number (see `winset::page_for`).
@@ -187,6 +189,7 @@ pub mod page {
     pub const HOME: usize = 24;
     pub const MOTION: usize = 25;
     pub const FEATURES: usize = 26;
+    pub const LOCK: usize = 27;
 }
 
 /// A line of the sidebar: a page, or a group's name over the pages after it.
@@ -200,7 +203,7 @@ enum Nav {
 /// library of extras and General, then Windows' own settings as Windows 11's
 /// Settings has them. Appearance, Screens, About, Focus & weather and
 /// Updates have no entry of their own: they're parts of other pages (see `merged`).
-const NAV: [Nav; 26] = [
+const NAV: [Nav; 27] = [
     Nav::Page(page::HOME),
     Nav::Group("Customise"),
     Nav::Page(page::LOOK),
@@ -209,6 +212,7 @@ const NAV: [Nav; 26] = [
     Nav::Page(2),
     Nav::Page(6),
     Nav::Page(page::MOTION),
+    Nav::Page(page::LOCK),
     Nav::Page(page::KEYS),
     Nav::Group("Library"),
     Nav::Page(page::FEATURES),
@@ -1433,6 +1437,14 @@ fn rows(section: usize) -> Vec<Row> {
                 Tiles(Picker::RestoreStyle),
             ),
             row(
+                "login_look",
+                "Signing in",
+                "How the taskbar, notch and desktop icons come in. Focus, Lift and Fade cover the desktop first (at sign-in, in shell mode only). Point at one to see it.",
+                Tiles(Picker::LoginStyle),
+            ),
+            row("login_unlock", "When unlocking too", "Play it each time you come back from the lock screen, not only when you sign in.", Toggle),
+            row("login_try", "Try it", "Plays it now, as if you'd just signed in.", Button("Play it now")),
+            row(
                 "wobbly_strength",
                 "Wobbliness",
                 "How far windows bend and swing.",
@@ -1776,7 +1788,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "Profiles, effects and layout for Corsair, ASUS Aura, RGB Fusion, Razer, Logitech, HyperX and more, without their apps.",
                 Button("Open"),
             ),
-            row("more_look", "More options", "The Start menu's own tint, accent on title bars, transparency, how the wallpaper fits, and the lock screen picture.", More),
+            row("more_look", "More options", "The Start menu's own tint, accent on title bars, transparency and how the wallpaper fits. The lock screen has a page of its own.", More),
             heading("h_glass_more", "Glass, exactly"),
             row(
                 "start_opacity",
@@ -1794,7 +1806,44 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_accent_bars", "Accent colour on title bars", "And on window borders.", Toggle),
             row("win_transparency", "Transparency effects", "Windows' and apps' see-through surfaces.", Toggle),
             row("win_wallpaper_fit", "Fit", "How the picture fills each screen.", Pick),
-            row("win_lockscreen", "Lock screen picture", "The picture behind the sign-in and lock screen (Windows asks for permission).", Button("Choose\u{2026}")),
+        ],
+        page::LOCK => vec![
+            row(
+                "lock_note",
+                "Two lock screens",
+                "Windows' own lock and sign-in screens belong to Windows: only their picture can change. Cascade's lock comes up when you lock from Cascade, just before Windows locks.",
+                Note,
+            ),
+            heading("h_cascade_lock", "Cascade's lock"),
+            row(
+                "lock_animation",
+                "Cascade's lock",
+                "Lock in Start, Win+X and the power menu brings up Cascade's lock first, then Windows locks (straight away, as before). Off: Windows locks with no lead-in.",
+                Toggle,
+            ),
+            row("lock_clock_look", "Clock", "The clock on Cascade's lock, over your wallpaper softened.", Tiles(Picker::LockClock)),
+            row("lock_try", "Try it", "Locks the PC now, with Cascade's lock.", Button("Lock now")),
+            heading("h_windows_lock", "Windows' lock screen"),
+            row(
+                "lock_picture",
+                "Picture",
+                "Windows: whatever Windows shows now (Spotlight, a picture or a slideshow). Wallpaper: the same picture as your desktop, kept in step when you change it.",
+                Choice(&[("windows", "Windows"), ("wallpaper", "Wallpaper")]),
+            ),
+            row("win_lockscreen_now", "Put the wallpaper on it now", "In case it didn't follow.", Button("Update")),
+            row("win_lockscreen", "Your own picture", "Any picture, for you only (no permission needed).", Button("Choose\u{2026}")),
+            row(
+                "win_lockscreen_clear",
+                "Picture for the whole PC",
+                "An older Cascade set a lock screen picture for everyone on this PC, which hides yours. Clear it (Windows asks for permission).",
+                Button("Clear"),
+            ),
+            row(
+                "win_no_lock_screen",
+                "Skip the lock screen",
+                "Straight to signing in, without the picture to dismiss first. A Windows policy: Pro, Enterprise and Education follow it, Home ignores it. Asks for permission.",
+                Toggle,
+            ),
         ],
         page::APPS => vec![
             heading("h_installed", "Installed apps"),
@@ -2040,6 +2089,9 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     }
     match (section, key) {
         (page::MOTION, "motion_cards") => on("animations"),
+        (page::MOTION, "login_look" | "login_unlock" | "login_try") => on("animations") && on("login_animation"),
+        (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
+        (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
         (page::MOTION, "wobbly_strength" | "wobbly_friction") => on("animations") && on("wobbly"),
         (page::HOME, "suggested" | "h_suggested") => !suggestions(get).is_empty(),
         // Check first; Update now once there's something to update to.
@@ -4908,7 +4960,7 @@ const TOAST_S: f32 = 20.0;
 const APPLY_IN_S: f32 = 0.22;
 const APPLY_OUT_S: f32 = 0.14;
 /// How long a moving card's picture takes to play once.
-const PLAY_S: f32 = 2.4;
+pub(crate) const PLAY_S: f32 = 2.4;
 
 /// The setup steps' titles.
 const SETUP_TITLES: [&str; SETUP_STEPS] = [
@@ -5499,6 +5551,14 @@ impl Settings {
             }
             "setup_run" | "setup_again" => {
                 self.start_setup();
+                Some(None)
+            }
+            "login_try" => {
+                crate::intro::play_now(&get("login_style"));
+                Some(None)
+            }
+            "lock_try" => {
+                crate::shell::power(crate::shell::Power::Lock);
                 Some(None)
             }
             "setup_choose" => {

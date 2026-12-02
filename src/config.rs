@@ -71,6 +71,25 @@ wobbly = false
 # How much they wobble (0.3 to 2), and how quickly they settle (0.1 to 1).
 wobbly_strength = 1.0
 wobbly_friction = 0.35
+# Signing in: Cascade's taskbar, notch and desktop icons come in instead of
+# popping up. login_style: rise (they rise and pop in), focus (as rise, over
+# the wallpaper coming into focus from a blur), lift (as rise, under
+# Cascade's lock lifting away) or fade (everything fades up from black).
+# The cover of focus, lift and fade plays at sign-in in shell mode only
+# (with Explorer as the shell its desktop is already up by then).
+login_animation = true
+login_style = rise
+# Play it each time you unlock, too.
+login_unlock = true
+# Lock in Start, Win+X and the power menu first brings up Cascade's lock (the
+# blurred wallpaper and the clock), then Windows locks. Windows' own lock and
+# sign-in screens are Windows' and stay as they are.
+lock_animation = true
+# The clock on Cascade's lock: centre, stacked, corner or off.
+lock_clock = centre
+# Windows' lock screen picture: windows (whatever Windows has: Spotlight, a
+# picture or a slideshow), or wallpaper (kept the same as your wallpaper).
+lock_picture = windows
 # The built-in pen tablet driver (10moon, Vinsa and their relatives).
 # Quick Share: send and take files with Android phones and PCs nearby, over Wi-Fi.
 quickshare = true
@@ -439,6 +458,15 @@ pub struct Config {
     pub wobbly: bool,
     pub wobbly_strength: f32,
     pub wobbly_friction: f32,
+    /// The sign-in animation (see `intro`), its style, and on unlock too.
+    pub login_animation: bool,
+    pub login_style: String,
+    pub login_unlock: bool,
+    /// Cascade's lock comes up before Windows locks, with its clock style.
+    pub lock_animation: bool,
+    pub lock_clock: String,
+    /// Windows' lock screen picture: `windows` (left alone) or `wallpaper`.
+    pub lock_picture: String,
     pub quickshare: bool,
     pub quickshare_name: String,
     pub quickshare_folder: String,
@@ -604,6 +632,12 @@ impl Default for Config {
             wobbly: false,
             wobbly_strength: 1.0,
             wobbly_friction: 0.35,
+            login_animation: true,
+            login_style: "rise".into(),
+            login_unlock: true,
+            lock_animation: true,
+            lock_clock: "centre".into(),
+            lock_picture: "windows".into(),
             quickshare: true,
             quickshare_name: String::new(),
             quickshare_folder: String::new(),
@@ -914,6 +948,12 @@ impl Config {
                 "wobbly" => set_b(&mut c.wobbly),
                 "wobbly_strength" => set_f(&mut c.wobbly_strength, 0.3, 2.0),
                 "wobbly_friction" => set_f(&mut c.wobbly_friction, 0.1, 1.0),
+                "login_animation" => set_b(&mut c.login_animation),
+                "login_style" if crate::intromath::Style::parse(v).name() == v => c.login_style = v.into(),
+                "login_unlock" => set_b(&mut c.login_unlock),
+                "lock_animation" => set_b(&mut c.lock_animation),
+                "lock_clock" if crate::intromath::Clock::parse(v).name() == v => c.lock_clock = v.into(),
+                "lock_picture" if matches!(v, "windows" | "wallpaper") => c.lock_picture = v.into(),
                 "quickshare" => set_b(&mut c.quickshare),
                 "quickshare_name" => c.quickshare_name = v.trim().to_string(),
                 "quickshare_folder" => c.quickshare_folder = v.trim().to_string(),
@@ -1126,6 +1166,12 @@ impl Config {
             "wobbly" => b(self.wobbly),
             "wobbly_strength" => self.wobbly_strength.to_string(),
             "wobbly_friction" => self.wobbly_friction.to_string(),
+            "login_animation" => b(self.login_animation),
+            "login_style" => self.login_style.clone(),
+            "login_unlock" => b(self.login_unlock),
+            "lock_animation" => b(self.lock_animation),
+            "lock_clock" => self.lock_clock.clone(),
+            "lock_picture" => self.lock_picture.clone(),
             "quickshare" => b(self.quickshare),
             "quickshare_name" => self.quickshare_name.clone(),
             "quickshare_folder" => self.quickshare_folder.clone(),
