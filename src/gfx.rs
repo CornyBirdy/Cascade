@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     UpdateLayeredWindow, UpdateLayeredWindowIndirect, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Color(pub f32, pub f32, pub f32, pub f32);
 
 impl Color {
@@ -1095,6 +1095,57 @@ impl Painter<'_> {
             target.EndDraw(None, None).ok()?;
             target.GetBitmap().ok()
         }
+    }
+
+    /// Draws what `f` draws at `opacity`, all of it as one (where its parts
+    /// overlap they don't add up), within (x, y, w, h).
+    pub fn faded(&self, opacity: f32, x: f32, y: f32, w: f32, h: f32, f: impl FnOnce()) {
+        if opacity >= 0.995 {
+            f();
+            return;
+        }
+        if opacity <= 0.005 {
+            return;
+        }
+        let Ok(layer) = (unsafe { self.rt.CreateLayer(None) }) else {
+            f();
+            return;
+        };
+        let params = D2D1_LAYER_PARAMETERS {
+            contentBounds: rect(x, y, w, h),
+            geometricMask: core::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            opacity,
+            opacityBrush: core::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS_NONE,
+        };
+        unsafe { self.rt.PushLayer(&params, &layer) };
+        f();
+        unsafe { self.rt.PopLayer() };
+    }
+
+    /// A bitmap `pw` x `ph` pixels of what `draw` paints from (0, 0), in
+    /// layout units at this painter's scale (draw it with `image_px`).
+    pub fn snapshot(&self, pw: u32, ph: u32, draw: impl FnOnce(&Painter)) -> Option<ID2D1Bitmap> {
+        let k = self.gfx.scale.get();
+        self.paint_cached(0.0, 0.0, pw, ph, k, draw)
+    }
+
+    /// Draws `bmp` (from `snapshot`) pixel for pixel, its corner at (x, y)
+    /// rounded to a whole pixel.
+    pub fn image_px(&self, bmp: &ID2D1Bitmap, x: f32, y: f32, alpha: f32) {
+        let k = self.gfx.scale.get();
+        let size = unsafe { bmp.GetPixelSize() };
+        let (x, y) = (self.snap(x), self.snap(y));
+        let dest = rect(x, y, size.width as f32 / k, size.height as f32 / k);
+        unsafe { self.rt.DrawBitmap(bmp, Some(&dest), alpha, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None) };
+    }
+
+    /// Which render target this draws for: bitmaps made for an older one
+    /// must be made again.
+    pub fn generation(&self) -> u32 {
+        self.gfx.generation
     }
 
     /// Moves everything drawn after it by (x, y); `translate(0.0, 0.0)` undoes it.

@@ -19,6 +19,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::{App, Ctx, Kit, Look, Mouse};
 use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::theme::Depth;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Tool {
@@ -415,9 +416,31 @@ struct Paint {
     floating: Option<Floating>,
     float_bmp: Option<ID2D1Bitmap>,
     dialog: Option<Dialog>,
+    /// The pointer over the canvas, in canvas pixels (for the status line
+    /// and the brush's outline), and the window's size when last drawn.
+    pointer: Option<(f32, f32)>,
+    win: (f32, f32),
 }
 
-const BAR: f32 = 64.0;
+/// The ribbon along the top (a card, with each group's name under it).
+const BAR: f32 = 96.0;
+/// The status line along the bottom.
+const STATUS: f32 = 34.0;
+/// Space between the window's edge and its cards.
+const EDGE: f32 = 8.0;
+/// Space round the canvas inside the workspace.
+const MARGIN: f32 = 24.0;
+
+/// The workspace the canvas sits in, sunk back under the ribbon: (x, y, w, h).
+fn workspace(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    (EDGE, BAR, (w - 2.0 * EDGE).max(40.0), (h - BAR - STATUS).max(40.0))
+}
+
+/// Where the canvas can be shown: the workspace less its margin.
+fn area(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let (x, y, ww, wh) = workspace(w, h);
+    (x + MARGIN, y + MARGIN, (ww - 2.0 * MARGIN).max(20.0), (wh - 2.0 * MARGIN).max(20.0))
+}
 const T_TOOL: u32 = 100;
 const T_COLOUR: u32 = 200;
 const T_MORE: u32 = 250;
@@ -433,6 +456,7 @@ const T_REDO: u32 = 6;
 const T_ZOOM_OUT: u32 = 7;
 const T_ZOOM_IN: u32 = 8;
 const T_IMAGE: u32 = 270;
+const T_FIT: u32 = 271;
 const T_DLG_BLOCK: u32 = 300;
 const T_DLG_OK: u32 = 301;
 const T_DLG_CANCEL: u32 = 302;
@@ -491,10 +515,11 @@ impl Paint {
             self.changed();
         }
         let (vx, vy, s) = self.view;
+        let (ax, ay, _, _) = area(self.win.0, self.win.1);
         // The top left of the visible canvas (the canvas's own, when it all shows).
         let at = (
-            ((20.0 - vx) / s).max(0.0).min((self.canvas.w - piece.w) as f32),
-            ((BAR + 20.0 - vy) / s).max(0.0).min((self.canvas.h - piece.h) as f32),
+            ((ax - vx) / s).max(0.0).min((self.canvas.w - piece.w) as f32),
+            ((ay - vy) / s).max(0.0).min((self.canvas.h - piece.h) as f32),
         );
         self.float_bmp = None;
         let size = (piece.w as f32, piece.h as f32);
@@ -529,50 +554,43 @@ impl Paint {
     }
 
     fn draw_dialog(&self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit, d: &Dialog) {
+        let st = super::style();
         // The rest of the window is out of reach while it's open.
-        p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 0.5));
+        p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, if st.dark { 0.5 } else { 0.3 }));
         kit.hit(0.0, 0.0, w, h, T_DLG_BLOCK);
         let (cw, ch) = (340.0, 232.0);
         let (x, y) = ((w - cw) / 2.0, (h - ch) / 2.0);
         for i in 1..=6 {
             let g = i as f32 * 2.0;
-            p.rrect(x - g, y - g + 4.0, cw + 2.0 * g, ch + 2.0 * g, 10.0 + g, Color(0.0, 0.0, 0.0, 0.04));
+            p.rrect(x - g, y - g + 4.0, cw + 2.0 * g, ch + 2.0 * g, st.r(ch, 10.0) + g, Color(0.0, 0.0, 0.0, 0.04));
         }
-        p.rrect(x, y, cw, ch, 10.0, Color(0.17, 0.17, 0.175, 1.0));
-        p.stroke_rrect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 10.0, Color::white(0.1), 1.0);
-        p.text("Resize canvas", &f.title, x + 20.0, y + 12.0, cw - 40.0, 30.0, Align::Left, Color::white(0.95));
+        let r = st.r(ch, 10.0);
+        p.rrect(x, y, cw, ch, r, st.popup);
+        p.stroke_rrect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, r, st.line(), 1.0);
+        p.text("Resize canvas", &f.title, x + 20.0, y + 12.0, cw - 40.0, 30.0, Align::Left, st.ink(0.95));
         for (i, label) in ["Width", "Height"].iter().enumerate() {
             let fy = y + 58.0 + i as f32 * 46.0;
-            p.text(label, &f.body, x + 20.0, fy, 70.0, 34.0, Align::Left, Color::white(0.75));
+            p.text(label, &f.body, x + 20.0, fy, 70.0, 34.0, Align::Left, st.ink(0.75));
             let on = d.field == i;
-            p.rrect(x + 96.0, fy, 130.0, 34.0, 6.0, Color::white(if on { 0.10 } else { 0.06 }));
+            p.rrect(x + 96.0, fy, 130.0, 34.0, 6.0, if on { st.field() } else { st.wash(0.06) });
             if on {
-                p.rrect(x + 96.0, fy + 32.0, 130.0, 2.0, 1.0, crate::theme::accent());
+                p.rrect(x + 96.0, fy + 32.0, 130.0, 2.0, 1.0, st.accent);
             }
             let text = format!("{}{}", d.size[i], if on { "\u{2502}" } else { "" });
-            p.text(&text, &f.body, x + 106.0, fy, 114.0, 34.0, Align::Left, Color::white(0.95));
-            p.text("pixels", &f.small, x + 236.0, fy, 70.0, 34.0, Align::Left, Color::white(0.5));
+            p.text(&text, &f.body, x + 106.0, fy, 114.0, 34.0, Align::Left, st.ink(0.95));
+            p.text("pixels", &f.small, x + 236.0, fy, 70.0, 34.0, Align::Left, st.ink(0.5));
             kit.hit(x + 96.0, fy, 130.0, 34.0, T_DLG_W + i as u32);
         }
         // Stretch the picture to fit, or cut it off / add white.
         let ty = y + 150.0;
         let (bx, by) = (x + 20.0, ty);
-        p.rrect(bx, by, 18.0, 18.0, 4.0, if d.stretch { crate::theme::accent() } else { Color::white(0.08) });
-        p.stroke_rrect(bx + 0.5, by + 0.5, 17.0, 17.0, 4.0, Color::white(0.3), 1.0);
+        p.rrect(bx, by, 18.0, 18.0, 4.0, if d.stretch { st.accent } else { st.wash(0.08) });
+        p.stroke_rrect(bx + 0.5, by + 0.5, 17.0, 17.0, 4.0, st.ink(0.3), 1.0);
         if d.stretch {
-            p.line(bx + 4.0, by + 9.0, bx + 8.0, by + 13.0, Color::white(0.98), 1.8);
-            p.line(bx + 8.0, by + 13.0, bx + 14.5, by + 5.0, Color::white(0.98), 1.8);
+            p.line(bx + 4.0, by + 9.0, bx + 8.0, by + 13.0, st.on_accent, 1.8);
+            p.line(bx + 8.0, by + 13.0, bx + 14.5, by + 5.0, st.on_accent, 1.8);
         }
-        p.text(
-            "Stretch the picture to fit",
-            &f.body,
-            bx + 28.0,
-            by - 3.0,
-            cw - 70.0,
-            24.0,
-            Align::Left,
-            Color::white(0.85),
-        );
+        p.text("Stretch the picture to fit", &f.body, bx + 28.0, by - 3.0, cw - 70.0, 24.0, Align::Left, st.ink(0.85));
         kit.hit(bx, by - 4.0, cw - 40.0, 26.0, T_DLG_STRETCH);
         kit.button(p, f, x + cw - 20.0 - 168.0, y + ch - 52.0, 80.0, 34.0, "Cancel", None, Look::Plain, T_DLG_CANCEL);
         kit.button(p, f, x + cw - 20.0 - 80.0, y + ch - 52.0, 80.0, 34.0, "OK", None, Look::Accent, T_DLG_OK);
@@ -692,88 +710,143 @@ impl Paint {
 
 impl App for Paint {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
-        // The bar: file, tools, size, colours, undo, zoom.
-        p.rrect(0.0, 0.0, w, BAR, 0.0, crate::theme::app_bar(Color(0.14, 0.14, 0.145, 1.0)));
-        let mut x = 8.0;
+        let st = super::style();
+        self.win = (w, h);
+        // The ribbon: a card along the top, its groups side by side, each
+        // named under it, hairlines between them, as Windows 11's Paint.
+        let r = st.r(BAR, 10.0);
+        st.surface(p, EDGE, EDGE, w - 2.0 * EDGE, BAR - 2.0 * EDGE, r, Depth::Overlay);
+        let (by, bh) = (16.0, 38.0);
+        let cap_y = by + bh + 6.0;
+        let mut x = EDGE + 10.0;
+        let group = |p: &Painter, x0: f32, x1: f32, name: &str| {
+            p.text(name, &f.small, x0, cap_y, x1 - x0, 18.0, Align::Center, st.ink(0.55));
+        };
+        let sep = |p: &Painter, x: f32| p.line(x, by + 2.0, x, cap_y + 14.0, st.line(), 1.0);
+        // File.
+        let g0 = x;
         for (id, g) in [(T_NEW, 0xE710), (T_OPEN, 0xE8E5), (T_SAVE, 0xE74E), (T_SAVE_AS, 0xE792)] {
-            kit.button(p, f, x, 14.0, 36.0, 36.0, "", Some(g), Look::Plain, id);
-            x += 38.0;
+            kit.button(p, f, x, by, 38.0, bh, "", Some(g), Look::Plain, id);
+            x += 40.0;
         }
-        p.line(x + 4.0, 18.0, x + 4.0, 46.0, Color::white(0.12), 1.0);
+        group(p, g0, x, "File");
+        sep(p, x + 5.0);
         x += 12.0;
+        // Undo and redo, by the file commands as Paint has them.
+        let g0 = x;
+        kit.button(p, f, x, by, 38.0, bh, "", Some(0xE7A7), Look::Plain, T_UNDO);
+        kit.button(p, f, x + 40.0, by, 38.0, bh, "", Some(0xE7A6), Look::Plain, T_REDO);
+        x += 80.0;
+        group(p, g0, x, "Edit");
+        sep(p, x + 5.0);
+        x += 12.0;
+        // Tools.
+        let g0 = x;
         for (i, (t, g, _)) in TOOLS.iter().enumerate() {
-            let look = if self.tool == *t { Look::Accent } else { Look::Plain };
+            let look = if self.tool == *t { Look::Chosen } else { Look::Plain };
             // Fill is drawn as a bucket of the colour in use: the icon font has none.
             let glyph = if *t == Tool::Fill { None } else { Some(*g) };
-            kit.button(p, f, x, 14.0, 36.0, 36.0, "", glyph, look, T_TOOL + i as u32);
+            kit.button(p, f, x, by, 38.0, bh, "", glyph, look, T_TOOL + i as u32);
             if *t == Tool::Fill {
-                bucket(p, x + 18.0, 32.0, colour_of(self.colour));
+                bucket(p, x + 19.0, by + bh / 2.0, colour_of(self.colour), st.ink(0.92));
             }
-            x += 38.0;
+            x += 40.0;
         }
         if matches!(self.tool, Tool::Rect | Tool::Ellipse) {
-            let look = if self.fill_shapes { Look::Accent } else { Look::Plain };
-            kit.button(
-                p,
-                f,
-                x,
-                14.0,
-                70.0,
-                36.0,
-                if self.fill_shapes { "Filled" } else { "Outline" },
-                None,
-                look,
-                T_FILLED,
-            );
-            x += 72.0;
+            let look = if self.fill_shapes { Look::Chosen } else { Look::Plain };
+            let label = if self.fill_shapes { "Filled" } else { "Outline" };
+            kit.button(p, f, x + 2.0, by, 74.0, bh, label, None, look, T_FILLED);
+            x += 78.0;
         }
-        p.line(x + 4.0, 18.0, x + 4.0, 46.0, Color::white(0.12), 1.0);
+        group(p, g0, x, "Tools");
+        sep(p, x + 5.0);
         x += 12.0;
-        kit.button(p, f, x, 14.0, 30.0, 36.0, "", Some(0xE738), Look::Plain, T_SIZE_DOWN);
-        p.circle(x + 50.0, 32.0, (self.size / 2.0).clamp(1.5, 14.0), Color::white(0.9));
-        p.text(&format!("{:.0}", self.size), &f.small, x + 32.0, 46.0, 36.0, 14.0, Align::Center, Color::white(0.5));
-        kit.button(p, f, x + 70.0, 14.0, 30.0, 36.0, "", Some(0xE710), Look::Plain, T_SIZE_UP);
-        x += 108.0;
-        // The colour in use, then the palette in two rows.
-        p.rrect(x, 14.0, 36.0, 36.0, 8.0, colour_of(self.colour));
-        p.stroke_rrect(x + 0.5, 14.5, 35.0, 35.0, 8.0, Color::white(0.4), 1.0);
-        x += 44.0;
+        // Size: smaller, a dot the size of the pen, bigger.
+        let g0 = x;
+        kit.button(p, f, x, by, 30.0, bh, "", Some(0xE738), Look::Plain, T_SIZE_DOWN);
+        let well = 40.0;
+        p.rrect(x + 33.0, by + 2.0, well, bh - 4.0, st.r(bh, 6.0), st.field());
+        p.circle(x + 33.0 + well / 2.0, by + bh / 2.0, (self.size / 2.0).clamp(1.5, 15.0), st.ink(0.9));
+        kit.button(p, f, x + 76.0, by, 30.0, bh, "", Some(0xE710), Look::Plain, T_SIZE_UP);
+        x += 106.0;
+        group(p, g0, x, &format!("Size {:.0} px", self.size));
+        sep(p, x + 5.0);
+        x += 12.0;
+        // Colours: the one in use, big, then the palette in two rows, then any colour.
+        let g0 = x;
+        let cur = colour_of(self.colour);
+        p.circle(x + 19.0, by + bh / 2.0, 17.0, cur);
+        p.stroke_circle(x + 19.0, by + bh / 2.0, 17.0, st.ink(0.25), 1.0);
+        p.stroke_circle(x + 19.0, by + bh / 2.0, 20.0, st.accent, 1.5);
+        x += 46.0;
         for (i, c) in PALETTE.iter().enumerate() {
-            let (cx, cy) = (x + (i / 2) as f32 * 22.0, 12.0 + (i % 2) as f32 * 22.0);
-            p.circle(cx + 9.0, cy + 9.0, 8.0, colour_of(*c));
-            p.stroke_circle(cx + 9.0, cy + 9.0, 8.0, Color::white(if *c == self.colour { 0.9 } else { 0.2 }), 1.0);
-            kit.hit(cx, cy, 20.0, 20.0, T_COLOUR + i as u32);
+            let (cx, cy) = (x + (i / 2) as f32 * 22.0 + 10.0, by + 8.0 + (i % 2) as f32 * 22.0);
+            let id = T_COLOUR + i as u32;
+            let (hot, _) = kit.lit(id);
+            let picked = *c == self.colour;
+            p.circle(cx, cy, if hot { 9.0 } else { 8.0 }, colour_of(*c));
+            p.stroke_circle(cx, cy, if hot { 9.0 } else { 8.0 }, st.ink(0.2), 1.0);
+            if picked {
+                p.stroke_circle(cx, cy, 11.0, st.accent, 1.5);
+            }
+            kit.hit(cx - 10.0, cy - 10.0, 20.0, 20.0, id);
         }
-        x += 7.0 * 22.0 + 4.0;
-        kit.button(p, f, x, 14.0, 36.0, 36.0, "", Some(0xE790), Look::Plain, T_MORE);
+        x += 7.0 * 22.0 + 2.0;
+        kit.button(p, f, x, by, 38.0, bh, "", Some(0xE790), Look::Plain, T_MORE);
+        x += 40.0;
+        group(p, g0, x, "Colours");
+        sep(p, x + 5.0);
+        x += 12.0;
         // The picture's own menu: resize canvas, paste, copy, rotate, flip.
-        kit.button(p, f, x + 40.0, 14.0, 36.0, 36.0, "", Some(0xE712), Look::Plain, T_IMAGE);
-        // Undo, redo and zoom on the right.
-        let rx = w - 4.0 * 38.0 - 8.0;
-        kit.button(p, f, rx, 14.0, 36.0, 36.0, "", Some(0xE7A7), Look::Plain, T_UNDO);
-        kit.button(p, f, rx + 38.0, 14.0, 36.0, 36.0, "", Some(0xE7A6), Look::Plain, T_REDO);
-        kit.button(p, f, rx + 76.0, 14.0, 36.0, 36.0, "", Some(0xE71F), Look::Plain, T_ZOOM_OUT);
-        kit.button(p, f, rx + 114.0, 14.0, 36.0, 36.0, "", Some(0xE8A3), Look::Plain, T_ZOOM_IN);
-        // The canvas, fitted (or at the zoom asked for), with a shadow.
-        let (aw, ah) = (w - 40.0, h - BAR - 56.0);
+        let g0 = x;
+        kit.button(p, f, x, by, 38.0, bh, "", Some(0xE7A8), Look::Plain, T_IMAGE);
+        x += 40.0;
+        group(p, g0, x, "Image");
+
+        // The workspace, sunk back, and the canvas on it, fitted (or at the
+        // zoom asked for), lifted off it by a soft shadow.
+        let (wx, wy, ww, wh) = workspace(w, h);
+        let well = if st.dark { Color(0.0, 0.0, 0.0, 0.22) } else { Color(0.0, 0.0, 0.0, 0.05) };
+        p.rrect(wx, wy, ww, wh, st.r(wh, 10.0), well);
+        let line = p.px(1.0);
+        p.stroke_rrect(wx + line / 2.0, wy + line / 2.0, ww - line, wh - line, st.r(wh, 10.0), st.line(), line);
+        let (ax, ay, aw, ah) = area(w, h);
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         let fit = (aw / cw).min(ah / ch).min(1.0);
         let s = if self.zoom > 0.0 { self.zoom } else { fit };
         let (dw, dh) = (cw * s, ch * s);
-        let (dx, dy) = (20.0 + (aw - dw).max(0.0) / 2.0, BAR + 20.0 + (ah - dh).max(0.0) / 2.0);
+        let (dx, dy) = (ax + (aw - dw).max(0.0) / 2.0, ay + (ah - dh).max(0.0) / 2.0);
         self.view = (dx, dy, s);
-        for i in 1..=8 {
-            let d = i as f32 * 1.5;
-            p.rrect(dx - d, dy - d + 3.0, dw + 2.0 * d, dh + 2.0 * d, d, Color(0.0, 0.0, 0.0, 0.05));
+        p.clip(wx + 1.0, wy + 1.0, ww - 2.0, wh - 2.0);
+        let shade = if st.dark { 0.07 } else { 0.035 };
+        for i in 1..=6 {
+            let d = i as f32 * 2.0;
+            p.rrect(
+                dx - d * 0.5,
+                dy - d * 0.5 + d * 0.6,
+                dw + d,
+                dh + d,
+                d,
+                Color(0.0, 0.0, 0.0, shade / (i as f32).sqrt()),
+            );
         }
         if self.bmp.is_none() {
             self.bmp = p.bitmap(self.canvas.w as u32, self.canvas.h as u32, &self.canvas.bytes());
         }
         if let Some(b) = &self.bmp {
-            p.clip(20.0, BAR + 20.0, aw, ah);
             p.image(b, dx, dy, dw, dh, 1.0);
-            p.unclip();
         }
+        p.stroke_rrect(dx - 0.5, dy - 0.5, dw + 1.0, dh + 1.0, 0.0, Color(0.0, 0.0, 0.0, 0.12), 1.0);
+        // The pen's outline where it would land, for the tools that paint.
+        if let (Some((px, py)), true) =
+            (self.pointer, matches!(self.tool, Tool::Pencil | Tool::Brush | Tool::Eraser) && self.floating.is_none())
+        {
+            let (sx, sy) = (dx + px * s, dy + py * s);
+            let rr = (self.size / 2.0 * s).max(2.0);
+            p.stroke_circle(sx, sy, rr, Color(0.0, 0.0, 0.0, 0.55), 1.0);
+            p.stroke_circle(sx, sy, rr + 1.0, Color::white(0.7), 1.0);
+        }
+        p.unclip();
         // A pasted picture, over the canvas, with a dashed edge to say it's loose.
         if let Some(fl) = &self.floating {
             if self.float_bmp.is_none() {
@@ -781,37 +854,53 @@ impl App for Paint {
             }
             let (fx, fy) = (dx + fl.at.0 * s, dy + fl.at.1 * s);
             let (fw, fh) = (fl.size.0 * s, fl.size.1 * s);
-            p.clip(20.0, BAR + 20.0, aw, ah);
+            p.clip(ax, ay, aw, ah);
             if let Some(b) = &self.float_bmp {
                 p.image(b, fx, fy, fw, fh, 1.0);
             }
-            p.stroke_rrect(fx - 0.5, fy - 0.5, fw + 1.0, fh + 1.0, 0.0, crate::theme::accent(), 1.5);
+            p.stroke_rrect(fx - 0.5, fy - 0.5, fw + 1.0, fh + 1.0, 0.0, st.accent, 1.5);
             p.unclip();
             // Handles to resize it by: the corners and the middle of each side.
             for i in (0..9).filter(|i| *i != 4) {
                 let (hx, hy) = (fx + fw * (i % 3) as f32 / 2.0, fy + fh * (i / 3) as f32 / 2.0);
                 p.circle(hx, hy, 6.5, Color::white(1.0));
-                p.circle(hx, hy, 4.5, crate::theme::accent());
+                p.circle(hx, hy, 4.5, st.accent);
             }
         }
+
+        // The status line: the picture, where the pointer is, its size; the zoom at the right.
+        let sy = h - STATUS;
         let name = self
             .path
             .as_ref()
             .and_then(|p| p.file_name())
             .map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
-        let status = format!(
-            "{}{name}   \u{b7}   {} \u{d7} {}   \u{b7}   {:.0}%",
-            if self.dirty { "\u{2022} " } else { "" },
-            self.canvas.w,
-            self.canvas.h,
-            s * 100.0
-        );
-        let status = if self.floating.is_some() {
-            format!("{status}   \u{b7}   Drag the picture into place or by its handles to resize it (Shift for any shape), Enter puts it down, Esc drops it")
-        } else {
-            status
-        };
-        p.text(&status, &f.small, 20.0, h - 28.0, w - 40.0, 24.0, Align::Left, Color::white(0.5));
+        let mut parts: Vec<(u32, String)> =
+            vec![(0xE8A5, format!("{}{name}", if self.dirty { "\u{2022} " } else { "" }))];
+        if let Some((px, py)) = self.pointer {
+            parts.push((0xE7C9, format!("{}, {} px", px.floor() as i32, py.floor() as i32)));
+        }
+        parts.push((0xE740, format!("{} \u{d7} {} px", self.canvas.w, self.canvas.h)));
+        if self.floating.is_some() {
+            parts.push((
+                0xE7C3,
+                "Drag into place or by its handles (Shift: any shape), Enter puts it down, Esc drops it".into(),
+            ));
+        }
+        let mut tx = EDGE + 8.0;
+        for (g, t) in &parts {
+            if let (Some(font), Some(c)) = (&f.icons, char::from_u32(*g)) {
+                p.text(&c.to_string(), font, tx, sy, 16.0, STATUS, Align::Center, st.ink(0.55));
+            }
+            tx += 22.0;
+            p.text(t, &f.small, tx, sy, (w - tx - 220.0).max(40.0), STATUS, Align::Left, st.ink(0.65));
+            tx += p.measure(t, &f.small) + 20.0;
+        }
+        let zx = w - EDGE - 196.0;
+        kit.button(p, f, zx, sy + 3.0, 30.0, 28.0, "", Some(0xE71F), Look::Plain, T_ZOOM_OUT);
+        p.text(&format!("{:.0}%", s * 100.0), &f.small, zx + 30.0, sy, 56.0, STATUS, Align::Center, st.ink(0.8));
+        kit.button(p, f, zx + 86.0, sy + 3.0, 30.0, 28.0, "", Some(0xE8A3), Look::Plain, T_ZOOM_IN);
+        kit.button(p, f, zx + 120.0, sy + 3.0, 76.0, 28.0, "Fit", Some(0xE9A6), Look::Plain, T_FIT);
         if let Some(d) = &self.dialog {
             self.draw_dialog(p, f, w, h, kit, d);
         }
@@ -839,7 +928,10 @@ impl App for Paint {
         }
         // A pasted picture is put down before anything else happens (undo drops it).
         if self.floating.is_some()
-            && !matches!(id, T_ZOOM_OUT | T_ZOOM_IN | T_SIZE_DOWN | T_SIZE_UP | T_FILLED | T_MORE | T_IMAGE | T_UNDO)
+            && !matches!(
+                id,
+                T_ZOOM_OUT | T_ZOOM_IN | T_FIT | T_SIZE_DOWN | T_SIZE_UP | T_FILLED | T_MORE | T_IMAGE | T_UNDO
+            )
             && !(T_COLOUR..T_COLOUR + 14).contains(&id)
         {
             self.commit();
@@ -886,6 +978,7 @@ impl App for Paint {
             }
             T_ZOOM_OUT => self.zoom = (if self.zoom > 0.0 { self.zoom } else { self.view.2 } / 1.25).max(0.05),
             T_ZOOM_IN => self.zoom = (if self.zoom > 0.0 { self.zoom } else { self.view.2 } * 1.25).min(16.0),
+            T_FIT => self.zoom = 0.0,
             T_SIZE_DOWN => self.size = (self.size - if self.size > 10.0 { 4.0 } else { 1.0 }).max(1.0),
             T_SIZE_UP => self.size = (self.size + if self.size >= 10.0 { 4.0 } else { 1.0 }).min(80.0),
             T_FILLED => self.fill_shapes = !self.fill_shapes,
@@ -903,6 +996,30 @@ impl App for Paint {
 
     fn mouse(&mut self, ev: Mouse, x: f32, y: f32, _: &Ctx) -> bool {
         let at = self.to_canvas(x, y);
+        // Where the pointer is on the canvas, for the status line and the
+        // pen's outline: a redraw only when it moves a whole canvas pixel (or
+        // leaves the canvas).
+        let (wx, wy, ww, wh) = workspace(self.win.0, self.win.1);
+        let over = x >= wx
+            && y >= wy
+            && x < wx + ww
+            && y < wy + wh
+            && at.0 >= 0.0
+            && at.1 >= 0.0
+            && at.0 < self.canvas.w as f32
+            && at.1 < self.canvas.h as f32;
+        let was = self.pointer;
+        self.pointer = over.then_some(at);
+        let moved = match (was, self.pointer) {
+            (Some(a), Some(b)) => {
+                a.0.floor() != b.0.floor()
+                    || a.1.floor() != b.1.floor()
+                    || matches!(self.tool, Tool::Pencil | Tool::Brush | Tool::Eraser)
+                        && ((a.0 - b.0).abs() + (a.1 - b.1).abs()) * self.view.2 >= 1.0
+            }
+            (None, None) => false,
+            _ => true,
+        };
         let r = self.size / 2.0;
         let c = if self.tool == Tool::Eraser { 0xFFFFFF } else { self.colour };
         if self.dialog.is_some() {
@@ -917,10 +1034,8 @@ impl App for Paint {
                         fl.resize = Some((i, (fl.at.0, fl.at.1, fl.at.0 + fl.size.0, fl.at.1 + fl.size.1)));
                         return true;
                     }
-                    let inside = at.0 >= fl.at.0
-                        && at.1 >= fl.at.1
-                        && at.0 < fl.at.0 + fl.size.0
-                        && at.1 < fl.at.1 + fl.size.1;
+                    let inside =
+                        at.0 >= fl.at.0 && at.1 >= fl.at.1 && at.0 < fl.at.0 + fl.size.0 && at.1 < fl.at.1 + fl.size.1;
                     if inside {
                         fl.grab = Some((at.0 - fl.at.0, at.1 - fl.at.1));
                         return true;
@@ -977,7 +1092,7 @@ impl App for Paint {
                 true
             }
             Mouse::Move => {
-                let Some((from, last)) = self.drag else { return false };
+                let Some((from, last)) = self.drag else { return moved };
                 match self.tool {
                     Tool::Pencil | Tool::Brush | Tool::Eraser => {
                         self.canvas.stroke(last, at, r, c, self.tool == Tool::Brush);
@@ -1097,12 +1212,15 @@ impl App for Paint {
     fn closing(&mut self, _: &Ctx) -> bool {
         self.keep_going()
     }
+
+    fn leave(&mut self) -> bool {
+        self.pointer.take().is_some()
+    }
 }
 
 /// The Fill tool's icon: a bucket tipped to pour, a drop of the colour in use
 /// coming out of it.
-fn bucket(p: &Painter, cx: f32, cy: f32, paint: Color) {
-    let ink = Color::white(0.95);
+fn bucket(p: &Painter, cx: f32, cy: f32, paint: Color, ink: Color) {
     p.rotated(20.0, cx - 1.0, cy + 1.0, || {
         // The handle, an arch over the rim.
         p.line(cx - 7.5, cy - 4.0, cx - 4.5, cy - 9.5, ink, 1.4);
@@ -1153,6 +1271,8 @@ pub fn run(file: Option<String>) {
             floating: None,
             float_bmp: None,
             dialog: None,
+            pointer: None,
+            win: (1280.0, 820.0),
         };
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             p.open(PathBuf::from(f));

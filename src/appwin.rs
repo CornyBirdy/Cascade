@@ -13,6 +13,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
 use crate::gfx::{Color, Fonts, Gfx, Painter};
 
 /// An app window's background, and its title bar's (the same colour; layered,
@@ -95,14 +98,191 @@ pub fn create(class: PCWSTR, title: &str, w: i32, h: i32, proc: WNDPROC) -> Opti
             None,
         )
         .ok()?;
-        let dark = BOOL(1);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
-        let caption = COLORREF(caption());
-        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), &caption as *const _ as *const _, 4);
+        frame_colours(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         Some(hwnd)
     }
+}
+
+/// The title bar's colours: dark, in the app's colour (or, for an app that
+/// follows the apps' look, light or dark as it is, in its backdrop's colour).
+fn frame_colours(hwnd: HWND) {
+    let (dark, caption) = if styled() {
+        let s = crate::theme::app();
+        (s.dark, s.caption())
+    } else {
+        (true, caption())
+    };
+    unsafe {
+        let dark = BOOL(dark as i32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        let caption = COLORREF(caption);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWINDOWATTRIBUTE(35), &caption as *const _ as *const _, 4);
+    }
+}
+
+// ------------------------------------------------------ the apps' look --
+//
+// Apps that draw with `theme::app()` (Calculator, Clock, Notepad, Paint and
+// the rest, and the photo viewer) say so with `follow_style` before their
+// window is made; the Disk viewer, the tools and the lighting pane keep the
+// dark look they were drawn for.
+
+static STYLED: AtomicBool = AtomicBool::new(false);
+
+/// This process's window follows the apps' look (`theme::app`).
+pub fn follow_style() {
+    STYLED.store(true, Ordering::Relaxed);
+    crate::menu::set_light(!crate::theme::app().dark);
+}
+
+fn styled() -> bool {
+    STYLED.load(Ordering::Relaxed)
+}
+
+/// Mica's picture: the screen it's for, whether it's for Liquid Glass (which
+/// keeps more of the wallpaper's colour), and the blurred wallpaper (BGRA).
+type MicaPic = (RECT, bool, u32, u32, Vec<u8>);
+static MICA: Mutex<Option<MicaPic>> = Mutex::new(None);
+static MICA_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// The wallpaper of `screen`, a sixteenth of its size, blurred, and mostly
+/// grey as Mica is (less so for Liquid Glass).
+fn mica_picture(screen: RECT, glass: bool) -> Option<MicaPic> {
+    let (w, h) = (((screen.right - screen.left) / 16).max(8), ((screen.bottom - screen.top) / 16).max(8));
+    let mut px = crate::wallpaper::thumbnail(w, h)?;
+    for _ in 0..3 {
+        box_blur(&mut px, w as usize, h as usize, 3);
+    }
+    let grey = if glass { 1 } else { 3 };
+    for p in px.as_chunks_mut::<4>().0 {
+        let l = (p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) / 256;
+        for c in p.iter_mut().take(3) {
+            *c = ((l * grey + *c as u32) / (grey + 1)) as u8;
+        }
+    }
+    Some((screen, glass, w as u32, h as u32, px))
+}
+
+/// A box blur of `radius` over BGRA pixels, across then down.
+fn box_blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
+    let mut line: Vec<[u32; 4]> = Vec::new();
+    for (len, step, count, stride) in [(w, 4, h, w * 4), (h, w * 4, w, 4)] {
+        for n in 0..count {
+            let base = n * stride;
+            line.clear();
+            line.extend((0..len).map(|i| {
+                let o = base + i * step;
+                [px[o] as u32, px[o + 1] as u32, px[o + 2] as u32, px[o + 3] as u32]
+            }));
+            for i in 0..len {
+                let (a, b) = (i.saturating_sub(radius), (i + radius).min(len - 1));
+                let mut sum = [0u32; 4];
+                for v in &line[a..=b] {
+                    for c in 0..4 {
+                        sum[c] += v[c];
+                    }
+                }
+                let o = base + i * step;
+                for c in 0..4 {
+                    px[o + c] = (sum[c] / (b - a + 1) as u32) as u8;
+                }
+            }
+        }
+    }
+}
+
+/// The window's backdrop in the apps' look: Windows 11's Mica (the
+/// wallpaper of the screen it's on, blurred and washed over, lying still as
+/// the window moves) where Windows has transparency on, otherwise the
+/// window's plain colour. The picture is made on a thread the first time;
+/// until it's there the backdrop is plain.
+pub fn backdrop(p: &Painter, hwnd: HWND, w: f32, h: f32) {
+    let s = crate::theme::app();
+    p.rrect(0.0, 0.0, w, h, 0.0, s.window);
+    if !s.mica {
+        return;
+    }
+    let screen = unsafe {
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        mi.rcMonitor
+    };
+    let mica = MICA.lock().unwrap_or_else(|e| e.into_inner());
+    match mica.as_ref() {
+        Some((at, glass, bw, bh, px)) if *at == screen && *glass == s.glass => {
+            if let Some(bmp) = p.bitmap(*bw, *bh, px) {
+                let mut origin = POINT::default();
+                unsafe {
+                    let _ = ClientToScreen(hwnd, &mut origin);
+                }
+                let k = scale(hwnd);
+                p.image(
+                    &bmp,
+                    (screen.left - origin.x) as f32 / k,
+                    (screen.top - origin.y) as f32 / k,
+                    (screen.right - screen.left) as f32 / k,
+                    (screen.bottom - screen.top) as f32 / k,
+                    1.0,
+                );
+                p.rrect(0.0, 0.0, w, h, 0.0, s.mica_tint);
+            }
+        }
+        _ => {
+            if !MICA_BUSY.swap(true, Ordering::AcqRel) {
+                let (hwnd, glass) = (hwnd.0 as isize, s.glass);
+                std::thread::spawn(move || {
+                    let made = mica_picture(screen, glass);
+                    *MICA.lock().unwrap_or_else(|e| e.into_inner()) = made;
+                    MICA_BUSY.store(false, Ordering::Release);
+                    unsafe {
+                        let _ = InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Keeps a window that follows the apps' look up to date: called with each
+/// of its messages, it reads the look again when the window comes to the
+/// front or Windows' mode, accent or wallpaper changes (repainting it and
+/// its title bar if anything's different), and repaints Mica as the window
+/// moves. True if the look changed (an app with native controls recolours them).
+pub fn style_message(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
+    let reload = match m {
+        WM_ACTIVATE => wp.0 & 0xFFFF != 0,
+        WM_DWMCOLORIZATIONCOLORCHANGED => true,
+        WM_SETTINGCHANGE => {
+            let what = if lp.0 != 0 {
+                unsafe { PCWSTR(lp.0 as *const u16).to_string() }.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if wp.0 == SPI_SETDESKWALLPAPER.0 as usize {
+                *MICA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                redraw(hwnd);
+            }
+            what == "ImmersiveColorSet"
+        }
+        WM_MOVE | WM_DISPLAYCHANGE | WM_DPICHANGED if crate::theme::app().mica => {
+            redraw(hwnd);
+            false
+        }
+        _ => false,
+    };
+    if reload && crate::theme::reload_app() {
+        crate::menu::set_light(!crate::theme::app().dark);
+        frame_colours(hwnd);
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+        }
+        return true;
+    }
+    false
 }
 
 /// The window's scale (1.0 at 100%).
@@ -130,10 +310,15 @@ pub fn paint(hwnd: HWND, gfx: &mut Gfx, draw: impl FnOnce(&Painter, &Fonts, f32,
         let _ = GetClientRect(hwnd, &mut r);
         let k = scale(hwnd);
         let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-        if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, bg()).is_ok() {
+        let clear = if styled() { crate::theme::app().window } else { bg() };
+        if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, clear).is_ok() {
             {
                 let p = gfx.painter();
-                draw(&p, &gfx.fonts, pw as f32 / k, ph as f32 / k);
+                let (w, h) = (pw as f32 / k, ph as f32 / k);
+                if styled() {
+                    backdrop(&p, hwnd, w, h);
+                }
+                draw(&p, &gfx.fonts, w, h);
             }
             let _ = gfx.end();
         }

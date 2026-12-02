@@ -8,8 +8,10 @@
 //! are springs: each lags where the window has gone, the farther from where
 //! it's held the more, and swings back. The real window is see-through
 //! meanwhile (it still moves, under it) and comes back once the wobble has
-//! settled. Windows that draw themselves see-through already, maximised
-//! ones and very big ones are left as they are.
+//! settled. Windows cut to an odd shape of their own, maximised ones and
+//! very big ones are left as they are; one cut to a plain rectangle (as
+//! some apps that draw their own title bar are) wobbles, and gets its
+//! rectangle back after.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
@@ -48,36 +50,81 @@ pub(crate) fn busy() -> bool {
     WINDOW.load(Ordering::Acquire) != 0
 }
 
+/// Writes `what` to cascade.log, once per run of Cascade for each kind of
+/// thing (`kind`), so a wobble that doesn't happen says why.
+fn note(kind: &'static str, what: impl FnOnce() -> String) {
+    static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut said) = SAID.lock() else { return };
+    if !said.contains(&kind) {
+        said.push(kind);
+        drop(said);
+        crate::config::log(&format!("wobbly windows: {}", what()));
+    }
+}
+
+/// The class name of `h`, for the log.
+fn class_of(h: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// The window's own region, if it has one: Err for a shape that isn't a
+/// plain rectangle (which a wobble would lose), Ok(Some(box)) for a plain
+/// rectangle (in window coordinates), Ok(None) for none.
+fn region_of(h: HWND) -> Result<Option<RECT>, ()> {
+    unsafe {
+        let probe = CreateRectRgn(0, 0, 0, 0);
+        let kind = GetWindowRgn(h, probe);
+        let mut b = RECT::default();
+        let _ = GetRgnBox(probe, &mut b);
+        let _ = DeleteObject(probe.into());
+        match kind {
+            // ERROR: it has none.
+            GDI_REGION_TYPE(0) => Ok(None),
+            SIMPLEREGION => Ok(Some(b)),
+            _ => Err(()),
+        }
+    }
+}
+
 /// A window began moving (a drag by its title bar, or super drag).
 pub fn start(window: HWND) {
-    if !ON.load(Ordering::Relaxed) || WINDOW.load(Ordering::Acquire) != 0 {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    if WINDOW.load(Ordering::Acquire) != 0 {
+        // The last one is still settling (it comes back when it's still).
         return;
     }
     unsafe {
         if IsZoomed(window).as_bool() || !IsWindowVisible(window).as_bool() {
             return;
         }
-        // A window that shapes itself already (its own region) is left alone:
-        // hiding it takes its region.
-        let probe = CreateRectRgn(0, 0, 0, 0);
-        let shaped = GetWindowRgn(window, probe) != GDI_REGION_TYPE(0);
-        let _ = DeleteObject(probe.into());
-        // One with admin rights can't be touched from here.
-        if shaped || crate::helper::window_above_us(window) {
-            return;
-        }
+    }
+    // A window that cuts itself to a shape of its own is left alone: hiding
+    // it takes its region, and its picture wouldn't have that shape.
+    let Ok(region) = region_of(window) else {
+        note("shaped", || format!("left \"{}\" alone: it's cut to a shape of its own", class_of(window)));
+        return;
+    };
+    // One with admin rights can't be touched from here.
+    if crate::helper::window_above_us(window) {
+        note("admin", || format!("left \"{}\" alone: it runs as admin", class_of(window)));
+        return;
     }
     let r = rect_of(window);
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     // Up to about a 2560x1600 window: bigger ones cost too much to redraw each frame.
     if w < 80 || h < 60 || (w as i64 * h as i64) > 5_200_000 {
+        note("size", || format!("left \"{}\" alone: {w}x{h} is too small or too big", class_of(window)));
         return;
     }
     let hv = window.0 as isize;
     WINDOW.store(hv, Ordering::Release);
     RELEASED.store(false, Ordering::Release);
     std::thread::spawn(move || {
-        run(hv);
+        run(hv, region);
         WINDOW.store(0, Ordering::Release);
     });
 }
@@ -97,6 +144,12 @@ fn rect_of(h: HWND) -> RECT {
 
 /// The window's picture now (BGRA, opaque), as big as its window rect.
 pub(crate) fn snapshot(h: HWND, w: i32, ht: i32) -> Option<Vec<u8>> {
+    snapshot_cut(h, w, ht, None)
+}
+
+/// As `snapshot`, for a window cut to the plain rectangle `region` (window
+/// coordinates), which Windows doesn't round the corners of.
+fn snapshot_cut(h: HWND, w: i32, ht: i32, region: Option<RECT>) -> Option<Vec<u8>> {
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
@@ -138,13 +191,16 @@ pub(crate) fn snapshot(h: HWND, w: i32, ht: i32) -> Option<Vec<u8>> {
             &mut fr as *mut RECT as *mut _,
             std::mem::size_of::<RECT>() as u32,
         );
-        let (l, t, r, b) = if got.is_ok() {
+        let (mut l, mut t, mut r, mut b) = if got.is_ok() {
             (fr.left - wr.left, fr.top - wr.top, fr.right - wr.left, fr.bottom - wr.top)
         } else {
             (0, 0, w, ht)
         };
+        if let Some(c) = region {
+            (l, t, r, b) = (l.max(c.left), t.max(c.top), r.min(c.right), b.min(c.bottom));
+        }
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(h).max(96) as f32 / 96.0;
-        let radius = if win11() { 8.0 * dpi } else { 0.0 };
+        let radius = if win11() && region.is_none() { 8.0 * dpi } else { 0.0 };
         for y in 0..ht {
             for x in 0..w {
                 let i = ((y * w + x) * 4) as usize;
@@ -222,12 +278,34 @@ pub(crate) fn hide(h: HWND, hidden: bool) {
     }
 }
 
-fn run(hv: isize) {
+/// Shows a window hidden by `hide` again, with the plain rectangle it was
+/// cut to before (`region`, window coordinates), if it had one.
+fn unhide(h: HWND, region: Option<RECT>) {
+    let Some(c) = region else {
+        hide(h, false);
+        return;
+    };
+    unsafe {
+        let rgn = CreateRectRgn(c.left, c.top, c.right, c.bottom);
+        if SetWindowRgn(h, Some(rgn), true) == 0 {
+            let _ = DeleteObject(rgn.into());
+        }
+        let _ = RedrawWindow(Some(h), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+    }
+}
+
+fn run(hv: isize, region: Option<RECT>) {
     let window = HWND(hv as *mut _);
     let start = rect_of(window);
     let (w, h) = (start.right - start.left, start.bottom - start.top);
-    let Some(px) = snapshot(window, w, h) else { return };
-    let Ok(mut gfx) = Gfx::new() else { return };
+    let Some(px) = snapshot_cut(window, w, h, region) else {
+        note("picture", || format!("couldn't take a picture of \"{}\"", class_of(window)));
+        return;
+    };
+    let Ok(mut gfx) = Gfx::new() else {
+        note("gfx", || "couldn't start drawing (Direct2D)".into());
+        return;
+    };
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return };
         let instance: HINSTANCE = module.into();
@@ -254,6 +332,7 @@ fn run(hv: isize) {
             Some(instance),
             None,
         ) else {
+            note("overlay", || "couldn't make the window the picture wobbles on".into());
             return;
         };
         // The grid: each point's offset from where it rests, and its speed.
@@ -372,6 +451,7 @@ fn run(hv: isize) {
                 let _ = ShowWindow(over, SW_SHOWNOACTIVATE);
                 hide(window, true);
                 shown = true;
+                note("first", || format!("wobbling \"{}\" ({w}x{h})", class_of(window)));
             }
             // Let go and still (or too long at it): done.
             // Let go: the drag's end said so, or the button's up (super drag has no end event).
@@ -394,7 +474,7 @@ fn run(hv: isize) {
             std::thread::sleep(Duration::from_millis(8));
         }
         if shown {
-            hide(window, false);
+            unhide(window, region);
         }
         let _ = DestroyWindow(over);
     }

@@ -524,7 +524,8 @@ impl App for Camera {
             );
         }
         // The side: switch, mirror and timer up top; the shutter in the middle; the last shot below.
-        p.rrect(vw, 0.0, side, h, 0.0, crate::theme::app_sunken(Color(0.09, 0.09, 0.095, 1.0)));
+        let st = super::style();
+        p.rrect(vw, 0.0, side, h, 0.0, st.sunken);
         let cx = vw + side / 2.0;
         if self.list.len() > 1 {
             kit.round(p, f, cx, 40.0, 20.0, 0xE89E, Look::Plain, SWITCH);
@@ -532,7 +533,7 @@ impl App for Camera {
         kit.round(p, f, cx, 90.0, 20.0, 0xE8AB, if self.mirror { Look::Accent } else { Look::Plain }, MIRROR);
         kit.round(p, f, cx, 140.0, 20.0, 0xE916, if self.timer > 0 { Look::Accent } else { Look::Plain }, TIMER);
         if self.timer > 0 {
-            p.text(&format!("{} s", self.timer), &f.small, vw, 164.0, side, 18.0, Align::Center, Color::white(0.6));
+            p.text(&format!("{} s", self.timer), &f.small, vw, 164.0, side, 18.0, Align::Center, st.ink(0.6));
         }
         kit.round(p, f, cx, 200.0, 20.0, 0xE713, Look::Plain, SETTINGS);
         let mid = h / 2.0;
@@ -558,7 +559,7 @@ impl App for Camera {
             SHUTTER,
         );
         let label = if self.video_mode { "Video" } else { "Photo" };
-        p.text(label, &f.small, vw, mid + 36.0, side, 18.0, Align::Center, Color::white(0.6));
+        p.text(label, &f.small, vw, mid + 36.0, side, 18.0, Align::Center, st.ink(0.6));
         if self.last.is_some() {
             kit.round(p, f, cx, h - 100.0, 22.0, 0xE91B, Look::Plain, LAST);
         }

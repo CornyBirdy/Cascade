@@ -12,8 +12,9 @@ use windows::core::w;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
-use super::{panel, App, Ctx, Kit, Look};
+use super::{style, App, Ctx, Kit, Look};
 use crate::gfx::{Align, Color, Fonts, Painter};
+use crate::theme::Depth;
 
 fn folder() -> PathBuf {
     let base =
@@ -143,7 +144,8 @@ const SHOW: u32 = 500;
 
 impl App for Recorder {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
-        let accent = crate::theme::accent();
+        let st = style();
+        let accent = st.accent;
         let recording = self.stop.is_some();
         // The big button, the time and the meter.
         let (cx, cy) = (w / 2.0, 150.0);
@@ -168,43 +170,43 @@ impl App for Recorder {
         } else {
             "Press to record".into()
         };
-        p.text(&label, &f.title, 0.0, cy + 60.0, w, 30.0, Align::Center, Color::white(0.9));
+        p.text(&label, &f.title, 0.0, cy + 60.0, w, 30.0, Align::Center, st.ink(0.9));
         let bars = self.meter.len();
         let bw = 4.0;
         let total = bars as f32 * (bw + 2.0);
         for (i, v) in self.meter.iter().enumerate() {
             let bh = (v * 60.0).max(2.0);
             let x = cx - total / 2.0 + i as f32 * (bw + 2.0);
-            p.rrect(x, cy + 130.0 - bh / 2.0, bw, bh, 2.0, if recording { accent } else { Color::white(0.2) });
+            p.rrect(x, cy + 130.0 - bh / 2.0, bw, bh, 2.0, if recording { accent } else { st.wash(0.2) });
         }
         if let Some(e) = &self.error {
-            p.text(e, &f.small, 0.0, cy + 172.0, w, 18.0, Align::Center, Color(1.0, 0.55, 0.5, 1.0));
+            p.text(
+                e,
+                &f.small,
+                0.0,
+                cy + 172.0,
+                w,
+                18.0,
+                Align::Center,
+                if st.dark { Color(1.0, 0.55, 0.5, 1.0) } else { Color(0.75, 0.15, 0.1, 1.0) },
+            );
         }
         // The recordings.
         let top = 360.0;
-        p.text("Recordings", &f.title, 24.0, top, w - 48.0, 26.0, Align::Left, Color::white(0.92));
+        p.text("Recordings", &f.title, 24.0, top, w - 48.0, 26.0, Align::Left, st.ink(0.92));
         if self.list.is_empty() {
-            p.text("None yet", &f.small, 24.0, top + 32.0, w - 48.0, 20.0, Align::Left, Color::white(0.45));
+            p.text("None yet", &f.small, 24.0, top + 32.0, w - 48.0, 20.0, Align::Left, st.ink(0.45));
         }
         for (i, (path, size)) in self.list.iter().enumerate() {
             let y = top + 34.0 + i as f32 * 50.0;
             if y > h - 50.0 {
                 break;
             }
-            p.rrect(24.0, y, w - 48.0, 44.0, 8.0, panel());
+            st.surface(p, 24.0, y, w - 48.0, 44.0, st.r(44.0, 8.0), Depth::Raised);
             let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            p.text(&name, &f.body, 40.0, y, w - 220.0, 44.0, Align::Left, Color::white(0.9));
+            p.text(&name, &f.body, 40.0, y, w - 220.0, 44.0, Align::Left, st.ink(0.9));
             // Its length: 16-bit samples at the format in the header (near enough from the size).
-            p.text(
-                &crate::appwin::size_text(*size),
-                &f.small,
-                w - 230.0,
-                y,
-                80.0,
-                44.0,
-                Align::Right,
-                Color::white(0.5),
-            );
+            p.text(&crate::appwin::size_text(*size), &f.small, w - 230.0, y, 80.0, 44.0, Align::Right, st.ink(0.5));
             let id = i as u32;
             kit.round(p, f, w - 126.0, y + 22.0, 15.0, 0xE768, Look::Plain, PLAY + id);
             kit.round(p, f, w - 90.0, y + 22.0, 15.0, 0xE8B7, Look::Plain, SHOW + id);

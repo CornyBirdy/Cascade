@@ -60,6 +60,10 @@ super_drag = true
 animations = true
 # Windows go into their taskbar button when minimised, and come back out of it.
 min_animation = true
+# How they go in and come out: windows (shrink into the button and fade) or
+# mac (the genie: the window pours into its button).
+min_style = windows
+restore_style = windows
 # Cascade's menus (in Files and everywhere) fade and slide in, and their highlight glides.
 menu_animation = true
 # Windows bend like jelly while you drag them about.
@@ -427,6 +431,10 @@ pub struct Config {
     /// The master switch over every animation (minimise, snap, menus, wobbly windows).
     pub animations: bool,
     pub min_animation: bool,
+    /// How windows go into their taskbar button: `windows` or `mac` (the genie).
+    pub min_style: String,
+    /// How they come back out of it: `windows` or `mac`.
+    pub restore_style: String,
     pub menu_animation: bool,
     pub wobbly: bool,
     pub wobbly_strength: f32,
@@ -590,6 +598,8 @@ impl Default for Config {
             super_drag: true,
             animations: true,
             min_animation: true,
+            min_style: "windows".into(),
+            restore_style: "windows".into(),
             menu_animation: true,
             wobbly: false,
             wobbly_strength: 1.0,
@@ -898,6 +908,8 @@ impl Config {
                 "super_drag" => set_b(&mut c.super_drag),
                 "animations" => set_b(&mut c.animations),
                 "min_animation" => set_b(&mut c.min_animation),
+                "min_style" if matches!(v, "windows" | "mac") => c.min_style = v.into(),
+                "restore_style" if matches!(v, "windows" | "mac") => c.restore_style = v.into(),
                 "menu_animation" => set_b(&mut c.menu_animation),
                 "wobbly" => set_b(&mut c.wobbly),
                 "wobbly_strength" => set_f(&mut c.wobbly_strength, 0.3, 2.0),
@@ -1108,6 +1120,8 @@ impl Config {
             "super_drag" => b(self.super_drag),
             "animations" => b(self.animations),
             "min_animation" => b(self.min_animation),
+            "min_style" => self.min_style.clone(),
+            "restore_style" => self.restore_style.clone(),
             "menu_animation" => b(self.menu_animation),
             "wobbly" => b(self.wobbly),
             "wobbly_strength" => self.wobbly_strength.to_string(),

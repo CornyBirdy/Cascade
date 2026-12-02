@@ -477,8 +477,13 @@ impl State {
         let Some(mut gfx) = self.gfx.take() else { return };
         let hwnd = self.hwnd;
         appwin::paint(hwnd, &mut gfx, |p, f, w, h| {
-            p.rrect(0.0, 0.0, w, h, 0.0, Color(0.06, 0.06, 0.065, 1.0));
+            let st = crate::theme::app();
             let full = self.fullscreen.is_some();
+            // Full screen, the picture on black; otherwise on the window's
+            // backdrop (Mica, or the plain colour), as Photos has it.
+            if full {
+                p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 1.0));
+            }
             let area_h = if full { h } else { h - BAR_H };
             match (&self.bmp, &self.pic) {
                 (Some(b), Some(pic)) => {
@@ -492,22 +497,23 @@ impl State {
                 _ => {
                     let msg =
                         if self.failed { "Windows can't read this picture (a codec may be missing)." } else { "" };
-                    p.text(msg, &f.body, 0.0, area_h / 2.0 - 10.0, w, 20.0, Align::Center, Color::white(0.6));
+                    p.text(msg, &f.body, 0.0, area_h / 2.0 - 10.0, w, 20.0, Align::Center, st.ink(0.6));
                 }
             }
             if full {
                 return;
             }
             // The bar: name, size, where in the folder, zoom.
-            p.rrect(0.0, h - BAR_H, w, BAR_H, 0.0, crate::theme::app_sunken(Color(0.11, 0.11, 0.115, 1.0)));
+            p.rrect(0.0, h - BAR_H, w, BAR_H, 0.0, st.sunken);
+            p.line(0.0, h - BAR_H, w, h - BAR_H, st.line(), 1.0);
             let name =
                 self.path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let dims = self.pic.as_ref().map(|p| format!("{} \u{d7} {}", p.full.0, p.full.1)).unwrap_or_default();
             let zoom = format!("{:.0}%", self.scale(w, h) * appwin::scale(self.hwnd) * 100.0);
             let info =
                 format!("{name}    {dims}    {}    {} of {}", size_text(self.bytes), self.at + 1, self.files.len());
-            p.text(&info, &f.small, 14.0, h - BAR_H, w - 120.0, BAR_H, Align::Left, Color::white(0.7));
-            p.text(&zoom, &f.small, w - 100.0, h - BAR_H, 86.0, BAR_H, Align::Right, Color::white(0.7));
+            p.text(&info, &f.small, 14.0, h - BAR_H, w - 120.0, BAR_H, Align::Left, st.ink(0.7));
+            p.text(&zoom, &f.small, w - 100.0, h - BAR_H, 86.0, BAR_H, Align::Right, st.ink(0.7));
         });
         self.gfx = Some(gfx);
     }
@@ -554,6 +560,7 @@ unsafe fn save_rotated(path: &Path, turns: u8) -> Option<()> {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    appwin::style_message(hwnd, m, wp, lp);
     match m {
         WM_PAINT => {
             if with(|s| s.paint()).is_none() {
@@ -667,6 +674,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// `cascade.exe --view <picture>`.
 pub fn run(path: Option<String>) {
     appwin::init();
+    appwin::follow_style();
     let Some(path) = path.map(PathBuf::from) else { return };
     let Ok(gfx) = Gfx::new() else { return };
     let Some(hwnd) = appwin::create(w!("CascadePhotos"), "Photos", 1100, 760, Some(proc)) else { return };
