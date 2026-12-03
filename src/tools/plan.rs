@@ -666,7 +666,7 @@ pub fn picture_summary(tool: &str, o: &Opts) -> String {
             "{} \u{b7} quality {q} (JPG and WebP; PNG, BMP, TIFF and GIF don't lose quality)",
             get(o, "format").to_uppercase()
         ),
-        _ => String::new(),
+        _ => format!("JPG saved at quality {q} (PNG stays lossless); the size is what you choose above"),
     }
 }
 
@@ -745,7 +745,7 @@ pub fn describe(tool: &str, o: &Opts) -> Option<String> {
         }
         "convert-audio" | "extract-audio" => Some(audio(get(o, "format"), o).1),
         "gif" => Some(gif(o).summary),
-        "compress-image" | "convert-image" => Some(picture_summary(tool, o)),
+        "compress-image" | "convert-image" | "resize" => Some(picture_summary(tool, o)),
         "zip" => Some(zip(get(o, "format"), o).1),
         "download-video" => Some(download(o).1),
         _ => None,
