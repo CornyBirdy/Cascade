@@ -11,6 +11,7 @@ pub mod awake;
 pub mod fetch;
 pub mod jobs;
 pub mod picker;
+pub mod plan;
 pub mod text;
 pub mod wic;
 pub mod wifi;

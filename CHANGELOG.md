@@ -4,6 +4,14 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-03
+
+**New**
+- **Advanced settings in the file tools, and presets that say what they do** (untested on Windows): a tool window now spells out what its current choice will do, live, in a box above the button ("H.264 on the processor (libx264) · quality CRF 27 (lower is better) · size kept · frame rate kept · sound AAC 128 kbps · MP4"), and an **Advanced** button under the options opens the settings behind the presets, one by one, so you can change just the part you care about. The presets stay as one-click starting points: every Advanced item starts on *From the preset* (or blank), and closing Advanced puts the presets back. While a tool runs it shows the exact command it's running, and when it finishes it shows the settings used, the command (**Copy command** copies the full one) and, for compress and convert, how each file changed ("clip.mp4: 480 MB → 41 MB (−91%)").
+  - **Compress video**: video codec (H.264, H.265/HEVC, AV1, VP9, on the processor or an NVIDIA, Intel or AMD GPU: pick the encoder in the row above), quality number, a bitrate in kbps or a size to fit in MB, height (up to 2160p, never enlarged), frame rate, speed, sound (kept, 192 to 64 kbps, or removed), MP4/MKV/MOV/WebM, and extra FFmpeg options typed as you would on the command line. **Convert video** has the same, except the container (that's the *Into* row); converting to MKV still copies without re-encoding until you change something. **Trim video** (Exact cuts) and **Merge videos** (Re-encode) get codec, quality, speed, sound and extra options, and Trim an encoder.
+  - **Convert audio and Audio from video**: bitrate, sample rate, mono or stereo and extra options. **Video to GIF**: colours, dithering and whether it loops. **Compress pictures**, **Convert pictures** and **Resize pictures**: an exact JPEG quality (and an exact largest side when compressing). **Zip**: fastest or smallest compression. **Download video**: MP4, MKV or WebM, the sound-only format, and extra yt-dlp options.
+  - H.264 output is now 8-bit 4:2:0 (`-pix_fmt yuv420p`) on the processor, NVIDIA and AMD, which plays everywhere and stops 10-bit footage from failing on the GPU encoders. A preset's quality follows the codec you pick (H.265 and AV1 use higher numbers for the same look). VP9 has no GPU encoder, so it says so and uses the processor.
+
 ## 2026-12-02
 
 **Fixed**
