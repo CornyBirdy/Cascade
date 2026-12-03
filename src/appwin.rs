@@ -303,6 +303,16 @@ pub fn client(hwnd: HWND) -> (f32, f32) {
 /// Paints the window (for its WM_PAINT): `draw` gets a painter, the fonts
 /// and the size in logical pixels.
 pub fn paint(hwnd: HWND, gfx: &mut Gfx, draw: impl FnOnce(&Painter, &Fonts, f32, f32)) {
+    paint_in(hwnd, gfx, false, draw)
+}
+
+/// As `paint`, but draws only what needs repainting (the part of the window
+/// that was invalidated), for a window that repaints a little at a time.
+pub fn paint_dirty(hwnd: HWND, gfx: &mut Gfx, draw: impl FnOnce(&Painter, &Fonts, f32, f32)) {
+    paint_in(hwnd, gfx, true, draw)
+}
+
+fn paint_in(hwnd: HWND, gfx: &mut Gfx, partial: bool, draw: impl FnOnce(&Painter, &Fonts, f32, f32)) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
@@ -311,7 +321,19 @@ pub fn paint(hwnd: HWND, gfx: &mut Gfx, draw: impl FnOnce(&Painter, &Fonts, f32,
         let k = scale(hwnd);
         let (pw, ph) = (r.right - r.left, r.bottom - r.top);
         let clear = if styled() { crate::theme::app().window } else { bg() };
-        if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, clear).is_ok() {
+        let part = RECT {
+            left: ps.rcPaint.left.clamp(0, pw),
+            top: ps.rcPaint.top.clamp(0, ph),
+            right: ps.rcPaint.right.clamp(0, pw),
+            bottom: ps.rcPaint.bottom.clamp(0, ph),
+        };
+        let whole = part.left == 0 && part.top == 0 && part.right == pw && part.bottom == ph;
+        let began = if partial && !whole {
+            part.right > part.left && part.bottom > part.top && gfx.begin_dc_part(dc, part, k, clear).is_ok()
+        } else {
+            pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, clear).is_ok()
+        };
+        if began {
             {
                 let p = gfx.painter();
                 let (w, h) = (pw as f32 / k, ph as f32 / k);

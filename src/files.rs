@@ -636,6 +636,106 @@ fn group_of(item: &filesio::Item, by: u8, now: u64) -> (u32, String) {
     }
 }
 
+// ----------------------------------------------------------------- motion --
+//
+// Files' animations (`files_animation`): rows, tiles, sidebar entries, tabs
+// and buttons light up with a short fade instead of snapping on, tiles lift
+// their picture a little, and the list glides to where the wheel (or the
+// arrow keys) took it. Nothing moves with `animations = false`,
+// `files_animation = false` or Windows' own Animation effects off.
+//
+// It's stepped from the window's own frame loop (`pump`), one step per
+// screen refresh (`DwmFlush`), because a Windows timer rounds to about 64
+// steps a second, which stutters on a 144 Hz screen. And a frame repaints only
+// what moves (`Motion::dirty`), not the whole window.
+
+/// How long a highlight takes to fade in, and out.
+const GLOW_IN_S: f32 = 0.09;
+const GLOW_OUT_S: f32 = 0.16;
+/// How quickly the list closes the gap to where it's going (per second:
+/// about 95% of the way in 0.17 s).
+const GLIDE_RATE: f32 = 18.0;
+/// How far a tile's picture rises under the pointer.
+const LIFT: f32 = 2.0;
+
+/// The list on its way to a place: which tab, where to, where it really is
+/// (the scroll itself is kept on whole pixels), and the scroll last set (if
+/// anything else moved the list meanwhile, it stops gliding).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Glide {
+    tab: usize,
+    goal: f32,
+    exact: f32,
+    set: f32,
+}
+
+struct Motion {
+    /// Animating at all: `files_animation` and `animations`, and Windows' Animation effects.
+    on: bool,
+    glide: Option<Glide>,
+    /// How lit each thing the pointer has been on is (0 to 1), fading in
+    /// while it's under the pointer and out after.
+    glow: Vec<(Hit, f32)>,
+    /// When the last frame was stepped (none while it rests).
+    at: Option<Instant>,
+}
+
+/// A step of the list's glide: `from` towards `to` over `dt` seconds.
+fn glide_step(from: f32, to: f32, dt: f32) -> f32 {
+    let next = from + (to - from) * (1.0 - (-dt * GLIDE_RATE).exp());
+    if (to - next).abs() < 0.25 {
+        to
+    } else {
+        next
+    }
+}
+
+/// A step of a highlight's fade towards on or off.
+fn glow_step(level: f32, on: bool, dt: f32) -> f32 {
+    if on {
+        (level + dt / GLOW_IN_S).min(1.0)
+    } else {
+        (level - dt / GLOW_OUT_S).max(0.0)
+    }
+}
+
+/// Which highlight a hit belongs to (a tab's close button lights the tab).
+/// None for what doesn't fade.
+fn glow_key(h: Hit) -> Option<Hit> {
+    match h {
+        Hit::Item(_)
+        | Hit::Side(_)
+        | Hit::Tab(_)
+        | Hit::NewTab
+        | Hit::Back
+        | Hit::Forward
+        | Hit::Up
+        | Hit::Refresh
+        | Hit::Cmd(_)
+        | Hit::ViewButton(_) => Some(h),
+        Hit::TabClose(i) => Some(Hit::Tab(i)),
+        _ => None,
+    }
+}
+
+/// Whether moving the pointer from `a` to `b` is all fades (so the frame
+/// loop repaints it) rather than something drawn straight away.
+fn only_fades(a: Option<Hit>, b: Option<Hit>) -> bool {
+    let fades = |h: Option<Hit>| h.is_none_or(|h| glow_key(h).is_some() || h == Hit::Empty);
+    fades(a) && fades(b)
+}
+
+/// Whether Windows' own Animation effects are on (off: reduce motion).
+fn windows_animates() -> bool {
+    crate::snapanim::windows_animates()
+}
+
+impl Motion {
+    fn new() -> Self {
+        Motion { on: false, glide: None, glow: Vec::new(), at: None }
+    }
+}
+
 struct Tab {
     loc: Loc,
     items: Vec<Item>,
@@ -745,6 +845,8 @@ struct State {
     active: bool,
     /// This PC's drives are shown in the navigation pane (its arrow folds them).
     side_open: bool,
+    /// Fades and gliding (see `Motion`).
+    motion: Motion,
 }
 
 /// A change Ctrl+Z can take back.
@@ -1234,6 +1336,7 @@ impl State {
         tab.scroll = 0.0;
         tab.anchor = None;
         tab.filter.clear();
+        self.calm();
         self.clear_search();
         self.load();
     }
@@ -1256,6 +1359,179 @@ impl State {
             let e = t.elapsed();
             e < BUSY_MIN || (self.tabs[self.cur].loading && e < std::time::Duration::from_secs(30))
         })
+    }
+
+    // ------------------------------------------------------------ motion --
+
+    /// Reads whether Files animates (after the settings changed, or Windows').
+    fn refresh_motion(&mut self) {
+        let cfg = crate::config::Config::load();
+        self.motion.on = cfg.files_animation && cfg.animations && windows_animates();
+        if !self.motion.on {
+            self.motion.glow.clear();
+            self.motion.glide = None;
+            self.motion.at = None;
+        }
+    }
+
+    /// How lit `key` is, 0 to 1 (eased). With motion off, all or nothing.
+    fn glow(&self, key: Hit) -> f32 {
+        if !self.motion.on {
+            return (self.hovered.and_then(glow_key) == Some(key)) as u8 as f32;
+        }
+        let a = self.motion.glow.iter().find(|(h, _)| *h == key).map_or(0.0, |(_, a)| *a);
+        a * a * (3.0 - 2.0 * a)
+    }
+
+    /// Whether a frame is wanted: something is fading or the list is gliding.
+    fn wants_frame(&self) -> bool {
+        let m = &self.motion;
+        if !m.on {
+            return false;
+        }
+        if m.glide.is_some() {
+            return true;
+        }
+        let lit = self.hovered.and_then(glow_key);
+        lit.is_some_and(|k| !m.glow.iter().any(|(h, a)| *h == k && *a >= 1.0))
+            || m.glow.iter().any(|(h, a)| Some(*h) != lit && *a > 0.0)
+    }
+
+    /// Where each kind of highlight is drawn (window units), to repaint just that.
+    fn zone(&self, h: Hit, w: f32, wh: f32) -> (f32, f32, f32, f32) {
+        let y0 = TABS_H + BAR_H + CMD_H;
+        match h {
+            Hit::Item(_) => {
+                let (x0, cy0, cw, ch) = self.content();
+                let top = self.rows_top();
+                (x0, top, cw, cy0 + ch - top)
+            }
+            Hit::Side(_) => (0.0, y0, SIDE_W, wh - STATUS_H - y0),
+            Hit::Tab(_) | Hit::NewTab => (0.0, 0.0, w, TABS_H),
+            Hit::Back | Hit::Forward | Hit::Up | Hit::Refresh => (0.0, TABS_H, w, BAR_H),
+            Hit::Cmd(_) => (0.0, TABS_H + BAR_H, w, CMD_H),
+            Hit::ViewButton(_) => (0.0, wh - STATUS_H, w, STATUS_H),
+            _ => (0.0, 0.0, w, wh),
+        }
+    }
+
+    /// Repaints a part of the window (window units).
+    fn invalidate(&self, (x, y, w, h): (f32, f32, f32, f32)) {
+        let k = appwin::scale(self.hwnd);
+        let r = RECT {
+            left: (x * k).floor() as i32 - 1,
+            top: (y * k).floor() as i32 - 1,
+            right: ((x + w) * k).ceil() as i32 + 1,
+            bottom: ((y + h) * k).ceil() as i32 + 1,
+        };
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&r), false);
+        }
+    }
+
+    /// Stops what's gliding and fading (the list or its places changed).
+    fn calm(&mut self) {
+        self.motion.glide = None;
+        self.motion.glow.clear();
+    }
+
+    /// Sets what's under the pointer, repainting if it shows at once (a
+    /// fade is repainted by the next frame).
+    fn set_hover(&mut self, h: Option<Hit>) {
+        if h == self.hovered {
+            return;
+        }
+        let was = self.hovered;
+        self.hovered = h;
+        if !self.motion.on || !only_fades(was, h) {
+            appwin::redraw(self.hwnd);
+        }
+    }
+
+    /// What's under the pointer again, after the list moved under it.
+    fn rehover(&mut self) {
+        if self.band.is_some() || self.press.is_some() || self.col_drag.is_some() {
+            return;
+        }
+        let mut pt = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut pt).is_err() || WindowFromPoint(pt) != self.hwnd {
+                return;
+            }
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let k = appwin::scale(self.hwnd);
+        let h = self.hit(pt.x as f32 / k, pt.y as f32 / k);
+        self.set_hover(h);
+    }
+
+    /// Scrolls to `to`: gliding there with motion on, else at once.
+    fn scroll_to(&mut self, to: f32) {
+        let to = to.clamp(0.0, self.max_scroll());
+        let cur = self.t().scroll;
+        if !self.motion.on || (to - cur).abs() < 1.0 {
+            self.motion.glide = None;
+            self.tab().scroll = to;
+            appwin::redraw(self.hwnd);
+            return;
+        }
+        let exact = match self.motion.glide {
+            Some(g) if g.tab == self.cur && g.set == cur => g.exact,
+            _ => cur,
+        };
+        self.motion.glide = Some(Glide { tab: self.cur, goal: to, exact, set: cur });
+    }
+
+    /// One frame of the animations (see `pump`): steps the fades and the
+    /// glide and repaints what moved.
+    fn frame(&mut self) {
+        let now = Instant::now();
+        let dt = self.motion.at.map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f32()).min(0.05);
+        self.motion.at = Some(now);
+        let (w, wh) = appwin::client(self.hwnd);
+        let mut dirty: Vec<(f32, f32, f32, f32)> = Vec::new();
+        if let Some(g) = self.motion.glide {
+            let cur = self.t().scroll;
+            if g.tab != self.cur || g.set != cur {
+                // Something else moved the list: no more gliding.
+                self.motion.glide = None;
+            } else {
+                let goal = g.goal.clamp(0.0, self.max_scroll());
+                let exact = glide_step(g.exact, goal, dt);
+                let k = appwin::scale(self.hwnd);
+                let set = if exact == goal { goal } else { (exact * k).round() / k };
+                self.tab().scroll = set;
+                self.motion.glide = (exact != goal).then_some(Glide { tab: g.tab, goal, exact, set });
+                if set != cur {
+                    dirty.push(self.zone(Hit::Item(0), w, wh));
+                    self.rehover();
+                }
+            }
+        }
+        let lit = self.hovered.and_then(glow_key);
+        if let Some(k) = lit {
+            if !self.motion.glow.iter().any(|(h, _)| *h == k) {
+                self.motion.glow.push((k, 0.0));
+            }
+        }
+        let mut moved = Vec::new();
+        for (h, a) in &mut self.motion.glow {
+            let next = glow_step(*a, Some(*h) == lit, dt);
+            if next != *a {
+                *a = next;
+                moved.push(*h);
+            }
+        }
+        self.motion.glow.retain(|(h, a)| *a > 0.0 || Some(*h) == lit);
+        for h in moved {
+            dirty.push(self.zone(h, w, wh));
+        }
+        for z in dirty {
+            self.invalidate(z);
+        }
+        if !self.wants_frame() {
+            self.motion.at = None;
+        }
     }
 
     fn tick(&mut self) {
@@ -1633,6 +1909,7 @@ impl State {
     }
 
     fn resort(&mut self) {
+        self.calm();
         let (col, asc) = self.sort;
         for tab in &mut self.tabs {
             let bin = is_bin(&tab.loc);
@@ -1740,7 +2017,7 @@ impl State {
         } else {
             scroll
         };
-        self.tab().scroll = s.clamp(0.0, self.max_scroll());
+        self.scroll_to(s);
     }
 
     /// Empty Recycle Bin: Windows asks first; the list follows when it's done.
@@ -2284,6 +2561,7 @@ impl State {
     }
 
     fn new_tab(&mut self, loc: Loc) {
+        self.calm();
         self.tabs.push(Tab::new(loc));
         self.cur = self.tabs.len() - 1;
         self.clear_search();
@@ -2305,6 +2583,7 @@ impl State {
     }
 
     fn switch(&mut self, i: usize) {
+        self.calm();
         self.cur = i.min(self.tabs.len() - 1);
         let f = self.t().filter.clone();
         unsafe {
@@ -2719,20 +2998,21 @@ impl State {
         self.icon_tx.want(std::mem::take(&mut self.want));
         let hwnd = self.hwnd;
         let Some(mut gfx) = self.gfx.take() else { return };
-        appwin::paint(hwnd, &mut gfx, |p, _, w, h| self.draw(p, w, h, &pics));
+        appwin::paint_dirty(hwnd, &mut gfx, |p, _, w, h| self.draw(p, w, h, &pics));
         self.gfx = Some(gfx);
     }
 
     /// Fills a row (a file, a navigation pane entry) as selected, under the
     /// pointer, or both, in Explorer's colours.
-    fn row_fill(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, selected: bool, lit: bool) {
+    fn row_fill(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, selected: bool, lit: f32) {
         let pal = &self.pal;
-        let c = match (selected, lit) {
-            (true, true) => pal.row_sel_hover,
-            (true, false) if self.active => pal.row_sel,
-            (true, false) => pal.row_sel_idle,
-            (false, true) => pal.row_hover,
-            (false, false) => return,
+        let c = if selected {
+            let rest = if self.active { pal.row_sel } else { pal.row_sel_idle };
+            crate::recui::mix(rest, pal.row_sel_hover, lit)
+        } else if lit > 0.0 {
+            pal.row_hover.alpha(lit)
+        } else {
+            return;
         };
         p.rrect(x, y, w, h, 4.0, c);
         if let (true, Some(edge)) = (selected && self.active, pal.row_edge) {
@@ -2767,11 +3047,12 @@ impl State {
         for (i, tab) in self.tabs.iter().enumerate() {
             let tx = 8.0 + i as f32 * tw;
             let on = i == self.cur;
-            let lit = matches!(hov, Some(Hit::Tab(j)) | Some(Hit::TabClose(j)) if j == i);
+            let glow = self.glow(Hit::Tab(i));
+            let lit = glow > 0.0;
             if on {
                 p.tab(tx, TAB_TOP, tw, TABS_H, 8.0, pal.layer);
             } else if lit {
-                p.rrect(tx + 2.0, TAB_TOP + 2.0, tw - 4.0, TABS_H - TAB_TOP - 6.0, 6.0, pal.hover);
+                p.rrect(tx + 2.0, TAB_TOP + 2.0, tw - 4.0, TABS_H - TAB_TOP - 6.0, 6.0, pal.hover.alpha(glow));
             }
             let next_quiet = i + 1 < self.tabs.len()
                 && i + 1 != self.cur
@@ -2794,8 +3075,9 @@ impl State {
             }
         }
         let px = 8.0 + self.tabs.len() as f32 * tw + 4.0;
-        if hov == Some(Hit::NewTab) {
-            p.rrect(px, TAB_TOP + 1.0, 40.0, 30.0, 6.0, pal.hover);
+        let g = self.glow(Hit::NewTab);
+        if g > 0.0 {
+            p.rrect(px, TAB_TOP + 1.0, 40.0, 30.0, 6.0, pal.hover.alpha(g));
         }
         icon(0xE710, &ty.i12, px, TAB_TOP + 1.0, 40.0, 30.0, top_ink);
         // Minimise, maximise and close, as Windows 11 draws them.
@@ -2821,8 +3103,9 @@ impl State {
             [(0xE72B, Hit::Back), (0xE72A, Hit::Forward), (0xE74A, Hit::Up), (0xE72C, Hit::Refresh)].iter().enumerate()
         {
             let x = 8.0 + k as f32 * 48.0;
-            if hov == Some(*hit) && can[k] {
-                p.rrect(x, by, BTN_W, BTN_H, 4.0, pal.hover);
+            let g = self.glow(*hit);
+            if g > 0.0 && can[k] {
+                p.rrect(x, by, BTN_W, BTN_H, 4.0, pal.hover.alpha(g));
             }
             let ink = if can[k] { pal.text } else { pal.text_off };
             if *hit == Hit::Refresh && busy {
@@ -2892,8 +3175,9 @@ impl State {
             if on {
                 p.rrect(x, cy + 8.0, bw, BTN_H, 4.0, pal.hover);
             }
-            if hov == Some(Hit::Cmd(i)) && enabled {
-                p.rrect(x, cy + 8.0, bw, BTN_H, 4.0, pal.hover);
+            let g = self.glow(Hit::Cmd(i));
+            if g > 0.0 && enabled {
+                p.rrect(x, cy + 8.0, bw, BTN_H, 4.0, pal.hover.alpha(g));
             }
             let ink = if enabled { pal.text } else { pal.text_off };
             // Windows' icon font draws some glyphs in two tones (a blue
@@ -2931,7 +3215,8 @@ impl State {
             for (i, ry) in self.side_layout() {
                 let (g, name, loc) = &self.side[i];
                 let on = *loc == t.loc;
-                let lit = hov == Some(Hit::Side(i)) || (hov == Some(Hit::SideFold) && *loc == filesio::this_pc());
+                let fold = hov == Some(Hit::SideFold) && *loc == filesio::this_pc();
+                let lit = if fold { 1.0 } else { self.glow(Hit::Side(i)) };
                 self.row_fill(p, 3.0, ry, hl_w, SIDE_ROW - 1.0, on, lit);
                 let indent = if self.side_child(i) { 8.0 } else { 0.0 };
                 if *loc == filesio::this_pc() {
@@ -3016,7 +3301,7 @@ impl State {
             let (ix, iy, iw, ih) = self.item_rect(*pos);
             let iy = iy - scroll;
             let selected = t.sel.get(i) == Some(&true);
-            let lit = hov == Some(Hit::Item(*pos));
+            let lit = self.glow(Hit::Item(*pos));
             self.row_fill(p, ix, iy, iw, ih, selected, lit);
             let alpha = if item.hidden { 0.55 } else { 1.0 };
             // Cut and not pasted yet: the icon faded, as Explorer shows it.
@@ -3066,7 +3351,7 @@ impl State {
                 View::Icons => {
                     let s = 72.0 * self.icon_scale;
                     if let Some(b) = bmp {
-                        p.icon(b, ix + iw / 2.0, iy + 6.0 + s / 2.0, ialpha);
+                        p.icon(b, ix + iw / 2.0, iy + 6.0 + s / 2.0 - LIFT * lit, ialpha);
                     }
                     if let Some((free, total)) = item.space {
                         // A drive's bar, as Explorer shows it: red when it's nearly full.
@@ -3152,8 +3437,11 @@ impl State {
         for (k, code) in [0xE8FDu32, 0xE8A9].iter().enumerate() {
             let vx = status_view_x(w, k as u8);
             let on = (k == 0) == (self.view == View::Details);
-            if on || hov == Some(Hit::ViewButton(k as u8)) {
+            let g = self.glow(Hit::ViewButton(k as u8));
+            if on {
                 p.rrect(vx, sy + 3.0, 24.0, STATUS_H - 6.0, 3.0, pal.hover);
+            } else if g > 0.0 {
+                p.rrect(vx, sy + 3.0, 24.0, STATUS_H - 6.0, 3.0, pal.hover.alpha(g));
             }
             if on {
                 p.stroke_rrect(vx + 0.5, sy + 3.5, 23.0, STATUS_H - 7.0, 3.0, pal.text_off, 1.0);
@@ -3495,10 +3783,7 @@ impl State {
             return false;
         }
         let h = self.hit(x, y);
-        if h != self.hovered {
-            self.hovered = h;
-            appwin::redraw(self.hwnd);
-        }
+        self.set_hover(h);
         false
     }
 
@@ -3619,9 +3904,20 @@ impl State {
         }
         let m = self.max_scroll();
         let row = if self.view == View::Details { self.row_h() } else { ROW_H };
-        let t = self.tab();
-        t.scroll = (t.scroll - delta as f32 / 120.0 * row * 3.0).clamp(0.0, m);
-        appwin::redraw(self.hwnd);
+        let step = delta as f32 / 120.0 * row * 3.0;
+        // Wheel turns add up while the list is still gliding.
+        let base = match self.motion.glide {
+            Some(g) if g.tab == self.cur && g.set == self.t().scroll => g.goal,
+            _ => self.t().scroll,
+        };
+        let to = (base - step).clamp(0.0, m);
+        if self.motion.on {
+            self.scroll_to(to);
+        } else {
+            self.tab().scroll = to;
+            appwin::redraw(self.hwnd);
+            self.rehover();
+        }
     }
 
     fn on_key(&mut self, vk: u16) -> bool {
@@ -3869,10 +4165,7 @@ impl State {
 
     /// Lights up where a drag would drop (or nothing).
     fn drop_light(&mut self, at: Option<Hit>) {
-        if self.hovered != at {
-            self.hovered = at;
-            appwin::redraw(self.hwnd);
-        }
+        self.set_hover(at);
     }
 }
 
@@ -4322,6 +4615,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if crate::config::Config::load().app_layers != s.pal.layers {
                     s.apply_theme();
                 }
+                s.refresh_motion();
                 appwin::redraw(s.hwnd);
             });
         }
@@ -4438,9 +4732,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         0x02A3 => {
             // WM_MOUSELEAVE
             with(|s| {
-                if s.hovered.take().is_some() {
-                    appwin::redraw(hwnd);
-                }
+                s.set_hover(None);
             });
         }
         WM_LBUTTONUP => {
@@ -4605,20 +4897,125 @@ pub fn run(start: Option<String>) {
                 ty,
                 active: true,
                 side_open: true,
+                motion: Motion::new(),
             })
         });
     }
     with(|s| {
         s.apply_theme();
+        s.refresh_motion();
         s.place_boxes();
         s.load();
     });
-    appwin::run();
+    pump();
+}
+
+/// Runs the window's messages. While something animates (see `Motion`) it
+/// steps a frame per screen refresh instead of waiting for the next message:
+/// a Windows timer rounds to about 64 steps a second, which stutters on a
+/// 144 Hz screen.
+fn pump() {
+    use std::time::Duration;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let timer =
+            CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+                .or_else(|_| CreateWaitableTimerW(None, false, PCWSTR::null()))
+                .ok();
+        let mut m = MSG::default();
+        'run: loop {
+            if with(|s| s.wants_frame()).unwrap_or(false) {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    if m.message == WM_QUIT {
+                        break 'run;
+                    }
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                let Some(hwnd) = with(|s| {
+                    s.frame();
+                    s.hwnd
+                }) else {
+                    // The window's state is busy (a menu is open): try again shortly.
+                    if let Some(t) = timer {
+                        let due = -40_000i64;
+                        if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                            MsgWaitForMultipleObjects(Some(&[t]), false, INFINITE, QS_ALLINPUT);
+                        }
+                    }
+                    continue;
+                };
+                // Paint now, then wait for the screen's next refresh.
+                let _ = UpdateWindow(hwnd);
+                let t = Instant::now();
+                let _ = DwmFlush();
+                if t.elapsed() < Duration::from_millis(1) {
+                    // Nothing to compose: pace it by the timer instead.
+                    if let Some(t) = timer {
+                        let due = -60_000i64;
+                        if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                            MsgWaitForMultipleObjects(Some(&[t]), false, INFINITE, QS_ALLINPUT);
+                        }
+                    }
+                }
+            } else {
+                if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
+                    break;
+                }
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_glides_and_arrives() {
+        // Each step closes part of the gap, never overshoots, and ends exactly.
+        let mut at = 0.0;
+        let mut last = 0.0;
+        for _ in 0..200 {
+            at = glide_step(at, 300.0, 1.0 / 144.0);
+            assert!(at >= last && at <= 300.0);
+            last = at;
+        }
+        assert_eq!(at, 300.0);
+        // Going back works the same way, and a long frame doesn't jump past.
+        assert!(glide_step(300.0, 0.0, 0.05) > 0.0);
+    }
+
+    #[test]
+    fn highlights_fade_in_and_out() {
+        let mut a = 0.0;
+        for _ in 0..30 {
+            a = glow_step(a, true, 1.0 / 144.0);
+        }
+        assert_eq!(a, 1.0);
+        let on = glow_step(0.0, true, 0.01);
+        assert!(on > 0.0 && on < 1.0);
+        assert!(glow_step(1.0, false, 0.01) < 1.0);
+        let mut a = 1.0;
+        for _ in 0..60 {
+            a = glow_step(a, false, 1.0 / 144.0);
+        }
+        assert_eq!(a, 0.0);
+    }
+
+    #[test]
+    fn only_some_places_fade() {
+        assert_eq!(glow_key(Hit::TabClose(2)), Some(Hit::Tab(2)));
+        assert_eq!(glow_key(Hit::Item(4)), Some(Hit::Item(4)));
+        assert_eq!(glow_key(Hit::Crumb(1)), None);
+        // Row to row is all fades; onto the address bar's parts is drawn at once.
+        assert!(only_fades(Some(Hit::Item(1)), Some(Hit::Item(2))));
+        assert!(only_fades(Some(Hit::Item(1)), None));
+        assert!(!only_fades(Some(Hit::Item(1)), Some(Hit::Crumb(0))));
+    }
 
     #[test]
     fn the_path_in_parts() {
