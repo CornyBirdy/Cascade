@@ -40,7 +40,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::{s, w, Interface, BOOL, HRESULT, PCSTR};
@@ -408,6 +408,9 @@ struct State {
     enumerated_at: Option<Instant>,
     /// Problems already written to the log, so each is written once.
     logged: Vec<String>,
+    stats: Stats,
+    /// When the stats were last written (None: not yet).
+    stats_at: Option<Instant>,
 }
 
 thread_local! {
@@ -418,6 +421,65 @@ thread_local! {
 static READY: AtomicBool = AtomicBool::new(false);
 /// Glass on screen stopped working (see `fell_back`).
 static FELL: AtomicBool = AtomicBool::new(false);
+
+/// Says glass on screen stopped working, and tells the UI so it places its
+/// panels again (they take DWM's blur then; see `fell_back`).
+fn fell() {
+    if !FELL.swap(true, Ordering::Relaxed) {
+        crate::msg::post(crate::msg::GLASS_FELL, 0, 0);
+    }
+}
+
+/// The thread timer that keeps the glass live (0 while none runs).
+static TICKER: AtomicUsize = AtomicUsize::new(0);
+/// How often the glass looks for a new screen copy while it's on screen (ms):
+/// about every frame at 60 Hz.
+const TICK_MS: u32 = 15;
+
+/// Starts the glass's own timer, if it isn't running. The glass used to be
+/// ticked from the UI's TIMER_LENS, which was only armed again from a
+/// rendered frame; a panel placed outside one (or a tick that found nothing
+/// on screen for a moment) left the timer off, and every pane showed the
+/// screen as it was when it was last placed. Now the glass keeps itself live
+/// whenever a pane is on screen, and stops once nothing needs it.
+fn keep_ticking() {
+    if TICKER.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let id = unsafe { SetTimer(None, 0, TICK_MS, Some(on_tick)) };
+    TICKER.store(id, Ordering::Relaxed);
+}
+
+unsafe extern "system" fn on_tick(_: HWND, _: u32, id: usize, _: u32) {
+    // In use (which nothing should make): try again next time.
+    let Some(on) = with(tick) else { return };
+    if !on {
+        let _ = KillTimer(None, id);
+        let _ = TICKER.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Counts of what the glass did, written to the log now and then, so a
+/// glass that stops following what's behind it says where it stopped.
+#[derive(Default)]
+struct Stats {
+    since: Option<Instant>,
+    ticks: u32,
+    /// New screen pictures taken, pointer-only frames, and polls with nothing new.
+    frames: u32,
+    pointer: u32,
+    waits: u32,
+    lost: u32,
+    /// Parts of a screen worked out again, and of those, under a panel's own drawing.
+    merged: u32,
+    under: u32,
+    renders: u32,
+    busy: u32,
+}
+
+/// When the stats are written: soon after the glass comes on, then now and then.
+const STATS_FIRST: Duration = Duration::from_secs(15);
+const STATS_EVERY: Duration = Duration::from_secs(600);
 
 /// Whether the GPU glass is known to work here, without trying it.
 pub fn ready() -> bool {
@@ -461,12 +523,6 @@ pub fn usable() -> bool {
 /// fall back to DWM's blur when they're placed again, so redraw them all.
 pub fn fell_back() -> bool {
     FELL.swap(false, Ordering::Relaxed)
-}
-
-/// Whether any pane is on screen or a screen is still being duplicated (so
-/// `tick` needs calling).
-pub fn active() -> bool {
-    with(|s| s.panes.iter().any(|p| p.visible) || s.outputs.iter().any(|o| o.dup.is_some())).unwrap_or(false)
 }
 
 /// Windows 10 2004 or later: before it, a window left out of screen copies
@@ -1124,6 +1180,7 @@ fn show(
         });
     }
     refresh_active(s, content);
+    keep_ticking();
     // Start duplicating its screen, and draw now if there's something to draw from.
     s.outputs[oi].idle_since = None;
     if !was {
@@ -1249,7 +1306,13 @@ pub fn presented(
             };
             unsafe {
                 if c.uploaded {
-                    gpu.ctx.CopySubresourceRegion(&before.tex, 0, b.left, b.top, 0, &cur.tex, 0, Some(&b));
+                    // The whole of the last drawing, not just the part that
+                    // changes now: copied part by part, a spot changed once
+                    // stayed different from `before` until it changed again,
+                    // and while the panel kept presenting (a clock, the
+                    // visualizer) what's behind that spot was never worked
+                    // out again.
+                    gpu.ctx.CopyResource(&before.tex, &cur.tex);
                 }
                 let at = bits.add(part.top as usize * stride + part.left as usize * 4);
                 gpu.ctx.UpdateSubresource(&cur.tex, 0, Some(&b), at as *const c_void, stride as u32, 0);
@@ -1304,7 +1367,7 @@ fn poll(s: &mut State, oi: usize) {
                 let code = e.code();
                 if code == DXGI_ERROR_UNSUPPORTED {
                     o.unsupported = true;
-                    FELL.store(true, Ordering::Relaxed);
+                    fell();
                 }
                 let what = format!("couldn't duplicate a screen: {e}");
                 s.log(&what);
@@ -1327,7 +1390,10 @@ fn poll(s: &mut State, oi: usize) {
     let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
     let mut res: Option<IDXGIResource> = None;
     if let Err(e) = unsafe { dup.AcquireNextFrame(0, &mut info, &mut res) } {
-        if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
+        if e.code() == DXGI_ERROR_WAIT_TIMEOUT {
+            s.stats.waits += 1;
+        } else {
+            s.stats.lost += 1;
             // Lost (a mode change, a full-screen game, the secure desktop): start over soon.
             o.dup = None;
             o.pending.clear();
@@ -1346,8 +1412,10 @@ fn poll(s: &mut State, oi: usize) {
         // first frame can be like this too, and its picture isn't the screen
         // yet (it can be all black): wait for one that is, still fresh.
         if info.LastPresentTime == 0 {
+            s.stats.pointer += 1;
             return Some(());
         }
+        s.stats.frames += 1;
         let tex: ID3D11Texture2D = res.as_ref()?.cast().ok()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
@@ -1435,7 +1503,7 @@ fn poll(s: &mut State, oi: usize) {
     }
     if let Some(what) = failed {
         s.log(&what);
-        FELL.store(true, Ordering::Relaxed);
+        fell();
     }
     if let Some(what) = note {
         s.log(&what);
@@ -1572,6 +1640,8 @@ fn merge(s: &mut State, oi: usize) {
         return;
     }
     let regions = coalesce(std::mem::take(&mut o.pending));
+    s.stats.merged += regions.len() as u32;
+    let o = &s.outputs[oi];
     let (Some(frame), Some(clean)) = (o.frame.as_ref(), o.clean.as_ref()) else { return };
     let Some(rtv) = clean.rtv.as_ref() else { return };
     let gpu = &s.gpus[o.gpu];
@@ -1587,7 +1657,17 @@ fn merge(s: &mut State, oi: usize) {
             continue;
         }
         let still = c.uploaded && now.duration_since(c.moved_at) >= SETTLE;
-        let cover = if still { c.rect } else { join(c.rect, c.swept) };
+        let mut cover = if still { c.rect } else { join(c.rect, c.swept) };
+        if !c.uploaded {
+            // Its drawing isn't in yet, so where it is isn't known from it:
+            // at least its panes are under it. Copied as the screen shows
+            // them, the panel's own drawing would be taken for what's behind
+            // it, and stay there (the glass would show a still picture of
+            // the panel and whatever was under it when it came on).
+            for p in s.panes.iter().filter(|p| p.visible && p.content == c.hwnd) {
+                cover = join(cover, p.rect);
+            }
+        }
         let Some(local) = intersect(offset(cover, -origin.0, -origin.1), screen) else { continue };
         if all.len() < 16 {
             all.push(fl(local));
@@ -1599,6 +1679,7 @@ fn merge(s: &mut State, oi: usize) {
         }
     }
     begin(gpu, rtv, clean.w, clean.h);
+    let mut under = 0u32;
     let target = [clean.w as f32, clean.h as f32, 0.0, 0.0];
     let mut c = Consts { target, ..Default::default() };
     for &region in &regions {
@@ -1619,9 +1700,11 @@ fn merge(s: &mut State, oi: usize) {
             c.p[1] = [unsettled.len() as f32, SOLID, 0.0, 0.0];
             c.rects[..unsettled.len()].copy_from_slice(&unsettled);
             draw(gpu, PS_UNCOMP, &[Some(frame.srv.clone()), Some(now_t.srv.clone()), Some(before_t.srv.clone())], &c);
+            under += 1;
         }
     }
     unsafe { gpu.ctx.OMSetRenderTargets(None, None) };
+    s.stats.under += under;
     // Panes reading from what changed draw again.
     for p in s.panes.iter_mut().filter(|p| p.visible && p.output == Some(oi)) {
         let reach = grow(offset(p.rect, -origin.0, -origin.1), 64);
@@ -1757,6 +1840,7 @@ fn render(s: &mut State, pi: usize) {
         let hr = res.chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
         if hr == DXGI_ERROR_WAS_STILL_DRAWING {
             // Try again on the next tick.
+            s.stats.busy += 1;
             return;
         }
         if hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET {
@@ -1765,6 +1849,7 @@ fn render(s: &mut State, pi: usize) {
         }
     }
     s.panes[pi].dirty = false;
+    s.stats.renders += 1;
     let o = &mut s.outputs[oi];
     let local = offset(rect, -o.rect.left, -o.rect.top);
     if o.own.len() >= 16 {
@@ -1788,71 +1873,121 @@ fn lost(s: &mut State) {
     s.gpus.clear();
     s.usable = Some(false);
     READY.store(false, Ordering::Relaxed);
-    FELL.store(true, Ordering::Relaxed);
+    fell();
 }
 
 /// Keeps the glass up to date: takes each screen's newest frame, works out
 /// what's behind the panels where it changed, redraws the panes that read
 /// from there, and stops duplicating screens with no glass on them for a
-/// while. Call it about every frame while `active`. Returns `active()`.
-pub fn tick() -> bool {
-    with(|s| {
-        let now = Instant::now();
-        // Panels that just kept still long enough (what they covered while
-        // moving), and panels drawn anew a while ago (the pixels that changed
-        // were left alone the first time): what's behind them is worked out
-        // again, in full.
-        for i in 0..s.contents.len() {
-            let c = &s.contents[i];
-            if !c.active || !c.uploaded {
-                continue;
-            }
-            let settling = !c.settled && now.duration_since(c.moved_at) >= SETTLE;
-            let redrawn = c.remerge && now.duration_since(c.presented_at) >= SETTLE;
-            if !settling && !redrawn {
-                continue;
-            }
-            let area = if settling { join(c.rect, c.swept) } else { c.rect };
-            let gpu = c.gpu;
-            let c = &mut s.contents[i];
-            c.remerge = false;
-            if settling {
-                c.settled = true;
-                c.swept = c.rect;
-            }
-            for o in s.outputs.iter_mut().filter(|o| o.gpu == gpu && o.dup.is_some()) {
-                if let Some(r) = intersect(area, o.rect) {
-                    o.pending.push(offset(r, -o.rect.left, -o.rect.top));
-                }
+/// while. The glass calls it itself about every frame while a pane is on
+/// screen or a screen is still duplicated (see `keep_ticking`), and returns
+/// whether that's still so.
+fn tick(s: &mut State) -> bool {
+    let now = Instant::now();
+    s.stats.ticks += 1;
+    // Panels that just kept still long enough (what they covered while
+    // moving), and panels drawn anew a while ago (the pixels that changed
+    // were left alone the first time): what's behind them is worked out
+    // again, in full.
+    for i in 0..s.contents.len() {
+        let c = &s.contents[i];
+        if !c.active || !c.uploaded {
+            continue;
+        }
+        let settling = !c.settled && now.duration_since(c.moved_at) >= SETTLE;
+        let redrawn = c.remerge && now.duration_since(c.presented_at) >= SETTLE;
+        if !settling && !redrawn {
+            continue;
+        }
+        let area = if settling { join(c.rect, c.swept) } else { c.rect };
+        let gpu = c.gpu;
+        let c = &mut s.contents[i];
+        c.remerge = false;
+        if settling {
+            c.settled = true;
+            c.swept = c.rect;
+        }
+        for o in s.outputs.iter_mut().filter(|o| o.gpu == gpu && o.dup.is_some()) {
+            if let Some(r) = intersect(area, o.rect) {
+                o.pending.push(offset(r, -o.rect.left, -o.rect.top));
             }
         }
-        for oi in 0..s.outputs.len() {
-            if has_panes(s, oi) {
-                s.outputs[oi].idle_since = None;
-                poll(s, oi);
-                merge(s, oi);
-            } else if s.outputs[oi].dup.is_some() {
-                let o = &mut s.outputs[oi];
-                let since = *o.idle_since.get_or_insert(now);
-                if now.duration_since(since) >= IDLE {
-                    o.dup = None;
-                    o.idle_since = None;
-                    o.fresh = true;
-                    // The next duplication starts with the whole screen anyway.
-                    o.pending.clear();
-                }
+    }
+    for oi in 0..s.outputs.len() {
+        if has_panes(s, oi) {
+            s.outputs[oi].idle_since = None;
+            poll(s, oi);
+            merge(s, oi);
+        } else if s.outputs[oi].dup.is_some() {
+            let o = &mut s.outputs[oi];
+            let since = *o.idle_since.get_or_insert(now);
+            if now.duration_since(since) >= IDLE {
+                o.dup = None;
+                o.idle_since = None;
+                o.fresh = true;
+                // The next duplication starts with the whole screen anyway.
+                o.pending.clear();
             }
         }
-        if s.panes.iter().any(|p| p.visible) {
-            // Once, for the log: the glass on screen is being kept live.
-            s.log("kept live (what's behind it looked at about every frame)");
+    }
+    if s.panes.iter().any(|p| p.visible) {
+        // Once, for the log: the glass on screen is being kept live.
+        s.log("kept live (what's behind it looked at about every frame)");
+    }
+    for pi in 0..s.panes.len() {
+        if s.panes[pi].visible && s.panes[pi].dirty {
+            render(s, pi);
         }
-        for pi in 0..s.panes.len() {
-            if s.panes[pi].visible && s.panes[pi].dirty {
-                render(s, pi);
-            }
-        }
-        s.panes.iter().any(|p| p.visible) || s.outputs.iter().any(|o| o.dup.is_some())
-    })
-    .unwrap_or(false)
+    }
+    write_stats(s, now);
+    s.panes.iter().any(|p| p.visible) || s.outputs.iter().any(|o| o.dup.is_some())
+}
+
+/// Writes what the glass did since last time to the log, soon after it came
+/// on and then every few minutes while it's on screen.
+fn write_stats(s: &mut State, now: Instant) {
+    if !s.panes.iter().any(|p| p.visible) {
+        return;
+    }
+    let since = *s.stats.since.get_or_insert(now);
+    let due = match s.stats_at {
+        None => now.duration_since(since) >= STATS_FIRST,
+        Some(t) => now.duration_since(t) >= STATS_EVERY,
+    };
+    if !due {
+        return;
+    }
+    let st = std::mem::take(&mut s.stats);
+    let secs = now.duration_since(since).as_secs_f32().max(0.001);
+    let panels: Vec<String> = s
+        .contents
+        .iter()
+        .filter(|c| c.active)
+        .map(|c| {
+            let state = if !c.uploaded {
+                "drawing never came in"
+            } else if now.duration_since(c.moved_at) < SETTLE {
+                "moving"
+            } else {
+                "still"
+            };
+            format!("{}x{} {state}", c.rect.right - c.rect.left, c.rect.bottom - c.rect.top)
+        })
+        .collect();
+    crate::config::log(&format!(
+        "liquid glass: over {secs:.0}s: {:.0} ticks/s, {} new screen pictures ({} pointer only, {} polls with nothing new, {} lost), \
+         {} parts worked out again ({} under panels), {} pane redraws ({} busy); panels: {}",
+        st.ticks as f32 / secs,
+        st.frames,
+        st.pointer,
+        st.waits,
+        st.lost,
+        st.merged,
+        st.under,
+        st.renders,
+        st.busy,
+        if panels.is_empty() { "none".to_string() } else { panels.join(", ") }
+    ));
+    s.stats.since = Some(now);
+    s.stats_at = Some(now);
 }

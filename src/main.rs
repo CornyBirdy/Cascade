@@ -189,6 +189,8 @@ pub mod msg {
     pub const OPEN_TOOLS: u32 = WM_APP + 52;
     /// The sign-in or unlock animation moved on (see `intro`): draw the parts.
     pub const INTRO: u32 = WM_APP + 53;
+    /// Liquid Glass on screen stopped working (see `glass::fell_back`): place the panels again.
+    pub const GLASS_FELL: u32 = WM_APP + 54;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 

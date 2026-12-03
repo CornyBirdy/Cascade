@@ -519,8 +519,6 @@ struct App {
     /// Whether the theme bends light, and whether its refresh timer runs.
     lens_wanted: bool,
     lens_on: bool,
-    /// The timer runs at frame rate, for the GPU glass (see `glass`).
-    lens_fast: bool,
     /// The USB device the notch is announcing.
     device: Option<DeviceNote>,
     /// Files being dragged over a taskbar app: (taskbar, app, since when,
@@ -1534,7 +1532,6 @@ impl App {
             outputs_open: false,
             lens_wanted: false,
             lens_on: false,
-            lens_fast: false,
             update_available: None,
             updating: false,
             power: battery(),
@@ -1608,9 +1605,8 @@ impl App {
         self.apply_flyout();
         self.apply_dock();
         self.retarget();
-        // Starts the timer that keeps Liquid Glass live (it used to start
-        // only after a setting changed, so until then the GPU glass showed
-        // whatever was behind it when it was first drawn).
+        // Starts the timer that keeps Liquid Glass's CPU rings live (the GPU
+        // glass starts its own as soon as a pane is placed).
         self.arm_lens();
         if std::env::args().any(|a| a == "--settings") {
             self.open_settings();
@@ -2840,6 +2836,12 @@ impl App {
                     crate::launcher::force_foreground(self.widgets.hwnd);
                 }
             }
+            msg::GLASS_FELL => {
+                if crate::glass::fell_back() {
+                    // Placed again, the panels find the GPU glass gone and take DWM's blur.
+                    self.restyle();
+                }
+            }
             msg::CLIP_PASTE => {
                 // The item is on the clipboard: back to the app, then paste.
                 if wp.0 == 1 && !self.clip_target.is_invalid() {
@@ -3604,13 +3606,9 @@ impl App {
             }
             TIMER_LENS => {
                 // Nothing left to refresh (taskbar hidden for a game, notch off...): stop.
+                // (The GPU glass keeps itself live: see `glass::keep_ticking`.)
                 let ring = crate::lens::refresh();
-                let glass = crate::glass::tick();
-                if crate::glass::fell_back() {
-                    // Placed again, the panels find the GPU glass gone and take DWM's blur.
-                    self.restyle();
-                }
-                if !ring && !glass {
+                if !ring {
                     self.lens_on = false;
                     unsafe {
                         let _ = KillTimer(Some(self.hwnd), TIMER_LENS);
@@ -4077,23 +4075,19 @@ impl App {
         }
     }
 
-    /// Keeps Liquid Glass's bent edges up to date with what's behind them
-    /// while refraction is on and glass is on screen: the GPU glass about
-    /// every frame, the rings a few times a second (`frame` starts it again
-    /// when one comes back).
+    /// Keeps the CPU rings of Liquid Glass's bent edges up to date with
+    /// what's behind them, a few times a second, while refraction is on and
+    /// a ring is on screen (`frame` starts it again when one comes back).
+    /// The GPU glass doesn't need it: it runs a timer of its own whenever a
+    /// pane is on screen (see `glass::keep_ticking`).
     fn arm_lens(&mut self) {
         self.lens_wanted = theme::refracts(self.cfg.acrylic);
-        let fast = crate::glass::active();
-        // GPU glass on screen is kept live whatever else is going on: it
-        // only ever comes up when the theme asks for it, and left unticked
-        // it shows the screen as it was when it was last placed.
-        let on = fast || (self.lens_wanted && crate::lens::active());
-        if on != self.lens_on || (on && fast != self.lens_fast) {
+        let on = self.lens_wanted && crate::lens::active();
+        if on != self.lens_on {
             self.lens_on = on;
-            self.lens_fast = fast;
             unsafe {
                 if on {
-                    SetTimer(Some(self.hwnd), TIMER_LENS, if fast { 15 } else { 50 }, None);
+                    SetTimer(Some(self.hwnd), TIMER_LENS, 50, None);
                 } else {
                     let _ = KillTimer(Some(self.hwnd), TIMER_LENS);
                 }
@@ -6042,13 +6036,9 @@ impl App {
             self.perf.end(Surface::Launcher, t);
         }
         self.perf.flush();
-        // A ring of bent light or GPU glass came on screen (or went): refresh it, or stop.
-        {
-            let fast = crate::glass::active();
-            let ring = self.lens_wanted && crate::lens::active();
-            if (ring || fast) != self.lens_on || (self.lens_on && fast != self.lens_fast) {
-                self.arm_lens();
-            }
+        // A ring of bent light came on screen (or went): refresh it, or stop.
+        if (self.lens_wanted && crate::lens::active()) != self.lens_on {
+            self.arm_lens();
         }
 
         // Full rate while shapes morph or a level moves; the visualizer and
