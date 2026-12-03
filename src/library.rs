@@ -80,6 +80,7 @@ pub const PARTS: [(&str, &[&str]); 6] = [
             "restore_style",
             "snap_animation",
             "menu_animation",
+            "files_animation",
             "wobbly",
             "alt_tab_style",
             "login_animation",
@@ -413,7 +414,12 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
                 out.push("No animations".into());
             } else {
                 let off: Vec<&str> =
-                    [("min_animation", "minimise"), ("snap_animation", "snap"), ("menu_animation", "menus")]
+                    [
+                        ("min_animation", "minimise"),
+                        ("snap_animation", "snap"),
+                        ("menu_animation", "menus"),
+                        ("files_animation", "Files"),
+                    ]
                         .iter()
                         .filter(|(k, _)| !on(k))
                         .map(|(_, n)| *n)
@@ -696,6 +702,8 @@ pub enum Art {
     Popup,
     /// Signing in: the taskbar, notch and icons coming in.
     Login,
+    /// Files: a row lighting up under the pointer, and the list scrolling.
+    Files,
 }
 
 /// Which shelf a feature sits on.
@@ -920,7 +928,7 @@ pub const FEATURES: [Card; 23] = [
 ];
 
 /// The animations, as cards on the Motion page.
-pub const MOTION: [Card; 5] = [
+pub const MOTION: [Card; 6] = [
     card(
         "min_animation",
         "Minimise",
@@ -947,6 +955,15 @@ pub const MOTION: [Card; 5] = [
         &[],
         page::MOTION,
         Art::Menu,
+    ),
+    card(
+        "files_animation",
+        "Files",
+        "Rows and tiles light up gently under the pointer, and the list scrolls smoothly.",
+        0,
+        &[],
+        page::MOTION,
+        Art::Files,
     ),
     card("wobbly", "Wobbly windows", "Windows bend like jelly while you drag them.", 0, &[], page::MOTION, Art::Wobble),
     card(
@@ -1657,6 +1674,28 @@ pub fn art(
                 );
             }
         }
+        Art::Files => {
+            wallpaper(p, x, y, w, h, wall, tone);
+            let (wx, wy, ww, wh) = (x + w * 0.12, y + h * 0.08, w * 0.76, h * 0.84);
+            p.rrect(wx, wy, ww, wh, 4.0, Color(0.12, 0.12, 0.14, 0.97));
+            p.rrect(wx, wy, ww, wh * 0.12, 4.0, Color(0.2, 0.2, 0.23, 1.0));
+            p.stroke_rrect(wx + 0.5, wy + 0.5, ww - 1.0, wh - 1.0, 4.0, Color::white(0.07), 1.0);
+            // The list drifts up a little while a highlight glides down it
+            // (still, it rests on the second row with its icon lifted).
+            let k = if t == 0.0 { 0.35 } else { smooth(((t * 0.8) % 1.0).clamp(0.0, 1.0)) };
+            let (rh, top) = (wh * 0.16, wy + wh * 0.2);
+            let drift = if t == 0.0 { 0.0 } else { k * rh * 0.5 };
+            p.clip(wx, top - 2.0, ww, wh * 0.8);
+            let at = k * 2.0 + 1.0 - (if t == 0.0 { 0.3 } else { 0.0 });
+            p.rrect(wx + ww * 0.04, top + rh * at - drift, ww * 0.92, rh * 0.9, 3.0, accent.alpha(0.28));
+            for i in 0..6 {
+                let ry = top + rh * i as f32 - drift;
+                let lift = (1.0 - (i as f32 - at).abs()).max(0.0) * 1.5;
+                p.rrect(wx + ww * 0.08, ry + rh * 0.2 - lift, rh * 0.5, rh * 0.5, 2.0, Color(0.9, 0.75, 0.3, 0.9));
+                p.rrect(wx + ww * 0.08 + rh * 0.8, ry + rh * 0.38, ww * (0.5 - 0.06 * (i % 3) as f32), (rh * 0.14).max(1.5), 1.0, Color::white(0.4));
+            }
+            p.unclip();
+        }
         Art::Switcher => {
             wallpaper(p, x, y, w, h, wall, tone);
             switcher(p, x, y, w, h, get);
@@ -1869,7 +1908,7 @@ fn smooth(t: f32) -> f32 {
 
 /// Whether a card's picture moves (and is played while the pointer's on it).
 pub fn moves(a: Art) -> bool {
-    matches!(a, Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login)
+    matches!(a, Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login | Art::Files)
 }
 
 /// How far into the sign-in animation a picture `t` through its demo is

@@ -361,6 +361,22 @@ impl Gfx {
         Ok(())
     }
 
+    /// Like `begin_dc`, but draws only `part` (pixels) of the window: drawing
+    /// uses the whole window's coordinates and only what falls in `part` is
+    /// drawn (onto a cleared `part`).
+    pub fn begin_dc_part(&self, dc: HDC, part: RECT, scale: f32, clear: Color) -> Result<()> {
+        unsafe {
+            self.rt.BindDC(dc, &part)?;
+            self.rt.SetDpi(96.0 * scale, 96.0 * scale);
+            self.scale.set(scale);
+            self.rt.BeginDraw();
+            let (dx, dy) = (-part.left as f32 / scale, -part.top as f32 / scale);
+            self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(dx, dy));
+            self.rt.Clear(Some(&clear.d2d()));
+        }
+        Ok(())
+    }
+
     /// Starts redrawing only `part` (pixels) of the last frame on `layer`, a
     /// frame `width` x `height` pixels in all. Drawing uses the whole frame's
     /// coordinates, as with `begin`; only what falls in `part` is drawn, onto

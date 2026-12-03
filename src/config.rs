@@ -66,6 +66,8 @@ min_style = windows
 restore_style = windows
 # Cascade's menus (in Files and everywhere) fade and slide in, and their highlight glides.
 menu_animation = true
+# Files: rows and tiles light up gently under the pointer (icons lift a little), and the list scrolls smoothly.
+files_animation = true
 # Windows bend like jelly while you drag them about.
 wobbly = false
 # How much they wobble (0.3 to 2), and how quickly they settle (0.1 to 1).
@@ -461,6 +463,7 @@ pub struct Config {
     /// How they come back out of it: `windows` or `mac`.
     pub restore_style: String,
     pub menu_animation: bool,
+    pub files_animation: bool,
     pub wobbly: bool,
     pub wobbly_strength: f32,
     pub wobbly_friction: f32,
@@ -639,6 +642,7 @@ impl Default for Config {
             min_style: "windows".into(),
             restore_style: "windows".into(),
             menu_animation: true,
+            files_animation: true,
             wobbly: false,
             wobbly_strength: 1.0,
             wobbly_friction: 0.35,
@@ -980,6 +984,7 @@ impl Config {
                 "min_style" if matches!(v, "windows" | "mac") => c.min_style = v.into(),
                 "restore_style" if matches!(v, "windows" | "mac") => c.restore_style = v.into(),
                 "menu_animation" => set_b(&mut c.menu_animation),
+                "files_animation" => set_b(&mut c.files_animation),
                 "wobbly" => set_b(&mut c.wobbly),
                 "wobbly_strength" => set_f(&mut c.wobbly_strength, 0.3, 2.0),
                 "wobbly_friction" => set_f(&mut c.wobbly_friction, 0.1, 1.0),
@@ -1200,6 +1205,7 @@ impl Config {
             "min_style" => self.min_style.clone(),
             "restore_style" => self.restore_style.clone(),
             "menu_animation" => b(self.menu_animation),
+            "files_animation" => b(self.files_animation),
             "wobbly" => b(self.wobbly),
             "wobbly_strength" => self.wobbly_strength.to_string(),
             "wobbly_friction" => self.wobbly_friction.to_string(),
