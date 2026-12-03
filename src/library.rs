@@ -61,6 +61,8 @@ pub const PARTS: [(&str, &[&str]); 6] = [
             "start_show_all_apps",
             "start_show_sidebar",
             "start_sidebar_compact",
+            "start_tools_place",
+            "start_order",
         ],
     ),
     (
@@ -1379,30 +1381,63 @@ pub fn start_panel(p: &Painter, x: f32, y: f32, w: f32, h: f32, get: Get) {
         iw -= sw + pad;
     }
     let all = on("start_show_all_apps");
-    let main_w = if all && (on("start_show_pinned") || on("start_show_recent")) { iw * 0.62 } else { iw };
+    let tools_col = on("start_show_tools") && get("start_tools_place") == "column";
+    let mid = on("start_show_pinned") || on("start_show_recent") || tools_col;
+    let main_w = if all && mid { iw * 0.62 } else { iw };
     let mut cy = iy;
-    if on("start_show_pinned") {
-        let cols = get("start_columns").parse::<usize>().unwrap_or(4).clamp(3, 6);
-        let rows = get("start_pinned_rows").parse::<usize>().unwrap_or(2).clamp(1, 4);
-        let cell = main_w / cols as f32;
-        let s = (cell * 0.56).min(ih / (rows as f32 + 2.0));
-        for r in 0..rows {
-            for c in 0..cols {
-                let k = (r * cols + c) % ICONS.len();
-                p.rrect(ix + c as f32 * cell + (cell - s) / 2.0, cy, s, s, s * 0.24, ICONS[k]);
+    // The left column's sections in their order (see `config::start_order`).
+    for part in crate::config::start_order(&get("start_order")).split(',') {
+        match part {
+            "pinned" if on("start_show_pinned") => {
+                let cols = get("start_columns").parse::<usize>().unwrap_or(4).clamp(3, 6);
+                let rows = get("start_pinned_rows").parse::<usize>().unwrap_or(2).clamp(1, 4);
+                let cell = main_w / cols as f32;
+                let s = (cell * 0.56).min(ih / (rows as f32 + 2.0));
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let k = (r * cols + c) % ICONS.len();
+                        p.rrect(ix + c as f32 * cell + (cell - s) / 2.0, cy, s, s, s * 0.24, ICONS[k]);
+                    }
+                    cy += s * 1.5;
+                }
+                cy += s * 0.3;
             }
-            cy += s * 1.5;
-        }
-        cy += s * 0.3;
-    }
-    if on("start_show_recent") {
-        for i in 0..4 {
-            let ly = cy + i as f32 * h * 0.07;
-            if ly > iy + ih - h * 0.04 {
-                break;
+            "recent" if on("start_show_recent") => {
+                let n = if tools_col { 2 } else { 4 };
+                for i in 0..n {
+                    let ly = cy + i as f32 * h * 0.07;
+                    if ly > iy + ih - h * 0.04 {
+                        break;
+                    }
+                    p.rrect(ix, ly, h * 0.04, h * 0.04, 1.0, Color::white(0.3));
+                    line(ix + h * 0.06, ly + h * 0.01, main_w * 0.6, 0.22);
+                }
+                cy += n as f32 * h * 0.07 + h * 0.02;
             }
-            p.rrect(ix, ly, h * 0.04, h * 0.04, 1.0, Color::white(0.3));
-            line(ix + h * 0.06, ly + h * 0.01, main_w * 0.6, 0.22);
+            "tools" if tools_col => {
+                // Small tinted squares, like the tools' tiles.
+                let cols = get("start_columns").parse::<usize>().unwrap_or(4).clamp(3, 6);
+                let cell = main_w / cols as f32;
+                let s = (cell * 0.42).min(h * 0.07);
+                let tints = [
+                    Color(0.25, 0.55, 0.95, 0.45),
+                    Color(0.95, 0.68, 0.2, 0.45),
+                    Color(0.6, 0.45, 0.95, 0.45),
+                    Color(0.93, 0.38, 0.6, 0.45),
+                    Color(0.35, 0.75, 0.4, 0.45),
+                ];
+                for r in 0..2 {
+                    if cy + s > iy + ih {
+                        break;
+                    }
+                    for c in 0..cols {
+                        let tint = tints[(r * cols + c) % tints.len()];
+                        p.rrect(ix + c as f32 * cell + (cell - s) / 2.0, cy, s, s, s * 0.28, tint);
+                    }
+                    cy += s * 1.6;
+                }
+            }
+            _ => {}
         }
     }
     if all {

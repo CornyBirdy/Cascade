@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-03
+
+**New**
+- **Start's own settings are back in view, and the left column can be arranged** (untested on Windows): the Start layout pictures are now a starting point, not the whole choice. Under them, without opening *More options*, are a **Left column** board (drag Pinned, Recent and Tools into the order you want, or into *Left out*; click one to show or hide it), and the *All apps list*, *Sidebar*, *Compact sidebar*, *Tools*, *Pinned columns*, *Pinned rows* and *Height* settings. None of these were removed by the new Settings, they had only been folded away. The order is `start_order` (`pinned,recent,tools`).
+- **Tools in Start's left column** (untested on Windows): Settings > Start menu > *Where the tools sit* (`start_tools_place`) can now be **Left column** instead of the **Tools button**. The tools then sit in the left column like Pinned and Recent, as tiles grouped by kind that scroll on their own under the wheel, with an **All** button for the full page (search and category chips; Tab still opens it too). A tool opened from the column goes back to the home view when you leave it. The *Tools button* placement is the default and works as before.
+
 ## 2026-12-02
 
 **Fixed**
