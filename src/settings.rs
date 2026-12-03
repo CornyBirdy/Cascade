@@ -312,12 +312,15 @@ fn card_fill(lit: f32) -> Color {
     }
 }
 
-/// A card in `fill`: layered, a soft shadow under it and the theme's finish
-/// on it (a fine edge lit along the top for Acrylic, a sheen and a lit rim
-/// for Liquid Glass), so cards stand off the page; otherwise just the fill.
+/// A card in `fill`: layered, a soft shadow under it and Acrylic's finish
+/// on it (a fine edge lit along the top), so cards stand off the page;
+/// otherwise just the fill. Settings' cards keep Acrylic's finish whatever
+/// the look: Liquid Glass's sheen and lit rim made the page itself look like
+/// the glass it sets up, which is meant for the shell's panels.
 fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color) {
     if theme::layers() {
         let mut s = theme::settings_style();
+        s.glass = false;
         s.raised = fill;
         s.surface(p, x, y, w, h, r, theme::Depth::Raised);
     } else {
@@ -2889,7 +2892,7 @@ impl Settings {
         }
         // Room round the card for its shadow.
         const M: f32 = 6.0;
-        let key = hash_of(("card", r.to_bits(), theme::settings_style().glass));
+        let key = hash_of(("card", r.to_bits()));
         self.thumb(p, key, x - M, y - M, w + 2.0 * M, h + 2.0 * M, |q, _, _| {
             card(q, M, M, w, h, r, card_fill(0.0));
         });

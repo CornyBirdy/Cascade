@@ -447,7 +447,8 @@ fn app_style(cfg: &crate::config::Config, dark: bool, transparency: bool) -> App
 
 /// The apps' look for the settings window, which stays dark and sits on its
 /// own Mica: the theme's finish (Acrylic or Liquid Glass) and Layered
-/// surfaces as they are now, so its cards and page follow them too.
+/// surfaces as they are now. (Settings' own cards keep Acrylic's finish
+/// whatever the theme; see `settings::card`.)
 pub fn settings_style() -> AppStyle {
     let glass = THEMES[CURRENT.load(Ordering::Relaxed).min(THEMES.len() - 1)].key == "liquid_glass";
     let accent = self::accent();
