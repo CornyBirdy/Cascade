@@ -2016,6 +2016,15 @@ impl State {
 
     fn properties(&self) {
         let sel = self.t().selected_paths();
+        // Several items: one Properties dialog for all of them (total size, what they
+        // share), as Explorer's, from the shell's own data object for the selection.
+        if sel.len() > 1 {
+            if let Some(data) = self.drag_data() {
+                if unsafe { SHMultiFileProperties(&data, 0) }.is_ok() {
+                    return;
+                }
+            }
+        }
         let target = sel.first().cloned().or(self.t().loc.dir());
         if let Some(t) = target {
             unsafe {

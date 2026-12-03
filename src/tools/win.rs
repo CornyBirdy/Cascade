@@ -1532,8 +1532,35 @@ impl App for ToolWin {
     }
 }
 
+/// Opens Rename in bulk (what the old Rename files tool became) on `files`, or on what
+/// the person picks in Windows' Open box when none came with it.
+fn rename_in_bulk(files: Vec<String>) {
+    let files = if files.is_empty() {
+        let picked = std::thread::spawn(|| choose(true, false, &[])).join().unwrap_or_default();
+        picked.iter().map(|p| p.to_string_lossy().into_owned()).collect()
+    } else {
+        files
+    };
+    if files.is_empty() {
+        return;
+    }
+    let list = std::env::temp_dir().join(format!("cascade-rename-tool-{}.txt", std::process::id()));
+    if std::fs::write(&list, files.join("\n")).is_err() {
+        return;
+    }
+    // Returns when the window closes.
+    crate::bulkrename::run(Some(list.to_string_lossy().into_owned()));
+    let _ = std::fs::remove_file(&list);
+    let _ = std::fs::remove_file(format!("{}.done", list.display()));
+}
+
 /// `cascade.exe --tool <id> [files...]`.
 pub fn run(id: &str, files: Vec<String>) {
+    // Rename files is Rename in bulk now: one rename experience, with a live preview.
+    if id == "rename" {
+        rename_in_bulk(files);
+        return;
+    }
     let Some(tool) = super::get(id) else { return };
     let Some(spec) = spec(id) else { return };
     let h = match spec.input {
