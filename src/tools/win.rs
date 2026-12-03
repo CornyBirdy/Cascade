@@ -163,6 +163,14 @@ const ADV_ENCODER: Opt = Opt::Choice {
     label: "Encoder",
     items: &[("preset", "Processor"), ("nvenc", "NVIDIA"), ("qsv", "Intel"), ("amf", "AMD")],
 };
+const ADV_DECODE: Opt = Opt::Choice {
+    key: "adv_decode",
+    label: "Decoding",
+    items: &[("preset", "With the encoder"), ("gpu", "GPU"), ("cpu", "Processor")],
+};
+/// Decoding for tools with no encoder to follow (GIF, frames).
+const ADV_DECODE_PLAIN: Opt =
+    Opt::Choice { key: "adv_decode", label: "Decoding", items: &[("preset", "GPU"), ("cpu", "Processor")] };
 const ADV_FFMPEG: Opt = Opt::Text {
     key: "adv_extra",
     label: "More options",
@@ -469,7 +477,7 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Convert",
             ),
-            &[ADV_CODEC, ADV_CRF, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
+            &[ADV_CODEC, ADV_CRF, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_DECODE, ADV_FFMPEG],
         ),
         "compress-video" => adv(
             simple(
@@ -491,7 +499,19 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Compress",
             ),
-            &[ADV_CODEC, ADV_CRF, ADV_KBPS, ADV_MB, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_CONTAINER, ADV_FFMPEG],
+            &[
+                ADV_CODEC,
+                ADV_CRF,
+                ADV_KBPS,
+                ADV_MB,
+                ADV_RES,
+                ADV_FPS,
+                ADV_SPEED,
+                ADV_SOUND,
+                ADV_CONTAINER,
+                ADV_DECODE,
+                ADV_FFMPEG,
+            ],
         ),
         "trim-video" => adv(
             simple(
@@ -508,7 +528,7 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Trim",
             ),
-            &[ADV_ENCODER, ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
+            &[ADV_ENCODER, ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_DECODE, ADV_FFMPEG],
         ),
         "merge-video" => adv(
             simple(
@@ -529,7 +549,7 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Merge",
             ),
-            &[ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
+            &[ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_DECODE, ADV_FFMPEG],
         ),
         "gif" => adv(
             simple(
@@ -567,25 +587,29 @@ pub fn spec(id: &str) -> Option<Spec> {
                     label: "Plays",
                     items: &[("preset", "Over and over"), ("once", "Once")],
                 },
+                ADV_DECODE_PLAIN,
             ],
         ),
-        "frames" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                Opt::Choice {
-                    key: "every",
-                    label: "Take",
-                    items: &[
-                        ("1", "Every second"),
-                        ("0.2", "Every 5 seconds"),
-                        ("scene", "At each new scene"),
-                        ("all", "Every frame"),
-                    ],
-                },
-                Opt::Choice { key: "format", label: "As", items: &[("jpg", "JPG"), ("png", "PNG")] },
-            ],
-            "Extract",
+        "frames" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "every",
+                        label: "Take",
+                        items: &[
+                            ("1", "Every second"),
+                            ("0.2", "Every 5 seconds"),
+                            ("scene", "At each new scene"),
+                            ("all", "Every frame"),
+                        ],
+                    },
+                    Opt::Choice { key: "format", label: "As", items: &[("jpg", "JPG"), ("png", "PNG")] },
+                ],
+                "Extract",
+            ),
+            &[ADV_DECODE_PLAIN],
         ),
         "download-video" => adv(
             simple(
