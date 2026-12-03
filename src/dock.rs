@@ -87,6 +87,11 @@ const MUSIC_TEXT_MAX: f32 = 170.0;
 const WIDGETS_BTN_W: f32 = 28.0;
 /// Space between widgets on the same side.
 const ITEM_GAP: f32 = 2.0;
+/// On the top bar: the space between the app's icon and its name, and after
+/// the name to the pill's end.
+const ACTIVE_NAME_PAD: f32 = 12.0;
+/// The longest app name the top bar shows before it's cut short.
+const ACTIVE_NAME_MAX: f32 = 260.0;
 /// The desktops widget's dots, and the longer one for the desktop you're on.
 const DESK_DOT: f32 = 6.0;
 const DESK_CURRENT_W: f32 = 16.0;
@@ -475,6 +480,19 @@ pub struct Dock {
     pub fullscreen: bool,
     /// The pinned apps changed here, for the other screens' taskbars to follow.
     pins_changed: bool,
+    /// The top bar around the notch (`top_bar`), not a taskbar: two pills
+    /// along the top, the app in front on the left (its only "app"), the
+    /// tray, status icons and clock on the right. No Start, search or pins.
+    pub top_bar: bool,
+    /// The main taskbar with the top bar on: the clock, tray and status
+    /// icons are up in the top bar, so they're left out here.
+    status_up: bool,
+    /// A stretch along the bar kept clear for the notch, in screen pixels
+    /// along the edge, when the notch sits in this bar's row (the top bar
+    /// merged with a taskbar at the top).
+    notch_gap: Option<(i32, i32)>,
+    /// The top bar's app name, with its measured width (once per change).
+    active_text: Option<(String, f32)>,
 }
 
 fn pinned_path() -> std::path::PathBuf {
@@ -872,6 +890,10 @@ impl Dock {
             own_screen: false,
             fullscreen: false,
             pins_changed: false,
+            top_bar: false,
+            status_up: false,
+            notch_gap: None,
+            active_text: None,
         };
         for id in load_pinned() {
             let mut app = DockApp::new(id, true);
@@ -889,8 +911,43 @@ impl Dock {
         d
     }
 
+    /// The top bar around the notch (see `top_bar`): no pinned apps, only
+    /// the one in front.
+    pub fn new_top_bar(hwnd: HWND, trigger: HWND, icon_tx: Sender<String>, backdrops: Vec<Backdrop>) -> Self {
+        let mut d = Self::new(hwnd, trigger, icon_tx, backdrops);
+        d.top_bar = true;
+        d.apps.clear();
+        d
+    }
+
     pub fn is(&self, h: HWND) -> bool {
         h == self.hwnd || h == self.trigger
+    }
+
+    /// Keeps `gap` (screen pixels along the edge, or none) clear for the
+    /// notch, which sits in this bar's row.
+    pub fn set_notch_gap(&mut self, gap: Option<(i32, i32)>) {
+        if gap != self.notch_gap {
+            self.notch_gap = gap;
+            self.dirty = true;
+        }
+    }
+
+    /// The outer side of the bar's strip (screen pixels across the edge):
+    /// where the notch starts when it sits in this bar's row.
+    pub fn outer_line(&self) -> i32 {
+        self.line
+    }
+
+    /// How deep the bar's row is (screen pixels): the gap to the edge and
+    /// the bar, so the notch in it can end where the bar does.
+    pub fn row_depth(&self) -> i32 {
+        ((self.margin + self.bar_h) * self.k).round() as i32
+    }
+
+    /// Always on screen (not auto-hiding).
+    pub fn pinned_open(&self) -> bool {
+        self.enabled && !self.autohide
     }
 
     /// For a taskbar on another screen to load its icons the same way.
@@ -1044,6 +1101,10 @@ impl Dock {
     }
 
     fn save_pinned(&mut self) {
+        // The top bar's one app is whatever's in front, never a pin.
+        if self.top_bar {
+            return;
+        }
         let list: Vec<&str> = self.apps.iter().filter(|a| a.pinned).map(|a| a.id.as_str()).collect();
         let _ = std::fs::create_dir_all(config::dir());
         let _ = std::fs::write(pinned_path(), list.join("\r\n") + "\r\n");
@@ -1108,7 +1169,30 @@ impl Dock {
             self.left_cfg.clear();
             self.right_cfg.clear();
         }
+        if self.top_bar {
+            // Two pills shaped like the taskbar's islands: the app in front,
+            // then the tray, status icons and clock. The widgets stay on the
+            // taskbar where they're set.
+            self.enabled = cfg.top_bar_own();
+            self.autohide = cfg.top_bar_autohide;
+            self.full = false;
+            self.left = true;
+            self.start_left = false;
+            self.show_search = false;
+            self.show_weather = false;
+            self.left_cfg.clear();
+            self.right_cfg.clear();
+            self.radius = cfg.corner_radius();
+        } else if !self.secondary {
+            self.status_up = cfg.top_bar_own();
+            if self.status_up {
+                self.show_status = false;
+                self.show_tray = false;
+                self.show_clock = false;
+            }
+        }
         let edge = match cfg.taskbar_screen_edge.as_str() {
+            _ if self.top_bar => Edge::Top,
             v if self.secondary && v != "same" => Edge::parse_or_bottom(v),
             _ => Edge::parse_or_bottom(&cfg.taskbar_edge),
         };
@@ -1329,11 +1413,24 @@ impl Dock {
 
     /// Re-reads the top-level windows and regroups them by app.
     pub fn scan(&mut self) {
+        let own = unsafe { GetCurrentProcessId() };
+        // The top bar shows the app in front. One of Cascade's own pop-ups
+        // in front (a menu opened from the bar) leaves it showing.
+        let front = unsafe {
+            let fg = GetForegroundWindow();
+            (fg, GetAncestor(fg, GA_ROOTOWNER))
+        };
+        if self.top_bar {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(front.0, Some(&mut pid)) };
+            if pid == own && !is_app_window(front.1, own) {
+                return;
+            }
+        }
         let mut all: Vec<HWND> = Vec::new();
         unsafe {
             let _ = EnumWindows(Some(collect_windows), LPARAM(&mut all as *mut _ as isize));
         }
-        let own = unsafe { GetCurrentProcessId() };
         let mut seen_pids = Vec::new();
         for a in &mut self.apps {
             a.windows.clear();
@@ -1377,6 +1474,9 @@ impl Dock {
             }
         }
         self.pid_paths.retain(|pid, _| seen_pids.contains(pid));
+        if self.top_bar {
+            self.apps.retain(|a| a.windows.contains(&front.0) || a.windows.contains(&front.1));
+        }
         for a in &mut self.apps {
             a.presence.set(if a.pinned || !a.windows.is_empty() { 1.0 } else { 0.0 });
         }
@@ -1471,10 +1571,13 @@ impl Dock {
         let start_w = b + 2.0 * pad;
         let (x0, x1) = (if self.start_left { m + start_w + ISLAND_GAP } else { m }, ww - m);
 
-        // Centre group: Start, search, apps.
-        let slots: Vec<f32> = self.apps.iter().map(|a| (b + GAP) * a.presence.value.clamp(0.0, 1.0)).collect();
+        // Centre group: Start, search, apps. (On the top bar, only the app in
+        // front: its icon and name.)
+        let name_w = self.active_text.as_ref().map_or(0.0, |t| t.1 + ACTIVE_NAME_PAD);
+        let slot = if self.top_bar { b + name_w + GAP } else { b + GAP };
+        let slots: Vec<f32> = self.apps.iter().map(|a| slot * a.presence.value.clamp(0.0, 1.0)).collect();
         let search_w = if self.show_search { search_len + GAP } else { 0.0 };
-        let lead = if self.start_left { 0.0 } else { b + GAP };
+        let lead = if self.start_left || self.top_bar { 0.0 } else { b + GAP };
         let group_w = (lead + search_w + slots.iter().sum::<f32>() - GAP).max(0.0);
 
         // Left side widgets, from the bar's left end.
@@ -1487,14 +1590,21 @@ impl Dock {
             }
         }
         let left_end = if left.is_empty() { x0 } else { lx - ITEM_GAP + pad };
-        let gx = match (self.left, left.is_empty(), self.full) {
+        // With the notch in this row (or on the top bar) the apps start from
+        // the left, clear of the notch in the middle.
+        let left_aligned = self.left || self.top_bar || self.notch_gap.is_some();
+        let gx = match (left_aligned, left.is_empty(), self.full) {
             (false, ..) => (ww - group_w) / 2.0,
             (true, true, _) => x0 + pad,
             (true, false, true) => left_end + 16.0,
             (true, false, false) => left_end + ISLAND_GAP + pad,
         };
 
-        let start = if self.start_left { Span { x: m + pad, w: b } } else { Span { x: gx, w: b } };
+        let start = match () {
+            _ if self.top_bar => Span { x: gx, w: 0.0 },
+            _ if self.start_left => Span { x: m + pad, w: b },
+            _ => Span { x: gx, w: b },
+        };
         let mut x = gx + lead;
         let search = self.show_search.then(|| {
             let s = Span { x, w: search_len };
@@ -1537,7 +1647,20 @@ impl Dock {
         let right_x = rx - pad;
 
         let mut islands = if self.full {
-            vec![(x0, x1)]
+            match self.gap_along() {
+                // Split around the notch: the apps' half and the status half.
+                Some((g0, g1)) => {
+                    let mut v = Vec::new();
+                    if g0 > x0 + 1.0 {
+                        v.push((x0, g0.min(x1)));
+                    }
+                    if g1 < x1 - 1.0 {
+                        v.push((g1.max(x0), x1));
+                    }
+                    v
+                }
+                None => vec![(x0, x1)],
+            }
         } else {
             let mut v = Vec::new();
             if !left.is_empty() {
@@ -1568,6 +1691,13 @@ impl Dock {
             clock,
             islands,
         }
+    }
+
+    /// The notch's gap (see `notch_gap`) in layout units along the window.
+    fn gap_along(&self) -> Option<(f32, f32)> {
+        let (s0, s1) = self.notch_gap?;
+        let k = self.k.max(0.1);
+        Some(((s0 - self.span.0) as f32 / k, (s1 - self.span.0) as f32 / k))
     }
 
     /// A point in the window (layout units) as (along the bar, across it).
@@ -1668,7 +1798,8 @@ impl Dock {
         // Pulled sideways far enough, a press becomes a drag: an app (pinned
         // or running) among the apps, or a widget along the bar.
         if let Some((h, start)) = self.pressed {
-            if self.dragging.is_none() && self.drag_chip.is_none() && (x - start).abs() > (6.0 * self.k) as i32 {
+            let still = self.dragging.is_none() && self.drag_chip.is_none() && !self.top_bar;
+            if still && (x - start).abs() > (6.0 * self.k) as i32 {
                 let at = start as f32 / self.k;
                 match h {
                     Hot::App(i) if i < self.apps.len() => {
@@ -2074,7 +2205,7 @@ impl Dock {
         moving |= self.music_w.step(dt);
         let centres: Vec<f32> = self.geo.apps.iter().map(|s| s.centre()).collect();
         for (i, a) in self.apps.iter_mut().enumerate() {
-            let target = match (self.hover_at, self.magnify > 0.0, centres.get(i)) {
+            let target = match (self.hover_at, self.magnify > 0.0 && !self.top_bar, centres.get(i)) {
                 (Some(h), true, Some(c)) => {
                     let d = (h - c).abs() / (self.bar_h * 1.6);
                     if d < 1.0 {
@@ -2211,6 +2342,18 @@ impl Dock {
             };
             (WEATHER_ICON_W + text.min(WEATHER_TEXT_MAX) + 10.0).ceil()
         });
+        // The top bar's app name, measured once per change.
+        if self.top_bar {
+            let name = (!self.apps.is_empty()).then(|| self.name(0));
+            match name {
+                Some(n) if self.active_text.as_ref().is_some_and(|t| t.0 == n) => {}
+                Some(n) => {
+                    let w = gfx.measure(&n, &gfx.fonts.label).min(ACTIVE_NAME_MAX).ceil();
+                    self.active_text = Some((n, w));
+                }
+                None => self.active_text = None,
+            }
+        }
         let desks = wd.desks.0;
         self.geo = self.layout(ww, wh, status, &inline, overflow, music_w, weather_w, wd.gpus.len(), desks);
         self.start_slides();
@@ -2270,12 +2413,14 @@ impl Dock {
                 p.rrect(x, y, w, h, 5.0, c);
             };
 
-            // Start.
-            if let Some(c) = hover_bg(Hot::Start) {
-                highlight(g.start, 0.0, c);
+            // Start (none on the top bar).
+            if g.start.w > 0.0 {
+                if let Some(c) = hover_bg(Hot::Start) {
+                    highlight(g.start, 0.0, c);
+                }
+                let (sx, sy) = self.at(g.start.centre(), by + b / 2.0);
+                start_logo(&p, sx, sy, self.icon * 0.92, 1.0);
             }
-            let (sx, sy) = self.at(g.start.centre(), by + b / 2.0);
-            start_logo(&p, sx, sy, self.icon * 0.92, 1.0);
 
             // Search: a box with its label, or a round button on an upright taskbar.
             if let Some(s) = g.search {
@@ -2319,6 +2464,24 @@ impl Dock {
                     _ => Span { x: s.x + a.slide.value, w: s.w },
                 };
                 let lift = if lifted { LIFT } else { 0.0 };
+                if self.top_bar {
+                    // The app in front: its icon, then its name (a click opens
+                    // its menu, as an app's name does on a Mac's menu bar).
+                    if let Some(c) = hover_bg(Hot::App(i)) {
+                        highlight(s, 0.0, c.alpha(presence));
+                    }
+                    let (ix, iy) = (s.x + b / 2.0, by + b / 2.0);
+                    if let Some(bmp) = app_icons.get(i).cloned().flatten() {
+                        p.icon(&bmp, ix, iy, presence);
+                    }
+                    if let Some((name, w)) = &self.active_text {
+                        let tx = s.x + b + ACTIVE_NAME_PAD / 2.0;
+                        let tw = w.min(s.w - b - ACTIVE_NAME_PAD / 2.0).max(0.0);
+                        let c = Color::white(0.92 * presence);
+                        p.text(name, &f.label, tx, by, tw, b, Align::Left, c);
+                    }
+                    continue;
+                }
                 let cx = s.centre();
                 let running = !a.windows.is_empty();
                 let active = a.windows.contains(&self.foreground);
@@ -3003,5 +3166,56 @@ impl Dock {
             return Some(self.along_screen(self.margin));
         }
         self.left.then(|| self.along_screen((self.geo.start.x - 4.0).max(self.margin)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bar(top: bool) -> Dock {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut d = if top {
+            Dock::new_top_bar(HWND::default(), HWND::default(), tx, Vec::new())
+        } else {
+            Dock::new(HWND::default(), HWND::default(), tx, Vec::new())
+        };
+        d.span = (0, 1920);
+        d.k = 1.0;
+        d.edge = Edge::Top;
+        d
+    }
+
+    #[test]
+    fn merged_row_splits_around_the_notch() {
+        let mut d = bar(false);
+        d.full = true;
+        d.notch_gap = Some((850, 1070));
+        let g = d.layout(1920.0, 100.0, &Status::default(), &[], false, None, None, 0, 0);
+        let m = d.margin;
+        assert_eq!(g.islands, vec![(m, 850.0), (1070.0, 1920.0 - m)]);
+        // Start and the apps run from the left, clear of the notch.
+        assert_eq!(g.start.x, m + d.padding);
+    }
+
+    #[test]
+    fn top_bar_holds_the_app_in_front_and_no_start() {
+        let mut d = bar(true);
+        d.full = false;
+        d.left = true;
+        d.show_search = false;
+        let mut app = DockApp::new("files".into(), false);
+        app.presence.snap(1.0);
+        d.apps.push(app);
+        d.active_text = Some(("Files".into(), 40.0));
+        let g = d.layout(1920.0, 100.0, &Status::default(), &[], false, None, None, 0, 0);
+        assert_eq!(g.start.w, 0.0);
+        let (m, pad, b) = (d.margin, d.padding, d.button());
+        let left = g.islands[0];
+        assert_eq!(left.0, m);
+        assert!((left.1 - (m + 2.0 * pad + b + 40.0 + ACTIVE_NAME_PAD)).abs() < 0.01);
+        // The clock and status icons in a pill at the far right.
+        assert_eq!(g.islands.last().map(|i| i.1), Some(1920.0 - m));
+        assert_eq!(g.islands.len(), 2);
     }
 }
