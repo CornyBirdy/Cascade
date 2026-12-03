@@ -3,11 +3,13 @@
 //! `restore_style`): Windows' shrink-and-fade, or the Mac's genie (the
 //! shapes are in `minmath`).
 //!
-//! The window's own live picture (a DWM thumbnail, which Windows keeps even
-//! for a minimised window) flies between its place and its button on a
-//! see-through window over everything: one thumbnail for the Windows style,
-//! a stack of thin slices of it for the genie. Each runs on a thread of its
-//! own and costs only DWM's composition while it does.
+//! The Windows style flies the window's own live picture (a DWM thumbnail,
+//! which Windows keeps even for a minimised window) between its place and
+//! its button on a see-through window over everything. The genie draws a
+//! still of the window, taken at its own size as it goes in (`capture`),
+//! bent a pixel line at a time (`minpaint`), each frame put on the screen
+//! whole; the still is kept for when the window comes back out. Each runs on
+//! a thread of its own.
 //!
 //! While it's on, Cascade switches Windows' own minimise animation off for
 //! the session (it would play first, as a fade where the window is, or
@@ -23,15 +25,18 @@ use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ReleaseDC, SelectObject, UnionRect, AC_SRC_OVER,
-    BLENDFUNCTION, CAPTUREBLT, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
+    GdiFlush, GetDC, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ReleaseDC, SelectObject, UnionRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::minmath::{self, Edge, Style};
+use crate::minpaint::{self, Bounds, Frame, Picture};
 
 static ON: AtomicBool = AtomicBool::new(true);
 /// The styles: 0 Windows, 1 Mac.
@@ -57,6 +62,12 @@ pub fn configure(on: bool, min_style: &str, restore_style: &str) {
     MIN_STYLE.store(code(min_style), Ordering::Relaxed);
     RESTORE_STYLE.store(code(restore_style), Ordering::Relaxed);
     take_over(on);
+    if !on {
+        // Windows minimised from now on aren't caught on their way in.
+        if let Ok(mut shots) = SHOTS.lock() {
+            shots.clear();
+        }
+    }
 }
 
 /// Gives Windows its own minimise animation back (Cascade closing).
@@ -354,8 +365,10 @@ impl Drop for Thumbs {
     }
 }
 
-/// The most slices the genie is cut into.
-const MOST_STRIPS: usize = 120;
+/// The most slices the genie is cut into when it has to be drawn with
+/// thumbnails (a window restored with no still of it kept): each slice is
+/// an update of its own to DWM, so few enough to fit in a frame.
+const MOST_STRIPS: usize = 40;
 
 /// Flies `window`'s picture from `place` into `button` (`into`), or out of it,
 /// on a see-through window over everything, in `style`. Coming out, it then
@@ -377,6 +390,31 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
             ..Default::default()
         };
         RegisterClassExW(&wc);
+        let (b, edge) = (to_rect(button), edge_of(button));
+        // The genie, drawn from a still: taken now going in, the one kept
+        // from then coming out. Going in in the Windows style, a still is
+        // taken anyway when it'll come back out as a genie.
+        let mut cover = None;
+        if into && (style == Style::Mac || self::style(false) == Style::Mac) {
+            if let Some((pic, at, c)) = capture(window, place, instance) {
+                if style == Style::Mac && minmath::genie_fits(to_rect(at), b, edge) {
+                    draw_genie(&pic, at, button, edge, true, Some(c), instance, at_end);
+                    keep(window, place, at, pic);
+                    return true;
+                }
+                keep(window, place, at, pic);
+                cover = Some(c);
+            }
+        } else if !into {
+            // Whatever the style, the still's of no more use once it's out.
+            let shot = kept(window, place).filter(|_| style == Style::Mac);
+            if let Some((pic, at)) = shot {
+                if minmath::genie_fits(to_rect(at), b, edge) {
+                    draw_genie(&pic, at, button, edge, false, None, instance, at_end);
+                    return true;
+                }
+            }
+        }
         let mut area = RECT::default();
         let _ = UnionRect(&mut area, &place, &button);
         let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -398,8 +436,7 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
         // Its own black is see-through: only the window's picture shows.
         let _ = SetLayeredWindowAttributes(over, COLORREF(0), 0, LWA_COLORKEY);
 
-        let (p, b) = (to_rect(place), to_rect(button));
-        let edge = edge_of(button);
+        let p = to_rect(place);
         // The genie, if it fits and the window's picture is the size it should be.
         let mut style = style;
         let mut thumbs = None;
@@ -463,6 +500,8 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
                 }
             }
             let _ = DwmFlush();
+            // The still's cover (the window as it was) is under the first frame now.
+            drop(cover.take());
             if t >= 1.0 {
                 break;
             }
@@ -488,6 +527,369 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
             s.fade();
         }
         true
+    }
+}
+
+/// A still of a window, taken as it went into its button, for the genie
+/// that brings it back out: `at` is where it was (its visible part), and
+/// `place` the window's place it was taken at.
+struct Shot {
+    window: isize,
+    place: RECT,
+    at: RECT,
+    pic: Picture,
+}
+
+static SHOTS: Mutex<Vec<Shot>> = Mutex::new(Vec::new());
+
+/// The most memory the kept stills take; the oldest go first.
+const SHOTS_BYTES: usize = 128 << 20;
+
+fn keep(window: HWND, place: RECT, at: RECT, pic: Picture) {
+    let Ok(mut shots) = SHOTS.lock() else { return };
+    let w = window.0 as isize;
+    shots.retain(|s| s.window != w && unsafe { IsWindow(Some(HWND(s.window as *mut _))).as_bool() });
+    shots.push(Shot { window: w, place, at, pic });
+    while shots.len() > 1 && shots.iter().map(|s| s.pic.px.len() * 4).sum::<usize>() > SHOTS_BYTES {
+        shots.remove(0);
+    }
+}
+
+/// The still kept of `window` and where it goes now its place is `place`
+/// (forgotten: the window's about to change). None if there's none, or the
+/// window's changed size since.
+fn kept(window: HWND, place: RECT) -> Option<(Picture, RECT)> {
+    let mut shots = SHOTS.lock().ok()?;
+    let i = shots.iter().position(|s| s.window == window.0 as isize)?;
+    let s = shots.remove(i);
+    let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+    if size(s.place) != size(place) {
+        return None;
+    }
+    let (dx, dy) = (place.left - s.place.left, place.top - s.place.top);
+    let at = RECT { left: s.at.left + dx, top: s.at.top + dy, right: s.at.right + dx, bottom: s.at.bottom + dy };
+    Some((s.pic, at))
+}
+
+/// A 32-bit top-down bitmap `w` × `h` and its pixels.
+unsafe fn dib(dc: HDC, w: i32, h: i32) -> Option<(HBITMAP, *mut u32)> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    if bits.is_null() {
+        let _ = DeleteObject(bitmap.into());
+        return None;
+    }
+    Some((bitmap, bits as *mut u32))
+}
+
+/// What's on the screen in `r`, every window drawn there included (Cascade's
+/// own see-through ones too), row after row.
+unsafe fn grab(r: RECT) -> Option<Vec<u32>> {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let screen = GetDC(None);
+    let mem = CreateCompatibleDC(Some(screen));
+    let got = dib(screen, w, h).map(|(bitmap, bits)| {
+        let old = SelectObject(mem, bitmap.into());
+        let ok = BitBlt(mem, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY | CAPTUREBLT).is_ok();
+        let _ = GdiFlush();
+        let px = ok.then(|| std::slice::from_raw_parts(bits, (w * h) as usize).to_vec());
+        SelectObject(mem, old);
+        let _ = DeleteObject(bitmap.into());
+        px
+    });
+    let _ = DeleteDC(mem);
+    ReleaseDC(None, screen);
+    got.flatten()
+}
+
+/// The window's picture (one DWM thumbnail) shown where the window was, on
+/// a see-through window of its own: what's on the screen while a still is
+/// taken of it and until the genie's first frame is up in its place.
+struct Cover {
+    over: HWND,
+    thumb: isize,
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DwmUnregisterThumbnail(self.thumb);
+            let _ = DestroyWindow(self.over);
+        }
+    }
+}
+
+/// Takes a still of a minimised `window` whose place is `place`, at its own
+/// size: its picture is shown 1:1 where it was (Windows' thumbnail of it at
+/// its own size), and the screen is copied there, with and without it, to
+/// tell the window from its see-through edges (the invisible resize
+/// borders a thumbnail may include). The still, where on the screen it is,
+/// and the picture still showing it there (see `Cover`).
+unsafe fn capture(window: HWND, place: RECT, instance: HINSTANCE) -> Option<(Picture, RECT, Cover)> {
+    let (w, h) = (place.right - place.left, place.bottom - place.top);
+    if w <= 40 || h <= 40 {
+        return None;
+    }
+    let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let over = CreateWindowExW(
+        ex,
+        w!("CascadeMinAnim"),
+        w!(""),
+        WS_POPUP,
+        place.left,
+        place.top,
+        w,
+        h,
+        None,
+        None,
+        Some(instance),
+        None,
+    )
+    .ok()?;
+    let _ = SetLayeredWindowAttributes(over, COLORREF(0), 0, LWA_COLORKEY);
+    let Ok(thumb) = DwmRegisterThumbnail(over, window) else {
+        let _ = DestroyWindow(over);
+        return None;
+    };
+    let cover = Cover { over, thumb };
+    let src = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
+    // 1:1, centred across and from the top, when it's the window's size or a
+    // little less (without the resize borders, which are at the sides and
+    // bottom); stretched over its place when it's something else.
+    let one_to_one = src.cx > 40 && src.cy > 40 && src.cx <= w && src.cy <= h && w - src.cx <= 64 && h - src.cy <= 64;
+    let dst = if one_to_one {
+        let l = (w - src.cx) / 2;
+        RECT { left: l, top: 0, right: l + src.cx, bottom: src.cy }
+    } else {
+        RECT { left: 0, top: 0, right: w, bottom: h }
+    };
+    // What's there without it (the window's already gone from the screen
+    // by the next frame).
+    let _ = DwmFlush();
+    let without = grab(place)?;
+    let props = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: dst,
+        opacity: 255,
+        fVisible: BOOL(1),
+        fSourceClientAreaOnly: BOOL(0),
+        ..Default::default()
+    };
+    DwmUpdateThumbnailProperties(thumb, &props).ok()?;
+    let _ = ShowWindow(over, SW_SHOWNOACTIVATE);
+    let _ = DwmFlush();
+    let _ = DwmFlush();
+    let with = grab(place)?;
+    let within = Bounds { l: dst.left as usize, t: dst.top as usize, r: dst.right as usize, b: dst.bottom as usize };
+    let dpi = GetDpiForWindow(window).max(96) as f32;
+    let found = minpaint::trim(&with, &without, w as usize, within, (24.0 * dpi / 96.0) as usize);
+    // Windows 11 rounds a window's corners, but not a maximised one's.
+    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let maximised = GetWindowPlacement(window, &mut wp).is_ok() && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
+    let radius = if maximised { 0.0 } else { 8.0 * dpi / 96.0 };
+    let pic = minpaint::cut(&with, w as usize, found, radius);
+    let at = RECT {
+        left: place.left + found.l as i32,
+        top: place.top + found.t as i32,
+        right: place.left + found.r as i32,
+        bottom: place.top + found.b as i32,
+    };
+    Some((pic, at, cover))
+}
+
+/// A see-through window over everything that shows a picture drawn into its
+/// own pixels, each frame handed to Windows whole (no part of one shown with
+/// part of another).
+struct Canvas {
+    hwnd: HWND,
+    mem: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    at: POINT,
+    size: SIZE,
+}
+
+impl Canvas {
+    unsafe fn new(r: RECT, instance: HINSTANCE) -> Option<Canvas> {
+        let size = SIZE { cx: r.right - r.left, cy: r.bottom - r.top };
+        if size.cx <= 0 || size.cy <= 0 {
+            return None;
+        }
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: instance,
+            lpszClassName: w!("CascadeMinCanvas"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let screen = GetDC(None);
+        let made = dib(screen, size.cx, size.cy);
+        let mem = CreateCompatibleDC(Some(screen));
+        ReleaseDC(None, screen);
+        let Some((bitmap, bits)) = made else {
+            let _ = DeleteDC(mem);
+            return None;
+        };
+        let old = SelectObject(mem, bitmap.into());
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let hwnd = CreateWindowExW(
+            ex,
+            w!("CascadeMinCanvas"),
+            w!(""),
+            WS_POPUP,
+            r.left,
+            r.top,
+            size.cx,
+            size.cy,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .unwrap_or_default();
+        let canvas = Canvas { hwnd, mem, bitmap, old, bits, at: POINT { x: r.left, y: r.top }, size };
+        (!hwnd.is_invalid()).then_some(canvas)
+    }
+
+    fn frame(&mut self) -> Frame<'_> {
+        let (w, h) = (self.size.cx as usize, self.size.cy as usize);
+        // The bitmap's own pixels, ours alone while it lives.
+        let px = unsafe { std::slice::from_raw_parts_mut(self.bits, w * h) };
+        Frame { px, w, h, x: self.at.x, y: self.at.y }
+    }
+
+    /// Puts what's drawn on the screen, `alpha` solid; only `dirty` (in the
+    /// canvas's pixels) changed since the last time, if given.
+    unsafe fn present(&self, alpha: f32, dirty: Option<Bounds>) {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (alpha * 255.0).clamp(0.0, 255.0) as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let rect = dirty.map(|d| RECT { left: d.l as i32, top: d.t as i32, right: d.r as i32, bottom: d.b as i32 });
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            hdcDst: HDC::default(),
+            pptDst: &self.at,
+            psize: &self.size,
+            hdcSrc: self.mem,
+            pptSrc: &POINT { x: 0, y: 0 },
+            crKey: COLORREF(0),
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: rect.as_ref().map_or(std::ptr::null(), |r| r as *const RECT),
+        };
+        let _ = UpdateLayeredWindowIndirect(self.hwnd, &info);
+    }
+
+    unsafe fn show(&self) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+            SelectObject(self.mem, self.old);
+            let _ = DeleteDC(self.mem);
+            let _ = DeleteObject(self.bitmap.into());
+        }
+    }
+}
+
+/// Plays the genie with the still `pic` of the window, which sits at `at`
+/// when it's out, into `button` past `edge` (`into`) or out of it. Going in,
+/// `cover` (the window shown where it was) goes once the first frame is up
+/// over it, and `at_end` is called at the end. Coming out, the last frame
+/// (the still where the window goes) is held while `at_end` puts the window
+/// under it and it draws itself, then faded away: an app that comes back
+/// blank for a moment (most browsers and Electron apps do) is never seen
+/// blank. Blocks while it plays.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_genie(
+    pic: &Picture,
+    at: RECT,
+    button: RECT,
+    edge: Edge,
+    into: bool,
+    mut cover: Option<Cover>,
+    instance: HINSTANCE,
+    at_end: impl FnOnce(),
+) {
+    let mut area = RECT::default();
+    let _ = UnionRect(&mut area, &at, &button);
+    let Some(mut canvas) = Canvas::new(area, instance) else {
+        drop(cover);
+        at_end();
+        return;
+    };
+    let (p, b) = (to_rect(at), to_rect(button));
+    let dur = Style::Mac.secs(into);
+    let began = Instant::now();
+    let mut last: Option<Bounds> = None;
+    let mut first = true;
+    loop {
+        let t = (began.elapsed().as_secs_f32() / dur).min(1.0);
+        // The genie's time runs from the window to the button.
+        let k = if into { t } else { 1.0 - t };
+        let mut frame = canvas.frame();
+        minpaint::clear(&mut frame, last);
+        let drew = minpaint::genie(pic, p, b, edge, k, &mut frame);
+        let dirty = if first { None } else { Bounds::union(last, drew) };
+        canvas.present(minmath::GenieLines::opacity(k), dirty);
+        last = drew;
+        if first {
+            canvas.show();
+            first = false;
+        }
+        let _ = DwmFlush();
+        // The window as it was is under the first frame now.
+        drop(cover.take());
+        if t >= 1.0 {
+            break;
+        }
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+    at_end();
+    if into {
+        return;
+    }
+    // Landed: the window's under its still. Let it draw, then fade the still.
+    for _ in 0..4 {
+        let _ = DwmFlush();
+    }
+    let fade = 0.12;
+    let began = Instant::now();
+    loop {
+        let t = (began.elapsed().as_secs_f32() / fade).min(1.0);
+        canvas.present(1.0 - t, None);
+        let _ = DwmFlush();
+        if t >= 1.0 {
+            break;
+        }
     }
 }
 
