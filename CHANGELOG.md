@@ -30,6 +30,13 @@ Settings > Updates > What's new opens the list.
   - **Convert audio and Audio from video**: bitrate, sample rate, mono or stereo and extra options. **Video to GIF**: colours, dithering and whether it loops. **Compress pictures**, **Convert pictures** and **Resize pictures**: an exact JPEG quality (and an exact largest side when compressing). **Zip**: fastest or smallest compression. **Download video**: MP4, MKV or WebM, the sound-only format, and extra yt-dlp options.
   - H.264 output is now 8-bit 4:2:0 (`-pix_fmt yuv420p`) on the processor, NVIDIA and AMD, which plays everywhere and stops 10-bit footage from failing on the GPU encoders. A preset's quality follows the codec you pick (H.265 and AV1 use higher numbers for the same look). VP9 has no GPU encoder, so it says so and uses the processor.
 
+**Fixed**
+- **Files: icons load faster, Sort by has Ascending and Descending, and the Recycle Bin reads like Explorer's** (untested on Windows):
+  - **Icons**: they were fetched one at a time, in the order asked, so after a scroll the rows you could see waited behind the ones you'd passed. Now three threads fetch them, what's on screen goes first (icons ahead of video and picture thumbnails), and a run of arrivals redraws once. Folders without a look of their own, and files in the Recycle Bin, share one icon each by kind instead of each asking the shell for theirs, which is what made a folder of folders (or a full bin) fill in slowly.
+  - **Sort by** (the command bar and the menu on empty space) lists the columns, then **Ascending** and **Descending** apart, ticked as Explorer's are. Picking another column keeps the way you'd chosen; clicking a column's title still starts dates and sizes with the newest and biggest.
+  - **Folders first** now applies when sorting by name only, as in Explorer: sorted by date, type or size, folders and files mix by the column. In the **Recycle Bin** nothing is folders-first, and it opens sorted by Date deleted, newest first.
+  - **Recycle Bin names**: items showed their whole old path as their name ("C:\Users\you\Downloads\clip.mp4", cut short), which hid the file name. The name is now just "clip.mp4" (with its extension unless Windows hides them), and the folder is in Original location.
+
 ## 2026-12-02
 
 **Fixed**
