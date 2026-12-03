@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::fetch::{self, Prog};
+use super::plan;
 use super::wic::{self, Fmt};
 
 /// How a job is going, shared with its window.
@@ -19,6 +20,10 @@ pub struct Progress {
     pub done: f32,
     pub line: String,
     pub cancel: AtomicBool,
+    /// The command running now, as it reads (file names, not whole paths).
+    pub how: String,
+    /// Every command this job has run: (as it reads, in full to copy).
+    pub commands: Vec<(String, String)>,
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -28,6 +33,30 @@ pub fn say(p: &Shared, done: f32, line: impl Into<String>) {
         g.done = done;
         g.line = line.into();
     }
+}
+
+/// Notes a program about to run: shown while it runs and after, and copyable.
+fn record(p: &Shared, program: &str, args: &[String]) {
+    let short: Vec<String> = args
+        .iter()
+        .map(|a| {
+            let path = Path::new(a);
+            if path.is_absolute() {
+                name(path)
+            } else {
+                a.clone()
+            }
+        })
+        .collect();
+    let (short, full) = (plan::command_line(program, &short), plan::command_line(program, args));
+    if let Ok(mut g) = p.lock() {
+        g.how = short.clone();
+        g.commands.push((short, full));
+    }
+}
+
+fn args_of(c: &std::process::Command) -> Vec<String> {
+    c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
 }
 
 fn cancelled(p: &Shared) -> bool {
@@ -43,6 +72,8 @@ pub struct Done {
     pub text: Option<String>,
     /// One line on how it went.
     pub summary: String,
+    /// A line a file: what it was and what it became ("42 MB to 6 MB").
+    pub details: Vec<String>,
 }
 
 pub struct Job {
@@ -154,7 +185,7 @@ fn finish(folder: PathBuf, made: usize, failed: &[String]) -> Result<Done, Strin
     if !failed.is_empty() {
         summary.push_str(&format!("; {} didn't work: {}", failed.len(), failed.join("; ")));
     }
-    Ok(Done { folder: Some(folder), text: None, summary })
+    Ok(Done { folder: Some(folder), text: None, summary, ..Default::default() })
 }
 
 // ------------------------------------------------------------- pictures --
@@ -201,19 +232,19 @@ fn picture(job: &Job, file: &Path, dir: &Path) -> Result<(), String> {
             let spec = if job.opt("size") == "custom" { job.opt("custom") } else { job.opt("size") };
             let (w, h) = target_size(spec, img.w, img.h).ok_or("Type a size like 1024, 75% or 800x600")?;
             let fmt = Fmt::from_ext(job.opt("format")).unwrap_or(same);
-            (wic::resize(&img, w, h)?, fmt, 0.92, false)
+            (wic::resize(&img, w, h)?, fmt, plan::picture_quality("resize", &job.opts), false)
         }
         "convert-image" => {
-            let q = job.opt("quality").parse().unwrap_or(0.9);
+            let q = plan::picture_quality("convert-image", &job.opts);
             match job.opt("format") {
                 "webp" => (img, Fmt::Png, q, true),
                 f => (img, Fmt::from_ext(f).unwrap_or(Fmt::Png), q, false),
             }
         }
         "compress-image" => {
-            let q = job.opt("strength").parse().unwrap_or(0.75);
-            let img = match job.opt("max").parse::<u32>() {
-                Ok(m) if img.w.max(img.h) > m => {
+            let q = plan::picture_quality("compress-image", &job.opts);
+            let img = match plan::longest_side(&job.opts) {
+                Some(m) if m > 0 && img.w.max(img.h) > m => {
                     let (w, h) = target_size(&m.to_string(), img.w, img.h).unwrap_or((img.w, img.h));
                     wic::resize(&img, w, h)?
                 }
@@ -383,7 +414,7 @@ fn read_pictures(job: &Job, p: &Shared) -> Result<Done, String> {
     }
     let text = parts.join("\r\n\r\n");
     let summary = if text.trim().is_empty() { "No words found".into() } else { "Done: copy it below".into() };
-    Ok(Done { folder: None, text: Some(text), summary })
+    Ok(Done { folder: None, text: Some(text), summary, ..Default::default() })
 }
 
 // ---------------------------------------------------------------- files --
@@ -407,6 +438,7 @@ fn zip(job: &Job, p: &Shared) -> Result<Done, String> {
         "tar.gz" => args.push("-z".into()),
         _ => args.extend(["--format".into(), "zip".into()]),
     }
+    args.extend(plan::zip(kind, &job.opts).0.into_iter().map(std::ffi::OsString::from));
     args.extend(["-f".into(), out.clone().into_os_string(), "-C".into(), parent.clone().into_os_string()]);
     // Items from other folders go in by their full path.
     for f in &job.files {
@@ -416,6 +448,8 @@ fn zip(job: &Job, p: &Shared) -> Result<Done, String> {
         }
     }
     let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
+    let shown: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    record(p, "tar", &shown);
     fetch::tar(&refs)?;
     finish(dir, 1, &[])
 }
@@ -830,7 +864,7 @@ fn checksum(job: &Job, p: &Shared) -> Result<Done, String> {
         (false, true) => "\u{2714} It matches the checksum you gave".to_string(),
         (false, false) => "\u{2716} None of them match the checksum you gave".to_string(),
     };
-    Ok(Done { folder: None, text: Some(text.trim_end().to_string()), summary })
+    Ok(Done { folder: None, text: Some(text.trim_end().to_string()), summary, ..Default::default() })
 }
 
 fn walk(dir: &Path, out: &mut Vec<(PathBuf, u64)>, p: &Shared) {
@@ -925,7 +959,12 @@ fn duplicates(job: &Job, p: &Shared) -> Result<Done, String> {
         }
     }
     if groups.is_empty() {
-        return Ok(Done { folder: None, text: None, summary: "No duplicates: every file is one of a kind".into() });
+        return Ok(Done {
+            folder: None,
+            text: None,
+            summary: "No duplicates: every file is one of a kind".into(),
+            ..Default::default()
+        });
     }
     groups.sort_by_key(|g| std::cmp::Reverse(g.0 * g.1.len() as u64));
     let wasted: u64 = groups.iter().map(|(s, v)| s * (v.len() as u64 - 1)).sum();
@@ -955,7 +994,7 @@ fn duplicates(job: &Job, p: &Shared) -> Result<Done, String> {
             summary.push_str(". Couldn't recycle them");
         }
     }
-    Ok(Done { folder: None, text: Some(text.trim_end().to_string()), summary })
+    Ok(Done { folder: None, text: Some(text.trim_end().to_string()), summary, ..Default::default() })
 }
 
 /// What Rename files would call each file: (the file, its new name).
@@ -1037,7 +1076,12 @@ fn rename(job: &Job, p: &Shared) -> Result<Done, String> {
     if !failed.is_empty() {
         summary.push_str(&format!("; {} didn't: {}", failed.len(), failed.join("; ")));
     }
-    Ok(Done { folder: job.files.first().and_then(|f| f.parent()).map(Path::to_path_buf), text: None, summary })
+    Ok(Done {
+        folder: job.files.first().and_then(|f| f.parent()).map(Path::to_path_buf),
+        text: None,
+        summary,
+        ..Default::default()
+    })
 }
 
 // --------------------------------------------------------- audio, video --
@@ -1053,6 +1097,9 @@ fn duration(ff: &Path, file: &Path) -> Option<f64> {
 /// Runs FFmpeg with `args`, following its progress through a file `length` seconds long.
 fn ffmpeg(args: &[std::ffi::OsString], length: Option<f64>, label: &str, p: &Shared) -> Result<(), String> {
     let ff = fetch::find(Prog::Ffmpeg).ok_or("FFmpeg isn't here yet")?;
+    // What's run, as it would be typed (without the progress plumbing).
+    let typed: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    record(p, "ffmpeg", &typed);
     let mut child = quiet(&ff)
         .args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"])
         .args(args)
@@ -1094,38 +1141,10 @@ fn ffmpeg(args: &[std::ffi::OsString], length: Option<f64>, label: &str, p: &Sha
     }
 }
 
-fn audio_codec(ext: &str, quality: &str) -> Vec<&'static str> {
-    let q = |hi: &'static str, mid: &'static str, lo: &'static str| match quality {
-        "small" => lo,
-        "medium" => mid,
-        _ => hi,
-    };
-    match ext {
-        "mp3" => vec!["-c:a", "libmp3lame", "-q:a", q("0", "2", "5")],
-        "m4a" => vec!["-c:a", "aac", "-b:a", q("256k", "192k", "128k")],
-        "ogg" => vec!["-c:a", "libvorbis", "-q:a", q("8", "5", "3")],
-        "opus" => vec!["-c:a", "libopus", "-b:a", q("160k", "128k", "64k")],
-        "flac" => vec!["-c:a", "flac"],
-        _ => vec!["-c:a", "pcm_s16le"],
-    }
-}
-
-/// The video encoder for `hw` (processor, NVIDIA, Intel or AMD) at quality `crf`.
-fn video_codec(hw: &str, crf: u32) -> Vec<String> {
-    let c = crf.to_string();
-    let v: Vec<&str> = match hw {
-        "nvenc" => vec!["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", &c, "-b:v", "0"],
-        "qsv" => vec!["-c:v", "h264_qsv", "-global_quality", &c],
-        "amf" => vec!["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", &c, "-qp_p", &c],
-        _ => vec!["-c:v", "libx264", "-preset", "medium", "-crf", &c],
-    };
-    v.into_iter().map(String::from).collect()
-}
-
 fn media(job: &Job, p: &Shared) -> Result<Done, String> {
     let ff = fetch::find(Prog::Ffmpeg).ok_or("FFmpeg isn't here yet")?;
     let dir = out_dir(job);
-    let (mut made, mut failed) = (0, Vec::new());
+    let (mut made, mut failed, mut details) = (0, Vec::new(), Vec::new());
     let n = job.files.len();
     for (i, file) in job.files.iter().enumerate() {
         if cancelled(p) {
@@ -1133,7 +1152,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
         }
         let label = if n > 1 { format!("{} ({}/{n})", name(file), i + 1) } else { name(file) };
         say(p, 0.0, label.clone());
-        let r = (|| -> Result<(), String> {
+        let r = (|| -> Result<PathBuf, String> {
             let length = duration(&ff, file);
             let os = |s: &str| std::ffi::OsString::from(s);
             let mut a: Vec<std::ffi::OsString> = Vec::new();
@@ -1144,7 +1163,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                 "convert-audio" | "extract-audio" => {
                     let e = job.opt("format");
                     a.extend([os("-i"), file.clone().into_os_string(), os("-vn")]);
-                    a.extend(audio_codec(e, job.opt("quality")).into_iter().map(os));
+                    a.extend(plan::audio(e, &job.opts).0.iter().map(|s| os(s)));
                     free_name(&dir, &stem(file), e)
                 }
                 "trim-audio" | "trim-video" => {
@@ -1160,86 +1179,22 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                         _ => None,
                     };
                     if job.tool == "trim-video" && job.opt("mode") == "exact" {
-                        a.extend(video_codec("cpu", 18).iter().map(|s| os(s)));
-                        a.extend(["-c:a", "aac", "-b:a", "192k"].map(os));
+                        a.extend(plan::video("trim-video", &job.opts, length, true)?.args.iter().map(|s| os(s)));
                     } else if job.tool == "trim-video" {
                         a.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(os));
                     }
                     free_name(&dir, &format!("{} (trimmed)", stem(file)), &ext(file))
                 }
-                "convert-video" => {
-                    let e = job.opt("format");
+                "convert-video" | "compress-video" => {
                     a.extend([os("-i"), file.clone().into_os_string()]);
-                    match e {
-                        "mkv" => a.extend(["-map", "0", "-c", "copy"].map(os)),
-                        "webm" => a.extend(
-                            [
-                                "-c:v",
-                                "libvpx-vp9",
-                                "-crf",
-                                "32",
-                                "-b:v",
-                                "0",
-                                "-row-mt",
-                                "1",
-                                "-c:a",
-                                "libopus",
-                                "-b:a",
-                                "128k",
-                            ]
-                            .map(os),
-                        ),
-                        _ => {
-                            a.extend(video_codec(job.opt("encoder"), 20).iter().map(|s| os(s)));
-                            a.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(os));
-                        }
+                    // The same settings the window described (a preset, or what Advanced changed).
+                    let e = plan::video(job.tool, &job.opts, length, true)?;
+                    a.extend(e.args.iter().map(|s| os(s)));
+                    if job.tool == "compress-video" {
+                        free_name(&dir, &format!("{} (small)", stem(file)), &e.ext)
+                    } else {
+                        free_name(&dir, &stem(file), &e.ext)
                     }
-                    free_name(&dir, &stem(file), e)
-                }
-                "compress-video" => {
-                    a.extend([os("-i"), file.clone().into_os_string()]);
-                    let hw = job.opt("encoder");
-                    match job.opt("target") {
-                        t @ ("10" | "25" | "50") => {
-                            // A size to fit in: the bitrate it allows, less the sound's.
-                            let mb: f64 = t.parse().unwrap_or(10.0);
-                            let secs = length.ok_or("Couldn't tell how long the video is")?;
-                            let kbps = ((mb * 8192.0 * 0.94) / secs - 96.0).max(100.0) as u32;
-                            let enc = match hw {
-                                "nvenc" => "h264_nvenc",
-                                "qsv" => "h264_qsv",
-                                "amf" => "h264_amf",
-                                _ => "libx264",
-                            };
-                            a.extend([os("-c:v"), os(enc)]);
-                            a.extend(
-                                [
-                                    "-b:v".to_string(),
-                                    format!("{kbps}k"),
-                                    "-maxrate".into(),
-                                    format!("{}k", kbps * 3 / 2),
-                                    "-bufsize".into(),
-                                    format!("{}k", kbps * 2),
-                                ]
-                                .iter()
-                                .map(|s| os(s)),
-                            );
-                            if kbps < 1500 {
-                                a.extend(["-vf", "scale=-2:'min(720,ih)'"].map(os));
-                            }
-                            a.extend(["-c:a", "aac", "-b:a", "96k"].map(os));
-                        }
-                        "much" => {
-                            a.extend(video_codec(hw, 32).iter().map(|s| os(s)));
-                            a.extend(["-vf", "scale=-2:'min(720,ih)'", "-c:a", "aac", "-b:a", "96k"].map(os));
-                        }
-                        _ => {
-                            a.extend(video_codec(hw, 27).iter().map(|s| os(s)));
-                            a.extend(["-c:a", "aac", "-b:a", "128k"].map(os));
-                        }
-                    }
-                    a.extend(["-movflags", "+faststart"].map(os));
-                    free_name(&dir, &format!("{} (small)", stem(file)), "mp4")
                 }
                 "gif" => {
                     let s = start.unwrap_or(0.0);
@@ -1247,12 +1202,8 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                     span = Some(len);
                     a.extend([os("-ss"), os(&s.to_string()), os("-t"), os(&len.to_string()), os("-i")]);
                     a.push(file.clone().into_os_string());
-                    let filter = format!(
-                        "fps={},scale={}:-1:flags=lanczos,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
-                        job.opt("fps"),
-                        job.opt("width")
-                    );
-                    a.extend([os("-vf"), os(&filter), os("-loop"), os("0")]);
+                    let g = plan::gif(&job.opts);
+                    a.extend([os("-vf"), os(&g.filter), os("-loop"), os(g.looping)]);
                     free_name(&dir, &stem(file), "gif")
                 }
                 "frames" => {
@@ -1271,15 +1222,37 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                 }
                 _ => return Err("unknown".into()),
             };
-            a.push(out.into_os_string());
-            ffmpeg(&a, span, &label, p)
+            a.push(out.clone().into_os_string());
+            ffmpeg(&a, span, &label, p)?;
+            Ok(out)
         })();
         match r {
-            Ok(()) => made += 1,
+            Ok(out) => {
+                made += 1;
+                if matches!(job.tool, "compress-video" | "convert-video" | "convert-audio" | "extract-audio") {
+                    let size = |f: &Path| std::fs::metadata(f).map(|m| m.len()).ok();
+                    if let (Some(before), Some(after)) = (size(file), size(&out)) {
+                        let change = if before > 0 {
+                            let pc = (after as f64 / before as f64 - 1.0) * 100.0;
+                            format!(" ({}{:.0}%)", if pc <= 0.0 { "\u{2212}" } else { "+" }, pc.abs())
+                        } else {
+                            String::new()
+                        };
+                        details.push(format!(
+                            "{}: {} \u{2192} {}{change}",
+                            name(file),
+                            crate::appwin::size_text(before),
+                            crate::appwin::size_text(after)
+                        ));
+                    }
+                }
+            }
             Err(e) => failed.push(format!("{}: {e}", name(file))),
         }
     }
-    finish(dir, made, &failed)
+    let mut d = finish(dir, made, &failed)?;
+    d.details = details;
+    Ok(d)
 }
 
 fn merge_video(job: &Job, p: &Shared) -> Result<Done, String> {
@@ -1318,8 +1291,7 @@ fn merge_video(job: &Job, p: &Shared) -> Result<Done, String> {
         }
         filter.push_str(&format!("concat=n={}:v=1:a=1[v][a]", job.files.len()));
         a.extend([os("-filter_complex"), os(&filter), os("-map"), os("[v]"), os("-map"), os("[a]")]);
-        a.extend(video_codec(job.opt("encoder"), 20).iter().map(|s| os(s)));
-        a.extend(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"].map(os));
+        a.extend(plan::video("merge-video", &job.opts, None, true)?.args.iter().map(|s| os(s)));
     }
     a.push(out.into_os_string());
     let r = ffmpeg(&a, (total > 0.0).then_some(total), "Merging", p);
@@ -1372,6 +1344,7 @@ fn transcribe(job: &Job, p: &Shared) -> Result<Done, String> {
                 cmd.arg("-tr");
             }
             cmd.arg(if job.opt("output") == "srt" { "-osrt" } else { "-otxt" }).arg("-of").arg(&base);
+            record(p, "whisper-cli", &args_of(&cmd));
             let out = cmd.output().map_err(|e| e.to_string());
             let _ = std::fs::remove_file(&wav);
             let out = out?;
@@ -1420,18 +1393,9 @@ fn download_video(job: &Job, p: &Shared) -> Result<Done, String> {
     if let Some(ff) = fetch::find(Prog::Ffmpeg) {
         cmd.arg("--ffmpeg-location").arg(ff.parent().unwrap_or(&ff));
     }
-    match job.opt("quality") {
-        "audio" => {
-            cmd.args(["-x", "--audio-format", "mp3"]);
-        }
-        h @ ("1080" | "720" | "480") => {
-            cmd.args(["-f", &format!("bv*[height<={h}]+ba/b[height<={h}]"), "--merge-output-format", "mp4"]);
-        }
-        _ => {
-            cmd.args(["-f", "bv*+ba/b", "--merge-output-format", "mp4"]);
-        }
-    }
+    cmd.args(plan::download(&job.opts).0);
     cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    record(p, "yt-dlp", &args_of(&cmd));
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let mut stderr = child.stderr.take();
     let errors = std::thread::spawn(move || {

@@ -49,6 +49,9 @@ pub struct Spec {
     /// A picture can be pasted from the clipboard.
     pub paste: bool,
     pub opts: &'static [Opt],
+    /// Under "Advanced": the settings a preset above stands for, one by one.
+    /// Each first item (or blank box) leaves it to the preset.
+    pub advanced: &'static [Opt],
     /// The button that starts it.
     pub go: &'static str,
 }
@@ -76,78 +79,213 @@ const START: Opt = Opt::Text { key: "start", label: "From", hint: "0:00", defaul
 const END: Opt = Opt::Text { key: "end", label: "To", hint: "1:30 (blank: the end)", default: "" };
 
 const fn simple(input: Input, multi: bool, opts: &'static [Opt], go: &'static str) -> Spec {
-    Spec { input, multi, paste: false, opts, go }
+    Spec { input, multi, paste: false, opts, advanced: &[], go }
 }
+
+/// `spec` with an Advanced section.
+const fn adv(mut spec: Spec, advanced: &'static [Opt]) -> Spec {
+    spec.advanced = advanced;
+    spec
+}
+
+// Advanced settings. Each is one real setting behind the presets; its first
+// item ("From the preset", Keep) or a blank box leaves the preset's own value.
+const PRESET: &str = "From the preset";
+const ADV_CODEC: Opt = Opt::Choice {
+    key: "adv_codec",
+    label: "Video codec",
+    items: &[
+        ("preset", PRESET),
+        ("h264", "H.264 (plays everywhere)"),
+        ("hevc", "H.265 / HEVC (smaller)"),
+        ("av1", "AV1 (smallest)"),
+        ("vp9", "VP9"),
+    ],
+};
+const ADV_CRF: Opt = Opt::Text {
+    key: "adv_crf",
+    label: "Quality",
+    hint: "18 to 35, lower is better and bigger (blank: preset)",
+    default: "",
+};
+const ADV_KBPS: Opt = Opt::Text {
+    key: "adv_kbps",
+    label: "Video bitrate",
+    hint: "kbps, like 4000, instead of Quality (blank: preset)",
+    default: "",
+};
+const ADV_MB: Opt =
+    Opt::Text { key: "adv_mb", label: "Fit in", hint: "MB, like 25, instead of Quality (blank: preset)", default: "" };
+const ADV_RES: Opt = Opt::Choice {
+    key: "adv_res",
+    label: "Height",
+    items: &[
+        ("preset", PRESET),
+        ("keep", "Keep"),
+        ("2160", "2160p"),
+        ("1440", "1440p"),
+        ("1080", "1080p"),
+        ("720", "720p"),
+        ("480", "480p"),
+        ("360", "360p"),
+    ],
+};
+const ADV_FPS: Opt = Opt::Choice {
+    key: "adv_fps",
+    label: "Frame rate",
+    items: &[("keep", "Keep"), ("60", "60"), ("30", "30"), ("24", "24"), ("15", "15")],
+};
+const ADV_SPEED: Opt = Opt::Choice {
+    key: "adv_speed",
+    label: "Speed",
+    items: &[("balanced", "Balanced"), ("fast", "Faster, bigger"), ("slow", "Slower, smaller")],
+};
+const ADV_SOUND: Opt = Opt::Choice {
+    key: "adv_audio",
+    label: "Sound",
+    items: &[
+        ("preset", PRESET),
+        ("copy", "Keep as it is"),
+        ("192", "192 kbps"),
+        ("128", "128 kbps"),
+        ("96", "96 kbps"),
+        ("64", "64 kbps"),
+        ("off", "Remove"),
+    ],
+};
+const ADV_CONTAINER: Opt = Opt::Choice {
+    key: "adv_container",
+    label: "Save as",
+    items: &[("preset", PRESET), ("mp4", "MP4"), ("mkv", "MKV"), ("mov", "MOV"), ("webm", "WebM")],
+};
+const ADV_ENCODER: Opt = Opt::Choice {
+    key: "adv_encoder",
+    label: "Encoder",
+    items: &[("preset", "Processor"), ("nvenc", "NVIDIA"), ("qsv", "Intel"), ("amf", "AMD")],
+};
+const ADV_FFMPEG: Opt = Opt::Text {
+    key: "adv_extra",
+    label: "More options",
+    hint: "FFmpeg options as you'd type them, added last: -tune film",
+    default: "",
+};
+const ADV_BITRATE: Opt = Opt::Choice {
+    key: "adv_bitrate",
+    label: "Bitrate",
+    items: &[
+        ("preset", "From Quality"),
+        ("320", "320 kbps"),
+        ("256", "256 kbps"),
+        ("192", "192 kbps"),
+        ("160", "160 kbps"),
+        ("128", "128 kbps"),
+        ("96", "96 kbps"),
+        ("64", "64 kbps"),
+    ],
+};
+const ADV_RATE: Opt = Opt::Choice {
+    key: "adv_rate",
+    label: "Sample rate",
+    items: &[("keep", "Keep"), ("48000", "48 kHz"), ("44100", "44.1 kHz"), ("32000", "32 kHz"), ("22050", "22 kHz")],
+};
+const ADV_CHANNELS: Opt = Opt::Choice {
+    key: "adv_chan",
+    label: "Channels",
+    items: &[("keep", "Keep"), ("stereo", "Stereo"), ("mono", "Mono")],
+};
+const ADV_QUALITY: Opt = Opt::Text {
+    key: "adv_quality",
+    label: "JPEG quality",
+    hint: "1 to 100, higher is better and bigger (blank: preset)",
+    default: "",
+};
 
 /// The window of file tool `id`.
 pub fn spec(id: &str) -> Option<Spec> {
     use Input::*;
     Some(match id {
-        "resize" => simple(
-            Pictures,
-            true,
-            &[
-                Opt::Choice {
-                    key: "size",
-                    label: "Size",
-                    items: &[
-                        ("50%", "Half"),
-                        ("25%", "Quarter"),
-                        ("1920", "1920 px"),
-                        ("1280", "1280 px"),
-                        ("800", "800 px"),
-                        ("custom", "Other"),
-                    ],
-                },
-                Opt::Text { key: "custom", label: "Other size", hint: "1024, 75% or 800x600", default: "" },
-                Opt::Choice {
-                    key: "format",
-                    label: "Save as",
-                    items: &[("same", "Same as now"), ("jpg", "JPG"), ("png", "PNG")],
-                },
-            ],
-            "Resize",
+        "resize" => adv(
+            simple(
+                Pictures,
+                true,
+                &[
+                    Opt::Choice {
+                        key: "size",
+                        label: "Size",
+                        items: &[
+                            ("50%", "Half"),
+                            ("25%", "Quarter"),
+                            ("1920", "1920 px"),
+                            ("1280", "1280 px"),
+                            ("800", "800 px"),
+                            ("custom", "Other"),
+                        ],
+                    },
+                    Opt::Text { key: "custom", label: "Other size", hint: "1024, 75% or 800x600", default: "" },
+                    Opt::Choice {
+                        key: "format",
+                        label: "Save as",
+                        items: &[("same", "Same as now"), ("jpg", "JPG"), ("png", "PNG")],
+                    },
+                ],
+                "Resize",
+            ),
+            &[ADV_QUALITY],
         ),
-        "convert-image" => simple(
-            Pictures,
-            true,
-            &[
-                Opt::Choice {
-                    key: "format",
-                    label: "Into",
-                    items: &[
-                        ("png", "PNG"),
-                        ("jpg", "JPG"),
-                        ("webp", "WebP"),
-                        ("bmp", "BMP"),
-                        ("tif", "TIFF"),
-                        ("gif", "GIF"),
-                    ],
-                },
-                Opt::Choice {
-                    key: "quality",
-                    label: "Quality",
-                    items: &[("0.92", "High"), ("0.8", "Medium"), ("0.6", "Small")],
-                },
-            ],
-            "Convert",
+        "convert-image" => adv(
+            simple(
+                Pictures,
+                true,
+                &[
+                    Opt::Choice {
+                        key: "format",
+                        label: "Into",
+                        items: &[
+                            ("png", "PNG"),
+                            ("jpg", "JPG"),
+                            ("webp", "WebP"),
+                            ("bmp", "BMP"),
+                            ("tif", "TIFF"),
+                            ("gif", "GIF"),
+                        ],
+                    },
+                    Opt::Choice {
+                        key: "quality",
+                        label: "Quality",
+                        items: &[("0.92", "High"), ("0.8", "Medium"), ("0.6", "Small")],
+                    },
+                ],
+                "Convert",
+            ),
+            &[ADV_QUALITY],
         ),
-        "compress-image" => simple(
-            Pictures,
-            true,
+        "compress-image" => adv(
+            simple(
+                Pictures,
+                true,
+                &[
+                    Opt::Choice {
+                        key: "strength",
+                        label: "Strength",
+                        items: &[("0.8", "Light"), ("0.68", "Medium"), ("0.5", "Strong")],
+                    },
+                    Opt::Choice {
+                        key: "max",
+                        label: "Largest side",
+                        items: &[("keep", "As it is"), ("2560", "2560 px"), ("1920", "1920 px"), ("1280", "1280 px")],
+                    },
+                ],
+                "Compress",
+            ),
             &[
-                Opt::Choice {
-                    key: "strength",
-                    label: "Strength",
-                    items: &[("0.8", "Light"), ("0.68", "Medium"), ("0.5", "Strong")],
-                },
-                Opt::Choice {
-                    key: "max",
+                ADV_QUALITY,
+                Opt::Text {
+                    key: "adv_max",
                     label: "Largest side",
-                    items: &[("keep", "As it is"), ("2560", "2560 px"), ("1920", "1920 px"), ("1280", "1280 px")],
+                    hint: "pixels, like 1600 (blank: preset)",
+                    default: "",
                 },
             ],
-            "Compress",
         ),
         "strip-metadata" => simple(Pictures, true, &[], "Remove metadata"),
         "rotate" => simple(
@@ -174,16 +312,23 @@ pub fn spec(id: &str) -> Option<Spec> {
             ],
             "Make PDF",
         ),
-        "ocr" | "qr-read" => Spec { input: Pictures, multi: true, paste: true, opts: &[], go: "Read" },
-        "zip" => simple(
-            Anything,
-            true,
+        "ocr" | "qr-read" => Spec { input: Pictures, multi: true, paste: true, opts: &[], advanced: &[], go: "Read" },
+        "zip" => adv(
+            simple(
+                Anything,
+                true,
+                &[Opt::Choice {
+                    key: "format",
+                    label: "Kind",
+                    items: &[("zip", "ZIP"), ("7z", "7z"), ("tar.gz", "TAR.GZ")],
+                }],
+                "Zip",
+            ),
             &[Opt::Choice {
-                key: "format",
-                label: "Kind",
-                items: &[("zip", "ZIP"), ("7z", "7z"), ("tar.gz", "TAR.GZ")],
+                key: "adv_level",
+                label: "Compression",
+                items: &[("preset", "Normal"), ("1", "Fastest, larger"), ("9", "Smallest, slower")],
             }],
-            "Zip",
         ),
         "unzip" => simple(Files(ARCHIVES), true, &[], "Unzip"),
         "pdf-merge" => simple(Files(&["pdf"]), true, &[], "Merge"),
@@ -244,39 +389,45 @@ pub fn spec(id: &str) -> Option<Spec> {
             ],
             "Rename",
         ),
-        "convert-audio" => simple(
-            Files(MEDIA),
-            true,
-            &[
-                Opt::Choice {
-                    key: "format",
-                    label: "Into",
-                    items: &[
-                        ("mp3", "MP3"),
-                        ("m4a", "M4A"),
-                        ("wav", "WAV"),
-                        ("flac", "FLAC"),
-                        ("ogg", "OGG"),
-                        ("opus", "Opus"),
-                    ],
-                },
-                QUALITY,
-            ],
-            "Convert",
+        "convert-audio" => adv(
+            simple(
+                Files(MEDIA),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "format",
+                        label: "Into",
+                        items: &[
+                            ("mp3", "MP3"),
+                            ("m4a", "M4A"),
+                            ("wav", "WAV"),
+                            ("flac", "FLAC"),
+                            ("ogg", "OGG"),
+                            ("opus", "Opus"),
+                        ],
+                    },
+                    QUALITY,
+                ],
+                "Convert",
+            ),
+            &[ADV_BITRATE, ADV_RATE, ADV_CHANNELS, ADV_FFMPEG],
         ),
         "trim-audio" => simple(Files(AUDIO), true, &[START, END], "Trim"),
-        "extract-audio" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                Opt::Choice {
-                    key: "format",
-                    label: "As",
-                    items: &[("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV"), ("flac", "FLAC")],
-                },
-                QUALITY,
-            ],
-            "Extract",
+        "extract-audio" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "format",
+                        label: "As",
+                        items: &[("mp3", "MP3"), ("m4a", "M4A"), ("wav", "WAV"), ("flac", "FLAC")],
+                    },
+                    QUALITY,
+                ],
+                "Extract",
+            ),
+            &[ADV_BITRATE, ADV_RATE, ADV_CHANNELS, ADV_FFMPEG],
         ),
         "transcribe" => simple(
             Files(MEDIA),
@@ -304,88 +455,119 @@ pub fn spec(id: &str) -> Option<Spec> {
             ],
             "Transcribe",
         ),
-        "convert-video" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                Opt::Choice {
-                    key: "format",
-                    label: "Into",
-                    items: &[("mp4", "MP4"), ("mkv", "MKV"), ("webm", "WebM"), ("mov", "MOV")],
-                },
-                ENCODER,
-            ],
-            "Convert",
+        "convert-video" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "format",
+                        label: "Into",
+                        items: &[("mp4", "MP4"), ("mkv", "MKV"), ("webm", "WebM"), ("mov", "MOV")],
+                    },
+                    ENCODER,
+                ],
+                "Convert",
+            ),
+            &[ADV_CODEC, ADV_CRF, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
         ),
-        "compress-video" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                Opt::Choice {
-                    key: "target",
-                    label: "Make it",
-                    items: &[
-                        ("some", "Smaller"),
-                        ("much", "Much smaller"),
-                        ("10", "Under 10 MB"),
-                        ("25", "Under 25 MB"),
-                        ("50", "Under 50 MB"),
-                    ],
-                },
-                ENCODER,
-            ],
-            "Compress",
+        "compress-video" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "target",
+                        label: "Make it",
+                        items: &[
+                            ("some", "Smaller"),
+                            ("much", "Much smaller"),
+                            ("10", "Under 10 MB"),
+                            ("25", "Under 25 MB"),
+                            ("50", "Under 50 MB"),
+                        ],
+                    },
+                    ENCODER,
+                ],
+                "Compress",
+            ),
+            &[ADV_CODEC, ADV_CRF, ADV_KBPS, ADV_MB, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_CONTAINER, ADV_FFMPEG],
         ),
-        "trim-video" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                START,
-                END,
-                Opt::Choice {
-                    key: "mode",
-                    label: "Cut",
-                    items: &[("fast", "Fast (nearest keyframe)"), ("exact", "Exact (re-encodes)")],
-                },
-            ],
-            "Trim",
+        "trim-video" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    START,
+                    END,
+                    Opt::Choice {
+                        key: "mode",
+                        label: "Cut",
+                        items: &[("fast", "Fast (nearest keyframe)"), ("exact", "Exact (re-encodes)")],
+                    },
+                ],
+                "Trim",
+            ),
+            &[ADV_ENCODER, ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
         ),
-        "merge-video" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                Opt::Choice {
-                    key: "mode",
-                    label: "Clips",
-                    items: &[("fast", "Same camera (fast)"), ("re-encode", "Mixed (re-encode)")],
-                },
-                Opt::Choice {
-                    key: "height",
-                    label: "Size",
-                    items: &[("1080", "1080p"), ("720", "720p"), ("2160", "4K")],
-                },
-                ENCODER,
-            ],
-            "Merge",
+        "merge-video" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "mode",
+                        label: "Clips",
+                        items: &[("fast", "Same camera (fast)"), ("re-encode", "Mixed (re-encode)")],
+                    },
+                    Opt::Choice {
+                        key: "height",
+                        label: "Size",
+                        items: &[("1080", "1080p"), ("720", "720p"), ("2160", "4K")],
+                    },
+                    ENCODER,
+                ],
+                "Merge",
+            ),
+            &[ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
         ),
-        "gif" => simple(
-            Files(VIDEO),
-            false,
+        "gif" => adv(
+            simple(
+                Files(VIDEO),
+                false,
+                &[
+                    START,
+                    Opt::Text { key: "length", label: "Seconds", hint: "5", default: "5" },
+                    Opt::Choice {
+                        key: "width",
+                        label: "Width",
+                        items: &[("480", "480 px"), ("320", "320 px"), ("640", "640 px"), ("800", "800 px")],
+                    },
+                    Opt::Choice {
+                        key: "fps",
+                        label: "Frames a second",
+                        items: &[("15", "15"), ("10", "10"), ("24", "24")],
+                    },
+                ],
+                "Make GIF",
+            ),
             &[
-                START,
-                Opt::Text { key: "length", label: "Seconds", hint: "5", default: "5" },
                 Opt::Choice {
-                    key: "width",
-                    label: "Width",
-                    items: &[("480", "480 px"), ("320", "320 px"), ("640", "640 px"), ("800", "800 px")],
+                    key: "adv_colours",
+                    label: "Colours",
+                    items: &[("preset", "256 (best)"), ("128", "128"), ("64", "64"), ("32", "32"), ("16", "16")],
                 },
                 Opt::Choice {
-                    key: "fps",
-                    label: "Frames a second",
-                    items: &[("15", "15"), ("10", "10"), ("24", "24")],
+                    key: "adv_dither",
+                    label: "Dithering",
+                    items: &[("preset", "Ordered (Bayer)"), ("floyd", "Smooth (Floyd-Steinberg)"), ("none", "None")],
+                },
+                Opt::Choice {
+                    key: "adv_loop",
+                    label: "Plays",
+                    items: &[("preset", "Over and over"), ("once", "Once")],
                 },
             ],
-            "Make GIF",
         ),
         "frames" => simple(
             Files(VIDEO),
@@ -405,24 +587,44 @@ pub fn spec(id: &str) -> Option<Spec> {
             ],
             "Extract",
         ),
-        "download-video" => simple(
-            None,
-            false,
+        "download-video" => adv(
+            simple(
+                None,
+                false,
+                &[
+                    Opt::Text { key: "url", label: "Link", hint: "Paste the video's link", default: "" },
+                    Opt::Choice {
+                        key: "quality",
+                        label: "Quality",
+                        items: &[
+                            ("best", "Best"),
+                            ("1080", "1080p"),
+                            ("720", "720p"),
+                            ("480", "480p"),
+                            ("audio", "Sound only (MP3)"),
+                        ],
+                    },
+                ],
+                "Download",
+            ),
             &[
-                Opt::Text { key: "url", label: "Link", hint: "Paste the video's link", default: "" },
                 Opt::Choice {
-                    key: "quality",
-                    label: "Quality",
-                    items: &[
-                        ("best", "Best"),
-                        ("1080", "1080p"),
-                        ("720", "720p"),
-                        ("480", "480p"),
-                        ("audio", "Sound only (MP3)"),
-                    ],
+                    key: "adv_container",
+                    label: "Video file",
+                    items: &[("preset", "MP4"), ("mkv", "MKV"), ("webm", "WebM")],
+                },
+                Opt::Choice {
+                    key: "adv_audio",
+                    label: "Sound only",
+                    items: &[("preset", "MP3"), ("m4a", "M4A"), ("opus", "Opus"), ("flac", "FLAC"), ("wav", "WAV")],
+                },
+                Opt::Text {
+                    key: "adv_extra",
+                    label: "More options",
+                    hint: "yt-dlp options as you'd type them, added last: --write-subs",
+                    default: "",
                 },
             ],
-            "Download",
         ),
         "colour-picker" => simple(None, false, &[], "Pick from screen"),
         _ => return Option::None,
@@ -440,6 +642,8 @@ const STOP: u32 = 6;
 const SHOW: u32 = 7;
 const COPY: u32 = 8;
 const FETCH: u32 = 9;
+const ADVANCED: u32 = 10;
+const COPY_CMD: u32 = 11;
 const REMOVE: u32 = 100;
 const CHOICE: u32 = 1000;
 const FIELD: u32 = 5000;
@@ -468,9 +672,39 @@ struct ToolWin {
     scroll: f32,
     content_h: f32,
     view_h: f32,
+    /// Advanced's settings are showing (and used).
+    advanced: bool,
+    /// What the last run was told to do, as the window described it then.
+    ran: Option<String>,
 }
 
 impl ToolWin {
+    /// The options a run uses: Advanced's only while Advanced is open, so
+    /// closing it puts the presets back.
+    fn effective(&self) -> HashMap<&'static str, String> {
+        self.opts
+            .iter()
+            .filter(|(k, _)| self.advanced || !k.starts_with("adv_"))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect()
+    }
+
+    /// Option number `i`, counting the ones under Advanced when they're showing.
+    fn opt_at(&self, i: usize) -> Option<&'static Opt> {
+        let n = self.spec.opts.len();
+        if i < n {
+            self.spec.opts.get(i)
+        } else if self.advanced {
+            self.spec.advanced.get(i - n)
+        } else {
+            None
+        }
+    }
+
+    fn opt_count(&self) -> usize {
+        self.spec.opts.len() + if self.advanced { self.spec.advanced.len() } else { 0 }
+    }
+
     fn running(&self) -> bool {
         self.worker.is_some() || self.fetching.is_some()
     }
@@ -505,7 +739,7 @@ impl ToolWin {
     }
 
     fn recheck(&mut self) {
-        self.needs = jobs::needs(self.tool.id, &self.opts);
+        self.needs = jobs::needs(self.tool.id, &self.effective());
     }
 
     fn filters(&self) -> Vec<(String, String)> {
@@ -537,8 +771,9 @@ impl ToolWin {
         self.focus = None;
         self.result = None;
         self.progress = Arc::new(Mutex::new(Progress { done: -1.0, ..Default::default() }));
-        let job =
-            Job { tool: self.tool.id, files: self.files.clone(), opts: self.opts.clone(), pasted: self.pasted.clone() };
+        let opts = self.effective();
+        self.ran = super::plan::describe(self.tool.id, &opts);
+        let job = Job { tool: self.tool.id, files: self.files.clone(), opts, pasted: self.pasted.clone() };
         let p = self.progress.clone();
         self.worker = Some(std::thread::spawn(move || {
             unsafe {
@@ -672,6 +907,18 @@ pub fn clipboard_text() -> Option<String> {
         let _ = CloseClipboard();
         out
     }
+}
+
+/// How tall `text` is when wrapped to `w`, `line` high a line (an estimate that errs tall).
+fn wrap_height(
+    p: &Painter,
+    text: &str,
+    font: &windows::Win32::Graphics::DirectWrite::IDWriteTextFormat,
+    w: f32,
+    line: f32,
+) -> f32 {
+    let lines: f32 = text.split('\n').map(|l| (p.measure(l, font) / w.max(1.0) * 1.1).ceil().max(1.0)).sum();
+    lines * line + 4.0
 }
 
 const PAD: f32 = 22.0;
@@ -828,8 +1075,25 @@ impl App for ToolWin {
             }
         }
 
-        // Options.
-        for (oi, opt) in self.spec.opts.iter().enumerate() {
+        // Options, then Advanced (a button that opens the settings behind the presets).
+        let n_main = self.spec.opts.len();
+        let has_adv = !self.spec.advanced.is_empty();
+        let adv_button = |p: &Painter, kit: &mut Kit, y: f32| {
+            let (icon, look) = if self.advanced { (0xE70E, Look::Accent) } else { (0xE70D, Look::Key) };
+            kit.button(p, f, PAD, y, 130.0, 32.0, "Advanced", Some(icon), look, ADVANCED);
+            let hint = if self.advanced {
+                "These replace the presets above, one setting at a time"
+            } else {
+                "Choose each setting a preset stands for"
+            };
+            p.text(hint, &f.small, PAD + 142.0, y, cw - 142.0, 32.0, Align::Left, dim);
+        };
+        for oi in 0..self.opt_count() {
+            if oi == n_main {
+                adv_button(p, kit, y);
+                y += 46.0;
+            }
+            let Some(opt) = self.opt_at(oi) else { continue };
             match opt {
                 Opt::Choice { key, label, items } => {
                     let value = self.opts.get(key).cloned().unwrap_or_default();
@@ -871,11 +1135,29 @@ impl App for ToolWin {
                 }
             }
         }
+        if has_adv && !self.advanced {
+            adv_button(p, kit, y);
+            y += 46.0;
+        }
+
+        // What it will do with these settings: a preset spelled out, live.
+        if let Some(what) = super::plan::describe(self.tool.id, &self.effective()) {
+            let tw = cw - 24.0;
+            let th = wrap_height(p, &what, &f.body, tw, 19.0);
+            st.surface(p, PAD, y, cw, th + 36.0, st.radius.min(8.0), Depth::Raised);
+            p.text("What this will do", &f.small, PAD + 12.0, y + 8.0, tw, 16.0, Align::Left, st.ink(0.55));
+            p.text_wrap(&what, &f.body, PAD + 12.0, y + 26.0, tw, th, st.ink(0.9));
+            y += th + 48.0;
+        }
 
         // Start, or how it's going.
         y += 4.0;
         if self.running() {
-            let (done, line) = self.progress.lock().map(|g| (g.done, g.line.clone())).unwrap_or((-1.0, String::new()));
+            let (done, line, how) = self.progress.lock().map(|g| (g.done, g.line.clone(), g.how.clone())).unwrap_or((
+                -1.0,
+                String::new(),
+                String::new(),
+            ));
             let bw = cw - 110.0;
             p.rrect(PAD, y + 12.0, bw, 6.0, 3.0, st.wash(0.1));
             if done >= 0.0 {
@@ -895,6 +1177,12 @@ impl App for ToolWin {
             kit.button(p, f, PAD + cw - 96.0, y, 96.0, 32.0, "Stop", None, Look::Key, STOP);
             p.text(&line, &f.small, PAD, y + 24.0, bw, 20.0, Align::Left, dim);
             y += 52.0;
+            if !how.is_empty() {
+                // The command it's running, as typed.
+                let th = wrap_height(p, &how, &f.small, cw, 16.0).min(16.0 * 6.0);
+                p.text_wrap(&how, &f.small, PAD, y, cw, th, st.ink(0.5));
+                y += th + 10.0;
+            }
         } else if self.needs.is_empty() {
             let icon = if self.tool.id == "colour-picker" { Some(0xEF3C) } else { Some(0xE768) };
             kit.button(p, f, PAD, y, 180.0, 36.0, self.spec.go, icon, Look::Accent, GO);
@@ -938,6 +1226,26 @@ impl App for ToolWin {
                 Ok(done) => {
                     p.text(&done.summary, &f.body, PAD, y, cw, 22.0, Align::Left, ink);
                     y += 30.0;
+                    for d in done.details.iter().take(8) {
+                        p.text(d, &f.small, PAD, y - 4.0, cw, 20.0, Align::Left, dim);
+                        y += 20.0;
+                    }
+                    if done.details.len() > 8 {
+                        p.text(
+                            &format!("and {} more", done.details.len() - 8),
+                            &f.small,
+                            PAD,
+                            y - 4.0,
+                            cw,
+                            20.0,
+                            Align::Left,
+                            dim,
+                        );
+                        y += 20.0;
+                    }
+                    if !done.details.is_empty() {
+                        y += 6.0;
+                    }
                     let mut x = PAD;
                     if done.folder.is_some() {
                         kit.button(p, f, x, y, 140.0, 32.0, "Show files", Some(0xE8B7), Look::Key, SHOW);
@@ -971,6 +1279,39 @@ impl App for ToolWin {
                         if st.dark { Color(1.0, 0.55, 0.5, 1.0) } else { Color(0.75, 0.15, 0.1, 1.0) },
                     );
                     y += lines * 19.0 + 14.0;
+                }
+            }
+        }
+
+        // How it was made: the settings that ran and the command that did it.
+        if self.result.is_some() && !self.running() {
+            let cmds = self.progress.lock().map(|g| g.commands.clone()).unwrap_or_default();
+            let mut what = String::new();
+            if let Some(r) = &self.ran {
+                what.push_str(r);
+            }
+            if !cmds.is_empty() {
+                if !what.is_empty() {
+                    what.push_str("\n\n");
+                }
+                let shown: Vec<&str> = cmds.iter().take(2).map(|c| c.0.as_str()).collect();
+                what.push_str(&shown.join("\n\n"));
+                if cmds.len() > 2 {
+                    what.push_str(&format!("\n\n\u{2026} and {} more with the same settings", cmds.len() - 2));
+                }
+            }
+            if !what.is_empty() {
+                y += 6.0;
+                let tw = cw - 24.0;
+                let th = wrap_height(p, &what, &f.small, tw, 16.0);
+                st.surface(p, PAD, y, cw, th + 36.0, st.radius.min(8.0), Depth::Raised);
+                let head = if cmds.is_empty() { "Settings used" } else { "Settings used, and the command" };
+                p.text(head, &f.small, PAD + 12.0, y + 8.0, tw, 16.0, Align::Left, st.ink(0.55));
+                p.text_wrap(&what, &f.small, PAD + 12.0, y + 26.0, tw, th, st.ink(0.85));
+                y += th + 46.0;
+                if !cmds.is_empty() {
+                    kit.button(p, f, PAD, y, 160.0, 32.0, "Copy command", Some(0xE8C8), Look::Key, COPY_CMD);
+                    y += 44.0;
                 }
             }
         }
@@ -1014,6 +1355,16 @@ impl App for ToolWin {
                 }
             }
             FETCH => self.fetch(),
+            ADVANCED => {
+                self.advanced = !self.advanced;
+                self.focus = None;
+                self.recheck();
+            }
+            COPY_CMD => {
+                let all: Vec<String> =
+                    self.progress.lock().map(|g| g.commands.iter().map(|c| c.1.clone()).collect()).unwrap_or_default();
+                crate::shell::copy_text(&all.join("\r\n"));
+            }
             i if (REMOVE..REMOVE + 900).contains(&i) => {
                 let n = (i - REMOVE) as usize;
                 if n < self.files.len() {
@@ -1022,7 +1373,7 @@ impl App for ToolWin {
             }
             i if (CHOICE..CHOICE + 2000).contains(&i) => {
                 let (oi, ii) = (((i - CHOICE) / 20) as usize, ((i - CHOICE) % 20) as usize);
-                if let Some(Opt::Choice { key, items, .. }) = self.spec.opts.get(oi) {
+                if let Some(Opt::Choice { key, items, .. }) = self.opt_at(oi) {
                     if let Some((v, _)) = items.get(ii) {
                         self.opts.insert(key, v.to_string());
                         self.recheck();
@@ -1057,14 +1408,8 @@ impl App for ToolWin {
                 true
             }
             TAB => {
-                let fields: Vec<usize> = self
-                    .spec
-                    .opts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| matches!(o, Opt::Text { .. }))
-                    .map(|(i, _)| i)
-                    .collect();
+                let fields: Vec<usize> =
+                    (0..self.opt_count()).filter(|&i| matches!(self.opt_at(i), Some(Opt::Text { .. }))).collect();
                 if fields.is_empty() {
                     return false;
                 }
@@ -1076,7 +1421,7 @@ impl App for ToolWin {
                 true
             }
             BACK => {
-                if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.spec.opts.get(i)) {
+                if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.opt_at(i)) {
                     if let Some(v) = self.opts.get_mut(key) {
                         if ctrl {
                             v.clear();
@@ -1091,7 +1436,7 @@ impl App for ToolWin {
             }
             0x56 if ctrl => {
                 // Ctrl+V: text into the box being typed in, else pictures or files.
-                if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.spec.opts.get(i)) {
+                if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.opt_at(i)) {
                     if let Some(t) = clipboard_text() {
                         let line = t.lines().next().unwrap_or("").to_string();
                         self.opts.entry(key).or_default().push_str(&line);
@@ -1109,7 +1454,7 @@ impl App for ToolWin {
         if c.is_control() {
             return false;
         }
-        if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.spec.opts.get(i)) {
+        if let Some(Opt::Text { key, .. }) = self.focus.and_then(|i| self.opt_at(i)) {
             self.opts.entry(key).or_default().push(c);
             self.result = None;
             return true;
@@ -1193,11 +1538,12 @@ pub fn run(id: &str, files: Vec<String>) {
     let Some(spec) = spec(id) else { return };
     let h = match spec.input {
         Input::None if id == "colour-picker" => 420,
+        _ if !spec.advanced.is_empty() => 700,
         _ => 620,
     };
     crate::apps::run(w!("CascadeTool"), tool.name, "Cascade.Tools", 600, h, move |ctx| {
         let mut opts = HashMap::new();
-        for o in spec.opts {
+        for o in spec.opts.iter().chain(spec.advanced) {
             match o {
                 Opt::Choice { key, items, .. } => {
                     opts.insert(*key, items.first().map_or("", |i| i.0).to_string());
@@ -1229,6 +1575,8 @@ pub fn run(id: &str, files: Vec<String>) {
             scroll: 0.0,
             content_h: 0.0,
             view_h: 0.0,
+            advanced: false,
+            ran: None,
         };
         win.add(files.into_iter().map(PathBuf::from).collect());
         if id == "download-video" {
@@ -1243,4 +1591,57 @@ pub fn run(id: &str, files: Vec<String>) {
         win.recheck();
         Box::new(win)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_of(o: &Opt) -> &'static str {
+        match o {
+            Opt::Choice { key, .. } | Opt::Text { key, .. } => key,
+        }
+    }
+
+    fn defaults(spec: &Spec) -> HashMap<&'static str, String> {
+        let mut m = HashMap::new();
+        for o in spec.opts.iter().chain(spec.advanced) {
+            match o {
+                Opt::Choice { key, items, .. } => m.insert(*key, items.first().map_or("", |i| i.0).to_string()),
+                Opt::Text { key, default, .. } => m.insert(*key, default.to_string()),
+            };
+        }
+        m
+    }
+
+    #[test]
+    fn advanced_settings_are_marked_and_work_one_by_one() {
+        for tool in super::super::TOOLS.iter().filter(|t| t.kind == super::super::Kind::Window) {
+            let Some(spec) = spec(tool.id) else { continue };
+            for o in spec.advanced {
+                assert!(key_of(o).starts_with("adv_"), "{}: {}", tool.id, key_of(o));
+            }
+            for o in spec.opts {
+                assert!(!key_of(o).starts_with("adv_"), "{}: {}", tool.id, key_of(o));
+            }
+            if spec.advanced.is_empty() {
+                continue;
+            }
+            let base = defaults(&spec);
+            assert!(super::super::plan::describe(tool.id, &base).is_some(), "{} says nothing", tool.id);
+            // Every choice on its own, over the defaults, gives settings (no error).
+            for o in spec.advanced {
+                if let Opt::Choice { key, items, .. } = o {
+                    for (v, _) in *items {
+                        let mut m = base.clone();
+                        m.insert(key, v.to_string());
+                        if tool.id.ends_with("video") && tool.id != "download-video" {
+                            let r = super::super::plan::video(tool.id, &m, Some(60.0), true);
+                            assert!(r.is_ok(), "{} {key}={v}: {:?}", tool.id, r.err());
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
