@@ -492,6 +492,12 @@ unsafe fn read_shell(parse: &str, hide_ext: bool) -> Vec<Item> {
             let _ = GetDiskFreeSpaceExW(&HSTRING::from(path.as_str()), None, Some(&mut total), Some(&mut free));
             (free, total)
         });
+        // A drive says what sort of device it is (SSD, HDD, USB...) where Windows' own kind is only "Local Disk".
+        if space.is_some() {
+            if let Some(k) = drive_kind(path.as_bytes()[0] as char) {
+                kind = k;
+            }
+        }
         // Recycled files take their kind's icon (shared with the rest of the
         // kind, so a full bin isn't a hundred separate icon requests), and
         // recycled folders the plain one.
@@ -527,6 +533,105 @@ unsafe fn read_shell(parse: &str, hide_ext: bool) -> Vec<Item> {
         });
     }
     out
+}
+
+/// Drives already asked about (fixed ones only: a stick or disc can change under a letter).
+static DRIVE_KINDS: Mutex<Option<HashMap<char, Option<String>>>> = Mutex::new(None);
+
+/// What sort of device drive `letter` is: "NVMe SSD", "SSD", "HDD", "USB drive",
+/// "DVD/CD drive", "Network drive"... None when Windows won't say (the caller
+/// keeps its own plain label). Needs no admin rights; a fixed drive is asked
+/// once and remembered, and this only runs on the folder-reading thread.
+fn drive_kind(letter: char) -> Option<String> {
+    let letter = letter.to_ascii_uppercase();
+    let root = format!("{letter}:\\");
+    let ty = unsafe { GetDriveTypeW(&HSTRING::from(root.as_str())) };
+    match ty {
+        4 => return Some("Network drive".into()),
+        5 => return Some("DVD/CD drive".into()),
+        6 => return Some("RAM disk".into()),
+        2 | 3 => {}
+        _ => return None,
+    }
+    if ty == 3 {
+        let cache = DRIVE_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(hit)) = cache.as_ref().map(|m| m.get(&letter)) {
+            return hit.clone();
+        }
+    }
+    let found = probe_drive(letter, ty == 2);
+    if ty == 3 {
+        let mut cache = DRIVE_KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        cache.get_or_insert_with(HashMap::new).insert(letter, found.clone());
+    }
+    found
+}
+
+/// Asks the volume for its bus (NVMe, SATA, USB...) and whether it seeks (a spinning disk).
+fn probe_drive(letter: char, removable: bool) -> Option<String> {
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceProperty, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    };
+    use windows::Win32::System::IO::DeviceIoControl;
+    unsafe {
+        // No access rights asked for: enough to ask the drive about itself, without admin.
+        let h = CreateFileW(
+            &HSTRING::from(format!("\\\\.\\{letter}:")),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let ask = |id, out: *mut std::ffi::c_void, len: usize| -> bool {
+            let q = STORAGE_PROPERTY_QUERY { PropertyId: id, QueryType: PropertyStandardQuery, ..Default::default() };
+            let mut got = 0u32;
+            DeviceIoControl(
+                h,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                Some(&q as *const _ as *const _),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                Some(out),
+                len as u32,
+                Some(&mut got),
+                None,
+            )
+            .is_ok()
+        };
+        // The descriptor is followed by strings; a roomy, aligned buffer holds it all.
+        let mut buf = [0u64; 128];
+        let bus = ask(StorageDeviceProperty, buf.as_mut_ptr() as *mut _, std::mem::size_of_val(&buf))
+            .then(|| (*(buf.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR)).BusType.0);
+        let mut seek = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let spins = ask(
+            StorageDeviceSeekPenaltyProperty,
+            &mut seek as *mut _ as *mut _,
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>(),
+        )
+        .then_some(seek.IncursSeekPenalty);
+        let _ = CloseHandle(h);
+        let media = match spins {
+            Some(true) => Some("HDD"),
+            Some(false) => Some("SSD"),
+            None => None,
+        };
+        Some(
+            match (bus, media) {
+                (Some(7), Some(m)) if !removable => format!("USB {m}"),
+                (Some(7), _) => "USB drive".into(),
+                (Some(12 | 13), _) => "SD card".into(),
+                (Some(17), _) => "NVMe SSD".into(),
+                (Some(14 | 15), _) => "Virtual disk".into(),
+                (_, Some("SSD")) if matches!(bus, Some(11)) => "SATA SSD".into(),
+                (_, Some(m)) => m.into(),
+                (_, None) if removable => "Removable drive".into(),
+                _ => return None,
+            }
+        )
+    }
 }
 
 /// Home: your folders, then your drives.
