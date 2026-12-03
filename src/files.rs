@@ -2808,13 +2808,12 @@ impl State {
         // The command bar.
         let cy = TABS_H + BAR_H;
         let layout = self.cmd_layout(w);
-        for i in 0..CMDS.len() {
+        for (i, &(x, bw)) in layout.iter().enumerate() {
             let (code, label) = self.cmd(i);
             let (code, label) = (&code, &label);
             if self.cmd_hidden(i) {
                 continue;
             }
-            let (x, bw) = layout[i];
             if starts_group(i) {
                 p.line(x - 6.5, cy + 12.0, x - 6.5, cy + 36.0, pal.sep, 1.0);
             }
