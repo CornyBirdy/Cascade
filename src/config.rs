@@ -362,6 +362,12 @@ start_show_all_apps = true
 # developer, PDF, audio, video and PC tools. And tools in Start's search.
 start_show_tools = true
 start_search_tools = true
+# Where Start's tools sit: button (the Tools button at the top, the full page
+# behind it) or column (a Tools section in the left column, with Pinned and
+# Recent; Tab still opens the full page).
+start_tools_place = button
+# The order of the left column's sections, top to bottom: pinned, recent, tools.
+start_order = pinned,recent,tools
 # Typing in Start also answers sums (12*4), converts units (10 km to mi),
 # finds commands (lock, restart, bluetooth) and offers a web search with
 # google, bing, duckduckgo or none.
@@ -587,6 +593,10 @@ pub struct Config {
     pub start_show_all_apps: bool,
     pub start_show_tools: bool,
     pub start_search_tools: bool,
+    /// "button" or "column" (see the comment in DEFAULT).
+    pub start_tools_place: String,
+    /// The left column's sections, top to bottom ("pinned,recent,tools").
+    pub start_order: String,
     pub start_web_search: String,
     pub start_opacity: f32,
     pub focus_minutes: u32,
@@ -730,6 +740,8 @@ impl Default for Config {
             start_show_all_apps: true,
             start_show_tools: true,
             start_search_tools: true,
+            start_tools_place: "button".into(),
+            start_order: "pinned,recent,tools".into(),
             start_web_search: "google".into(),
             start_opacity: 0.55,
             alt_tab: true,
@@ -807,6 +819,29 @@ fn parse_bool(v: &str) -> Option<bool> {
         "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// The sections Start's left column can show, in their default order.
+pub const START_PARTS: [&str; 3] = ["pinned", "recent", "tools"];
+
+/// `start_order` tidied: known names once each, in the order given, with
+/// any left out added at the end in their usual place.
+pub fn start_order(v: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for name in v.split(',') {
+        let name = name.trim().to_ascii_lowercase();
+        if let Some(&p) = START_PARTS.iter().find(|p| **p == name) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    for p in START_PARTS {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out.join(",")
 }
 
 fn list_has(list: &str, name: &str) -> bool {
@@ -1052,6 +1087,8 @@ impl Config {
                 "start_show_all_apps" => set_b(&mut c.start_show_all_apps),
                 "start_show_tools" => set_b(&mut c.start_show_tools),
                 "start_search_tools" => set_b(&mut c.start_search_tools),
+                "start_tools_place" if matches!(v, "button" | "column") => c.start_tools_place = v.into(),
+                "start_order" => c.start_order = start_order(v),
                 "start_web_search" if matches!(v, "google" | "bing" | "duckduckgo" | "none") => {
                     c.start_web_search = v.into()
                 }
@@ -1256,6 +1293,8 @@ impl Config {
             "start_show_all_apps" => b(self.start_show_all_apps),
             "start_show_tools" => b(self.start_show_tools),
             "start_search_tools" => b(self.start_search_tools),
+            "start_tools_place" => self.start_tools_place.clone(),
+            "start_order" => self.start_order.clone(),
             "start_web_search" => self.start_web_search.clone(),
             "start_opacity" => self.start_opacity.to_string(),
             "taskbar_corners" => self.taskbar_corners.clone(),

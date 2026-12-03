@@ -733,6 +733,11 @@ enum Board {
     Taskbar,
     /// The widgets panel's cards.
     Panel,
+    /// Start's left column: Pinned, Recent and Tools, in order, or left out.
+    /// (Not a list of its own: shown means `start_show_pinned` /
+    /// `start_show_recent` / `start_tools_place = column`, the order is
+    /// `start_order`.)
+    Start,
 }
 
 impl Board {
@@ -758,6 +763,7 @@ impl Board {
                 ("clipboard", "Clipboard"),
                 ("phone", "Phone"),
             ],
+            Board::Start => &[("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
         }
     }
 
@@ -765,6 +771,7 @@ impl Board {
         match self {
             Board::Taskbar => &["Left", "Right", "Hidden"],
             Board::Panel => &["Shown", "Hidden"],
+            Board::Start => &["Left column", "Left out"],
         }
     }
 
@@ -773,7 +780,31 @@ impl Board {
         match self {
             Board::Taskbar => &["taskbar_left", "taskbar_right"],
             Board::Panel => &["widgets_panel"],
+            Board::Start => &["start_order"],
         }
+    }
+
+    /// The settings to write for lanes arranged like `lanes` (shown lanes
+    /// first, the hidden one last).
+    fn changes(self, lanes: &[Vec<&'static str>]) -> Vec<(&'static str, String)> {
+        if self == Board::Start {
+            let shown = lanes.first().map_or(&[][..], |l| &l[..]);
+            let on = |n: &str| shown.contains(&n).to_string();
+            // The ones left out keep their place after the shown ones.
+            let order: Vec<&str> = lanes.iter().flatten().copied().collect();
+            let mut out = vec![
+                ("start_order", order.join(",")),
+                ("start_show_pinned", on("pinned")),
+                ("start_show_recent", on("recent")),
+                ("start_tools_place", if shown.contains(&"tools") { "column" } else { "button" }.to_string()),
+            ];
+            // Putting Tools in the column turns the tools on.
+            if shown.contains(&"tools") {
+                out.push(("start_show_tools", "true".to_string()));
+            }
+            return out;
+        }
+        self.keys().iter().zip(lanes).map(|(key, l)| (*key, l.join(","))).collect()
     }
 
     fn label(self, item: &str) -> &'static str {
@@ -783,6 +814,22 @@ impl Board {
     /// What each lane holds, in order; the hidden lane last. Unknown names
     /// and repeats in the config are dropped.
     fn read(self, get: &dyn Fn(&str) -> String) -> Vec<Vec<&'static str>> {
+        if self == Board::Start {
+            let on = |k: &str| get(k) == "true";
+            let shown = |n: &str| match n {
+                "pinned" => on("start_show_pinned"),
+                "recent" => on("start_show_recent"),
+                _ => on("start_show_tools") && get("start_tools_place") == "column",
+            };
+            let order = crate::config::start_order(&get("start_order"));
+            let mut lanes = vec![Vec::new(), Vec::new()];
+            for name in order.split(',') {
+                if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
+                    lanes[if shown(item) { 0 } else { 1 }].push(item);
+                }
+            }
+            return lanes;
+        }
         let mut seen: Vec<&'static str> = Vec::new();
         let mut lanes = Vec::new();
         for key in self.keys() {
@@ -896,10 +943,22 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             p.line(cx + 3.0, cy - 6.0, cx + 3.0, cy + 4.0, c, 1.4);
             p.polygon(&[(cx, cy + 3.0), (cx + 3.0, cy + 7.0), (cx + 6.0, cy + 3.0)], c);
         }
-        "widgets" => {
+        "widgets" | "pinned" => {
             for (dx, dy) in [(-6.0, -6.0), (1.0, -6.0), (-6.0, 1.0), (1.0, 1.0)] {
                 p.rrect(cx + dx, cy + dy, 5.0, 5.0, 1.4, c);
             }
+        }
+        "recent" => {
+            // A clock.
+            p.stroke_circle(cx, cy, 7.0, c, 1.3);
+            p.line(cx, cy, cx, cy - 4.5, c, 1.3);
+            p.line(cx, cy, cx + 3.2, cy + 1.8, c, 1.3);
+        }
+        "tools" => {
+            // A toolbox: its lid's handle and the box.
+            p.stroke_rrect(cx - 3.0, cy - 7.0, 6.0, 4.0, 1.2, c, 1.2);
+            p.stroke_rrect(cx - 8.0, cy - 3.0, 16.0, 10.0, 1.8, c, 1.3);
+            p.line(cx - 8.0, cy + 1.0, cx + 8.0, cy + 1.0, c, 1.1);
         }
         "system" => {
             p.arc(cx, cy + 2.5, 7.0, std::f32::consts::PI, std::f32::consts::TAU, c, 1.4);
@@ -1179,7 +1238,41 @@ fn rows(section: usize) -> Vec<Row> {
             row("start_preview", "", "", Preview(true)),
             row("launcher", "Cascade Start menu", "Opened by the Start button on the taskbar.", Toggle),
             row("launcher_win_key", "Open with the Win key", "Win+E, Win+R and other shortcuts keep working.", Toggle),
-            row("start_layout", "Layout", "What the menu shows: the sidebar, pinned apps, recent files and every app.", Tiles(Picker::StartLayout)),
+            row(
+                "start_layout",
+                "Layout",
+                "A starting point. Every part of it can be changed below.",
+                Tiles(Picker::StartLayout),
+            ),
+            row(
+                "start_board",
+                "Left column",
+                "Drag Pinned, Recent and Tools to put them in order, or into Left out. Click one to show or hide it.",
+                Board(self::Board::Start),
+            ),
+            row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
+            row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
+            row(
+                "start_sidebar_compact",
+                "Compact sidebar",
+                "A slim icon rail. The button at its top opens the full sidebar.",
+                Toggle,
+            ),
+            row(
+                "start_show_tools",
+                "Tools",
+                "Picture, text, PDF, audio, video and PC tools in Start. Tab opens them all.",
+                Toggle,
+            ),
+            row(
+                "start_tools_place",
+                "Where the tools sit",
+                "Behind a Tools button at the top, or in the left column with Pinned and Recent.",
+                Choice(&[("button", "Tools button"), ("column", "Left column")]),
+            ),
+            row("start_columns", "Pinned columns", "Apps per row in Pinned (and tools per row in the left column).", slider(3.0, 6.0, 1.0, Unit::Count)),
+            row("start_pinned_rows", "Pinned rows", "Rows of pinned apps.", slider(1.0, 4.0, 1.0, Unit::Count)),
+            row("start_height", "Height", "How tall the menu is.", slider(500.0, 800.0, 10.0, Unit::Px)),
             row(
                 "start_position",
                 "Position",
@@ -1192,34 +1285,14 @@ fn rows(section: usize) -> Vec<Row> {
                 "Offered under your search. Sums, unit conversions and commands are answered either way.",
                 Choice(&[("google", "Google"), ("bing", "Bing"), ("duckduckgo", "DuckDuckGo"), ("none", "None")]),
             ),
-            row("start_columns", "Pinned columns", "Apps per row in Pinned.", slider(3.0, 6.0, 1.0, Unit::Count)),
-            row("start_pinned_rows", "Pinned rows", "Rows of pinned apps.", slider(1.0, 4.0, 1.0, Unit::Count)),
             row(
                 "file_index",
                 "Instant file search",
                 "Finds any file or folder on your drives as you type, from Windows' own file tables, like Everything. Asks for permission once; about 45 MB of memory per million files.",
                 Toggle,
             ),
-            row("more_start", "More options", "Each part one by one, the height, the sidebar's buttons and shortcuts, your picture, and working over admin apps.", More),
-            heading("h_parts_exact", "What it shows, exactly"),
-            row("start_show_pinned", "Pinned apps", "The grid of pinned apps at the top.", Toggle),
-            row("start_show_recent", "Recent files", "Under the pinned apps.", Toggle),
-            row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
-            row(
-                "start_show_tools",
-                "Tools",
-                "A Tools page in Start (its button at the top, or Tab): pictures, text, PDF, audio, video and PC tools.",
-                Toggle,
-            ),
+            row("more_start", "More options", "Tools in search, the sidebar's buttons and shortcuts, your picture, and working over admin apps.", More),
             row("start_search_tools", "Tools in search", "Typing a tool's name or job (resize, qr, json) offers it.", Toggle),
-            row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
-            row(
-                "start_sidebar_compact",
-                "Compact sidebar",
-                "A slim icon rail. The button at its top opens the full sidebar.",
-                Toggle,
-            ),
-            row("start_height", "Height", "How tall the menu is.", slider(500.0, 800.0, 10.0, Unit::Px)),
             heading("h_side", "Sidebar buttons"),
             row("start_show_profile", "Account button", "Your name at the top of the sidebar.", Toggle),
             row(
@@ -2128,7 +2201,11 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // Start menu: the helper also serves Alt+Tab and the shortcuts.
         (4, "launcher" | "admin_helper") => true,
         (4, _) if !on("launcher") => false,
-        (4, "start_columns" | "start_pinned_rows") => on("start_show_pinned"),
+        (4, "start_pinned_rows") => on("start_show_pinned"),
+        (4, "start_columns") => {
+            on("start_show_pinned") || (on("start_show_tools") && get("start_tools_place") == "column")
+        }
+        (4, "start_tools_place" | "start_search_tools") => on("start_show_tools"),
         (4, k) if k.starts_with("start_place_") => on("start_show_sidebar"),
         (4, "start_sidebar_compact" | "start_show_profile" | "start_show_cascade") => on("start_show_sidebar"),
         (4, "profile_picture_choose") => on("start_show_sidebar") && on("start_show_profile"),
@@ -4171,7 +4248,7 @@ impl Settings {
             };
             let lane = &mut lanes[j];
             lane.insert(k.min(lane.len()), d.item);
-            return Some(Change::Many(b.keys().iter().zip(&lanes).map(|(key, l)| (*key, l.join(","))).collect()));
+            return Some(Change::Many(b.changes(&lanes)));
         }
         let (i, v) = self.drag.take()?;
         unsafe {
@@ -6226,6 +6303,47 @@ mod tests {
         assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone"]]);
     }
 
+    #[test]
+    fn start_board_orders_and_hides_the_left_column() {
+        let get = |set: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                set.iter().find(|(s, _)| *s == k).map_or_else(|| Config::default().get(k), |(_, v)| v.to_string())
+            }
+        };
+        // The defaults: Pinned and Recent shown, Tools behind its button.
+        assert_eq!(Board::Start.read(&get(&[])), vec![vec!["pinned", "recent"], vec!["tools"]]);
+        // Tools in the column, first, and Recent off.
+        let set = &[
+            ("start_order", "tools,pinned"),
+            ("start_tools_place", "column"),
+            ("start_show_tools", "true"),
+            ("start_show_recent", "false"),
+        ];
+        let lanes = Board::Start.read(&get(set));
+        assert_eq!(lanes, vec![vec!["tools", "pinned"], vec!["recent"]]);
+        // Writing it back keeps the order and turns each part on or off.
+        let out = Board::Start.changes(&lanes);
+        let v = |k: &str| out.iter().find(|(s, _)| *s == k).map(|(_, v)| v.as_str());
+        assert_eq!(v("start_order"), Some("tools,pinned,recent"));
+        assert_eq!(v("start_show_pinned"), Some("true"));
+        assert_eq!(v("start_show_recent"), Some("false"));
+        assert_eq!(v("start_tools_place"), Some("column"));
+        assert_eq!(v("start_show_tools"), Some("true"));
+        // Left out, the tools go back behind their button (still on).
+        let out = Board::Start.changes(&[vec!["pinned"], vec!["recent", "tools"]]);
+        assert!(out.contains(&("start_tools_place", "button".to_string())));
+        assert!(!out.iter().any(|(k, _)| *k == "start_show_tools"));
+        // The other boards still write one list per lane.
+        let out = Board::Panel.changes(&[vec!["media", "system"], vec!["weather"]]);
+        assert_eq!(out, vec![("widgets_panel", "media,system".to_string())]);
+    }
+
+    #[test]
+    fn start_order_is_tidied() {
+        assert_eq!(crate::config::start_order(""), "pinned,recent,tools");
+        assert_eq!(crate::config::start_order(" Tools, bogus,recent,tools"), "tools,recent,pinned");
+    }
+
     fn keys(section: usize, set: &[(&str, &str)]) -> Vec<&'static str> {
         let get = |k: &str| {
             set.iter().find(|(s, _)| *s == k).map_or_else(|| Config::default().get(k), |(_, v)| v.to_string())
@@ -6248,6 +6366,17 @@ mod tests {
         // The Start menu off: its switch, and the admin helper (under the fold), which serves more than Start.
         assert_eq!(keys(4, &[("launcher", "false")]), vec!["launcher", "more_start", "h_admin", "admin_helper"]);
         // A sidebar that's off takes its buttons, and their headings, with it.
+        // The Start layout's parts are out in the open, not under the fold.
+        let start = keys(4, &[]);
+        let fold = start.iter().position(|k| *k == "more_start").unwrap();
+        for k in ["start_board", "start_show_all_apps", "start_show_sidebar", "start_show_tools", "start_height"] {
+            assert!(start.iter().position(|x| *x == k).unwrap() < fold, "{k} is folded away");
+        }
+        // Where the tools sit only with the tools on.
+        assert!(!keys(4, &[("start_show_tools", "false")]).contains(&"start_tools_place"));
+        // Pinned columns also size the tools in the column.
+        let set = &[("start_show_pinned", "false"), ("start_tools_place", "column")];
+        assert!(keys(4, set).contains(&"start_columns") && !keys(4, set).contains(&"start_pinned_rows"));
         let start = keys(4, &[("start_show_sidebar", "false")]);
         assert!(!start.iter().any(|k| k.starts_with("start_place_") || *k == "h_side" || *k == "h_places"));
         assert!(keys(6, &[("weather", "true"), ("weather_click", "custom")]).contains(&"weather_url"));

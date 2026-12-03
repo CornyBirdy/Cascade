@@ -52,6 +52,9 @@ const TILE_W: f32 = 96.0;
 const TILE_H: f32 = 86.0;
 const TOOLS_TOP: f32 = TOP + 66.0;
 const CAT_ROW: f32 = 30.0;
+/// The Tools section in the left column: a tile's height, and a category's heading.
+const COL_TILE_H: f32 = 80.0;
+const COL_CAT: f32 = 24.0;
 
 /// The account picture's size in pixels (drawn at 28 layout units, so sharp up to 225% scaling).
 const AVATAR_PX: u32 = 64;
@@ -618,6 +621,31 @@ struct Geo {
     show_all: bool,
     show_tools: bool,
     search_tools: bool,
+    /// The tools sit in the left column (a section like Pinned), not behind a button.
+    tools_col: bool,
+    /// The left column's sections, top to bottom.
+    order: [Part; 3],
+}
+
+/// A section of Start's left column.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Pinned,
+    Recent,
+    Tools,
+}
+
+/// `start_order` as sections (every one once; see `config::start_order`).
+fn parse_order(v: &str) -> [Part; 3] {
+    let mut out = [Part::Pinned, Part::Recent, Part::Tools];
+    for (slot, name) in crate::config::start_order(v).split(',').enumerate().take(3) {
+        out[slot] = match name {
+            "recent" => Part::Recent,
+            "tools" => Part::Tools,
+            _ => Part::Pinned,
+        };
+    }
+    out
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -638,7 +666,8 @@ impl Geo {
         };
         let mx = side + 20.0;
         let cols = cfg.start_columns as usize;
-        let mid = cfg.start_show_pinned || cfg.start_show_recent;
+        let tools_col = cfg.start_show_tools && cfg.start_tools_place == "column";
+        let mid = cfg.start_show_pinned || cfg.start_show_recent || tools_col;
         let show_all = cfg.start_show_all_apps;
         // With no pinned apps or recent files the middle column goes away and
         // All apps takes its place.
@@ -664,6 +693,8 @@ impl Geo {
             show_all,
             show_tools: cfg.start_show_tools,
             search_tools: cfg.start_search_tools,
+            tools_col,
+            order: parse_order(&cfg.start_order),
         }
     }
 }
@@ -736,6 +767,16 @@ pub struct Launcher {
     tool_gen: u32,
     /// The tools that match the search on the Tools page (places in `tools::TOOLS`).
     tool_hits: Vec<usize>,
+    /// The Tools section in the left column: how far it's scrolled (and
+    /// where that's easing to), and where it was last drawn (layout units),
+    /// so the wheel over it scrolls it rather than All apps.
+    col_scroll: f32,
+    col_scroll_target: f32,
+    col_area: Option<(f32, f32, f32, f32)>,
+    /// The pointer, in layout units (for the wheel).
+    mouse: (f32, f32),
+    /// The open tool was picked from the left column: Back goes home, not to the Tools page.
+    from_column: bool,
     /// Windows' icon font, for the tools' pictures (made when first needed).
     glyphs: Option<IDWriteTextFormat>,
     pub dirty: bool,
@@ -814,6 +855,11 @@ impl Launcher {
             tool_qr: None,
             tool_gen: 0,
             tool_hits: Vec::new(),
+            col_scroll: 0.0,
+            col_scroll_target: 0.0,
+            col_area: None,
+            mouse: (0.0, 0.0),
+            from_column: false,
             glyphs: None,
             dirty: false,
         }
@@ -928,6 +974,9 @@ impl Launcher {
         self.tools_page = false;
         self.tool = None;
         self.tool_qr = None;
+        self.from_column = false;
+        self.col_scroll = 0.0;
+        self.col_scroll_target = 0.0;
         self.filter();
         self.reset_scroll();
         self.close_popups();
@@ -1219,6 +1268,24 @@ impl Launcher {
         (cats, y, cols)
     }
 
+    /// The left column's Tools section: each category's heading (its top,
+    /// from the top of the section's grid) and the height of the lot.
+    fn col_layout(&self) -> (Vec<(tools::Cat, f32)>, f32) {
+        let cols = self.geo.cols.max(1);
+        let mut y = 0.0;
+        let mut cats = Vec::new();
+        for c in tools::Cat::ALL {
+            let n = tools::TOOLS.iter().filter(|t| t.cat == c).count();
+            cats.push((c, y));
+            y += COL_CAT + n.div_ceil(cols) as f32 * COL_TILE_H + 4.0;
+        }
+        (cats, y)
+    }
+
+    fn col_content(&self) -> f32 {
+        self.col_layout().1
+    }
+
     /// Opens the Tools page (from its button, Tab, or Tools' taskbar button).
     pub fn open_tools(&mut self, on: bool) {
         if on && !self.geo.show_tools {
@@ -1227,6 +1294,7 @@ impl Launcher {
         self.tools_page = on;
         self.tool = None;
         self.tool_qr = None;
+        self.from_column = false;
         self.query.clear();
         self.all_selected = false;
         self.close_popups();
@@ -1293,6 +1361,10 @@ impl Launcher {
 
     /// Back from a tool to the Tools page.
     fn close_tool(&mut self) {
+        if self.from_column {
+            self.open_tools(false);
+            return;
+        }
         self.tool = None;
         self.tool_qr = None;
         self.query.clear();
@@ -1604,6 +1676,7 @@ impl Launcher {
     }
 
     pub fn on_move(&mut self, x: i32, y: i32) {
+        self.mouse = (x as f32 / self.k, y as f32 / self.k);
         unsafe {
             if !self.tracking {
                 let mut t = TRACKMOUSEEVENT {
@@ -1683,6 +1756,7 @@ impl Launcher {
             }
             Target::ToolBack => {
                 if self.tool.is_some() {
+                    // (From the left column this goes straight home.)
                     self.close_tool();
                 } else {
                     self.open_tools(false);
@@ -1697,7 +1771,11 @@ impl Launcher {
             }
             Target::Tool(i) => {
                 let id = tools::TOOLS.get(i)?.id;
-                self.open_tool(id, None)
+                let from_column = !self.tools_page;
+                let action = self.open_tool(id, None);
+                // (Only an in-Start tool stays open to come back from.)
+                self.from_column = from_column && self.tool.is_some();
+                action
             }
             Target::ToolRow(i) => self.tool_row_action(i),
             Target::Recent(i) => self.recent.get(i).map(|r| Action::Launch(r.path.clone())),
@@ -1710,6 +1788,17 @@ impl Launcher {
     pub fn on_wheel(&mut self, delta: i16) {
         if self.jump_open || self.power_open {
             return;
+        }
+        // Over the left column's Tools section, that scrolls instead.
+        let home = !self.tools_page && self.tool.is_none() && !self.searching();
+        if let Some((x, y, w, h)) = self.col_area.filter(|_| home) {
+            let (mx, my) = self.mouse;
+            if mx >= x && mx < x + w && my >= y && my < y + h {
+                let max = (self.col_content() - h).max(0.0);
+                self.col_scroll_target = (self.col_scroll_target - delta as f32 / 120.0 * COL_TILE_H).clamp(0.0, max);
+                self.dirty = true;
+                return;
+            }
         }
         self.set_scroll(self.scroll_target - delta as f32 / 120.0 * LIST_ROW * 3.0);
     }
@@ -1733,6 +1822,7 @@ impl Launcher {
                 || !self.power_anim.settled()
                 || !self.list_anim.settled()
                 || self.scroll != self.scroll_target
+                || self.col_scroll != self.col_scroll_target
                 || self.bar > 0.0)
     }
 
@@ -1748,6 +1838,14 @@ impl Launcher {
             moving = true;
         } else if d != 0.0 {
             self.scroll = self.scroll_target;
+            moving = true;
+        }
+        let d = self.col_scroll_target - self.col_scroll;
+        if d.abs() > 0.4 {
+            self.col_scroll += d * (1.0 - (-dt * 16.0).exp());
+            moving = true;
+        } else if d != 0.0 {
+            self.col_scroll = self.col_scroll_target;
             moving = true;
         }
         if self.bar > 0.0 {
@@ -1809,7 +1907,7 @@ impl Launcher {
         // (The Tools page and an open tool draw their own.)
         let searching = self.searching() && !self.tools_page && self.tool.is_none();
         let tools_shown = self.tools_page || self.tool.is_some();
-        if tools_shown && self.glyphs.is_none() {
+        if (tools_shown || g.tools_col) && self.glyphs.is_none() {
             self.glyphs = gfx.icon_font(22.0);
         }
         let (top, list_bottom) = self.list_area();
@@ -1902,11 +2000,12 @@ impl Launcher {
             };
             // Scroll bar, visible only while the list is moving.
             let bar_alpha = (self.bar * 2.0).min(1.0) * 0.3;
+            let list_scroll = self.scroll;
             let draw_bar = |total: f32, x: f32| {
                 let view = list_bottom - top;
                 if bar_alpha > 0.01 && total > view {
                     let bh = (view * view / total).max(24.0);
-                    let by = top + self.scroll / (total - view) * (view - bh);
+                    let by = top + list_scroll / (total - view) * (view - bh);
                     p.rrect(x, by, 3.0, bh, 1.5, Color::white(bar_alpha));
                 }
             };
@@ -2033,8 +2132,9 @@ impl Launcher {
                 draw_bar(self.result_rows() as f32 * RESULT_ROW, g.w - 8.0);
             } else {
                 // The Tools button, top right of the first column (where
-                // Windows 11 has its All apps button).
-                if g.show_tools {
+                // Windows 11 has its All apps button), unless the tools sit
+                // in the column themselves.
+                if g.show_tools && !g.tools_col {
                     let bw = 84.0;
                     let bx = if g.mid { g.mx + g.cols as f32 * CELL_W - bw } else { g.w - PAD - bw };
                     let t = Target::ToolsButton;
@@ -2059,81 +2159,99 @@ impl Launcher {
                     p.line(cx + 2.0, cy, cx - 2.0, cy + 4.0, Color::white(0.7), 1.3);
                     self.hits.push((t, bx, TOP - 2.0, bw, 26.0));
                 }
-                // Pinned.
-                let grid_y = TOP + 28.0;
-                if g.show_pinned {
-                    p.text("Pinned", &f.label, g.mx + 4.0, TOP, 200.0, 22.0, Align::Left, Color::white(0.9));
-                    for (i, ((_, name), icon)) in self.pinned.iter().zip(&pinned_icons).enumerate() {
-                        let (col, row) = ((i % g.cols) as f32, (i / g.cols) as f32);
-                        let (x, y) = (g.mx + col * CELL_W, grid_y + row * CELL_H);
-                        let t = Target::Pinned(i);
-                        if self.hovered == Some(t) {
-                            p.rrect(x + 2.0, y, CELL_W - 4.0, CELL_H - 4.0, 6.0, Color::white(0.07));
-                        }
-                        draw_icon(&p, icon.as_ref(), x + CELL_W / 2.0 - 16.0, y + 12.0, 32.0, 1.0);
-                        p.text(
-                            name,
-                            &f.small,
-                            x + 4.0,
-                            y + 52.0,
-                            CELL_W - 8.0,
-                            18.0,
-                            Align::Center,
-                            Color::white(0.88),
-                        );
-                        self.hits.push((t, x + 2.0, y, CELL_W - 4.0, CELL_H - 4.0));
-                    }
-                    if self.pinned.is_empty() {
-                        let hint = "Right-click an app to pin it";
-                        p.text(hint, &f.small, g.mx + 4.0, grid_y, 300.0, 20.0, Align::Left, Color::white(0.5));
-                    }
-                }
 
-                // Recent files.
-                let ry = if g.show_pinned {
-                    let rows = self.pinned.len().div_ceil(g.cols).clamp(1, g.prows) as f32;
-                    grid_y + rows * CELL_H + 10.0
-                } else {
-                    TOP
-                };
-                if g.show_recent {
-                    p.text("Recent", &f.label, g.mx + 4.0, ry, 200.0, 22.0, Align::Left, Color::white(0.9));
-                    // Keep clear of the bottom-left buttons when there's no sidebar.
-                    let reserved = if g.show_side { 0.0 } else { 40.0 };
-                    let fits = ((g.h - PAD - ry - 28.0 - reserved) / RECENT_ROW).max(0.0) as usize;
-                    for (i, (file, icon)) in self.recent.iter().zip(&recent_icons).take(fits).enumerate() {
-                        let y = ry + 28.0 + i as f32 * RECENT_ROW;
-                        let t = Target::Recent(i);
-                        let w = g.cols as f32 * CELL_W;
-                        if self.hovered == Some(t) {
-                            p.rrect(g.mx, y, w, RECENT_ROW - 4.0, 6.0, Color::white(0.07));
+                // The left column's sections, in the order they're set to.
+                // Pinned is as tall as its rows; Recent and Tools share the rest.
+                let (pinned_h, recent_h, tools_h) = self.column_heights();
+                self.col_area = None;
+                let cw_col = g.cols as f32 * CELL_W;
+                let mut sy = TOP;
+                for part in g.order {
+                    match part {
+                        Part::Pinned if g.show_pinned => {
+                            p.text("Pinned", &f.label, g.mx + 4.0, sy, 200.0, 22.0, Align::Left, Color::white(0.9));
+                            let grid_y = sy + 28.0;
+                            let pins = self.pinned.iter().zip(&pinned_icons).enumerate();
+                            for (i, ((_, name), icon)) in pins {
+                                let (col, row) = ((i % g.cols) as f32, (i / g.cols) as f32);
+                                let (x, y) = (g.mx + col * CELL_W, grid_y + row * CELL_H);
+                                let t = Target::Pinned(i);
+                                if self.hovered == Some(t) {
+                                    p.rrect(x + 2.0, y, CELL_W - 4.0, CELL_H - 4.0, 6.0, Color::white(0.07));
+                                }
+                                draw_icon(&p, icon.as_ref(), x + CELL_W / 2.0 - 16.0, y + 12.0, 32.0, 1.0);
+                                p.text(
+                                    name,
+                                    &f.small,
+                                    x + 4.0,
+                                    y + 52.0,
+                                    CELL_W - 8.0,
+                                    18.0,
+                                    Align::Center,
+                                    Color::white(0.88),
+                                );
+                                self.hits.push((t, x + 2.0, y, CELL_W - 4.0, CELL_H - 4.0));
+                            }
+                            if self.pinned.is_empty() {
+                                let hint = "Right-click an app to pin it";
+                                p.text(hint, &f.small, g.mx + 4.0, grid_y, 300.0, 20.0, Align::Left, Color::white(0.5));
+                            }
+                            sy += pinned_h;
                         }
-                        draw_icon(&p, icon.as_ref(), g.mx + 8.0, y + 7.0, 28.0, 1.0);
-                        p.text(
-                            &file.name,
-                            &f.body,
-                            g.mx + 46.0,
-                            y + 3.0,
-                            w - 56.0,
-                            20.0,
-                            Align::Left,
-                            Color::white(0.92),
-                        );
-                        p.text(
-                            &file.ago,
-                            &f.small,
-                            g.mx + 46.0,
-                            y + 21.0,
-                            w - 56.0,
-                            16.0,
-                            Align::Left,
-                            Color::white(0.5),
-                        );
-                        self.hits.push((t, g.mx, y, w, RECENT_ROW - 4.0));
-                    }
-                    if self.recent.is_empty() {
-                        let hint = "Files you open show up here";
-                        p.text(hint, &f.small, g.mx + 4.0, ry + 28.0, 300.0, 20.0, Align::Left, Color::white(0.5));
+                        Part::Recent if g.show_recent => {
+                            let ry = sy;
+                            p.text("Recent", &f.label, g.mx + 4.0, ry, 200.0, 22.0, Align::Left, Color::white(0.9));
+                            let fits = ((recent_h - 28.0) / RECENT_ROW).max(0.0) as usize;
+                            for (i, (file, icon)) in self.recent.iter().zip(&recent_icons).take(fits).enumerate() {
+                                let y = ry + 28.0 + i as f32 * RECENT_ROW;
+                                let t = Target::Recent(i);
+                                let w = cw_col;
+                                if self.hovered == Some(t) {
+                                    p.rrect(g.mx, y, w, RECENT_ROW - 4.0, 6.0, Color::white(0.07));
+                                }
+                                draw_icon(&p, icon.as_ref(), g.mx + 8.0, y + 7.0, 28.0, 1.0);
+                                p.text(
+                                    &file.name,
+                                    &f.body,
+                                    g.mx + 46.0,
+                                    y + 3.0,
+                                    w - 56.0,
+                                    20.0,
+                                    Align::Left,
+                                    Color::white(0.92),
+                                );
+                                p.text(
+                                    &file.ago,
+                                    &f.small,
+                                    g.mx + 46.0,
+                                    y + 21.0,
+                                    w - 56.0,
+                                    16.0,
+                                    Align::Left,
+                                    Color::white(0.5),
+                                );
+                                self.hits.push((t, g.mx, y, w, RECENT_ROW - 4.0));
+                            }
+                            if self.recent.is_empty() {
+                                let hint = "Files you open show up here";
+                                p.text(
+                                    hint,
+                                    &f.small,
+                                    g.mx + 4.0,
+                                    ry + 28.0,
+                                    300.0,
+                                    20.0,
+                                    Align::Left,
+                                    Color::white(0.5),
+                                );
+                            }
+                            sy += recent_h;
+                        }
+                        Part::Tools if g.tools_col => {
+                            self.draw_col_tools(&p, f, sy, tools_h);
+                            sy += tools_h;
+                        }
+                        _ => {}
                     }
                 }
 
@@ -2403,6 +2521,132 @@ impl Launcher {
 }
 
 impl Launcher {
+    /// How tall the left column's Pinned, Recent and Tools sections are
+    /// (0 for one that's off): Pinned fits its rows, Recent and Tools share
+    /// what's left, Recent taking no more than its files need.
+    fn column_heights(&self) -> (f32, f32, f32) {
+        let g = self.geo;
+        // Keep clear of the bottom-left buttons when there's no sidebar.
+        let bottom = g.h - PAD - if g.show_side { 0.0 } else { 40.0 };
+        let pin_rows = self.pinned.len().div_ceil(g.cols.max(1)).clamp(1, g.prows.max(1)) as f32;
+        let pinned_h = if g.show_pinned { 28.0 + pin_rows * CELL_H + 10.0 } else { 0.0 };
+        let flex = (bottom - TOP - pinned_h).max(0.0);
+        let (recent_h, tools_h) = match (g.show_recent, g.tools_col) {
+            (true, true) => {
+                let need = 28.0 + self.recent.len().max(1) as f32 * RECENT_ROW + 10.0;
+                let r = need.min((flex * 0.5).max(28.0 + 2.0 * RECENT_ROW + 10.0)).min(flex);
+                (r, flex - r)
+            }
+            (true, false) => (flex, 0.0),
+            (false, true) => (0.0, flex),
+            (false, false) => (0.0, 0.0),
+        };
+        (pinned_h, recent_h, tools_h)
+    }
+
+    /// The left column's Tools section at `y`, `h` tall: its heading, a
+    /// button to the full Tools page (search and categories), and every
+    /// tool as a tile, a category at a time, scrolling on its own.
+    fn draw_col_tools(&mut self, p: &Painter, f: &crate::gfx::Fonts, y: f32, h: f32) {
+        let g = self.geo;
+        let ripple = self.list_anim.value;
+        let ease = |n: usize| {
+            let t = (ripple * 1.9 - n.min(10) as f32 * 0.09).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let w = g.cols as f32 * CELL_W;
+        p.text("Tools", &f.label, g.mx + 4.0, y, 200.0, 22.0, Align::Left, Color::white(0.9));
+        let bw = 56.0;
+        let bx = g.mx + w - bw;
+        let t = Target::ToolsButton;
+        let hot = self.hovered == Some(t);
+        p.rrect(bx, y - 2.0, bw, 26.0, 13.0, Color::white(if hot { 0.13 } else { 0.07 }));
+        p.stroke_rrect(bx + 0.5, y - 1.5, bw - 1.0, 25.0, 12.5, Color::white(0.08), 1.0);
+        p.text("All", &f.small, bx + 12.0, y - 2.0, bw - 28.0, 26.0, Align::Left, Color::white(0.92));
+        let (cx, cy) = (bx + bw - 13.0, y + 11.0);
+        p.line(cx - 2.0, cy - 4.0, cx + 2.0, cy, Color::white(0.7), 1.3);
+        p.line(cx + 2.0, cy, cx - 2.0, cy + 4.0, Color::white(0.7), 1.3);
+        self.hits.push((t, bx, y - 2.0, bw, 26.0));
+
+        let top = y + 28.0;
+        let bottom = (y + h - 6.0).max(top);
+        let view = bottom - top;
+        if view < COL_TILE_H * 0.5 {
+            return;
+        }
+        let (cats, total) = self.col_layout();
+        let max = (total - view).max(0.0);
+        self.col_scroll_target = self.col_scroll_target.clamp(0.0, max);
+        self.col_scroll = self.col_scroll.clamp(0.0, max);
+        self.col_area = Some((g.mx - 6.0, top, w + 12.0, view));
+        let cols = g.cols.max(1);
+        p.clip(g.mx - 6.0, top, w + 12.0, view);
+        let mut shown = 0;
+        for (c, cy0) in &cats {
+            let y0 = top + cy0 - self.col_scroll;
+            if y0 + COL_CAT > top && y0 < bottom {
+                p.text(c.name(), &f.small, g.mx + 4.0, y0, w, COL_CAT - 4.0, Align::Left, Color::white(0.55));
+            }
+            for (k, (i, tool)) in tools::TOOLS.iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
+                let (col, row) = (k % cols, k / cols);
+                let (tx, ty) = (g.mx + col as f32 * CELL_W, y0 + COL_CAT + row as f32 * COL_TILE_H);
+                if ty + COL_TILE_H < top || ty > bottom {
+                    continue;
+                }
+                let e = ease(shown);
+                shown += 1;
+                let t = Target::Tool(i);
+                if self.hovered == Some(t) {
+                    p.rrect(tx + 2.0, ty, CELL_W - 4.0, COL_TILE_H - 4.0, 8.0, Color::white(0.07));
+                }
+                let lift = (1.0 - e) * 6.0;
+                let (cx, cy) = (tx + CELL_W / 2.0, ty + 24.0 + lift);
+                p.rrect(cx - 17.0, cy - 17.0, 34.0, 34.0, 10.0, cat_colour(tool.cat).alpha(0.24 * e));
+                if let (Some(font), Some(ch)) = (self.glyphs.as_ref(), char::from_u32(tool.icon)) {
+                    p.text(
+                        &ch.to_string(),
+                        font,
+                        cx - 17.0,
+                        cy - 17.0,
+                        34.0,
+                        34.0,
+                        Align::Center,
+                        Color::white(0.95 * e),
+                    );
+                }
+                // The name, on two lines if it needs them.
+                let ink = Color::white(0.9 * e);
+                let room = CELL_W - 8.0;
+                let ny = ty + 46.0 + lift;
+                if p.measure(tool.name, &f.small) <= room {
+                    p.text(tool.name, &f.small, tx + 4.0, ny, room, 16.0, Align::Center, ink);
+                } else {
+                    let mid = tool.name.len() / 2;
+                    let cut = tool
+                        .name
+                        .match_indices(' ')
+                        .map(|(i, _)| i)
+                        .min_by_key(|i| (*i as i64 - mid as i64).abs())
+                        .unwrap_or(mid);
+                    let (a, b) = tool.name.split_at(cut);
+                    p.text(a.trim(), &f.small, tx + 4.0, ny - 1.0, room, 15.0, Align::Center, ink);
+                    p.text(b.trim(), &f.small, tx + 4.0, ny + 13.0, room, 15.0, Align::Center, ink);
+                }
+                let (vy0, vy1) = (ty.max(top), (ty + COL_TILE_H - 4.0).min(bottom));
+                if vy1 > vy0 {
+                    self.hits.push((t, tx + 2.0, vy0, CELL_W - 4.0, vy1 - vy0));
+                }
+            }
+        }
+        p.unclip();
+        // A faint bar while there's more to scroll to.
+        if total > view {
+            let bh = (view * view / total).max(20.0);
+            let by = top + self.col_scroll / (total - view) * (view - bh);
+            p.rrect(g.mx + w + 3.0, by, 3.0, bh, 1.5, Color::white(0.14));
+        }
+    }
+
     /// The Tools page (categories and tiles, or the tools that match the
     /// search), or the tool that's open: its answers, and its QR code.
     fn draw_tools(&mut self, p: &Painter, f: &crate::gfx::Fonts, top: f32, bottom: f32) {
@@ -2796,7 +3040,14 @@ fn draw_glyph(p: &Painter, g: Glyph, cx: f32, cy: f32, c: Color) {
 
 #[cfg(test)]
 mod tests {
-    use super::{letter_of, score};
+    use super::{letter_of, parse_order, score, Part};
+
+    #[test]
+    fn left_column_order_reads_every_part_once() {
+        assert_eq!(parse_order("pinned,recent,tools"), [Part::Pinned, Part::Recent, Part::Tools]);
+        assert_eq!(parse_order("tools"), [Part::Tools, Part::Pinned, Part::Recent]);
+        assert_eq!(parse_order("recent,recent,x"), [Part::Recent, Part::Pinned, Part::Tools]);
+    }
 
     #[test]
     fn ranks_matches() {
