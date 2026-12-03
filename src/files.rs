@@ -729,6 +729,8 @@ enum Undo {
     Rename(String, String),
     /// A new, empty folder or file (undone by deleting it).
     Created(String),
+    /// Items renamed together by Bulk rename: (where it was, where it is now) each.
+    Bulk(Vec<(String, String)>),
 }
 
 thread_local! {
@@ -1408,6 +1410,10 @@ impl State {
                 let ok = !std::path::Path::new(from).exists() && std::fs::rename(to, from).is_ok();
                 ok.then(|| last.clone())
             }
+            Undo::Bulk(pairs) => {
+                let back = crate::renamer::apply(&crate::renamer::reversed(pairs));
+                (!back.done.is_empty()).then(|| Undo::Bulk(crate::renamer::reversed(&back.done)))
+            }
             Undo::Created(path) => {
                 let p = std::path::Path::new(path);
                 // Only what's still empty goes, so nothing put in it since is lost.
@@ -1432,6 +1438,10 @@ impl State {
             Undo::Rename(from, to) => {
                 let ok = !std::path::Path::new(to).exists() && std::fs::rename(from, to).is_ok();
                 ok.then(|| last.clone())
+            }
+            Undo::Bulk(pairs) => {
+                let again = crate::renamer::apply(pairs);
+                (!again.done.is_empty()).then_some(Undo::Bulk(again.done))
             }
             Undo::Created(path) => {
                 let p = std::path::Path::new(path);
@@ -1713,6 +1723,27 @@ impl State {
         }
     }
 
+    /// Shift+F2: Bulk rename on what's selected (all that's shown if nothing is).
+    fn bulk_rename(&mut self) {
+        if self.t().loc.dir().is_none() && !matches!(self.t().loc, Loc::Search(..)) {
+            return;
+        }
+        let mut paths = self.t().selected_paths();
+        if paths.is_empty() {
+            paths = self.t().order.iter().map(|&i| self.t().items[i].path.clone()).collect();
+        }
+        crate::bulkrename::start(self.hwnd, &paths);
+    }
+
+    /// Bulk rename closed having renamed things: Ctrl+Z can take them back.
+    fn bulk_done(&mut self) {
+        for pairs in crate::bulkrename::take_finished() {
+            self.undo.push(Undo::Bulk(pairs));
+        }
+        self.redo.clear();
+        self.load();
+    }
+
     /// F2: a text box over the item's name; Enter renames it, Esc leaves it.
     fn start_rename(&mut self) {
         let Some(&i) = self.t().selected().first() else { return };
@@ -1945,6 +1976,7 @@ impl State {
             item(5, "Select none"),
             item(8, "Invert selection"),
             Entry::Separator,
+            item(9, "Rename in bulk"),
             item(6, "Properties"),
         ];
         let dir = self.t().loc.dir();
@@ -1976,6 +2008,7 @@ impl State {
                     t.sel[i] = !t.sel[i];
                 }
             }
+            9 => self.bulk_rename(),
             6 => self.properties(),
             _ => {}
         }
@@ -3415,6 +3448,7 @@ impl State {
             VK_LEFT if alt => self.back(),
             VK_RIGHT if alt => self.forward(),
             VK_UP if alt => self.up(),
+            VK_F2 if shift => self.bulk_rename(),
             VK_F2 => self.start_rename(),
             VK_P if alt && shift => {
                 self.details = !self.details;
@@ -4127,6 +4161,9 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         EDIT_KEY => {
             with(|s| s.on_edit_key(wp.0, lp.0 != 0));
+        }
+        crate::bulkrename::DONE => {
+            with(|s| s.bulk_done());
         }
         LOADED => {
             with(|s| {
