@@ -6,6 +6,10 @@ Settings > Updates > What's new opens the list.
 
 ## 2026-12-03
 
+**Fixed**
+- **Smoother scrolling in Settings** (untested on Windows): Settings now steps its scrolling, fades and knobs in time with your screen (up to the *Frame-rate cap*, e.g. 144 a second) instead of on a timer Windows rounds to 64 a second, which stuttered against a fast screen. The cards' shadow and edge (with *Layered surfaces* on) are now drawn once per size and copied, rather than four fills and a gradient for every card on every frame, and whether each look is in use is worked out once instead of every frame. Scrolling also settles a little quicker.
+- **Home is slimmer** (untested on Windows): the page shortcuts (*Make it yours*) now come first, and the looks follow as one row of small pictures with their names (all six in a row on a wide window) instead of two rows of big cards at the top. Point at a look and the row says what it is. *Your looks* only shows once you've saved one. First-run setup keeps the big look cards.
+
 **New**
 - **Auto duck toggle on the notch's Controls** (untested on Windows): the quick toggles now include **Auto duck**, which switches the auto ducker (`ducker`) on and off without opening Settings (the apps it listens for and lowers are still chosen in Settings > General). Controls is also tighter: slimmer tiles and toggles and closer sliders, so the five toggles fit on one row and the mixer starts higher. Do Not Disturb is labelled **DND** to fit.
 - **Rename in bulk, Cascade's own PowerRename** (untested on Windows): select files or folders in Files (or on the desktop), right-click > **Rename in bulk**, or press **Shift+F2** in Files (Files' *More* menu has it too; with nothing selected it takes everything shown). A window opens with a live preview of every new name beside the old.
