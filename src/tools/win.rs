@@ -668,6 +668,8 @@ const COPY: u32 = 8;
 const FETCH: u32 = 9;
 const ADVANCED: u32 = 10;
 const COPY_CMD: u32 = 11;
+const SAVE_TO: u32 = 12;
+const SAVE_RESET: u32 = 13;
 const REMOVE: u32 = 100;
 const CHOICE: u32 = 1000;
 const FIELD: u32 = 5000;
@@ -1164,6 +1166,23 @@ impl App for ToolWin {
             y += 46.0;
         }
 
+        // Where the results go: Downloads\Cascade Tools unless a folder was chosen.
+        if self.tool.id != "colour-picker" && !self.running() {
+            let chosen = super::chosen_output();
+            p.text("Save to", &f.body, PAD, y, LABEL_W, 32.0, Align::Left, dim);
+            let fx = PAD + LABEL_W;
+            let reset_w = if chosen.is_some() { 78.0 } else { 0.0 };
+            let bw = cw - LABEL_W - reset_w;
+            let shown = chosen
+                .as_ref()
+                .map_or_else(|| "Downloads\\Cascade Tools".to_string(), |c| c.to_string_lossy().into_owned());
+            kit.button(p, f, fx, y, bw, 32.0, &shown, Some(0xE8B7), Look::Key, SAVE_TO);
+            if chosen.is_some() {
+                kit.button(p, f, fx + bw + 6.0, y, reset_w - 6.0, 32.0, "Reset", None, Look::Plain, SAVE_RESET);
+            }
+            y += 46.0;
+        }
+
         // What it will do with these settings: a preset spelled out, live.
         if let Some(what) = super::plan::describe(self.tool.id, &self.effective()) {
             let tw = cw - 24.0;
@@ -1362,6 +1381,12 @@ impl App for ToolWin {
                 self.pasted = None;
                 self.result = None;
             }
+            SAVE_TO => {
+                if let Some(dir) = std::thread::spawn(|| choose(false, true, &[])).join().unwrap_or_default().pop() {
+                    crate::config::Config::set("tools_output_dir", &dir.to_string_lossy());
+                }
+            }
+            SAVE_RESET => crate::config::Config::set("tools_output_dir", ""),
             GO => self.start(ctx),
             STOP => {
                 if let Ok(g) = self.progress.lock() {

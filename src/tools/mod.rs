@@ -603,13 +603,29 @@ pub fn with_input(query: &str) -> Option<(&'static Tool, String)> {
     Some((tool, rest.trim().to_string()))
 }
 
-/// Where a tool writes what it makes: a new folder in Downloads\Cascade Tools.
+/// The folder the tools save into, as chosen in the Tools window or Settings
+/// (a folder that's there), else None for the default.
+pub fn chosen_output() -> Option<std::path::PathBuf> {
+    let v = crate::config::Config::load().tools_output_dir;
+    let p = std::path::PathBuf::from(v.trim());
+    (!v.trim().is_empty() && p.is_dir()).then_some(p)
+}
+
+/// Where a tool writes what it makes: a new folder in the chosen output
+/// folder, else in Downloads\Cascade Tools.
 pub fn output_folder(tool: &str) -> std::path::PathBuf {
-    let downloads =
-        crate::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads).unwrap_or_else(std::env::temp_dir);
     let name = get(tool).map_or(tool, |t| t.name);
     let stamp = crate::apps::stamped(name, "x");
-    let dir = downloads.join("Cascade Tools").join(stamp.trim_end_matches(".x"));
+    let stamp = stamp.trim_end_matches(".x");
+    if let Some(base) = chosen_output() {
+        let dir = base.join(stamp);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let downloads =
+        crate::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_Downloads).unwrap_or_else(std::env::temp_dir);
+    let dir = downloads.join("Cascade Tools").join(stamp);
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
