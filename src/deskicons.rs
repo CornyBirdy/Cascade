@@ -1078,6 +1078,12 @@ unsafe extern "system" fn rename_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM
 /// the first: a menu covers one folder's items), or for one.
 unsafe fn context_menu(paths: &[String]) -> Option<IContextMenu> {
     let first = paths.first()?;
+    // The Recycle Bin's items have their own handler (Restore, Delete for good...).
+    if in_bin(first) {
+        if let Some(cm) = bin_menu(paths) {
+            return Some(cm);
+        }
+    }
     let parent = |p: &str| PathBuf::from(p).parent().map(|d| d.to_path_buf());
     let same: Vec<&String> = paths.iter().filter(|p| parent(p) == parent(first)).collect();
     if same.len() > 1 {
@@ -1098,6 +1104,147 @@ unsafe fn context_menu(paths: &[String]) -> Option<IContextMenu> {
     }
     let item = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(first.as_str()), None).ok()?;
     item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject).ok()
+}
+
+/// Whether `path` is one of the files the Recycle Bin keeps.
+pub(crate) fn in_bin(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("\\$recycle.bin\\")
+}
+
+/// The Recycle Bin's own items for these paths (the files it keeps): the
+/// shell knows them by more than the file, which is what Restore needs.
+unsafe fn bin_items(paths: &[String]) -> Vec<IShellItem> {
+    let want: Vec<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+    let mut out = Vec::new();
+    let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) else {
+        return out;
+    };
+    let Ok(list) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
+    loop {
+        let mut batch = [None; 1];
+        let mut got = 0u32;
+        if list.Next(&mut batch, Some(&mut got)).is_err() || got == 0 {
+            break;
+        }
+        let Some(it) = batch[0].take() else { break };
+        let name = |kind| it.GetDisplayName(kind).ok().map(|p| p.to_string().unwrap_or_default().to_lowercase());
+        let fs = name(SIGDN_FILESYSPATH).unwrap_or_default();
+        let parse = name(SIGDN_DESKTOPABSOLUTEPARSING).unwrap_or_default();
+        if want.contains(&fs) || want.contains(&parse) {
+            out.push(it);
+        }
+    }
+    out
+}
+
+/// The menu handler for items in the Recycle Bin.
+unsafe fn bin_menu(paths: &[String]) -> Option<IContextMenu> {
+    let items = bin_items(paths);
+    let mut pidls = Vec::new();
+    for it in &items {
+        if let Ok(pidl) = SHGetIDListFromObject(it) {
+            pidls.push(pidl as *const ITEMIDLIST);
+        }
+    }
+    let array = SHCreateShellItemArrayFromIDLists(&pidls);
+    for p in &pidls {
+        CoTaskMemFree(Some(*p as *const _));
+    }
+    array.and_then(|a| a.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject)).ok()
+}
+
+/// Restore: the Recycle Bin's items `paths` back where they were deleted from
+/// (Windows asks about any clash). Takes as long as the shell does.
+pub fn bin_restore(owner: HWND, paths: &[String]) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    verb(owner, paths, "undelete", false);
+}
+
+/// Empty Recycle Bin: Windows asks first, and shows its progress.
+pub fn bin_empty(owner: HWND) {
+    unsafe {
+        let r = SHEmptyRecycleBinW(Some(owner), windows::core::PCWSTR::null(), 0);
+        config::log(&format!("files: empty Recycle Bin: {r:?}"));
+    }
+}
+
+// What's been cut (and not pasted yet) is told by the clipboard: Windows marks
+// a cut by a "Preferred DropEffect" of move beside the files. Read again only
+// when the clipboard has changed.
+static CUT: std::sync::LazyLock<std::sync::Mutex<(u32, std::collections::HashSet<String>)>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new((0, std::collections::HashSet::new())));
+
+/// The files on the clipboard if they were cut, lower case; `None` when the
+/// clipboard couldn't be opened just now.
+unsafe fn read_cut() -> Option<std::collections::HashSet<String>> {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_HDROP: u32 = 15;
+    let mut out = std::collections::HashSet::new();
+    let fmt = RegisterClipboardFormatW(windows::core::w!("Preferred DropEffect"));
+    if fmt == 0 || IsClipboardFormatAvailable(fmt).is_err() || IsClipboardFormatAvailable(CF_HDROP).is_err() {
+        return Some(out);
+    }
+    if OpenClipboard(None).is_err() {
+        return None;
+    }
+    if let Ok(h) = GetClipboardData(fmt) {
+        let g = HGLOBAL(h.0);
+        let p = GlobalLock(g) as *const u32;
+        let effect = if p.is_null() { 0 } else { p.read_unaligned() };
+        let _ = GlobalUnlock(g);
+        // DROPEFFECT_MOVE
+        if effect & 2 != 0 {
+            if let Ok(h) = GetClipboardData(CF_HDROP) {
+                let drop = HDROP(h.0);
+                let n = DragQueryFileW(drop, u32::MAX, None);
+                for i in 0..n {
+                    let len = DragQueryFileW(drop, i, None) as usize;
+                    let mut buf = vec![0u16; len + 1];
+                    let got = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                    out.insert(String::from_utf16_lossy(&buf[..got.min(len)]).to_lowercase());
+                }
+            }
+        }
+    }
+    let _ = CloseClipboard();
+    Some(out)
+}
+
+/// Looks at the clipboard again if it has changed since last time.
+pub fn cut_refresh() {
+    unsafe {
+        let seq = windows::Win32::System::DataExchange::GetClipboardSequenceNumber();
+        let mut c = CUT.lock().unwrap_or_else(|e| e.into_inner());
+        if c.0 != seq {
+            if let Some(set) = read_cut() {
+                *c = (seq, set);
+            }
+        }
+    }
+}
+
+/// Whether `path` was cut and is still waiting to be pasted (Explorer shows
+/// such files faded); `cut_refresh` first.
+pub fn is_cut(path: &str) -> bool {
+    let c = CUT.lock().unwrap_or_else(|e| e.into_inner());
+    !c.1.is_empty() && c.1.contains(&path.to_lowercase())
+}
+
+/// Whether anything is cut and waiting.
+pub fn any_cut() -> bool {
+    !CUT.lock().unwrap_or_else(|e| e.into_inner()).1.is_empty()
+}
+
+/// Esc: forget the cut, as Explorer does (the files stay as they were).
+pub fn cancel_cut() {
+    unsafe {
+        let _ = OleSetClipboard(None);
+    }
 }
 
 /// Runs one of the shell's verbs ("delete", "copy", "cut", "paste") on items.
@@ -1158,6 +1305,9 @@ pub fn delete_then(owner: HWND, paths: &[String], for_good: bool, done: impl FnO
             done();
             return;
         };
+        // Things in the Recycle Bin go for good (Windows asks first).
+        let bin = files.first().is_some_and(|p| in_bin(p));
+        let for_good = for_good || bin;
         let mut flags = FOF_NOCONFIRMMKDIR.0;
         if !for_good {
             // To the Recycle Bin, without asking (as Explorer does by default).
@@ -1166,11 +1316,17 @@ pub fn delete_then(owner: HWND, paths: &[String], for_good: bool, done: impl FnO
         let _ = op.SetOperationFlags(FILEOPERATION_FLAGS(flags));
         let _ = op.SetOwnerWindow(HWND(owner as *mut _));
         let mut n = 0;
-        for p in &files {
-            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_str()), None) {
-                if op.DeleteItem(&item, None).is_ok() {
-                    n += 1;
-                }
+        let items: Vec<IShellItem> = if bin {
+            bin_items(&files)
+        } else {
+            files
+                .iter()
+                .filter_map(|p| SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(p.as_str()), None).ok())
+                .collect()
+        };
+        for item in &items {
+            if op.DeleteItem(item, None).is_ok() {
+                n += 1;
             }
         }
         let r = op.PerformOperations();

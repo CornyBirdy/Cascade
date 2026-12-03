@@ -166,6 +166,10 @@ pub struct Item {
     pub icon_key: String,
     /// A drive: (free, total).
     pub space: Option<(u64, u64)>,
+    /// In the Recycle Bin: where it was deleted from, when (FILETIME, and as text).
+    pub orig: String,
+    pub deleted: u64,
+    pub deleted_date: String,
 }
 
 /// "19/11/2026 8:03 AM", in Windows' own short formats.
@@ -345,6 +349,7 @@ fn read_dir(dir: &str, hidden: bool, system: bool, hide_ext: bool) -> Vec<Item> 
                     kind: type_name(&ext, dir_),
                     hidden: is_hidden,
                     space: None,
+                    ..Default::default()
                 });
             }
             if FindNextFileW(h, &mut fd).is_err() {
@@ -362,6 +367,12 @@ const PKEY_MODIFIED: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 14 };
 const PKEY_TYPE: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 4 };
+
+/// The Recycle Bin's own columns: "Original Location" and "Date Deleted".
+const PKEY_DELETED_FROM: PROPERTYKEY =
+    PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 2 };
+const PKEY_DATE_DELETED: PROPERTYKEY =
+    PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 3 };
 
 /// One of Windows' own folders (This PC, the Recycle Bin...), through the shell.
 unsafe fn read_shell(parse: &str) -> Vec<Item> {
@@ -383,7 +394,12 @@ unsafe fn read_shell(parse: &str) -> Vec<Item> {
         let parse = it.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).map(|p| take(p)).unwrap_or_default();
         let folder = attrs.0 & SFGAO_FOLDER.0 != 0 && !parse.to_ascii_lowercase().ends_with(".zip");
         let (mut size, mut modified, mut kind) = (None, 0u64, String::new());
+        let (mut orig, mut deleted) = (String::new(), 0u64);
         if let Ok(i2) = it.cast::<IShellItem2>() {
+            orig = i2.GetString(&PKEY_DELETED_FROM).map(|p| take(p)).unwrap_or_default();
+            if let Ok(ft) = i2.GetFileTime(&PKEY_DATE_DELETED) {
+                deleted = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+            }
             size = i2.GetUInt64(&PKEY_SIZE).ok();
             if let Ok(ft) = i2.GetFileTime(&PKEY_MODIFIED) {
                 modified = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
@@ -408,6 +424,9 @@ unsafe fn read_shell(parse: &str) -> Vec<Item> {
             kind,
             hidden: attrs.0 & SFGAO_HIDDEN.0 != 0,
             space,
+            orig,
+            deleted,
+            deleted_date: date_text(deleted),
         });
     }
     out

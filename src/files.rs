@@ -450,6 +450,18 @@ impl ViewStore {
     }
 }
 
+/// Has the window show the Recycle Bin again once something has changed it.
+fn refresh_after(hwnd: isize) {
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(hwnd as *mut _)),
+            WATCHED,
+            WPARAM(WATCH_GEN.load(Ordering::Acquire) as usize),
+            LPARAM(0),
+        );
+    }
+}
+
 /// The sizes icons step through (Ctrl+wheel, Ctrl+plus and minus).
 const ICON_STEPS: [f32; 5] = [0.65, 0.85, 1.0, 1.4, 1.9];
 /// How long a refresh shows as busy at least, so it can be seen.
@@ -457,6 +469,10 @@ const BUSY_MIN: std::time::Duration = std::time::Duration::from_millis(600);
 const TIMER_BUSY: usize = 7;
 
 const COLS: [(&str, f32); 4] = [("Name", 0.0), ("Date modified", 170.0), ("Type", 170.0), ("Size", 100.0)];
+/// The Recycle Bin's columns, as Explorer's first four: Name, Original Location, Date Deleted, Size.
+const BIN_COLS: [&str; 4] = ["Name", "Original location", "Date deleted", "Size"];
+/// The Recycle Bin's name to the shell.
+const BIN_PARSE: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -947,6 +963,41 @@ impl State {
             return PC_TILE_H;
         }
         52.0 + 72.0 * self.icon_scale
+    }
+
+    /// Whether this tab is the Recycle Bin, which has columns and commands of its own.
+    fn in_bin(&self) -> bool {
+        matches!(&self.t().loc, Loc::Shell(p, _) if p == BIN_PARSE)
+    }
+
+    /// Command `i`'s glyph and label here: in the Recycle Bin, New and Cut
+    /// become Empty Recycle Bin and Restore.
+    fn cmd(&self, i: usize) -> (u32, String) {
+        if self.in_bin() {
+            match i {
+                0 => return (0xE74D, "Empty Recycle Bin".into()),
+                1 => {
+                    let some = self.t().sel.iter().any(|s| *s);
+                    return (0xE777, if some { "Restore the selected items" } else { "Restore all items" }.into());
+                }
+                _ => {}
+            }
+        }
+        (CMDS[i].0, CMDS[i].1.to_string())
+    }
+
+    /// Commands the Recycle Bin has no use for (Copy, Paste, Rename, Share) are left out.
+    fn cmd_hidden(&self, i: usize) -> bool {
+        self.in_bin() && matches!(i, 2..=5)
+    }
+
+    /// The columns' titles here.
+    fn col_names(&self) -> [&'static str; 4] {
+        if self.in_bin() {
+            BIN_COLS
+        } else {
+            [COLS[0].0, COLS[1].0, COLS[2].0, COLS[3].0]
+        }
     }
 
     fn cols(&self) -> usize {
@@ -1574,6 +1625,7 @@ impl State {
 
     fn resort(&mut self) {
         let (col, asc) = self.sort;
+        let bin = self.in_bin();
         for tab in &mut self.tabs {
             let f = tab.filter.to_lowercase();
             let mut order: Vec<usize> = (0..tab.items.len())
@@ -1593,6 +1645,8 @@ impl State {
                 }
                 let folders = y.folder.cmp(&x.folder);
                 let by = match col {
+                    1 if bin => natural(&x.orig, &y.orig),
+                    2 if bin => x.deleted.cmp(&y.deleted),
                     1 => x.modified.cmp(&y.modified),
                     2 => x.kind.to_lowercase().cmp(&y.kind.to_lowercase()),
                     3 => x.size.unwrap_or(0).cmp(&y.size.unwrap_or(0)),
@@ -1677,11 +1731,44 @@ impl State {
         self.tab().scroll = s.clamp(0.0, self.max_scroll());
     }
 
+    /// Empty Recycle Bin: Windows asks first; the list follows when it's done.
+    fn empty_bin(&self) {
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            crate::deskicons::bin_empty(HWND(hwnd as *mut _));
+            refresh_after(hwnd);
+        });
+    }
+
+    /// Restore: the picked items (all of them when none is) back where they were.
+    fn restore(&self) {
+        let t = self.t();
+        let paths: Vec<String> = if t.sel.iter().any(|s| *s) {
+            t.selected_paths()
+        } else {
+            t.items.iter().map(|i| i.path.clone()).collect()
+        };
+        if paths.is_empty() {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            crate::deskicons::bin_restore(HWND(hwnd as *mut _), &paths);
+            refresh_after(hwnd);
+        });
+    }
+
     fn delete(&mut self, for_good: bool) {
         // Real files only (a drive, or This PC's entries, can't be recycled).
         let paths: Vec<String> =
             self.t().selected_paths().into_iter().filter(|p| std::path::Path::new(p).exists() && p.len() > 3).collect();
         if !paths.is_empty() {
+            if self.in_bin() {
+                // From the Recycle Bin it's for good (Windows asks), and the list follows.
+                let hwnd = self.hwnd.0 as isize;
+                crate::deskicons::delete_then(self.hwnd, &paths, true, move || refresh_after(hwnd));
+                return;
+            }
             crate::deskicons::delete(self.hwnd, &paths, for_good);
         }
     }
@@ -1690,6 +1777,8 @@ impl State {
         let paths = self.t().selected_paths();
         if !paths.is_empty() {
             crate::deskicons::verb(self.hwnd, &paths, if cut { "cut" } else { "copy" }, false);
+            // The cut ones fade at once.
+            appwin::redraw(self.hwnd);
         }
     }
 
@@ -1827,9 +1916,11 @@ impl State {
 
     fn sort_menu(&mut self) {
         use crate::menu::{check, show, Place};
-        let entries = COLS.iter().enumerate().map(|(i, (n, _))| check(i + 1, *n, self.sort.0 == i)).collect();
+        let entries = self.col_names().iter().enumerate().map(|(i, n)| check(i + 1, *n, self.sort.0 == i)).collect();
         if let Some(i) = show(self.hwnd, entries, Place::Cursor).checked_sub(1) {
-            self.sort = if self.sort.0 == i { (i, !self.sort.1) } else { (i, i == 0 || i == 2) };
+            // Names and types start A to Z; dates and sizes, the newest and biggest first.
+            let az = i == 0 || (i == 2 && !self.in_bin()) || (i == 1 && self.in_bin());
+            self.sort = if self.sort.0 == i { (i, !self.sort.1) } else { (i, az) };
             self.resort();
             self.remember();
         }
@@ -2028,7 +2119,25 @@ impl State {
         use crate::menu::{item, show, sub, Entry, Item as MI, Place};
         let can_paste = crate::deskicons::can_paste() && self.t().loc.dir().is_some();
         let has_dir = self.t().loc.dir().is_some();
-        let entries = vec![
+        let bin = self.in_bin();
+        let has_items = !self.t().items.is_empty();
+        let mut entries = Vec::new();
+        if bin {
+            entries.push(Entry::Item(MI {
+                id: 30,
+                text: "Empty Recycle Bin".into(),
+                enabled: has_items,
+                ..Default::default()
+            }));
+            entries.push(Entry::Item(MI {
+                id: 31,
+                text: "Restore all items".into(),
+                enabled: has_items,
+                ..Default::default()
+            }));
+            entries.push(Entry::Separator);
+        }
+        entries.extend(vec![
             sub(
                 "View",
                 vec![
@@ -2038,7 +2147,11 @@ impl State {
             ),
             sub(
                 "Sort by",
-                COLS.iter().enumerate().map(|(i, (n, _))| crate::menu::check(20 + i, *n, self.sort.0 == i)).collect(),
+                self.col_names()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| crate::menu::check(20 + i, *n, self.sort.0 == i))
+                    .collect(),
             ),
             item(1, "Refresh"),
             Entry::Separator,
@@ -2061,8 +2174,10 @@ impl State {
             Entry::Item(MI { id: 6, text: "Open in Terminal".into(), enabled: has_dir, ..Default::default() }),
             self.pin_entry(8),
             item(7, "Properties"),
-        ];
+        ]);
         match show(self.hwnd, entries, Place::Cursor) {
+            30 => self.empty_bin(),
+            31 => self.restore(),
             8 => self.pin_current(),
             1 => self.refresh(),
             2 => self.paste(),
@@ -2099,6 +2214,13 @@ impl State {
     }
 
     fn command(&mut self, i: usize) {
+        if self.in_bin() {
+            match i {
+                0 => return self.empty_bin(),
+                1 => return self.restore(),
+                _ => {}
+            }
+        }
         match i {
             0 => self.new_menu(),
             1 => self.copy(true),
@@ -2298,7 +2420,12 @@ impl State {
             if starts_group(i) {
                 x += 5.0;
             }
-            let bw = if labelled(i) { 57.0 + label(CMDS[i].1) } else { BTN_W };
+            if self.cmd_hidden(i) {
+                *slot = (x, 0.0);
+                continue;
+            }
+            let bin = self.in_bin() && i < 2;
+            let bw = if labelled(i) || bin { 57.0 + label(&self.cmd(i).1) } else { BTN_W };
             *slot = (x, bw);
             x += bw + 8.0;
         }
@@ -2311,6 +2438,12 @@ impl State {
     /// Copy, Rename, Share and Delete want something selected, Paste files
     /// on the clipboard.
     fn cmd_enabled(&self, i: usize) -> bool {
+        if self.in_bin() {
+            match i {
+                0 | 1 => return !self.t().items.is_empty(),
+                _ => {}
+            }
+        }
         match i {
             1 | 2 | 4 | 5 | 6 => self.t().sel.iter().any(|s| *s),
             3 => unsafe { IsClipboardFormatAvailable(15).is_ok() },
@@ -2708,8 +2841,12 @@ impl State {
         // The command bar.
         let cy = TABS_H + BAR_H;
         let layout = self.cmd_layout(w);
-        for (i, (code, label)) in CMDS.iter().enumerate() {
-            let (x, bw) = layout[i];
+        for (i, &(x, bw)) in layout.iter().enumerate() {
+            let (code, label) = self.cmd(i);
+            let (code, label) = (&code, &label);
+            if self.cmd_hidden(i) {
+                continue;
+            }
             if starts_group(i) {
                 p.line(x - 6.5, cy + 12.0, x - 6.5, cy + 36.0, pal.sep, 1.0);
             }
@@ -2732,10 +2869,11 @@ impl State {
                     p.text(&glyph(code), f, x, y, bw, bh, Align::Center, c);
                 }
             };
-            if labelled(i) {
+            let tagged = labelled(i) || (self.in_bin() && i < 2);
+            if tagged {
                 icon(*code, &ty.i16, x + 11.0, cy + 8.0, 16.0, BTN_H, ink);
                 p.text(label, &ty.t12, x + 35.0, cy + 8.0, bw - 35.0, BTN_H, Align::Left, ink);
-                if dropdown(i) {
+                if dropdown(i) && !(self.in_bin() && i < 2) {
                     icon(0xE70D, &ty.i10, x + bw - 22.0, cy + 8.0, 12.0, BTN_H, ink);
                 }
             } else {
@@ -2787,7 +2925,7 @@ impl State {
         let scroll = t.scroll;
         if self.view == View::Details {
             let mut cx = lx;
-            for (i, (name, _)) in COLS.iter().enumerate() {
+            for (i, name) in self.col_names().iter().enumerate() {
                 let width = self.col_width(i, cw);
                 if hov == Some(Hit::Header(i)) {
                     p.rrect(cx, cy0, width, HEAD_H - 2.0, 0.0, pal.hover);
@@ -2832,6 +2970,9 @@ impl State {
             p.unclip();
             p.clip(x0, top, cw, chh - (top - cy0));
         }
+        crate::deskicons::cut_refresh();
+        let cut_on = crate::deskicons::any_cut();
+        let bin = self.in_bin();
         for (pos, bmp) in &pics.items {
             let i = t.order[*pos];
             let item = &t.items[i];
@@ -2841,10 +2982,12 @@ impl State {
             let lit = hov == Some(Hit::Item(*pos));
             self.row_fill(p, ix, iy, iw, ih, selected, lit);
             let alpha = if item.hidden { 0.55 } else { 1.0 };
+            // Cut and not pasted yet: the icon faded, as Explorer shows it.
+            let ialpha = if cut_on && crate::deskicons::is_cut(&item.path) { 0.45 } else { alpha };
             match self.view {
                 View::Details => {
                     if let Some(b) = bmp {
-                        p.icon(b, ix + 22.0, iy + ih / 2.0, alpha);
+                        p.icon(b, ix + 22.0, iy + ih / 2.0, ialpha);
                     }
                     let widths = self.col_widths(cw);
                     let nw = widths[0];
@@ -2855,7 +2998,9 @@ impl State {
                         (Some(s), _) => size_text(s),
                         _ => String::new(),
                     };
-                    for (k, text) in [&item.date, &item.kind, &size].iter().enumerate() {
+                    let cells =
+                        if bin { [&item.orig, &item.deleted_date, &size] } else { [&item.date, &item.kind, &size] };
+                    for (k, text) in cells.iter().enumerate() {
                         let cwid = widths[k + 1];
                         let align = if k == 2 && item.space.is_none() { Align::Right } else { Align::Left };
                         p.text(text, &ty.t12, cx + 7.0, iy, cwid - 19.0, ih, align, pal.text2.alpha(alpha));
@@ -2864,7 +3009,7 @@ impl State {
                 }
                 View::Icons if self.pc_tiles() => {
                     if let Some(b) = bmp {
-                        p.icon(b, ix + 32.0, iy + ih / 2.0, alpha);
+                        p.icon(b, ix + 32.0, iy + ih / 2.0, ialpha);
                     }
                     let tx = ix + 62.0;
                     let tw = iw - 62.0 - 12.0;
@@ -2884,7 +3029,7 @@ impl State {
                 View::Icons => {
                     let s = 72.0 * self.icon_scale;
                     if let Some(b) = bmp {
-                        p.icon(b, ix + iw / 2.0, iy + 6.0 + s / 2.0, alpha);
+                        p.icon(b, ix + iw / 2.0, iy + 6.0 + s / 2.0, ialpha);
                     }
                     if let Some((free, total)) = item.space {
                         // A drive's bar, as Explorer shows it: red when it's nearly full.
@@ -3033,6 +3178,10 @@ impl State {
                 };
                 line("Type", &item.kind, &mut y);
                 line(if item.folder { "Contents" } else { "Size" }, &size, &mut y);
+                if !item.deleted_date.is_empty() {
+                    line("Original location", &item.orig, &mut y);
+                    line("Date deleted", &item.deleted_date, &mut y);
+                }
                 line("Date modified", &item.date, &mut y);
                 if let Some(dir) = std::path::Path::new(&item.path).parent().filter(|_| !item.path.starts_with("::")) {
                     line("Location", &dir.to_string_lossy(), &mut y);
@@ -3169,7 +3318,10 @@ impl State {
                 self.go(loc);
             }
             Some(Hit::Header(i)) => {
-                self.sort = if self.sort.0 == i { (i, !self.sort.1) } else { (i, i != 1 && i != 3) };
+                let bin = self.in_bin();
+                // Dates and sizes start with the newest and biggest.
+                let asc = if bin { i < 2 } else { i != 1 && i != 3 };
+                self.sort = if self.sort.0 == i { (i, !self.sort.1) } else { (i, asc) };
                 self.resort();
                 self.remember();
             }
@@ -3444,6 +3596,10 @@ impl State {
             VK_RETURN if alt => self.properties(),
             VK_RETURN => self.open_selected(),
             VK_BACK => self.up(),
+            VK_ESCAPE if crate::deskicons::any_cut() => {
+                crate::deskicons::cancel_cut();
+                appwin::redraw(self.hwnd);
+            }
             VK_ESCAPE => self.tab().sel.iter_mut().for_each(|s| *s = false),
             VK_LEFT if alt => self.back(),
             VK_RIGHT if alt => self.forward(),
@@ -4181,7 +4337,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WATCHED => {
             with(|s| {
-                if s.t().loc.dir().is_some() && s.rename.is_none() {
+                if (s.t().loc.dir().is_some() || s.in_bin()) && s.rename.is_none() {
                     s.load();
                 }
             });
