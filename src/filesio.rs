@@ -430,9 +430,9 @@ const PKEY_TYPE: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xB725F130_47EF_101A_A5F1_02608C9EEBAC), pid: 4 };
 
 /// The Recycle Bin's own columns: "Original Location" and "Date Deleted".
-const PKEY_DELETED_FROM: PROPERTYKEY =
+pub(crate) const PKEY_DELETED_FROM: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 2 };
-const PKEY_DATE_DELETED: PROPERTYKEY =
+pub(crate) const PKEY_DATE_DELETED: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 3 };
 
 /// The Recycle Bin's name to the shell.

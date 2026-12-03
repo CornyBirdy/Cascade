@@ -7,6 +7,7 @@ Settings > Updates > What's new opens the list.
 ## 2026-12-03
 
 **Added**
+- **Files, Ctrl+Z undoes a delete** (untested on Windows): items sent to the Recycle Bin from Files (Delete, Ctrl+D) are put back where they were with Ctrl+Z, and deleted again with Ctrl+Y. The status bar says what came back, or that some couldn't (emptied from the bin, or the name is taken). Items that went for good (Shift+Delete, or too big for the bin) can't come back: the status bar says so, and Ctrl+Z on them says it can't undo, rather than undoing something older.
 - **Files shows what kind of drive each one is** (untested on Windows): on *This PC*, each drive now says if it's an *NVMe SSD*, *SATA SSD*, *SSD*, *HDD*, *USB drive*, *SD card*, *DVD/CD drive* or *Network drive*, at the right of its name in Icons view and in the Type column in Details. It's asked from the drive itself (no admin needed), once per drive, while the folder loads off the window's thread; if Windows won't say, the usual "Local Disk" stays.
 
 **Fixed**
