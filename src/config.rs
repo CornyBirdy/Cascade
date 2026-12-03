@@ -352,6 +352,9 @@ file_manager = cascade
 # open; your usual app otherwise), cascade, or windows.
 photo_viewer = auto
 start_show_profile = true
+# Where Tools save what they make (empty: Downloads, in Cascade Tools). Each run
+# gets its own folder inside it.
+tools_output_dir =
 # The picture on Start's account button (empty: the Windows account's picture).
 profile_picture =
 # Show the Cascade (settings) button above Power.
@@ -598,6 +601,7 @@ pub struct Config {
     pub photo_viewer: String,
     pub start_show_profile: bool,
     pub profile_picture: String,
+    pub tools_output_dir: String,
     pub start_show_cascade: bool,
     /// Sidebar shortcuts, in `PLACE_KEYS` order.
     pub start_places: [bool; 8],
@@ -749,6 +753,7 @@ impl Default for Config {
             photo_viewer: "auto".into(),
             start_show_profile: true,
             profile_picture: String::new(),
+            tools_output_dir: String::new(),
             start_show_cascade: true,
             start_places: [true; 8],
             start_show_all_apps: true,
@@ -1108,6 +1113,7 @@ impl Config {
                 "photo_viewer" if matches!(v, "auto" | "cascade" | "windows") => c.photo_viewer = v.into(),
                 "start_show_profile" => set_b(&mut c.start_show_profile),
                 "profile_picture" => c.profile_picture = v.to_string(),
+                "tools_output_dir" => c.tools_output_dir = v.trim().trim_matches('"').to_string(),
                 "start_show_cascade" => set_b(&mut c.start_show_cascade),
                 _ if place_index(k).is_some() => {
                     if let (Some(i), Some(on)) = (place_index(k), parse_bool(v)) {
@@ -1321,6 +1327,7 @@ impl Config {
             "start_show_pinned" => b(self.start_show_pinned),
             "start_show_profile" => b(self.start_show_profile),
             "profile_picture" => self.profile_picture.clone(),
+            "tools_output_dir" => self.tools_output_dir.clone(),
             "start_show_cascade" => b(self.start_show_cascade),
             _ if place_index(key).is_some() => b(self.start_places[place_index(key).unwrap_or(0)]),
             "start_show_all_apps" => b(self.start_show_all_apps),
