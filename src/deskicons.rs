@@ -1245,9 +1245,11 @@ fn item_menu_(owner: HWND, paths: &[String]) {
             }
         });
         let texts = crate::menu::texts(&entries);
-        let id = ask_ui(crate::menu::compact(entries)) as u32;
+        let mut shown = crate::menu::compact(entries);
+        crate::bulkrename::add_to_menu(&mut shown);
+        let id = ask_ui(shown) as u32;
         let mut buf = [0u8; 64];
-        let verb_ok = id >= FIRST
+        let verb_ok = (FIRST..0x8000).contains(&id)
             && cm
                 .GetCommandString(
                     (id - FIRST) as usize,
@@ -1274,6 +1276,11 @@ fn item_menu_(owner: HWND, paths: &[String]) {
         let open_as = is(b"openas\0") || text.starts_with("choose another app") || text == "open with";
         if open_as && paths.len() == 1 && crate::openwith::wanted() {
             crate::openwith::pick(Some(owner), &paths[0]);
+            return;
+        }
+        // Rename in bulk: Cascade's own window, which tells the one that opened it what it did.
+        if id as usize == crate::bulkrename::MENU_ID {
+            crate::bulkrename::start(owner, paths);
             return;
         }
         // The shell's Delete expects Explorer's view to carry it out: Cascade does it.

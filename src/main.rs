@@ -12,6 +12,7 @@ mod avatar;
 mod backdrop;
 mod banner;
 mod brightness;
+mod bulkrename;
 mod bt;
 mod calendar;
 mod clipboard;
@@ -67,7 +68,9 @@ mod quickshare;
 mod radios;
 mod recorder;
 mod recui;
+mod renamer;
 mod rgb;
+mod rx;
 mod settings;
 mod shell;
 mod shellmode;
@@ -245,6 +248,11 @@ fn main() {
     }
     if let Some(path) = after("--disk") {
         diskmap::run(path);
+        return;
+    }
+    // Bulk rename: the file with the paths to work on (see `bulkrename`).
+    if let Some(list) = after("--rename") {
+        bulkrename::run(list);
         return;
     }
     if args.iter().any(|a| a == "--rgb-engine") {
