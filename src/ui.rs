@@ -77,6 +77,9 @@ const PEEK_MS: u32 = 1600;
 /// moves onto it.
 const PINNED_MS: u32 = 6000;
 
+/// The top bar's index among the taskbars (see `dock_ref`).
+const TOP_BAR: usize = usize::MAX;
+
 // Notch timers.
 const TIMER_EXPAND: usize = 1;
 const TIMER_COLLAPSE: usize = 2;
@@ -445,6 +448,13 @@ struct App {
     dock: Dock,
     /// Taskbars on the other screens, left to right.
     screens: Vec<Dock>,
+    /// The top bar around the notch, when it's a bar of its own (`top_bar`
+    /// on, the taskbar on another edge). Its taskbar index is `TOP_BAR`.
+    top_bar: Option<Dock>,
+    /// Where the resting notch sits in a row with the top bar (or with a
+    /// taskbar at the top it's merged with): that row's outer side and
+    /// depth, in screen pixels, so the notch is as deep as the bars.
+    notch_row: Option<(i32, i32)>,
     /// The taskbar (0: the main one, then `screens`) the open pop-up belongs
     /// to: the Start menu, widgets panel or Win+X menu.
     pop: usize,
@@ -1487,6 +1497,8 @@ impl App {
             content_w: 0.0,
             dock: Dock::new(dock_hwnd, trigger, icons::spawn(), dock_backdrops),
             screens: Vec::new(),
+            top_bar: None,
+            notch_row: None,
             pop: 0,
             preview_dock: 0,
             menu_dock: 0,
@@ -1664,6 +1676,9 @@ impl App {
         self.dock.shutdown();
         for d in &mut self.screens {
             d.shutdown();
+        }
+        if let Some(t) = &mut self.top_bar {
+            t.shutdown();
         }
         shell::unregister_appbar(self.hwnd);
         self.tray = None;
@@ -2367,7 +2382,14 @@ impl App {
     /// or the focus timer (a line in it lights up instead): the lip, and the
     /// classic notch on a side edge.
     fn flat_rest(&self) -> bool {
-        self.cfg.lip() || self.notch_edge().side()
+        // In a row with the top bar it rests as deep as the bars instead.
+        self.notch_row.is_none() && (self.cfg.lip() || self.notch_edge().side())
+    }
+
+    /// In a row with the top bar: how deep the row is, in layout units (the
+    /// resting notch is that deep, so it ends where the bars beside it do).
+    fn row_depth(&self) -> Option<f32> {
+        self.notch_row.map(|(_, d)| d as f32 / self.k.max(0.1))
     }
 
     /// Corner radius of the lip and the notch pulled down from it: the same
@@ -2380,6 +2402,12 @@ impl App {
     fn size_of(&self, view: View) -> (f32, f32, f32) {
         let (iw, ih) = (self.cfg.idle_width, self.cfg.idle_height);
         let lip = self.cfg.lip();
+        if let (Some(h), View::Idle | View::Live) = (self.row_depth(), view) {
+            // The middle of the row: as deep as the bars, in the same glass
+            // as them (the lip style) or the black notch.
+            let w = if view == View::Live { iw + 104.0 } else { iw };
+            return (w, h, if lip { self.lip_radius() } else { h * 0.36 });
+        }
         if matches!(view, View::Idle | View::Live) && self.flat_rest() {
             // The lip is sized in pixels at 100%, apart from the notch's scale.
             let s = self.cfg.scale.max(0.1);
@@ -2409,6 +2437,11 @@ impl App {
                 Mode::Controls => (420.0, CONTROLS_H + TAB_BAR + self.mixer_h(), 30.0),
                 Mode::Calendar => (420.0, 194.0 + TAB_BAR + self.agenda_h(), 30.0),
             },
+        };
+        // A pop-up in the row is never shallower than the notch resting there.
+        let h = match (view, self.row_depth()) {
+            (View::Peek, Some(row)) => h.max(row),
+            _ => h,
         };
         (w, h, if lip { self.lip_radius() } else { r })
     }
@@ -2462,6 +2495,7 @@ impl App {
         self.w.set(w);
         self.h.set(h);
         self.r.set(r);
+        self.sync_notch_gap();
 
         self.sync_visualizer();
         self.dirty = true;
@@ -2640,6 +2674,13 @@ impl App {
                 ABN_POSCHANGED if hwnd == self.dock.hwnd => {
                     self.dock.reposition();
                     mouseedge::raise();
+                    self.sync_notch_row();
+                }
+                ABN_POSCHANGED if self.top_bar.as_ref().is_some_and(|t| t.hwnd == hwnd) => {
+                    if let Some(t) = &mut self.top_bar {
+                        t.reposition();
+                    }
+                    self.sync_notch_row();
                 }
                 _ => {}
             }
@@ -2719,9 +2760,13 @@ impl App {
                 for d in &mut self.screens {
                     d.refresh_place();
                 }
+                if let Some(t) = &mut self.top_bar {
+                    t.refresh_place();
+                }
                 if hwnd == self.hwnd {
                     // A taskbar came or went: the notch keeps clear of it.
                     self.update_display();
+                    self.sync_notch_row();
                 }
                 return None;
             }
@@ -3806,6 +3851,10 @@ impl App {
                     known |= d.tracks(hwnd);
                     moved |= d.misplaced(hwnd);
                 }
+                // The top bar names the app now in front.
+                if let Some(t) = &mut self.top_bar {
+                    t.scan();
+                }
                 !known || moved
             }
             EVENT_SYSTEM_MOVESIZEEND => {
@@ -3909,6 +3958,7 @@ impl App {
         }
         let on_dock = self.screens.iter().position(|d| d.hwnd == hwnd).map(|i| i + 1);
         let on_dock = if hwnd == self.dock.hwnd { Some(0) } else { on_dock };
+        let on_dock = if self.top_bar.as_ref().is_some_and(|t| t.hwnd == hwnd) { Some(TOP_BAR) } else { on_dock };
         if let Some(di) = on_dock {
             let hovered = self.dock_ref(di).hovered;
             if let Some(dock::Hot::TrayIcon(i)) = hovered {
@@ -3949,8 +3999,9 @@ impl App {
             let d = self.dock_ref(di);
             if let Some(i) = d.hovered_app() {
                 let a = &d.apps[i];
-                let target =
-                    RightClick::App { id: a.id.clone(), name: d.name(i), pinned: a.pinned, windows: a.windows.len() };
+                // The top bar's app is the one in front: pinned or not on the taskbar.
+                let pinned = if di == TOP_BAR { self.dock.is_pinned(&a.id) } else { a.pinned };
+                let target = RightClick::App { id: a.id.clone(), name: d.name(i), pinned, windows: a.windows.len() };
                 self.menu_dock = di;
                 return target;
             }
@@ -3958,7 +4009,9 @@ impl App {
         // Cascade's own menu belongs to the notch and the taskbar (and its
         // tray icon, which comes here as the notch's window). Anywhere else
         // (previews, pop-ups, the desktop) has a menu of its own, or none.
-        let on_trigger = hwnd == self.dock.trigger || self.screens.iter().any(|d| d.trigger == hwnd);
+        let on_trigger = hwnd == self.dock.trigger
+            || self.screens.iter().any(|d| d.trigger == hwnd)
+            || self.top_bar.as_ref().is_some_and(|t| t.trigger == hwnd);
         if hwnd == self.hwnd || on_dock.is_some() || on_trigger {
             RightClick::General
         } else {
@@ -4200,7 +4253,8 @@ impl App {
         }
         self.preview.hide();
         // On the screen the pointer is on, over its taskbar.
-        self.pop = self.dock_under_cursor();
+        // (Start and Win+X belong to the taskbar, even from the top bar's screen.)
+        self.pop = Some(self.dock_under_cursor()).filter(|&d| d != TOP_BAR).unwrap_or(0);
         // The taskbar comes up with the menu, even if it was hidden for a
         // fullscreen app or is set to auto-hide.
         self.pd_mut().set_visible(true);
@@ -4555,6 +4609,12 @@ impl App {
 
     fn on_app_cmd(&mut self, id: &str, cmd: AppCmd) {
         let di = self.menu_dock;
+        if di == TOP_BAR && cmd == AppCmd::TogglePin {
+            // Pinning the app in front from the top bar pins it on the taskbar.
+            let pinned = self.dock.is_pinned(id);
+            self.dock.set_pinned(id, !pinned);
+            return;
+        }
         let d = self.dock_mut(di);
         let Some(i) = d.apps.iter().position(|a| a.id == id) else { return };
         match cmd {
@@ -4660,6 +4720,9 @@ impl App {
                             for d in &mut self.screens {
                                 d.dirty = true;
                             }
+                            if let Some(t) = &mut self.top_bar {
+                                t.dirty = true;
+                            }
                             self.arm_clock();
                         }
                         _ => {}
@@ -4739,6 +4802,11 @@ impl App {
     }
 
     fn dock_ref(&self, di: usize) -> &Dock {
+        if di == TOP_BAR {
+            if let Some(t) = &self.top_bar {
+                return t;
+            }
+        }
         match di.checked_sub(1) {
             Some(i) if i < self.screens.len() => &self.screens[i],
             _ => &self.dock,
@@ -4746,6 +4814,11 @@ impl App {
     }
 
     fn dock_mut(&mut self, di: usize) -> &mut Dock {
+        if di == TOP_BAR {
+            if let Some(t) = &mut self.top_bar {
+                return t;
+            }
+        }
         match di.checked_sub(1) {
             Some(i) if i < self.screens.len() => &mut self.screens[i],
             _ => &mut self.dock,
@@ -4756,6 +4829,9 @@ impl App {
     fn dock_index(&self, hwnd: HWND) -> Option<usize> {
         if self.dock.is(hwnd) {
             return Some(0);
+        }
+        if self.top_bar.as_ref().is_some_and(|t| t.is(hwnd)) {
+            return Some(TOP_BAR);
         }
         self.screens.iter().position(|d| d.is(hwnd)).map(|i| i + 1)
     }
@@ -4778,6 +4854,10 @@ impl App {
             let _ = GetCursorPos(&mut p);
         }
         let inside = |r: RECT| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+        // Clicked on the top bar: its pop-ups drop down from it.
+        if self.top_bar.as_ref().is_some_and(|t| t.visible() && inside(t.screen)) {
+            return TOP_BAR;
+        }
         self.screens.iter().position(|d| d.shown && inside(d.monitor())).map_or(0, |i| i + 1)
     }
 
@@ -4785,6 +4865,7 @@ impl App {
     /// the other screens' ones to match the screens there are.
     fn configure_docks(&mut self) {
         self.dock.configure(&self.cfg, self.monitor, self.dpi);
+        self.configure_top_bar();
         let want = if self.cfg.dock && self.cfg.taskbar_screens == "all" { other_screens() } else { Vec::new() };
         let before = self.screens.len();
         if self.screens.len() > want.len() {
@@ -4814,7 +4895,99 @@ impl App {
         }
     }
 
+    /// Makes, fits or takes away the top bar around the notch (a bar of its
+    /// own only while the taskbar is on another edge; at the top the taskbar
+    /// is the whole row), then sits the notch in its row.
+    fn configure_top_bar(&mut self) {
+        if !self.cfg.top_bar_own() {
+            if let Some(t) = self.top_bar.take() {
+                t.destroy();
+                if self.pop == TOP_BAR {
+                    self.pop = 0;
+                }
+                if self.menu_dock == TOP_BAR {
+                    self.menu_dock = 0;
+                }
+                if self.preview_dock == TOP_BAR {
+                    self.preview_dock = 0;
+                }
+            }
+        } else if self.top_bar.is_none() {
+            self.top_bar = self.make_bar(true);
+            if let Some(t) = &mut self.top_bar {
+                t.scan();
+            }
+        }
+        if let Some(t) = &mut self.top_bar {
+            t.configure(&self.cfg, self.monitor, self.dpi);
+        }
+        self.sync_notch_row();
+    }
+
+    /// Whether the resting notch sits in a row with bars along the top (the
+    /// top bar, or the taskbar at the top merged with it), and where; then
+    /// keeps a gap in that row clear for it.
+    fn sync_notch_row(&mut self) {
+        let row = self.notch_row_bar();
+        let now = row.map(|di| self.dock_ref(di)).filter(|d| d.pinned_open()).map(|d| (d.outer_line(), d.row_depth()));
+        if now != self.notch_row {
+            self.notch_row = now;
+            // (Moves the gap too.)
+            self.retarget();
+        } else {
+            self.sync_notch_gap();
+        }
+        // The notch over the bars beside it, where it opens out over them.
+        if row.is_some() && self.shown {
+            unsafe {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
+    }
+
+    /// The bar the notch shares its row with: the top bar, or the taskbar
+    /// at the top when the two are merged.
+    fn notch_row_bar(&self) -> Option<usize> {
+        if !self.cfg.notch || self.notch_edge() != Edge::Top {
+            return None;
+        }
+        if self.cfg.top_bar_merged() {
+            Some(0)
+        } else if self.top_bar.is_some() {
+            Some(TOP_BAR)
+        } else {
+            None
+        }
+    }
+
+    /// Keeps the resting notch's stretch of its row clear (as wide as it is
+    /// with music playing, if it's playing now), so the bars beside it stop
+    /// short of it.
+    fn sync_notch_gap(&mut self) {
+        let row = self.notch_row_bar();
+        let gap = row.map(|_| {
+            let live = self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some());
+            let (w, _, _) = self.size_of(if live { View::Live } else { View::Idle });
+            let ear = if self.cfg.lip() { 0.0 } else { EAR };
+            let space = self.cfg.taskbar_gap.max(4.0) * self.dpi;
+            let half = ((w / 2.0 + ear) * self.k + space).ceil() as i32;
+            let area = self.area;
+            let centre = (area.left as f32 + self.cfg.notch_position * (area.right - area.left) as f32).round() as i32;
+            (centre - half, centre + half)
+        });
+        self.dock.set_notch_gap(if row == Some(0) { gap } else { None });
+        if let Some(t) = &mut self.top_bar {
+            t.set_notch_gap(if row == Some(TOP_BAR) { gap } else { None });
+        }
+    }
+
     fn make_screen_dock(&self) -> Option<Dock> {
+        self.make_bar(false)
+    }
+
+    /// A taskbar for another screen, or the top bar (`top`).
+    fn make_bar(&self, top: bool) -> Option<Dock> {
         let class = w!("CascadeWindow");
         let layered = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let hwnd = create_window(class, self.instance, layered).ok()?;
@@ -4825,6 +4998,9 @@ impl App {
             return None;
         };
         let backdrops = (0..4).filter_map(|_| Backdrop::create(self.instance).ok()).collect();
+        if top {
+            return Some(Dock::new_top_bar(hwnd, trigger, self.dock.icon_sender(), backdrops));
+        }
         Some(Dock::new_secondary(hwnd, trigger, self.dock.icon_sender(), backdrops))
     }
 
@@ -4836,6 +5012,17 @@ impl App {
         let pop = self.pop;
         let main = !(hide && self.fullscreen) || (held && pop == 0);
         self.dock.set_visible(main);
+        if let Some(t) = &mut self.top_bar {
+            t.set_visible(!(hide && self.fullscreen) || (held && pop == TOP_BAR));
+            // The notch stays over the top bar (and its auto-hide strip), so
+            // pushing into the lip still opens the notch.
+            if self.shown {
+                unsafe {
+                    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                    let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                }
+            }
+        }
         for (i, d) in self.screens.iter_mut().enumerate() {
             let on = !(hide && d.fullscreen) || (held && pop == i + 1);
             d.set_visible(on);
@@ -4845,6 +5032,10 @@ impl App {
     fn scan_docks(&mut self) {
         self.dock.scan();
         self.dock.keep_shown();
+        if let Some(t) = &mut self.top_bar {
+            t.scan();
+            t.keep_shown();
+        }
         for d in &mut self.screens {
             d.scan();
             d.keep_shown();
@@ -4887,6 +5078,10 @@ impl App {
                     shell::open_start_menu();
                 }
             }
+            // The app in front on the top bar: its menu, as an app's name on a Mac's menu bar.
+            DockHot::App(_) if di == TOP_BAR => unsafe {
+                let _ = PostMessageW(Some(self.dock_ref(di).hwnd), WM_RBUTTONUP, WPARAM(0), LPARAM(0));
+            },
             DockHot::App(i) => self.dock_mut(di).activate(i),
             DockHot::Weather => {
                 let q = if self.cfg.weather_location.trim().is_empty() {
@@ -5427,7 +5622,8 @@ impl App {
             return;
         }
         self.preview.hide();
-        let d = &self.dock;
+        // From the ^ button, on the top bar when the tray is up there.
+        let d = self.top_bar.as_ref().unwrap_or(&self.dock);
         let anchor = d.anchor(crate::edges::Along::Centre(d.tray_button_at()), 8.0);
         self.flyout.show(items, anchor, self.dpi);
     }
@@ -5484,7 +5680,8 @@ impl App {
         self.launcher.hide();
         self.flyout.hide();
         self.widgets.hide();
-        self.pop = self.dock_under_cursor();
+        // (Start and Win+X belong to the taskbar, even from the top bar's screen.)
+        self.pop = Some(self.dock_under_cursor()).filter(|&d| d != TOP_BAR).unwrap_or(0);
         let d = self.pd();
         let k = d.k();
         let gap = (8.0 * k) as i32;
@@ -5839,6 +6036,7 @@ impl App {
             || (self.widget_bars && self.bars_moving())
             || self.dock.wants_frame()
             || self.screens.iter().any(|d| d.wants_frame())
+            || self.top_bar.as_ref().is_some_and(|t| t.wants_frame())
             || self.launcher.wants_frame()
             || self.flyout.wants_frame()
             || self.quick.wants_frame()
@@ -5859,6 +6057,9 @@ impl App {
         self.dock.dirty = true;
         for d in &mut self.screens {
             d.dirty = true;
+        }
+        if let Some(t) = &mut self.top_bar {
+            t.dirty = true;
         }
         if let Some(d) = &mut self.deskicons {
             d.dirty = true;
@@ -5916,8 +6117,13 @@ impl App {
                 self.retarget();
             }
         }
-        if self.dock.wants_frame() {
-            fast |= self.dock.step(dt);
+        // The top bar shows what the taskbar would (the clock, tray, status):
+        // whatever changed there changed here too.
+        if let Some(t) = &mut self.top_bar {
+            t.dirty |= self.dock.dirty;
+        }
+        let top_frame = self.top_bar.as_ref().is_some_and(|t| t.wants_frame());
+        if self.dock.wants_frame() || top_frame {
             let status =
                 dock::Status { wifi: self.radios.wifi, volume: self.vol.0, muted: self.vol.1, battery: battery() };
             self.sync_art();
@@ -5933,11 +6139,21 @@ impl App {
                 art,
                 bars,
             };
-            let t = self.perf.start();
-            let _ = self.dock.render(&mut self.gfx, &status, weather, &mut self.systray, &data);
-            self.perf.end(Surface::Dock, t);
+            if self.dock.wants_frame() {
+                fast |= self.dock.step(dt);
+                let t = self.perf.start();
+                let _ = self.dock.render(&mut self.gfx, &status, weather, &mut self.systray, &data);
+                self.perf.end(Surface::Dock, t);
+            }
+            if let Some(top) = self.top_bar.as_mut().filter(|t| t.wants_frame()) {
+                fast |= top.step(dt);
+                let t = self.perf.start();
+                let _ = top.render(&mut self.gfx, &status, weather, &mut self.systray, &data);
+                self.perf.end(Surface::Dock, t);
+            }
             if let Some(h) = self.systray.hwnd {
-                let r = self.dock.bar_rect();
+                // Apps place their own tray pop-ups by the bar the icons are on.
+                let r = self.top_bar.as_ref().unwrap_or(&self.dock).bar_rect();
                 if r != self.tray_rect {
                     self.tray_rect = r;
                     systray::set_rect(h, r);
@@ -6044,7 +6260,7 @@ impl App {
             if hold {
                 self.pd_mut().set_held(true);
             } else {
-                for d in std::iter::once(&mut self.dock).chain(self.screens.iter_mut()) {
+                for d in std::iter::once(&mut self.dock).chain(self.screens.iter_mut()).chain(self.top_bar.as_mut()) {
                     if d.set_held(false) {
                         unsafe {
                             SetTimer(Some(d.hwnd), TIMER_DOCK_HIDE, 500, None);
@@ -6129,8 +6345,11 @@ impl App {
         let centre = (m0 as f32 + self.cfg.notch_position * (m1 - m0) as f32).round() as i32;
         // Kept on the screen: near an end it grows away from the corner.
         let centre = centre.clamp(m0 + half, (m1 - half).max(m0 + half));
+        // In a row with the top bar it hangs from the row's outer side, not
+        // under the bars (the work area starts below them).
+        let top = self.notch_row.map_or(area.top, |(line, _)| line);
         let (mut pos, pw, ph) = match edge {
-            Edge::Top => (POINT { x: centre - half, y: area.top }, pa, pd),
+            Edge::Top => (POINT { x: centre - half, y: top }, pa, pd),
             Edge::Bottom => (POINT { x: centre - half, y: area.bottom - pd }, pa, pd),
             Edge::Left => (POINT { x: area.left, y: centre - half }, pd, pa),
             Edge::Right => (POINT { x: area.right - pd, y: centre - half }, pd, pa),
@@ -6244,7 +6463,12 @@ impl App {
                 p.translate(0.0, self.origin_y);
                 match self.view {
                     View::Idle => {}
-                    View::Live => self.draw_live(&p, alpha),
+                    View::Live => {
+                        // Drawn for the usual height: centred in a deeper row.
+                        let shift = self.row_depth().map_or(0.0, |h| ((h - self.cfg.idle_height) / 2.0).max(0.0));
+                        p.translate(0.0, self.origin_y + shift);
+                        self.draw_live(&p, alpha);
+                    }
                     View::Peek if matches!(self.peek, Some(PeekKind::Timer | PeekKind::Message)) => {
                         self.draw_timer_peek(&p, alpha)
                     }

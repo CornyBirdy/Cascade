@@ -201,6 +201,12 @@ dock = true
 taskbar_edge = bottom
 # Slide the dock away until the mouse touches its edge of the screen.
 dock_autohide = false
+# A top bar around the notch: two glass pills either side of it (the app in
+# front on the left; the tray, status icons and clock on the right), shaped
+# like the taskbar. With the taskbar at the top they're one row with it.
+top_bar = false
+# Slide the top bar away until the mouse touches the top of the screen.
+top_bar_autohide = false
 # Hide the Windows taskbar while the dock is on (restored when Cascade quits).
 hide_taskbar = true
 # floating = rounded islands, full = one bar across the screen.
@@ -523,6 +529,8 @@ pub struct Config {
     pub scale: f32,
     pub dock: bool,
     pub dock_autohide: bool,
+    pub top_bar: bool,
+    pub top_bar_autohide: bool,
     pub hide_taskbar: bool,
     pub dock_icon_size: f32,
     pub dock_magnify: f32,
@@ -698,6 +706,8 @@ impl Default for Config {
             scale: 1.0,
             dock: true,
             dock_autohide: false,
+            top_bar: false,
+            top_bar_autohide: false,
             hide_taskbar: true,
             dock_icon_size: 24.0,
             dock_magnify: 0.0,
@@ -926,6 +936,19 @@ impl Config {
         }
     }
 
+    /// The top bar is a bar of its own along the top (the taskbar is on
+    /// another edge): its pills hold the clock, tray and status icons, so
+    /// the taskbar leaves them out.
+    pub fn top_bar_own(&self) -> bool {
+        self.top_bar && self.dock && self.taskbar_edge != "top"
+    }
+
+    /// The top bar and the taskbar are one row along the top: the taskbar
+    /// splits around the notch (apps on the left, status on the right).
+    pub fn top_bar_merged(&self) -> bool {
+        self.top_bar && self.dock && self.taskbar_edge == "top"
+    }
+
     /// Reads the config, writing the commented default file on first run.
     pub fn load() -> Self {
         let path = path();
@@ -1048,6 +1071,8 @@ impl Config {
                 "scale" => set_f(&mut c.scale, 0.5, 3.0),
                 "dock" => set_b(&mut c.dock),
                 "dock_autohide" => set_b(&mut c.dock_autohide),
+                "top_bar" => set_b(&mut c.top_bar),
+                "top_bar_autohide" => set_b(&mut c.top_bar_autohide),
                 "hide_taskbar" => set_b(&mut c.hide_taskbar),
                 "dock_icon_size" => set_f(&mut c.dock_icon_size, 16.0, 48.0),
                 "dock_magnify" => set_f(&mut c.dock_magnify, 0.0, 1.0),
@@ -1263,6 +1288,8 @@ impl Config {
             "scale" => self.scale.to_string(),
             "dock" => b(self.dock),
             "dock_autohide" => b(self.dock_autohide),
+            "top_bar" => b(self.top_bar),
+            "top_bar_autohide" => b(self.top_bar_autohide),
             "hide_taskbar" => b(self.hide_taskbar),
             "dock_icon_size" => self.dock_icon_size.to_string(),
             "dock_magnify" => self.dock_magnify.to_string(),

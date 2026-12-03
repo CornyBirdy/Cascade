@@ -1155,6 +1155,18 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("dock_autohide", "Auto-hide", "Push the mouse to its edge of the screen to show it.", Toggle),
             row(
+                "top_bar",
+                "Top bar around the notch",
+                "Two glass pills either side of the notch, shaped like the taskbar: the app in front on the left, the tray, network, volume, battery and clock on the right (they leave the taskbar). With the taskbar at the top, it splits around the notch into one row instead.",
+                Toggle,
+            ),
+            row(
+                "top_bar_autohide",
+                "Hide the top bar until you point at it",
+                "It drops down when you push the mouse into the top of the screen, so it takes no room.",
+                Toggle,
+            ),
+            row(
                 "taskbar_peek",
                 "Peek at windows",
                 "Rest the pointer on a window's preview to see where it is: the other windows turn to glass.",
@@ -2199,6 +2211,8 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (3, "dock") => true,
         (3, _) if !on("dock") => false,
         (3, "status_click") => on("show_status"),
+        // A bar of its own only while the taskbar is on another edge.
+        (3, "top_bar_autohide") => on("top_bar") && get("taskbar_edge") != "top",
         // Only a PC with a battery has a level to show.
         (3, "battery_percent") => on("show_status") && on("battery"),
         (3, "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge") => get("taskbar_screens") == "all",
