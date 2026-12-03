@@ -163,6 +163,14 @@ const ADV_ENCODER: Opt = Opt::Choice {
     label: "Encoder",
     items: &[("preset", "Processor"), ("nvenc", "NVIDIA"), ("qsv", "Intel"), ("amf", "AMD")],
 };
+const ADV_DECODE: Opt = Opt::Choice {
+    key: "adv_decode",
+    label: "Decoding",
+    items: &[("preset", "With the encoder"), ("gpu", "GPU"), ("cpu", "Processor")],
+};
+/// Decoding for tools with no encoder to follow (GIF, frames).
+const ADV_DECODE_PLAIN: Opt =
+    Opt::Choice { key: "adv_decode", label: "Decoding", items: &[("preset", "GPU"), ("cpu", "Processor")] };
 const ADV_FFMPEG: Opt = Opt::Text {
     key: "adv_extra",
     label: "More options",
@@ -469,7 +477,7 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Convert",
             ),
-            &[ADV_CODEC, ADV_CRF, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
+            &[ADV_CODEC, ADV_CRF, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_DECODE, ADV_FFMPEG],
         ),
         "compress-video" => adv(
             simple(
@@ -491,7 +499,19 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Compress",
             ),
-            &[ADV_CODEC, ADV_CRF, ADV_KBPS, ADV_MB, ADV_RES, ADV_FPS, ADV_SPEED, ADV_SOUND, ADV_CONTAINER, ADV_FFMPEG],
+            &[
+                ADV_CODEC,
+                ADV_CRF,
+                ADV_KBPS,
+                ADV_MB,
+                ADV_RES,
+                ADV_FPS,
+                ADV_SPEED,
+                ADV_SOUND,
+                ADV_CONTAINER,
+                ADV_DECODE,
+                ADV_FFMPEG,
+            ],
         ),
         "trim-video" => adv(
             simple(
@@ -508,7 +528,7 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Trim",
             ),
-            &[ADV_ENCODER, ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
+            &[ADV_ENCODER, ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_DECODE, ADV_FFMPEG],
         ),
         "merge-video" => adv(
             simple(
@@ -529,7 +549,7 @@ pub fn spec(id: &str) -> Option<Spec> {
                 ],
                 "Merge",
             ),
-            &[ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_FFMPEG],
+            &[ADV_CODEC, ADV_CRF, ADV_SPEED, ADV_SOUND, ADV_DECODE, ADV_FFMPEG],
         ),
         "gif" => adv(
             simple(
@@ -567,25 +587,29 @@ pub fn spec(id: &str) -> Option<Spec> {
                     label: "Plays",
                     items: &[("preset", "Over and over"), ("once", "Once")],
                 },
+                ADV_DECODE_PLAIN,
             ],
         ),
-        "frames" => simple(
-            Files(VIDEO),
-            true,
-            &[
-                Opt::Choice {
-                    key: "every",
-                    label: "Take",
-                    items: &[
-                        ("1", "Every second"),
-                        ("0.2", "Every 5 seconds"),
-                        ("scene", "At each new scene"),
-                        ("all", "Every frame"),
-                    ],
-                },
-                Opt::Choice { key: "format", label: "As", items: &[("jpg", "JPG"), ("png", "PNG")] },
-            ],
-            "Extract",
+        "frames" => adv(
+            simple(
+                Files(VIDEO),
+                true,
+                &[
+                    Opt::Choice {
+                        key: "every",
+                        label: "Take",
+                        items: &[
+                            ("1", "Every second"),
+                            ("0.2", "Every 5 seconds"),
+                            ("scene", "At each new scene"),
+                            ("all", "Every frame"),
+                        ],
+                    },
+                    Opt::Choice { key: "format", label: "As", items: &[("jpg", "JPG"), ("png", "PNG")] },
+                ],
+                "Extract",
+            ),
+            &[ADV_DECODE_PLAIN],
         ),
         "download-video" => adv(
             simple(
@@ -644,6 +668,8 @@ const COPY: u32 = 8;
 const FETCH: u32 = 9;
 const ADVANCED: u32 = 10;
 const COPY_CMD: u32 = 11;
+const SAVE_TO: u32 = 12;
+const SAVE_RESET: u32 = 13;
 const REMOVE: u32 = 100;
 const CHOICE: u32 = 1000;
 const FIELD: u32 = 5000;
@@ -1140,6 +1166,23 @@ impl App for ToolWin {
             y += 46.0;
         }
 
+        // Where the results go: Downloads\Cascade Tools unless a folder was chosen.
+        if self.tool.id != "colour-picker" && !self.running() {
+            let chosen = super::chosen_output();
+            p.text("Save to", &f.body, PAD, y, LABEL_W, 32.0, Align::Left, dim);
+            let fx = PAD + LABEL_W;
+            let reset_w = if chosen.is_some() { 78.0 } else { 0.0 };
+            let bw = cw - LABEL_W - reset_w;
+            let shown = chosen
+                .as_ref()
+                .map_or_else(|| "Downloads\\Cascade Tools".to_string(), |c| c.to_string_lossy().into_owned());
+            kit.button(p, f, fx, y, bw, 32.0, &shown, Some(0xE8B7), Look::Key, SAVE_TO);
+            if chosen.is_some() {
+                kit.button(p, f, fx + bw + 6.0, y, reset_w - 6.0, 32.0, "Reset", None, Look::Plain, SAVE_RESET);
+            }
+            y += 46.0;
+        }
+
         // What it will do with these settings: a preset spelled out, live.
         if let Some(what) = super::plan::describe(self.tool.id, &self.effective()) {
             let tw = cw - 24.0;
@@ -1338,6 +1381,12 @@ impl App for ToolWin {
                 self.pasted = None;
                 self.result = None;
             }
+            SAVE_TO => {
+                if let Some(dir) = std::thread::spawn(|| choose(false, true, &[])).join().unwrap_or_default().pop() {
+                    crate::config::Config::set("tools_output_dir", &dir.to_string_lossy());
+                }
+            }
+            SAVE_RESET => crate::config::Config::set("tools_output_dir", ""),
             GO => self.start(ctx),
             STOP => {
                 if let Ok(g) = self.progress.lock() {

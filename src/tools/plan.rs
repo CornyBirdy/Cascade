@@ -121,6 +121,61 @@ impl Hw {
     }
 }
 
+/// Where the video is decoded (read back into pictures) before it is filtered
+/// and encoded. On the GPU the processor is left free, which is what holds a
+/// GPU encoder back when the processor decodes; if the GPU can't decode a
+/// file, the job runs again with the processor decoding (see jobs.rs).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decode {
+    Cpu,
+    /// NVIDIA's decoder (NVDEC).
+    Cuda,
+    /// Windows' own GPU decoding (Direct3D 11), on any GPU: Intel, AMD or NVIDIA.
+    D3d11,
+}
+
+impl Decode {
+    /// From Advanced's Decoding choice and the encoder picked: "With the
+    /// encoder" decodes on the GPU when a GPU encodes.
+    fn parse(o: &Opts, picked: Hw) -> Decode {
+        match (adv(o, "adv_decode"), picked) {
+            (Some("cpu"), _) => Decode::Cpu,
+            (_, Hw::Nvenc) => Decode::Cuda,
+            (Some("gpu"), _) | (_, Hw::Qsv | Hw::Amf) => Decode::D3d11,
+            _ => Decode::Cpu,
+        }
+    }
+
+    /// For tools with no encoder to follow (GIF, frames): the GPU unless Advanced says the processor.
+    pub fn plain(o: &Opts) -> Decode {
+        if adv(o, "adv_decode") == Some("cpu") {
+            Decode::Cpu
+        } else {
+            Decode::D3d11
+        }
+    }
+
+    /// What goes before -i. Frames are copied back to memory for the filters
+    /// and encoder, and FFmpeg decodes on the processor by itself when the GPU
+    /// doesn't know the codec.
+    pub fn input(self) -> Vec<String> {
+        match self {
+            Decode::Cpu => Vec::new(),
+            Decode::Cuda => s(&["-hwaccel", "cuda"]),
+            Decode::D3d11 => s(&["-hwaccel", "d3d11va"]),
+        }
+    }
+
+    /// A few words for the summary (None on the processor, which is the usual).
+    pub fn said(self) -> Option<&'static str> {
+        match self {
+            Decode::Cpu => None,
+            Decode::Cuda => Some("decoded on the NVIDIA GPU (the processor if it can't)"),
+            Decode::D3d11 => Some("decoded on the GPU (the processor if it can't)"),
+        }
+    }
+}
+
 /// How the video's quality or size is set.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Rate {
@@ -153,6 +208,7 @@ pub enum Audio {
 pub struct Plan {
     pub codec: Codec,
     pub hw: Hw,
+    pub decode: Decode,
     pub rate: Rate,
     pub height: Option<u32>,
     pub fps: Option<u32>,
@@ -172,9 +228,21 @@ pub struct Plan {
 /// and the output file), a line saying what they are, and the file's kind.
 #[derive(Debug)]
 pub struct Encode {
+    /// The settings with the processor decoding (and the fallback when the GPU can't).
     pub args: Vec<String>,
     pub summary: String,
     pub ext: String,
+    /// GPU decoding, tried first: None when the processor decodes (or nothing is decoded).
+    pub gpu: Option<Gpu>,
+}
+
+/// How to run with the GPU decoding.
+#[derive(Debug)]
+pub struct Gpu {
+    /// Goes before -i.
+    pub input: Vec<String>,
+    /// Goes after it, in place of `Encode::args`.
+    pub args: Vec<String>,
 }
 
 fn level_to_crf(codec: Codec, hw: Hw, level: u32) -> u32 {
@@ -194,6 +262,7 @@ fn base(tool: &str, o: &Opts) -> Plan {
     let mut p = Plan {
         codec: Codec::H264,
         hw: Hw::parse(adv(o, "adv_encoder").unwrap_or_else(|| get(o, "encoder"))),
+        decode: Decode::Cpu,
         rate: Rate::Level(20),
         height: None,
         fps: None,
@@ -249,6 +318,7 @@ fn base(tool: &str, o: &Opts) -> Plan {
 /// `base` with what Advanced changed.
 pub fn plan(tool: &str, o: &Opts) -> Result<Plan, String> {
     let mut p = base(tool, o);
+    p.decode = Decode::parse(o, p.hw);
     let mut encodes = false;
     if let Some(c) = adv(o, "adv_codec").and_then(Codec::parse) {
         p.codec = c;
@@ -382,6 +452,8 @@ pub fn video(tool: &str, o: &Opts, length: Option<f64>, real: bool) -> Result<En
         _ => 128,
     };
 
+    // The video settings with the frames kept on the GPU, when they can be.
+    let mut gpu_video: Option<Vec<String>> = None;
     if p.copy {
         args.extend(s(&["-map", "0", "-c", "copy"]));
         parts.push("Picture and sound copied as they are (no re-encoding, nothing lost)".into());
@@ -466,11 +538,21 @@ pub fn video(tool: &str, o: &Opts, length: Option<f64>, real: bool) -> Result<En
         };
         args.extend(speed_args);
         args.extend(rate_args);
+        // NVIDIA decoding into NVIDIA encoding: the frames can stay on the
+        // GPU, resized and made 8-bit there (scale_cuda), so the processor
+        // never touches them. Not with extra options, which may add filters
+        // that only work in memory, nor when merging (its scaling and padding
+        // are done in memory).
+        let on_gpu = p.decode == Decode::Cuda && hw == Hw::Nvenc && p.extra.is_empty() && tool != "merge-video";
+        let mut gpu_args = on_gpu.then(|| args.clone());
         if p.codec == Codec::H264 && hw != Hw::Qsv {
             args.extend(s(&["-pix_fmt", "yuv420p"]));
         }
         if p.codec == Codec::Hevc && flags {
             args.extend(s(&["-tag:v", "hvc1"]));
+            if let Some(g) = gpu_args.as_mut() {
+                g.extend(s(&["-tag:v", "hvc1"]));
+            }
         }
         let mut filters: Vec<String> = Vec::new();
         if let Some(h) = height {
@@ -482,10 +564,28 @@ pub fn video(tool: &str, o: &Opts, length: Option<f64>, real: bool) -> Result<En
         if !filters.is_empty() {
             args.extend(["-vf".to_string(), filters.join(",")]);
         }
+        if let Some(g) = gpu_args.as_mut() {
+            // The same as -pix_fmt yuv420p (8-bit 4:2:0) in the GPU's own layout.
+            let format = (p.codec == Codec::H264).then_some("format=nv12");
+            let scale = match (height, format) {
+                (Some(h), Some(f)) => Some(format!("scale_cuda=-2:'min({h},ih)':{f}")),
+                (Some(h), None) => Some(format!("scale_cuda=-2:'min({h},ih)'")),
+                (None, Some(f)) => Some(format!("scale_cuda={f}")),
+                (None, None) => None,
+            };
+            let filters: Vec<String> = scale.into_iter().chain(p.fps.map(|f| format!("fps={f}"))).collect();
+            if !filters.is_empty() {
+                g.extend(["-vf".to_string(), filters.join(",")]);
+            }
+        }
+        gpu_video = gpu_args;
 
         parts.push(format!("{} on {} ({})", p.codec.name(), hw.name(), enc.name));
         if let Some(n) = enc.note {
             parts.push(n.to_string());
+        }
+        if let Some(d) = p.decode.said() {
+            parts.push(if on_gpu { format!("{d}, frames kept on the GPU") } else { d.to_string() });
         }
         parts.push(rate_text);
         parts.push(
@@ -505,6 +605,8 @@ pub fn video(tool: &str, o: &Opts, length: Option<f64>, real: bool) -> Result<En
             None => "frame rate kept".into(),
         });
     }
+    // Where the video's part ends and the sound's begins.
+    let video_end = args.len();
     match p.audio {
         Audio::Copy => {
             if !p.copy {
@@ -535,7 +637,15 @@ pub fn video(tool: &str, o: &Opts, length: Option<f64>, real: bool) -> Result<En
         parts.push(format!("plus {}", p.extra.join(" ")));
         args.extend(p.extra.iter().cloned());
     }
-    Ok(Encode { args, summary: parts.join(" \u{b7} "), ext })
+    // The GPU's version: the same, with its own video part when frames stay on it.
+    let gpu = (!p.copy && p.decode != Decode::Cpu).then(|| match gpu_video {
+        Some(mut g) => {
+            g.extend(args[video_end..].iter().cloned());
+            Gpu { input: s(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]), args: g }
+        }
+        None => Gpu { input: p.decode.input(), args: args.clone() },
+    });
+    Ok(Encode { args, summary: parts.join(" \u{b7} "), ext, gpu })
 }
 
 // ---------------------------------------------------------------- audio --
@@ -607,6 +717,8 @@ pub struct Gif {
     pub filter: String,
     /// The value of -loop (0 forever, -1 once).
     pub looping: &'static str,
+    /// Where the clip is decoded (the GPU unless Advanced says the processor).
+    pub decode: Decode,
     pub summary: String,
 }
 
@@ -623,13 +735,16 @@ pub fn gif(o: &Opts) -> Gif {
         Some("once") => ("-1", "plays once"),
         _ => ("0", "loops forever"),
     };
+    let decode = Decode::plain(o);
+    let decoded = decode.said().map_or(String::new(), |d| format!(" \u{b7} {d}"));
     Gif {
+        decode,
         filter: format!(
             "fps={fps},scale={width}:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors={colours}:stats_mode=diff[p];[b][p]paletteuse=dither={dither}"
         ),
         looping,
         summary: format!(
-            "{fps} frames a second \u{b7} {width} px wide \u{b7} {colours} colours (a palette made for the clip) \u{b7} {dither_name} \u{b7} {loop_name}"
+            "{fps} frames a second \u{b7} {width} px wide \u{b7} {colours} colours (a palette made for the clip) \u{b7} {dither_name} \u{b7} {loop_name}{decoded}"
         ),
     }
 }
@@ -722,6 +837,21 @@ pub fn download(o: &Opts) -> (Vec<String>, String) {
     (a, sum)
 }
 
+// --------------------------------------------------------------- frames --
+
+/// What Extract frames will do.
+pub fn frames_summary(o: &Opts) -> String {
+    let every = match get(o, "every") {
+        "all" => "Every frame".to_string(),
+        "scene" => "A frame at each new scene".to_string(),
+        "0.2" => "A frame every 5 seconds".to_string(),
+        _ => "A frame every second".to_string(),
+    };
+    let kind = if get(o, "format") == "png" { "PNG" } else { "JPG" };
+    let decoded = Decode::plain(o).said().unwrap_or("decoded on the processor");
+    format!("{every}, as {kind} \u{b7} {decoded}")
+}
+
 // ------------------------------------------------------------- describe --
 
 /// One line on what `tool` will do with these options (None: nothing hidden to say).
@@ -745,6 +875,7 @@ pub fn describe(tool: &str, o: &Opts) -> Option<String> {
         }
         "convert-audio" | "extract-audio" => Some(audio(get(o, "format"), o).1),
         "gif" => Some(gif(o).summary),
+        "frames" => Some(frames_summary(o)),
         "compress-image" | "convert-image" | "resize" => Some(picture_summary(tool, o)),
         "zip" => Some(zip(get(o, "format"), o).1),
         "download-video" => Some(download(o).1),
@@ -781,6 +912,62 @@ mod tests {
         assert!(has(&e.args, &["-vf", "scale=-2:'min(720,ih)'"]));
         assert!(video("compress-video", &opts(&[("target", "25")]), None, true).is_err());
         assert!(video("compress-video", &opts(&[("target", "25")]), None, false).is_ok());
+    }
+
+    #[test]
+    fn gpu_decoding() {
+        // NVIDIA encoding: NVIDIA decoding, frames kept on the GPU, made 8-bit and resized there.
+        let e = video("compress-video", &opts(&[("target", "much"), ("encoder", "nvenc")]), Some(60.0), true).unwrap();
+        let g = e.gpu.as_ref().unwrap();
+        assert_eq!(g.input, s(&["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]));
+        assert!(has(&g.args, &["-vf", "scale_cuda=-2:'min(720,ih)':format=nv12"]), "{:?}", g.args);
+        assert!(!g.args.contains(&"-pix_fmt".to_string()) && has(&g.args, &["-cq", "32"]));
+        assert!(has(&g.args, &["-b:a", "96k"]) && g.args.ends_with(&s(&["-movflags", "+faststart"])));
+        // The fallback is exactly what ran before.
+        assert!(has(&e.args, &["-pix_fmt", "yuv420p"]) && has(&e.args, &["-vf", "scale=-2:'min(720,ih)'"]));
+        assert!(e.summary.contains("decoded on the NVIDIA GPU") && e.summary.contains("kept on the GPU"));
+        // Nothing to resize: only the 8-bit conversion; HEVC keeps its tag and needs no filter.
+        let e = video("compress-video", &opts(&[("target", "some"), ("encoder", "nvenc")]), Some(60.0), true).unwrap();
+        assert!(has(&e.gpu.unwrap().args, &["-vf", "scale_cuda=format=nv12"]));
+        let o = opts(&[("target", "some"), ("encoder", "nvenc"), ("adv_codec", "hevc"), ("adv_fps", "30")]);
+        let g = video("compress-video", &o, Some(60.0), true).unwrap().gpu.unwrap();
+        assert!(has(&g.args, &["-tag:v", "hvc1"]) && has(&g.args, &["-vf", "fps=30"]));
+        // Extra options or VP9 (processor encoding): NVIDIA decodes, frames come back to memory.
+        let o = opts(&[("target", "some"), ("encoder", "nvenc"), ("adv_extra", "-tune hq")]);
+        let e = video("compress-video", &o, Some(60.0), true).unwrap();
+        let g = e.gpu.unwrap();
+        assert_eq!(g.input, s(&["-hwaccel", "cuda"]));
+        assert_eq!(g.args, e.args);
+        let e = video("convert-video", &opts(&[("format", "webm"), ("encoder", "nvenc")]), None, false).unwrap();
+        assert_eq!(e.gpu.unwrap().input, s(&["-hwaccel", "cuda"]));
+        // Merging scales in memory, so frames come back there too.
+        let e = video("merge-video", &opts(&[("encoder", "nvenc")]), None, true).unwrap();
+        assert_eq!(e.gpu.unwrap().input, s(&["-hwaccel", "cuda"]));
+        assert!(!e.summary.contains("kept on the GPU"));
+        // Intel and AMD: Windows' own GPU decoding.
+        for hw in ["qsv", "amf"] {
+            let e = video("compress-video", &opts(&[("target", "some"), ("encoder", hw)]), None, false).unwrap();
+            let g = e.gpu.unwrap();
+            assert_eq!(g.input, s(&["-hwaccel", "d3d11va"]));
+            assert_eq!(g.args, e.args);
+        }
+        // The processor encoding decodes there too, unless Advanced says GPU.
+        let e = video("compress-video", &opts(&[("target", "some"), ("encoder", "cpu")]), None, false).unwrap();
+        assert!(e.gpu.is_none() && !e.summary.contains("decoded"));
+        let o = opts(&[("target", "some"), ("encoder", "cpu"), ("adv_decode", "gpu")]);
+        assert_eq!(video("compress-video", &o, None, false).unwrap().gpu.unwrap().input, s(&["-hwaccel", "d3d11va"]));
+        // Advanced can keep it all on the processor.
+        let o = opts(&[("target", "some"), ("encoder", "nvenc"), ("adv_decode", "cpu")]);
+        assert!(video("compress-video", &o, None, false).unwrap().gpu.is_none());
+        // Copying decodes nothing.
+        assert!(video("convert-video", &opts(&[("format", "mkv"), ("encoder", "nvenc")]), None, false)
+            .unwrap()
+            .gpu
+            .is_none());
+        // GIF and frames: the GPU unless Advanced says the processor.
+        assert_eq!(gif(&opts(&[("fps", "15"), ("width", "480")])).decode, Decode::D3d11);
+        assert_eq!(gif(&opts(&[("adv_decode", "cpu")])).decode, Decode::Cpu);
+        assert!(frames_summary(&opts(&[("every", "1"), ("format", "jpg")])).contains("decoded on the GPU"));
     }
 
     #[test]
