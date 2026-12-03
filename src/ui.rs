@@ -305,14 +305,24 @@ enum Hot {
 }
 
 /// Controls' row of quick toggles: (label, the Windows setting it flips; see `winset`).
-const QUICK: [(&str, &str); 4] = [
+/// "ducker" isn't a Windows setting: it's Cascade's own auto ducker.
+const QUICK: [(&str, &str); 5] = [
     ("Airplane", "win_airplane"),
     ("Night light", "win_night"),
     ("Hotspot", "win_hotspot"),
-    ("Do not disturb", "win_dnd"),
+    ("DND", "win_dnd"),
+    ("Auto duck", "ducker"),
 ];
-/// Their row's height (Controls' sliders and mixer sit below it).
-const QUICK_H: f32 = 44.0;
+/// Controls' layout, top down: the three tiles, the quick toggles, the two
+/// sliders; the mixer (`MIX_TOP`) sits below.
+const TILE_Y: f32 = 12.0;
+const TILE_H: f32 = 50.0;
+const QUICK_Y: f32 = 68.0;
+const QUICK_BTN_H: f32 = 30.0;
+const VOL_CY: f32 = 114.0;
+const BRI_CY: f32 = 144.0;
+/// Height of Controls without the mixer (and tab bar).
+const CONTROLS_H: f32 = 166.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -2400,7 +2410,7 @@ impl App {
                 Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
                 Mode::Controls if self.wifi_open => (420.0, self.wifi_layout().total + TAB_BAR, 30.0),
                 Mode::Controls if self.bt_open => (420.0, self.bt_layout().total + TAB_BAR, 30.0),
-                Mode::Controls => (420.0, 154.0 + QUICK_H + TAB_BAR + self.mixer_h(), 30.0),
+                Mode::Controls => (420.0, CONTROLS_H + TAB_BAR + self.mixer_h(), 30.0),
                 Mode::Calendar => (420.0, 194.0 + TAB_BAR + self.agenda_h(), 30.0),
             },
         };
@@ -3322,6 +3332,15 @@ impl App {
 
     /// The mixer's rows: the output (and the list of them when open), then
     /// up to `MIX_APPS` apps.
+    /// Whether a quick toggle is on (`ducker` is Cascade's, the rest Windows').
+    fn quick_on(&self, key: &str) -> bool {
+        if key == "ducker" {
+            self.cfg.ducker
+        } else {
+            crate::winset::get(key) == "true"
+        }
+    }
+
     fn mixer_h(&self) -> f32 {
         if self.mixer.outputs.is_empty() {
             return 0.0;
@@ -3513,8 +3532,15 @@ impl App {
             }
             Hot::Quick(i) => {
                 let (_, key) = QUICK[i];
-                let on = crate::winset::get(key) == "true";
-                crate::winset::set(key, if on { "false" } else { "true" });
+                if key == "ducker" {
+                    // Cascade's own auto ducker (its apps are set in Settings > General).
+                    self.cfg.ducker = !self.cfg.ducker;
+                    Config::set_bool("ducker", self.cfg.ducker);
+                    crate::ducker::configure(self.cfg.ducker_params());
+                } else {
+                    let on = crate::winset::get(key) == "true";
+                    crate::winset::set(key, if on { "false" } else { "true" });
+                }
                 self.dirty = true;
             }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
@@ -6301,21 +6327,21 @@ impl App {
                 let tile_w = (tw - 36.0 - 16.0) / 3.0;
                 // The Wi-Fi tile's chevron (opens the list) before the tile itself.
                 if self.radios.wifi.is_some() {
-                    out.push((Hot::WifiMore, 18.0 + tile_w - WIFI_MORE_W, 14.0, WIFI_MORE_W, 54.0));
+                    out.push((Hot::WifiMore, 18.0 + tile_w - WIFI_MORE_W, TILE_Y, WIFI_MORE_W, TILE_H));
                 }
                 if self.radios.bluetooth.is_some() {
                     let x = 18.0 + tile_w + 8.0 + tile_w - WIFI_MORE_W;
-                    out.push((Hot::BtMore, x, 14.0, WIFI_MORE_W, 54.0));
+                    out.push((Hot::BtMore, x, TILE_Y, WIFI_MORE_W, TILE_H));
                 }
                 for (i, h) in [Hot::Wifi, Hot::Bluetooth, Hot::Notifications].into_iter().enumerate() {
-                    out.push((h, 18.0 + i as f32 * (tile_w + 8.0), 14.0, tile_w, 54.0));
+                    out.push((h, 18.0 + i as f32 * (tile_w + 8.0), TILE_Y, tile_w, TILE_H));
                 }
-                let qw = (tw - 36.0 - 3.0 * 8.0) / QUICK.len() as f32;
+                let qw = (tw - 36.0 - (QUICK.len() - 1) as f32 * 8.0) / QUICK.len() as f32;
                 for i in 0..QUICK.len() {
-                    out.push((Hot::Quick(i), 18.0 + i as f32 * (qw + 8.0), 76.0, qw, 32.0));
+                    out.push((Hot::Quick(i), 18.0 + i as f32 * (qw + 8.0), QUICK_Y, qw, QUICK_BTN_H));
                 }
-                out.push((Hot::VolumeBar, 44.0, 84.0 + QUICK_H, tw - 98.0, 24.0));
-                out.push((Hot::BrightnessBar, 44.0, 118.0 + QUICK_H, tw - 98.0, 24.0));
+                out.push((Hot::VolumeBar, 44.0, VOL_CY - 12.0, tw - 98.0, 24.0));
+                out.push((Hot::BrightnessBar, 44.0, BRI_CY - 12.0, tw - 98.0, 24.0));
                 for (hot, y, h) in self.mixer_rows() {
                     let (x, w) = match hot {
                         Hot::AppMute(_) => (18.0, MIX_SLIDER_X - 26.0),
@@ -6992,11 +7018,11 @@ impl App {
         ];
         for (i, (hot, label, state)) in tiles.into_iter().enumerate() {
             let x = ox + 18.0 + i as f32 * (tile_w + 8.0);
-            let y = 14.0;
+            let y = TILE_Y;
             let hovered = self.hovered == Some(hot);
-            p.rrect(x, y, tile_w, 54.0, 14.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
+            p.rrect(x, y, tile_w, TILE_H, 14.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
             let on = state == Some(true);
-            let (icx, icy) = (x + 24.0, y + 27.0);
+            let (icx, icy) = (x + 24.0, y + TILE_H / 2.0);
             p.circle(icx, icy, 15.0, if on { theme::accent().alpha(alpha) } else { Color::white(0.14 * alpha) });
             let white = Color::white(0.95 * alpha);
             match hot {
@@ -7025,36 +7051,36 @@ impl App {
                 _ => None,
             };
             let text_w = if more.is_some() { tile_w - 50.0 - WIFI_MORE_W + 8.0 } else { tile_w - 50.0 };
-            p.text(label, &fonts.label, x + 46.0, y + 9.0, text_w, 18.0, Align::Left, white);
-            p.text(status, &fonts.small, x + 46.0, y + 27.0, text_w, 16.0, Align::Left, Color::white(0.55 * alpha));
+            p.text(label, &fonts.label, x + 46.0, y + 7.0, text_w, 18.0, Align::Left, white);
+            p.text(status, &fonts.small, x + 46.0, y + 25.0, text_w, 16.0, Align::Left, Color::white(0.55 * alpha));
             if let Some(more) = more {
                 let mx = x + tile_w - WIFI_MORE_W;
                 if self.hovered == Some(more) {
-                    p.rrect(mx + 2.0, y + 6.0, WIFI_MORE_W - 6.0, 42.0, 10.0, Color::white(0.10 * alpha));
+                    p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 10.0, Color::white(0.10 * alpha));
                 }
-                let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + 27.0, Color::white(0.75 * alpha));
+                let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
                 p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
                 p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
             }
         }
-        // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb.
-        let qw = (tw - 36.0 - 3.0 * 8.0) / QUICK.len() as f32;
+        // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb, auto ducker.
+        let qw = (tw - 36.0 - (QUICK.len() - 1) as f32 * 8.0) / QUICK.len() as f32;
         for (i, (label, key)) in QUICK.iter().enumerate() {
             let x = ox + 18.0 + i as f32 * (qw + 8.0);
-            let on = crate::winset::get(key) == "true";
+            let on = self.quick_on(key);
             let hovered = self.hovered == Some(Hot::Quick(i));
             let fill = if on {
                 theme::accent().alpha(alpha * if hovered { 1.0 } else { 0.9 })
             } else {
                 Color::white(if hovered { 0.13 } else { 0.08 } * alpha)
             };
-            p.rrect(x, 76.0, qw, 32.0, 10.0, fill);
-            p.text(label, &fonts.small, x + 4.0, 76.0, qw - 8.0, 32.0, Align::Center, Color::white(0.92 * alpha));
+            p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 10.0, fill);
+            p.text(label, &fonts.small, x + 2.0, QUICK_Y, qw - 4.0, QUICK_BTN_H, Align::Center, Color::white(0.92 * alpha));
         }
         // Sliders.
         let rows = [
-            (Hot::VolumeBar, 96.0 + QUICK_H, self.vol.0, self.vol.1),
-            (Hot::BrightnessBar, 130.0 + QUICK_H, self.brightness as f32 / 100.0, !self.brightness_ok),
+            (Hot::VolumeBar, VOL_CY, self.vol.0, self.vol.1),
+            (Hot::BrightnessBar, BRI_CY, self.brightness as f32 / 100.0, !self.brightness_ok),
         ];
         for (hot, cy, value, dim) in rows {
             let white = Color::white(if dim { 0.4 } else { 0.95 } * alpha);
@@ -7355,7 +7381,7 @@ struct WifiLayout {
     total: f32,
 }
 
-const MIX_TOP: f32 = 148.0 + QUICK_H;
+const MIX_TOP: f32 = 160.0;
 const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
