@@ -1830,9 +1830,10 @@ impl State {
     }
 
     /// Works out how big each folder in the current one is, as TreeSize
-    /// does: at once from the instant-search index when it's running (it
-    /// keeps every folder's total), else by adding up each folder's files
-    /// in the background, one folder at a time, biggest news first.
+    /// does: a first answer at once from the instant-search index when it's
+    /// running, then the true total of each folder's files added up in the
+    /// background, one folder at a time. Until a folder has an answer it
+    /// shows "Calculating...".
     fn size_folders(&mut self) {
         let t = self.t();
         let Some(dir) = t.loc.dir() else { return };
@@ -1860,8 +1861,10 @@ impl State {
                         post(format!("{base}\\{name}"), size);
                     }
                 }
-                return;
             }
+            // The index is only a quick first answer (it can miss a file that
+            // grew or was added since it last looked): every folder is then
+            // added up for real, and that total replaces the index's.
             for f in folders {
                 let mut total = 0u64;
                 let mut stack = vec![std::path::PathBuf::from(&f)];
@@ -3295,6 +3298,7 @@ impl State {
         crate::deskicons::cut_refresh();
         let cut_on = crate::deskicons::any_cut();
         let bin = self.in_bin();
+        let sizing = t.loc.dir().is_some();
         for (pos, bmp) in &pics.items {
             let i = t.order[*pos];
             let item = &t.items[i];
@@ -3318,6 +3322,7 @@ impl State {
                     let size = match (item.size, item.space) {
                         (_, Some((free, total))) => format!("{} free of {}", size_text(free), size_text(total)),
                         (Some(s), _) => size_text(s),
+                        (None, _) if item.folder && !bin && sizing => "Calculating...".to_string(),
                         _ => String::new(),
                     };
                     let cells =
@@ -3507,6 +3512,9 @@ impl State {
                 let size = match (item.size, item.space) {
                     (_, Some((free, total))) => format!("{} free of {}", size_text(free), size_text(total)),
                     (Some(s), _) => size_text(s),
+                    (None, _) if item.folder && t.loc.dir().is_some() && !self.in_bin() => {
+                        "Calculating...".to_string()
+                    }
                     _ => String::new(),
                 };
                 line("Type", &item.kind, &mut y);

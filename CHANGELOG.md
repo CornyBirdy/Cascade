@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-04
+
+**Fixed**
+- **Folder sizes in Files are the real total** (untested on Windows): a folder could say 12.9 KB with a 1 GB file inside, because the size came only from instant search's index, which can miss a file that was written or grown since it last looked. The index now gives a quick first answer, and every folder is then added up from its files on a background thread (the window never waits) and that total replaces it. A folder with no answer yet shows *Calculating...* in the Size column and the details pane.
+
 ## 2026-12-03
 
 **Added**
