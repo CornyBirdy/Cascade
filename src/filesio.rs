@@ -4,7 +4,6 @@
 //! all on threads of their own so the window never waits.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 
 use windows::core::{Interface, HSTRING, PWSTR};
@@ -249,6 +248,58 @@ fn own_icon(ext: &str) -> bool {
         || handlers(ext).1
 }
 
+/// The icon key every ordinary folder shares, so a folder of fifty
+/// folders asks the shell for one icon, not fifty.
+const PLAIN_FOLDER: &str = "dir:plain";
+
+/// Whether a folder draws the ordinary yellow folder icon. One that has an
+/// icon of its own (a desktop.ini sets one only on a folder that's read-only
+/// or a system folder), a link, a cloud folder, or one of the profile's
+/// special folders (Downloads, Pictures...) doesn't, so it's asked for alone.
+fn plain_folder(attrs: u32, path: &str) -> bool {
+    const ODD: u32 = FILE_ATTRIBUTE_READONLY.0
+        | FILE_ATTRIBUTE_SYSTEM.0
+        | FILE_ATTRIBUTE_REPARSE_POINT.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | 0x0040_0000 // FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+        | 0x0004_0000; // FILE_ATTRIBUTE_RECALL_ON_OPEN
+    if attrs & ODD != 0 {
+        return false;
+    }
+    static SPECIAL: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    let special = SPECIAL.get_or_init(|| {
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Contacts, FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Favorites,
+            FOLDERID_Links, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile, FOLDERID_SavedGames,
+            FOLDERID_SavedSearches, FOLDERID_Videos, KF_FLAG_DEFAULT,
+        };
+        let mut set = std::collections::HashSet::new();
+        for id in [
+            &FOLDERID_Desktop,
+            &FOLDERID_Downloads,
+            &FOLDERID_Documents,
+            &FOLDERID_Pictures,
+            &FOLDERID_Music,
+            &FOLDERID_Videos,
+            &FOLDERID_Contacts,
+            &FOLDERID_Favorites,
+            &FOLDERID_Links,
+            &FOLDERID_SavedGames,
+            &FOLDERID_SavedSearches,
+            &FOLDERID_Profile,
+        ] {
+            if let Ok(p) = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) } {
+                set.insert(unsafe { take(p) }.trim_end_matches('\\').to_lowercase());
+            }
+        }
+        set
+    });
+    let low = path.trim_end_matches('\\').to_lowercase();
+    // The profile's own children (3D Objects, OneDrive...) are named in the
+    // profile; anything else sits under a folder that's not special.
+    !special.contains(&low) && !low.ends_with("\\onedrive") && !low.contains("\\onedrive - ")
+}
+
 /// The interface a thumbnail provider registers under (IThumbnailProvider).
 const THUMBNAIL_PROVIDER: &str = "{E357FCCD-A995-4576-B01F-234630154E96}";
 
@@ -340,7 +391,17 @@ fn read_dir(dir: &str, hidden: bool, system: bool, hide_ext: bool) -> Vec<Item> 
                 let size = ((fd.nFileSizeHigh as u64) << 32) | fd.nFileSizeLow as u64;
                 out.push(Item {
                     name: if dir_ { name.clone() } else { shown_name(&name, hide_ext) },
-                    icon_key: if dir_ || own_icon(&ext) { path.clone() } else { format!("ext:{ext}") },
+                    icon_key: if dir_ {
+                        if plain_folder(attrs, &path) {
+                            PLAIN_FOLDER.into()
+                        } else {
+                            path.clone()
+                        }
+                    } else if own_icon(&ext) {
+                        path.clone()
+                    } else {
+                        format!("ext:{ext}")
+                    },
                     path,
                     folder: dir_,
                     size: (!dir_).then_some(size),
@@ -374,8 +435,13 @@ const PKEY_DELETED_FROM: PROPERTYKEY =
 const PKEY_DATE_DELETED: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9B174B33_40FF_11D2_A27E_00C04FC30871), pid: 3 };
 
+/// The Recycle Bin's name to the shell.
+pub const BIN_PARSE: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+
 /// One of Windows' own folders (This PC, the Recycle Bin...), through the shell.
-unsafe fn read_shell(parse: &str) -> Vec<Item> {
+unsafe fn read_shell(parse: &str, hide_ext: bool) -> Vec<Item> {
+    // The Recycle Bin's items are named the way it keeps them (see below).
+    let bin = parse.eq_ignore_ascii_case(BIN_PARSE);
     let mut out = Vec::new();
     let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(parse), None) else { return out };
     let Ok(list) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
@@ -386,7 +452,17 @@ unsafe fn read_shell(parse: &str) -> Vec<Item> {
             break;
         }
         let Some(it) = batch[0].take() else { break };
-        let name = it.GetDisplayName(SIGDN_NORMALDISPLAY).map(|p| take(p)).unwrap_or_default();
+        let mut name = it.GetDisplayName(SIGDN_NORMALDISPLAY).map(|p| take(p)).unwrap_or_default();
+        // The Recycle Bin hands back each item's whole old path as its name
+        // ("C:\\Users\\me\\Downloads\\clip.mp4"); Explorer shows just "clip.mp4", with
+        // the folder in Original location.
+        let mut from = String::new();
+        if bin {
+            if let Some((dir, last)) = name.trim_end_matches('\\').rsplit_once('\\') {
+                from = dir.to_string();
+                name = last.to_string();
+            }
+        }
         let attrs = it
             .GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_HIDDEN | SFGAO_FILESYSANCESTOR)
             .unwrap_or_default();
@@ -406,6 +482,9 @@ unsafe fn read_shell(parse: &str) -> Vec<Item> {
             }
             kind = i2.GetString(&PKEY_TYPE).map(|p| take(p)).unwrap_or_default();
         }
+        if orig.is_empty() {
+            orig = from;
+        }
         // A drive: its free space.
         let path = fs_path.clone().unwrap_or(parse.clone());
         let space = (path.len() == 3 && path.ends_with(":\\")).then(|| {
@@ -413,9 +492,27 @@ unsafe fn read_shell(parse: &str) -> Vec<Item> {
             let _ = GetDiskFreeSpaceExW(&HSTRING::from(path.as_str()), None, Some(&mut total), Some(&mut free));
             (free, total)
         });
+        // Recycled files take their kind's icon (shared with the rest of the
+        // kind, so a full bin isn't a hundred separate icon requests), and
+        // recycled folders the plain one.
+        let icon_key = if !bin {
+            path.clone()
+        } else if folder {
+            PLAIN_FOLDER.into()
+        } else {
+            let ext = ext_of(&name);
+            if own_icon(&ext) {
+                path.clone()
+            } else {
+                format!("ext:{ext}")
+            }
+        };
+        if bin && !folder {
+            name = shown_name(&name, hide_ext);
+        }
         out.push(Item {
             name,
-            icon_key: path.clone(),
+            icon_key,
             path,
             folder,
             size: if folder { None } else { size },
@@ -456,7 +553,7 @@ unsafe fn read_home() -> Vec<Item> {
             });
         }
     }
-    out.extend(read_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}").into_iter().filter(|i| i.space.is_some()));
+    out.extend(read_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", false).into_iter().filter(|i| i.space.is_some()));
     out
 }
 
@@ -547,7 +644,7 @@ pub fn load(loc: &Loc, show_hidden: bool) -> Vec<Item> {
         match loc {
             Loc::Home => read_home(),
             Loc::Path(p) => read_dir(p, hidden, system && hidden, hide_ext),
-            Loc::Shell(parse, _) => read_shell(parse).into_iter().filter(|i| hidden || !i.hidden).collect(),
+            Loc::Shell(parse, _) => read_shell(parse, hide_ext).into_iter().filter(|i| hidden || !i.hidden).collect(),
             Loc::Search(scope, q) => read_search(scope, q, hide_ext),
         }
     }
@@ -555,40 +652,129 @@ pub fn load(loc: &Loc, show_hidden: bool) -> Vec<Item> {
 
 // --------------------------------------------------------------- icons --
 
-/// Asks for icons and thumbnails on a thread of its own: send (key, path,
-/// thumbnail, size in pixels), get (key, premultiplied BGRA `size` square,
-/// size) back through `done`, which is told with a message to `hwnd`. The
-/// shell is asked for the size wanted, so it draws (or picks) the icon at
-/// that size and nothing is shrunk afterwards.
 /// Icons that have come back: (key, pixels, size).
 pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>, u32)>>>;
 
-pub fn icon_worker(hwnd: HWND, msg: u32) -> (Sender<(String, String, bool, u32)>, Arrived) {
-    let (tx, rx) = channel::<(String, String, bool, u32)>();
-    let done = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let out = done.clone();
-    let hwnd = hwnd.0 as isize;
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(wic) = CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-        else {
-            return;
-        };
-        while let Ok((key, path, thumb, size)) = rx.recv() {
-            let target = path.clone();
-            let pixels = image(&wic, &target, thumb, size).unwrap_or_default();
-            if let Ok(mut d) = out.lock() {
-                d.push((key, pixels, size));
-            }
-            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(HWND(hwnd as *mut _)),
-                msg,
-                WPARAM(0),
-                LPARAM(0),
-            );
+/// One icon or thumbnail asked for: (key, path, thumbnail, size in pixels).
+struct Job {
+    key: String,
+    path: String,
+    thumb: bool,
+    px: u32,
+}
+
+#[derive(Default)]
+struct QueueState {
+    jobs: Vec<Job>,
+    /// The keys the window is showing right now (see `IconQueue::want`).
+    wanted: std::collections::HashSet<String>,
+    closed: bool,
+}
+
+type Shared = std::sync::Arc<(Mutex<QueueState>, std::sync::Condvar)>;
+
+/// The icons and thumbnails Files has asked for, worked through by a few
+/// threads. What's on screen goes first (the window says which with `want`
+/// after each frame), icons ahead of thumbnails, in the order asked: so after
+/// a scroll the new rows' icons aren't waiting behind the ones scrolled past,
+/// and a slow video thumbnail doesn't hold the plain icons up. Dropping it
+/// stops the threads.
+pub struct IconQueue {
+    shared: Shared,
+}
+
+impl IconQueue {
+    /// Asks for `path`'s icon (or thumbnail) at `px`, to come back as `key`.
+    pub fn request(&self, key: String, path: String, thumb: bool, px: u32) {
+        let (lock, cv) = &*self.shared;
+        if let Ok(mut q) = lock.lock() {
+            q.jobs.push(Job { key, path, thumb, px });
+            cv.notify_one();
         }
-    });
-    (tx, done)
+    }
+
+    /// The keys on screen now, replacing the last lot.
+    pub fn want(&self, keys: std::collections::HashSet<String>) {
+        if let Ok(mut q) = self.shared.0.lock() {
+            q.wanted = keys;
+        }
+    }
+}
+
+impl Drop for IconQueue {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.shared.0.lock() {
+            q.closed = true;
+        }
+        self.shared.1.notify_all();
+    }
+}
+
+/// How many threads ask the shell for icons at once.
+const ICON_THREADS: usize = 3;
+
+/// Starts the threads that fetch icons and thumbnails: ask through the
+/// queue, collect (key, premultiplied BGRA `size` square, size) from
+/// `Arrived`; `hwnd` is sent `msg` when some have come. The shell is asked
+/// for the size wanted, so it draws (or picks) the icon at that size and
+/// nothing is shrunk afterwards.
+pub fn icon_worker(hwnd: HWND, msg: u32) -> (IconQueue, Arrived) {
+    let shared: Shared = std::sync::Arc::new((Mutex::new(QueueState::default()), std::sync::Condvar::new()));
+    let done: Arrived = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let hwnd = hwnd.0 as isize;
+    for _ in 0..ICON_THREADS {
+        let shared = shared.clone();
+        let out = done.clone();
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let Ok(wic) =
+                CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+            else {
+                return;
+            };
+            loop {
+                let job = {
+                    let (lock, cv) = &*shared;
+                    let Ok(mut q) = lock.lock() else { return };
+                    loop {
+                        if q.closed {
+                            return;
+                        }
+                        // On screen first, icons before thumbnails, then the order asked.
+                        let best = (0..q.jobs.len()).min_by_key(|&i| {
+                            let j = &q.jobs[i];
+                            (!q.wanted.contains(&j.key), j.thumb, i)
+                        });
+                        if let Some(i) = best {
+                            break q.jobs.remove(i);
+                        }
+                        q = match cv.wait(q) {
+                            Ok(q) => q,
+                            Err(_) => return,
+                        };
+                    }
+                };
+                let pixels = image(&wic, &job.path, job.thumb, job.px).unwrap_or_default();
+                let first = match out.lock() {
+                    Ok(mut d) => {
+                        d.push((job.key, pixels, job.px));
+                        d.len() == 1
+                    }
+                    Err(_) => false,
+                };
+                // One message for a run of arrivals: the window takes them all at once.
+                if first {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        msg,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    }
+    (IconQueue { shared }, done)
 }
 
 unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> Option<Vec<u8>> {

@@ -282,6 +282,9 @@ const DEFAULT_VIEW: FolderView = FolderView { view: View::Details, sort: (0, tru
 fn default_view(loc: &Loc) -> FolderView {
     if *loc == filesio::this_pc() {
         FolderView { view: View::Icons, ..DEFAULT_VIEW }
+    } else if is_bin(loc) {
+        // Date deleted, the latest first, as Explorer opens the Recycle Bin.
+        FolderView { sort: (2, false), ..DEFAULT_VIEW }
     } else {
         DEFAULT_VIEW
     }
@@ -450,6 +453,11 @@ impl ViewStore {
     }
 }
 
+/// Whether a place is the Recycle Bin.
+fn is_bin(loc: &Loc) -> bool {
+    matches!(loc, Loc::Shell(p, _) if p.eq_ignore_ascii_case(BIN_PARSE))
+}
+
 /// Has the window show the Recycle Bin again once something has changed it.
 fn refresh_after(hwnd: isize) {
     unsafe {
@@ -471,8 +479,7 @@ const TIMER_BUSY: usize = 7;
 const COLS: [(&str, f32); 4] = [("Name", 0.0), ("Date modified", 170.0), ("Type", 170.0), ("Size", 100.0)];
 /// The Recycle Bin's columns, as Explorer's first four: Name, Original Location, Date Deleted, Size.
 const BIN_COLS: [&str; 4] = ["Name", "Original location", "Date deleted", "Size"];
-/// The Recycle Bin's name to the shell.
-const BIN_PARSE: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
+use filesio::BIN_PARSE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -686,7 +693,9 @@ struct State {
     show_hidden: bool,
     icons: HashMap<String, Option<ID2D1Bitmap>>,
     asked: HashSet<String>,
-    icon_tx: std::sync::mpsc::Sender<(String, String, bool, u32)>,
+    icon_tx: filesio::IconQueue,
+    /// The icon keys asked for while drawing this frame (see `IconQueue::want`).
+    want: std::collections::HashSet<String>,
     icon_done: filesio::Arrived,
     addr: HWND,
     search: HWND,
@@ -965,7 +974,7 @@ impl State {
 
     /// Whether this tab is the Recycle Bin, which has columns and commands of its own.
     fn in_bin(&self) -> bool {
-        matches!(&self.t().loc, Loc::Shell(p, _) if p == BIN_PARSE)
+        is_bin(&self.t().loc)
     }
 
     /// Command `i`'s glyph and label here: in the Recycle Bin, New and Cut
@@ -1615,8 +1624,8 @@ impl State {
 
     fn resort(&mut self) {
         let (col, asc) = self.sort;
-        let bin = self.in_bin();
         for tab in &mut self.tabs {
+            let bin = is_bin(&tab.loc);
             let f = tab.filter.to_lowercase();
             let mut order: Vec<usize> = (0..tab.items.len())
                 .filter(|&i| f.is_empty() || tab.items[i].name.to_lowercase().contains(&f))
@@ -1628,12 +1637,15 @@ impl State {
             let groups: Vec<(u32, String)> = items.iter().map(|it| group_of(it, by, now)).collect();
             order.sort_by(|&a, &b| {
                 let (x, y) = (&items[a], &items[b]);
-                // In their groups first (Group by), then folders first, whichever way.
+                // In their groups first (Group by).
                 let grouped = groups[a].cmp(&groups[b]);
                 if grouped != std::cmp::Ordering::Equal {
                     return grouped;
                 }
-                let folders = y.folder.cmp(&x.folder);
+                // Then, as Explorer has it, folders ahead of files (whichever
+                // way) only when sorting by name, and not at all in the
+                // Recycle Bin, where everything sorts together by the column.
+                let folders = if col == 0 && !bin { y.folder.cmp(&x.folder) } else { std::cmp::Ordering::Equal };
                 let by = match col {
                     1 if bin => natural(&x.orig, &y.orig),
                     2 if bin => x.deleted.cmp(&y.deleted),
@@ -1883,15 +1895,37 @@ impl State {
         });
     }
 
+    /// Sort by's choices as Explorer lists them: the column to sort on, then,
+    /// apart, which way. `base` is the id of the first column's entry; the
+    /// two directions follow the four columns (`base + 4`, `base + 5`).
+    fn sort_entries(&self, base: usize) -> Vec<crate::menu::Entry> {
+        use crate::menu::{check, Entry};
+        let mut entries: Vec<Entry> =
+            self.col_names().iter().enumerate().map(|(i, n)| check(base + i, *n, self.sort.0 == i)).collect();
+        entries.push(Entry::Separator);
+        entries.push(check(base + 4, "Ascending", self.sort.1));
+        entries.push(check(base + 5, "Descending", !self.sort.1));
+        entries
+    }
+
+    /// Applies a pick from `sort_entries` (`k` counted from its `base`).
+    /// Another column keeps the direction already chosen; Ascending and
+    /// Descending keep the column.
+    fn pick_sort(&mut self, k: usize) {
+        self.sort = match k {
+            0..=3 => (k, self.sort.1),
+            4 => (self.sort.0, true),
+            _ => (self.sort.0, false),
+        };
+        self.resort();
+        self.remember();
+    }
+
     fn sort_menu(&mut self) {
-        use crate::menu::{check, show, Place};
-        let entries = self.col_names().iter().enumerate().map(|(i, n)| check(i + 1, *n, self.sort.0 == i)).collect();
-        if let Some(i) = show(self.hwnd, entries, Place::Cursor).checked_sub(1) {
-            // Names and types start A to Z; dates and sizes, the newest and biggest first.
-            let az = i == 0 || (i == 2 && !self.in_bin()) || (i == 1 && self.in_bin());
-            self.sort = if self.sort.0 == i { (i, !self.sort.1) } else { (i, az) };
-            self.resort();
-            self.remember();
+        use crate::menu::{show, Place};
+        let entries = self.sort_entries(1);
+        if let Some(k) = show(self.hwnd, entries, Place::Cursor).checked_sub(1) {
+            self.pick_sort(k);
         }
     }
 
@@ -2112,14 +2146,7 @@ impl State {
                     crate::menu::check(11, "Icons", self.view == View::Icons),
                 ],
             ),
-            sub(
-                "Sort by",
-                self.col_names()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| crate::menu::check(20 + i, *n, self.sort.0 == i))
-                    .collect(),
-            ),
+            sub("Sort by", self.sort_entries(20)),
             item(1, "Refresh"),
             Entry::Separator,
             Entry::Item(MI {
@@ -2171,11 +2198,7 @@ impl State {
                 self.view = View::Icons;
                 self.remember();
             }
-            n @ 20..=23 => {
-                self.sort = (n - 20, true);
-                self.resort();
-                self.remember();
-            }
+            n @ 20..=25 => self.pick_sort(n - 20),
             _ => {}
         }
     }
@@ -2462,8 +2485,9 @@ impl State {
         if let Some(b) = self.icons.get(&key) {
             return b.clone();
         }
+        self.want.insert(key.clone());
         if self.asked.insert(key.clone()) {
-            let _ = self.icon_tx.send((key, target, false, px));
+            self.icon_tx.request(key, target, false, px);
         }
         None
     }
@@ -2571,12 +2595,14 @@ impl State {
             // The shell had no preview for this folder: its plain icon.
             return self.icons.get(&plain).cloned().flatten();
         }
+        self.want.insert(key.clone());
         if self.asked.insert(key.clone()) {
-            let _ = self.icon_tx.send((key, path.clone(), thumb || folder_thumb, px));
+            self.icon_tx.request(key, path.clone(), thumb || folder_thumb, px);
         }
         if folder_thumb {
+            self.want.insert(plain.clone());
             if self.asked.insert(plain.clone()) {
-                let _ = self.icon_tx.send((plain.clone(), path, false, px));
+                self.icon_tx.request(plain.clone(), path, false, px);
             }
             return self.icons.get(&plain).cloned().flatten();
         }
@@ -2647,6 +2673,8 @@ impl State {
         };
         let pane = one.and_then(|i| self.icon_for(i, pane_pic(&self.t().items[i]), true));
         let pics = Pics { items, side, tabs, root, pane };
+        // What's still missing here goes first in the icon queue.
+        self.icon_tx.want(std::mem::take(&mut self.want));
         let hwnd = self.hwnd;
         let Some(mut gfx) = self.gfx.take() else { return };
         appwin::paint(hwnd, &mut gfx, |p, _, w, h| self.draw(p, w, h, &pics));
@@ -4499,6 +4527,7 @@ pub fn run(start: Option<String>) {
                 icons: HashMap::new(),
                 asked: HashSet::new(),
                 icon_tx,
+                want: Default::default(),
                 icon_done,
                 addr,
                 search,
