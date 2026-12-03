@@ -1479,12 +1479,14 @@ fn rows(section: usize) -> Vec<Row> {
         7 => vec![],
         8 => vec![],
         9 => vec![],
+        // The pages people go to most come first; the looks follow in one
+        // slim row (on Home, see `compact_looks`), not two rows of big cards.
         page::HOME => vec![
-            row("looks", "Looks", "Whole setups to switch between any time. Applying one asks which parts to take, and you can undo it.", Looks(true)),
-            row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
-            row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
             heading("h_yours", "Make it yours"),
             row("home_links", "", "", Links(&[("Taskbar", 3), ("Start menu", 4), ("Glass & colour", page::LOOK), ("Notch", 2), ("Motion", page::MOTION), ("Features", page::FEATURES)])),
+            row("looks", "Looks", "Whole setups to switch to. Point at one to see what it is; clicking asks which parts to take, and can be undone.", Looks(true)),
+            row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
+            row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
             heading("h_suggested", "You might like"),
             row("suggested", "", "", Cards(Shelf::Suggested)),
             row(
@@ -2167,6 +2169,8 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
         (page::MOTION, "wobbly_strength" | "wobbly_friction") => on("animations") && on("wobbly"),
         (page::HOME, "suggested" | "h_suggested") => !suggestions(get).is_empty(),
+        // Your looks only once there's one (Save my current look, under it, makes one).
+        (page::HOME, "my_looks") => library::all_looks().len() > library::LOOKS.len(),
         // Check first; Update now once there's something to update to.
         (0, "update_now") => on("update_available"),
         (0, "update_check_now") => !on("update_available"),
@@ -2538,6 +2542,14 @@ pub struct Settings {
     knobs: RefCell<HashMap<&'static str, (f32, f32)>>,
     last_tick: Instant,
     animating: std::cell::Cell<bool>,
+    /// Something's moving (scrolling, a fade, a knob): the app's frame loop
+    /// steps it at the screen's own rate (see `wants_frame`); the timer only
+    /// stands in where that loop can't run (a window being dragged, the pen
+    /// page being watched).
+    moving: Cell<bool>,
+    /// Whether each look is the one in use, worked out once per values read
+    /// (comparing every setting of every look on every frame showed up).
+    in_use: RefCell<HashMap<(bool, usize), bool>>,
     /// The Lighting pane (made the first time its page opens), and where it was put.
     lighting: std::cell::Cell<Option<HWND>>,
     lighting_at: std::cell::Cell<(i32, i32, i32, i32)>,
@@ -2782,6 +2794,7 @@ impl Settings {
     fn forget_values(&self) {
         self.values.borrow_mut().clear();
         self.descs.borrow_mut().clear();
+        self.in_use.borrow_mut().clear();
         self.values_at.set(Instant::now());
     }
 
@@ -2850,8 +2863,33 @@ impl Settings {
         p.image_px(&bmp, x, y, 1.0);
     }
 
+    /// A card (see `card`): layered, its shadow and finish are drawn once
+    /// for each size and copied after, as a picture is (four fills and a
+    /// gradient edge a card, for every card on every frame of a scroll,
+    /// were most of a frame's drawing). Lit by the pointer, a wash over it.
+    #[allow(clippy::too_many_arguments)]
+    fn card(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, lit: f32) {
+        if !theme::layers() {
+            p.rrect(x, y, w, h, r, card_fill(lit));
+            return;
+        }
+        // Room round the card for its shadow.
+        const M: f32 = 6.0;
+        let key = hash_of(("card", r.to_bits(), theme::settings_style().glass));
+        self.thumb(p, key, x - M, y - M, w + 2.0 * M, h + 2.0 * M, |q, _, _| {
+            card(q, M, M, w, h, r, card_fill(0.0));
+        });
+        if lit > 0.0 {
+            // The same step lighter as `card_fill(lit)`, laid over the fill.
+            let c = theme::SURFACES_DARK.raised;
+            let a = (0.03 * lit / (1.0 - c.0).max(0.05)).min(1.0);
+            p.rrect(x, y, w, h, r, Color::white(a));
+        }
+    }
+
     /// Draws again: something's moving, nothing changed.
     fn redraw(&self) {
+        self.moving.set(true);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
             if !self.animating.replace(true) {
@@ -2881,6 +2919,24 @@ impl Settings {
         }
     }
 
+    /// Whether the app's frame loop should step this window (`tick`) on
+    /// each of the screen's frames: something's moving. Stepping it there,
+    /// in time with the screen, rather than on a 15 ms timer (which Windows
+    /// rounds to 64 a second, drifting against a 144 Hz screen) is what
+    /// makes scrolling glide instead of stutter.
+    pub fn wants_frame(&self) -> bool {
+        self.moving.get()
+    }
+
+    /// The fallback timer: steps only when the frame loop hasn't lately
+    /// (it can't while a window is dragged or resized, or for the pen page,
+    /// which is watched without anything moving).
+    pub fn on_timer(&mut self) {
+        if self.last_tick.elapsed().as_secs_f32() >= 0.012 {
+            self.tick();
+        }
+    }
+
     /// A frame of the animations; false once everything has settled (the timer stops).
     pub fn tick(&mut self) -> bool {
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.05);
@@ -2896,7 +2952,7 @@ impl Settings {
         let before = self.scroll;
         let max = self.max_scroll();
         self.scroll_to = self.scroll_to.clamp(0.0, max);
-        follow(&mut self.scroll, self.scroll_to, 16.0);
+        follow(&mut self.scroll, self.scroll_to, 20.0);
         let mark = self.nav_target();
         follow(&mut self.nav_mark, mark, 18.0);
         let hovered = self.hovered;
@@ -2973,8 +3029,12 @@ impl Settings {
             || self.slides.borrow().values().any(|(p, t)| p != t)
             || self.pen_drag.is_some()
             || growing;
+        self.moving.set(busy);
         // With the pen's settings showing, the pen is followed (redrawn only as it moves).
-        let watching = self.rows().iter().any(|r| matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad));
+        let watching = {
+            let fit = self.fit.borrow();
+            fit.section == Some(self.section) && fit.rows.iter().any(|r| matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad))
+        };
         let mut pen_moved = false;
         if watching {
             let live = crate::tablet::live();
@@ -3081,6 +3141,8 @@ impl Settings {
                 knobs: RefCell::default(),
                 last_tick: Instant::now(),
                 animating: std::cell::Cell::new(false),
+                moving: Cell::new(false),
+                in_use: RefCell::default(),
                 lighting: std::cell::Cell::new(None),
                 lighting_at: std::cell::Cell::new((0, 0, 0, 0)),
                 expanded: HashSet::new(),
@@ -3685,6 +3747,9 @@ impl Settings {
     /// Moves the text boxes onto their rows (after rows above changed height
     /// or were left out), hiding those whose rows are left out.
     fn place_edits(&self) {
+        if self.edits.is_empty() {
+            return;
+        }
         let k = self.k;
         let pad = (6.0 * k) as i32;
         let rows = self.rows();
@@ -4482,7 +4547,7 @@ impl Settings {
             p.rrect(x0, y, cw, h, 6.0, Color::white(0.025 + 0.03 * lit));
             p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color::white(0.06), 1.0);
         } else {
-            card(p, x0, y, cw, h, 6.0, card_fill(lit));
+            self.card(p, x0, y, cw, h, 6.0, lit);
             if !theme::layers() {
                 p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
             }
@@ -5138,6 +5203,17 @@ fn columns(w: f32, min: f32, most: usize) -> (usize, f32) {
 /// How tall "Your looks" is with none saved.
 const LOOKS_EMPTY_H: f32 = 56.0;
 
+/// The small looks on Home: narrowest a card gets, the gap round its
+/// picture, and room for its name under it.
+const LOOK_MIN: f32 = 150.0;
+const LOOK_PAD: f32 = 6.0;
+const LOOK_NAME_H: f32 = 32.0;
+
+/// A small look's picture height, on a card `w` wide.
+fn look_pic_h(w: f32) -> f32 {
+    ((w - 2.0 * LOOK_PAD) * 0.56).round()
+}
+
 /// Between colours `a` and `b`, `t` of the way.
 fn mix(a: Color, b: Color, t: f32) -> Color {
     Color(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
@@ -5181,6 +5257,12 @@ fn draw_switch(p: &Painter, x: f32, y: f32, t: f32, lit: f32, held: f32) {
 }
 
 impl Settings {
+    /// Looks are drawn small (picture and name) outside first-run setup,
+    /// where picking one is the whole step and they keep their big cards.
+    fn compact_looks(&self) -> bool {
+        !self.in_setup()
+    }
+
     fn in_setup(&self) -> bool {
         (SETUP..SETUP + SETUP_STEPS).contains(&self.section)
     }
@@ -5290,9 +5372,13 @@ impl Settings {
                 let (cols, cw) = columns(w, 140.0, l.len());
                 (cols, cw, cw * 0.5 + 30.0)
             }
-            Ctl::Looks(b) => {
+            Ctl::Looks(_) if self.compact_looks() => {
+                // Small: the picture and the name, all six in a row when there's room.
+                let (cols, cw) = columns(w, LOOK_MIN, 6);
+                (cols, cw, look_pic_h(cw) + LOOK_PAD + LOOK_NAME_H)
+            }
+            Ctl::Looks(_) => {
                 let (cols, cw) = columns(w, 230.0, 3);
-                let _ = b;
                 (cols, cw, cw * 0.56 + 76.0)
             }
             Ctl::Cards(s) => {
@@ -5751,8 +5837,20 @@ impl Settings {
     ) {
         let (x0, y) = (self.x0(), self.row_y(i));
         if bare_head(r) > 0.0 {
+            // Small looks have no room for what each is: the one under the
+            // pointer says it here instead.
+            let about = match (&r.ctl, self.hovered) {
+                (&Ctl::Looks(b), Some(Hit::Pick(hi, k) | Hit::LookDel(hi, k))) if hi == i && self.compact_looks() => {
+                    self.looks(b).get(k).map(|l| l.about.clone()).filter(|a| !a.is_empty())
+                }
+                _ => None,
+            };
+            let (desc, tone) = match &about {
+                Some(a) => (a.as_str(), Color::white(0.8)),
+                None => (r.desc, Color::white(0.6)),
+            };
             p.text(r.title, &f.title, x0 + 2.0, y + 4.0, self.content_w(), 22.0, Align::Left, Color::white(0.94));
-            p.text(r.desc, &f.small, x0 + 2.0, y + 28.0, self.content_w(), 18.0, Align::Left, Color::white(0.6));
+            p.text(desc, &f.small, x0 + 2.0, y + 28.0, self.content_w(), 18.0, Align::Left, tone);
         }
         let area = self.ctl_rect(i, &r.ctl);
         match r.ctl {
@@ -5780,7 +5878,7 @@ impl Settings {
                     let held = self.pressed == Some(Hit::Pick(i, k));
                     // Lifts a little under the pointer, and settles back when pressed.
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
-                    card(p, x, y, w, h, 7.0, card_fill(if held { lit * 0.4 } else { lit }));
+                    self.card(p, x, y, w, h, 7.0, if held { lit * 0.4 } else { lit });
                     let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
                     let tone = k;
                     let page = *page;
@@ -5843,8 +5941,13 @@ impl Settings {
                     let held = self.pressed == Some(Hit::Pick(i, k));
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
                     // "In use" eases over to the look just applied.
-                    let on = self.fade(r.key, k, library::in_use(&look.values, get));
-                    card(p, x, y, w, h, 8.0, card_fill(if held { lit * 0.4 } else { lit }));
+                    let used = *self
+                        .in_use
+                        .borrow_mut()
+                        .entry((builtin, k))
+                        .or_insert_with(|| library::in_use(&look.values, get));
+                    let on = self.fade(r.key, k, used);
+                    self.card(p, x, y, w, h, 8.0, if held { lit * 0.4 } else { lit });
                     p.stroke_rrect(
                         x + 0.5,
                         y + 0.5,
@@ -5857,7 +5960,12 @@ impl Settings {
                     if on > 0.0 {
                         p.stroke_rrect(x + 0.75, y + 0.75, w - 1.5, h - 1.5, 8.0, theme::accent().alpha(on), 1.5);
                     }
-                    let (px, py, pw, ph) = (x + 8.0, y + 8.0, w - 16.0, w * 0.56 - 8.0);
+                    let small = self.compact_looks();
+                    let (px, py, pw, ph) = if small {
+                        (x + LOOK_PAD, y + LOOK_PAD, w - 2.0 * LOOK_PAD, look_pic_h(w))
+                    } else {
+                        (x + 8.0, y + 8.0, w - 16.0, w * 0.56 - 8.0)
+                    };
                     let tone = looks.index(k);
                     let over = |key: &str| {
                         look.values.iter().find(|(s, _)| *s == key).map_or_else(|| get(key), |(_, v)| v.clone())
@@ -5875,21 +5983,37 @@ impl Settings {
                     });
                     if on > 0.0 {
                         let label = if self.in_setup() { "Picked" } else { "In use" };
-                        p.rrect(px + 8.0, py + 8.0, 64.0, 20.0, 10.0, Color(0.04, 0.06, 0.09, 0.78 * on));
+                        let (bw, bh, inset) = if small { (52.0, 18.0, 6.0) } else { (64.0, 20.0, 8.0) };
+                        p.rrect(px + inset, py + inset, bw, bh, bh / 2.0, Color(0.04, 0.06, 0.09, 0.78 * on));
                         p.text(
                             label,
                             &f.label,
-                            px + 8.0,
-                            py + 8.0,
-                            64.0,
-                            20.0,
+                            px + inset,
+                            py + inset,
+                            bw,
+                            bh,
                             Align::Center,
                             theme::accent().alpha(on),
                         );
                     }
-                    let ty = py + ph + 10.0;
-                    p.text(&look.name, &f.title, x + 12.0, ty, w - 24.0, 20.0, Align::Left, Color::white(0.95));
-                    p.text_wrap(&look.about, &f.small, x + 12.0, ty + 22.0, w - 24.0, 32.0, Color::white(0.6));
+                    if small {
+                        // Just the name (what it is shows over the row, under the pointer).
+                        let ty = py + ph;
+                        p.text(
+                            &look.name,
+                            &f.body,
+                            x + 10.0,
+                            ty,
+                            w - 20.0,
+                            LOOK_NAME_H,
+                            Align::Left,
+                            Color::white(0.95),
+                        );
+                    } else {
+                        let ty = py + ph + 10.0;
+                        p.text(&look.name, &f.title, x + 12.0, ty, w - 24.0, 20.0, Align::Left, Color::white(0.95));
+                        p.text_wrap(&look.about, &f.small, x + 12.0, ty + 22.0, w - 24.0, 32.0, Color::white(0.6));
+                    }
                     if !builtin {
                         // Delete, always there on your own looks (Undo in the toast brings one back).
                         let (dx, dy, ds) = look_del_rect(x, y, w);
@@ -5945,7 +6069,7 @@ impl Settings {
                     let (x, y) = cell(area, cols, w, h, k);
                     let lit = self.glow(Hit::Card(i, k, false)).max(self.glow(Hit::Card(i, k, true)));
                     let y = y - 2.0 * lit;
-                    card(p, x, y, w, h, 8.0, card_fill(lit));
+                    self.card(p, x, y, w, h, 8.0, lit);
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.06 * lit), 1.0);
                     let pic = (w * 0.44).clamp(96.0, 150.0);
                     let t = self.play(Hit::Card(i, k, false)).max(self.play(Hit::Card(i, k, true)));
@@ -6482,6 +6606,13 @@ mod tests {
         assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true))));
         assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(false))));
         assert!(home.iter().any(|r| r.key == "setup_again"));
+        // The pages come first, the looks after them, not at the top.
+        let at = |k: &str| home.iter().position(|r| r.key == k).unwrap();
+        assert!(at("home_links") < at("looks") && at("looks") < at("my_looks"));
+        // Small looks: all six in one row across the widest page.
+        let (cols, w) = columns(MAX_CONTENT, LOOK_MIN, 6);
+        assert_eq!(cols, library::LOOKS.len());
+        assert!(look_pic_h(w) + LOOK_PAD + LOOK_NAME_H < 140.0);
         assert_eq!(mix(Color::white(0.0), Color::white(1.0), 0.5).3, 0.5);
         assert_eq!(smooth(0.0), 0.0);
         assert_eq!(smooth(1.0), 1.0);

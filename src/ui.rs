@@ -4441,7 +4441,7 @@ impl App {
         let change = match m {
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_TIMER if wp.0 == crate::settings::ANIM_TIMER => {
-                s.tick();
+                s.on_timer();
                 return Some(LRESULT(0));
             }
             WM_MOVE => {
@@ -5830,6 +5830,7 @@ impl App {
             || self.widgets.wants_frame()
             || self.switcher.wants_frame()
             || crate::intro::animating()
+            || self.settings.as_ref().is_some_and(|s| s.wants_frame())
     }
 
     /// The sign-in animation moved on: every part it moves draws again.
@@ -6048,6 +6049,15 @@ impl App {
             let ring = self.lens_wanted && crate::lens::active();
             if (ring || fast) != self.lens_on || (self.lens_on && fast != self.lens_fast) {
                 self.arm_lens();
+            }
+        }
+
+        // Settings scrolling or easing: stepped here, at the screen's rate,
+        // and drawn as the next messages are handled (its WM_PAINT).
+        if let Some(s) = &mut self.settings {
+            if s.wants_frame() {
+                s.tick();
+                fast = true;
             }
         }
 
