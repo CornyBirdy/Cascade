@@ -1152,44 +1152,52 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
         }
         let label = if n > 1 { format!("{} ({}/{n})", name(file), i + 1) } else { name(file) };
         say(p, 0.0, label.clone());
+        let mut fell_back = false;
         let r = (|| -> Result<PathBuf, String> {
             let length = duration(&ff, file);
             let os = |s: &str| std::ffi::OsString::from(s);
-            let mut a: Vec<std::ffi::OsString> = Vec::new();
+            let oss = |v: &[String]| v.iter().map(|s| os(s)).collect::<Vec<_>>();
+            // Before -i (where to start), after it (the settings), and the
+            // same with the GPU decoding: its own words before -i and its
+            // own settings after.
+            let mut pre: Vec<std::ffi::OsString> = Vec::new();
+            let mut post: Vec<std::ffi::OsString> = Vec::new();
+            let mut gpu: Option<(Vec<String>, Vec<std::ffi::OsString>)> = None;
             let start = parse_time(job.opt("start"));
             let end = parse_time(job.opt("end"));
             let mut span = length;
             let out: PathBuf = match job.tool {
                 "convert-audio" | "extract-audio" => {
                     let e = job.opt("format");
-                    a.extend([os("-i"), file.clone().into_os_string(), os("-vn")]);
-                    a.extend(plan::audio(e, &job.opts).0.iter().map(|s| os(s)));
+                    post.push(os("-vn"));
+                    post.extend(oss(&plan::audio(e, &job.opts).0));
                     free_name(&dir, &stem(file), e)
                 }
                 "trim-audio" | "trim-video" => {
                     if let Some(s) = start {
-                        a.extend([os("-ss"), os(&s.to_string())]);
+                        pre.extend([os("-ss"), os(&s.to_string())]);
                     }
                     if let Some(e) = end {
-                        a.extend([os("-to"), os(&e.to_string())]);
+                        pre.extend([os("-to"), os(&e.to_string())]);
                     }
-                    a.extend([os("-i"), file.clone().into_os_string()]);
                     span = match (end.or(length), start) {
                         (Some(e), s) => Some(e - s.unwrap_or(0.0)),
                         _ => None,
                     };
                     if job.tool == "trim-video" && job.opt("mode") == "exact" {
-                        a.extend(plan::video("trim-video", &job.opts, length, true)?.args.iter().map(|s| os(s)));
+                        let e = plan::video("trim-video", &job.opts, length, true)?;
+                        post.extend(oss(&e.args));
+                        gpu = e.gpu.map(|g| (g.input, oss(&g.args)));
                     } else if job.tool == "trim-video" {
-                        a.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(os));
+                        post.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"].map(os));
                     }
                     free_name(&dir, &format!("{} (trimmed)", stem(file)), &ext(file))
                 }
                 "convert-video" | "compress-video" => {
-                    a.extend([os("-i"), file.clone().into_os_string()]);
                     // The same settings the window described (a preset, or what Advanced changed).
                     let e = plan::video(job.tool, &job.opts, length, true)?;
-                    a.extend(e.args.iter().map(|s| os(s)));
+                    post.extend(oss(&e.args));
+                    gpu = e.gpu.map(|g| (g.input, oss(&g.args)));
                     if job.tool == "compress-video" {
                         free_name(&dir, &format!("{} (small)", stem(file)), &e.ext)
                     } else {
@@ -1200,32 +1208,59 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
                     let s = start.unwrap_or(0.0);
                     let len = parse_time(job.opt("length")).unwrap_or(5.0).clamp(0.5, 60.0);
                     span = Some(len);
-                    a.extend([os("-ss"), os(&s.to_string()), os("-t"), os(&len.to_string()), os("-i")]);
-                    a.push(file.clone().into_os_string());
+                    pre.extend([os("-ss"), os(&s.to_string()), os("-t"), os(&len.to_string())]);
                     let g = plan::gif(&job.opts);
-                    a.extend([os("-vf"), os(&g.filter), os("-loop"), os(g.looping)]);
+                    post.extend([os("-vf"), os(&g.filter), os("-loop"), os(g.looping)]);
+                    if g.decode != plan::Decode::Cpu {
+                        gpu = Some((g.decode.input(), post.clone()));
+                    }
                     free_name(&dir, &stem(file), "gif")
                 }
                 "frames" => {
                     let sub = free_name(&dir, &stem(file), "");
                     std::fs::create_dir_all(&sub).map_err(|e| e.to_string())?;
-                    a.extend([os("-i"), file.clone().into_os_string()]);
                     match job.opt("every") {
                         "all" => {}
-                        "scene" => a.extend(["-vf", "select='gt(scene,0.35)'", "-fps_mode", "vfr"].map(os)),
-                        r => a.extend([os("-vf"), os(&format!("fps={r}"))]),
+                        "scene" => post.extend(["-vf", "select='gt(scene,0.35)'", "-fps_mode", "vfr"].map(os)),
+                        r => post.extend([os("-vf"), os(&format!("fps={r}"))]),
                     }
                     if job.opt("format") == "jpg" {
-                        a.extend(["-q:v", "2"].map(os));
+                        post.extend(["-q:v", "2"].map(os));
+                    }
+                    let d = plan::Decode::plain(&job.opts);
+                    if d != plan::Decode::Cpu {
+                        gpu = Some((d.input(), post.clone()));
                     }
                     sub.join(format!("frame %05d.{}", if job.opt("format") == "jpg" { "jpg" } else { "png" }))
                 }
                 _ => return Err("unknown".into()),
             };
-            a.push(out.clone().into_os_string());
-            ffmpeg(&a, span, &label, p)?;
+            let run = |input: &[String], after: &[std::ffi::OsString]| {
+                let mut a = pre.clone();
+                a.extend(oss(input));
+                a.extend([os("-i"), file.clone().into_os_string()]);
+                a.extend(after.iter().cloned());
+                a.push(out.clone().into_os_string());
+                ffmpeg(&a, span, &label, p)
+            };
+            // The GPU first; if it can't decode this file (or its frames
+            // won't go through), the processor does it all again.
+            if let Some((input, after)) = &gpu {
+                match run(input, after) {
+                    Ok(()) => return Ok(out),
+                    Err(e) if e == "Stopped" => return Err(e),
+                    Err(_) => {
+                        fell_back = true;
+                        say(p, 0.0, format!("{label} (decoding on the processor)"));
+                    }
+                }
+            }
+            run(&[], &post)?;
             Ok(out)
         })();
+        if fell_back && r.is_ok() {
+            details.push(format!("{}: the GPU couldn't decode it, so the processor did", name(file)));
+        }
         match r {
             Ok(out) => {
                 made += 1;
@@ -1266,6 +1301,9 @@ fn merge_video(job: &Job, p: &Shared) -> Result<Done, String> {
     let os = |s: &str| std::ffi::OsString::from(s);
     let mut a: Vec<std::ffi::OsString> = Vec::new();
     let out = free_name(&dir, &format!("{} (merged)", stem(first)), "mp4");
+    // Marks where each clip's decoding words go (before its -i); never passed to FFmpeg.
+    const INPUT: &str = "\u{0}decode";
+    let mut decode: Vec<String> = Vec::new();
     let list = std::env::temp_dir().join(format!("cascade-merge-{}.txt", std::process::id()));
     if job.opt("mode") == "fast" {
         // Same kind of clips: joined as they are, no re-encoding.
@@ -1276,11 +1314,14 @@ fn merge_video(job: &Job, p: &Shared) -> Result<Done, String> {
         a.push(list.clone().into_os_string());
         a.extend(["-c", "copy"].map(os));
     } else {
-        // Any clips: each scaled and padded to one size, then joined.
+        // Any clips: each scaled and padded to one size, then joined. The
+        // scaling is done in memory, so the GPU only decodes (frames come back).
+        decode = plan::plan("merge-video", &job.opts)?.decode.input();
         let h: u32 = job.opt("height").parse().unwrap_or(1080);
         let w = h * 16 / 9;
         let mut filter = String::new();
         for (i, f) in job.files.iter().enumerate() {
+            a.push(os(INPUT));
             a.extend([os("-i"), f.clone().into_os_string()]);
             filter.push_str(&format!(
                 "[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30[v{i}];[{i}:a]aresample=48000[a{i}];"
@@ -1294,7 +1335,26 @@ fn merge_video(job: &Job, p: &Shared) -> Result<Done, String> {
         a.extend(plan::video("merge-video", &job.opts, None, true)?.args.iter().map(|s| os(s)));
     }
     a.push(out.into_os_string());
-    let r = ffmpeg(&a, (total > 0.0).then_some(total), "Merging", p);
+    let length = (total > 0.0).then_some(total);
+    // With the GPU decoding each clip first, then (if that fails) the processor.
+    let with = |input: &[String]| -> Vec<std::ffi::OsString> {
+        a.iter()
+            .flat_map(|x| match x.to_str() {
+                Some(INPUT) => input.iter().map(|s| os(s)).collect(),
+                _ => vec![x.clone()],
+            })
+            .collect()
+    };
+    let mut r = Err("Stopped".to_string());
+    if !decode.is_empty() {
+        r = ffmpeg(&with(&decode), length, "Merging", p);
+        if r.is_err() && !cancelled(p) {
+            say(p, 0.0, "Merging (decoding on the processor)");
+        }
+    }
+    if r.is_err() && !cancelled(p) {
+        r = ffmpeg(&with(&[]), length, "Merging", p);
+    }
     let _ = std::fs::remove_file(&list);
     match r {
         Ok(()) => finish(dir, 1, &[]),
