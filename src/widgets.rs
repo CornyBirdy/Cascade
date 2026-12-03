@@ -52,6 +52,11 @@ enum Card {
 }
 
 /// The name a card has in the `widgets_panel` setting.
+/// Lowest tint the Widgets panel is drawn with (the Tint slider can't go under it).
+const READABLE_TINT: f32 = 0.82;
+/// How opaque the dim backing under each card is.
+const CARD_BACKING: f32 = 0.55;
+
 fn card_name(card: Card) -> &'static str {
     match card {
         Card::Notifications => "notifications",
@@ -448,8 +453,12 @@ impl Widgets {
     }
 
     pub fn configure(&mut self, acrylic: bool, opacity: f32, radius: f32) {
+        // The panel is full of small text and sits over whatever window is
+        // behind it, so its tint never goes below READABLE_TINT whatever the
+        // Tint slider says (otherwise a chat behind it shows straight through).
+        let opacity = opacity.clamp(READABLE_TINT, 1.0);
         self.acrylic = theme::style_backdrop(&self.backdrop, acrylic, opacity, radius);
-        self.opacity = opacity.clamp(0.0, 1.0);
+        self.opacity = opacity;
         self.radius = radius;
         self.dirty = true;
     }
@@ -1054,9 +1063,9 @@ impl Widgets {
     #[allow(clippy::too_many_arguments)]
     fn draw_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, card: Card, cx: f32, cy: f32, ch: f32, solid: f32) {
         let r = self.style(card).radius();
-        if solid < 1.0 {
-            p.rrect(cx, cy, CARD_W, ch, r, Color(0.17, 0.18, 0.21, solid));
-        }
+        // Cards always sit on a dim backing, so text behind the panel can't
+        // cross their own text; `solid` takes it fully opaque while dragging.
+        p.rrect(cx, cy, CARD_W, ch, r, Color(0.10, 0.11, 0.13, if solid < 1.0 { solid } else { CARD_BACKING }));
         p.rrect(cx, cy, CARD_W, ch, r, Color::white(0.05));
         p.stroke_rrect(cx + 0.5, cy + 0.5, CARD_W - 1.0, ch - 1.0, r, Color::white(0.07), 1.0);
         match card {

@@ -3336,6 +3336,14 @@ impl State {
                     let tx = ix + 62.0;
                     let tw = iw - 62.0 - 12.0;
                     p.text(&item.name, &ty.t12, tx, iy + 4.0, tw, 18.0, Align::Left, pal.text.alpha(alpha));
+                    if item.space.is_some() && !item.kind.is_empty() {
+                        // What sort of device it is, at the right, when the name leaves room.
+                        let nw = p.measure(&item.name, &ty.t12);
+                        let kw = p.measure(&item.kind, &ty.t12);
+                        if nw + kw + 12.0 < tw {
+                            p.text(&item.kind, &ty.t12, tx, iy + 4.0, tw, 18.0, Align::Right, pal.text2.alpha(alpha));
+                        }
+                    }
                     if let Some((free, total)) = item.space {
                         let frac = if total > 0 { 1.0 - free as f32 / total as f32 } else { 0.0 };
                         let track = rgb(0xE6E6E6);

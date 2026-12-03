@@ -33,17 +33,18 @@
 //!    chain in a window just under the panel's own.
 //!
 //! All of it stays on the GPU: nothing is read back, and with nothing moving
-//! behind the panes nothing is redrawn. It's all on the UI thread; any
+//! behind the panes nothing is redrawn. It's all on the UI thread (a small
+//! thread only wakes it once a frame; see `keep_ticking`); any
 //! failure (no Direct3D 11, no duplication, an old Windows) makes `Pane::new`
 //! or `Pane::show` say so, and the panel falls back to DWM's blur and the
 //! CPU ring (see `lens`).
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, Interface, BOOL, HRESULT, PCSTR};
+use windows::core::{s, w, Interface, BOOL, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -390,6 +391,8 @@ struct PaneState {
     gpu: Option<usize>,
     output: Option<usize>,
     res: Option<PaneGpu>,
+    /// It has been on screen (for the log).
+    shown_once: bool,
 }
 
 #[derive(Default)]
@@ -430,24 +433,136 @@ fn fell() {
     }
 }
 
-/// The thread timer that keeps the glass live (0 while none runs).
+/// The thread timer that keeps the glass live when the pump below can't run
+/// (0 while none runs).
 static TICKER: AtomicUsize = AtomicUsize::new(0);
-/// How often the glass looks for a new screen copy while it's on screen (ms):
-/// about every frame at 60 Hz.
+/// How often that fallback timer ticks (ms).
 const TICK_MS: u32 = 15;
 
-/// Starts the glass's own timer, if it isn't running. The glass used to be
-/// ticked from the UI's TIMER_LENS, which was only armed again from a
-/// rendered frame; a panel placed outside one (or a tick that found nothing
-/// on screen for a moment) left the timer off, and every pane showed the
-/// screen as it was when it was last placed. Now the glass keeps itself live
-/// whenever a pane is on screen, and stops once nothing needs it.
+/// The glass is kept live by a small thread (the pump) that wakes once for
+/// each frame Windows' compositor puts on screen (`DwmFlush`) and asks the
+/// UI thread to tick the glass, so the glass takes each new screen copy as
+/// soon as there is one, at the screen's own rate.
+///
+/// It used to tick on a 15 ms thread timer, which Windows rounds to 64 a
+/// second (51 measured): on a 144 Hz screen the glass took a new picture of
+/// what's behind it about every third frame, at a time unrelated to when the
+/// screen changed, so what's seen through it trailed what moved behind it.
+///
+/// Whether the pump should run, which pump is the current one (an older one
+/// still winding down leaves), and whether a tick is already waiting in the
+/// UI thread's queue (so a busy UI thread gets one, not a pile).
+static PUMP_ON: AtomicBool = AtomicBool::new(false);
+static PUMP_GEN: AtomicUsize = AtomicUsize::new(0);
+static PUMP_PENDING: AtomicBool = AtomicBool::new(false);
+/// The message-only window the pump's ticks go to (on the UI thread).
+static PUMP_HWND: AtomicIsize = AtomicIsize::new(0);
+/// What the pump did, for the stats: ticks sent after a frame was composed,
+/// and after waiting on its own (nothing being composed, or no DwmFlush).
+static PUMP_FRAMES: AtomicU32 = AtomicU32::new(0);
+static PUMP_PACED: AtomicU32 = AtomicU32::new(0);
+/// The pump's tick, posted to `PUMP_HWND` (wParam: the pump's generation).
+const WM_GLASS_TICK: u32 = WM_APP + 1;
+/// With nothing being composed (a still screen), the pump still sends a tick
+/// this often, in case the compositor's frames can't be waited for here.
+const PACE: Duration = Duration::from_millis(8);
+
+/// Starts keeping the glass live (the pump, or the fallback timer), if it
+/// isn't already.
 fn keep_ticking() {
-    if TICKER.load(Ordering::Relaxed) != 0 {
+    if PUMP_ON.load(Ordering::Acquire) || TICKER.load(Ordering::Relaxed) != 0 {
         return;
+    }
+    let hwnd = PUMP_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        PUMP_ON.store(true, Ordering::Release);
+        PUMP_PENDING.store(false, Ordering::Release);
+        let gen = PUMP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let started = std::thread::Builder::new().name("glass pump".into()).spawn(move || pump(gen, hwnd)).is_ok();
+        if started {
+            return;
+        }
+        PUMP_ON.store(false, Ordering::Release);
     }
     let id = unsafe { SetTimer(None, 0, TICK_MS, Some(on_tick)) };
     TICKER.store(id, Ordering::Relaxed);
+}
+
+/// The glass needs keeping live no more (nothing on screen, no screen copied).
+fn stop_ticking() {
+    PUMP_ON.store(false, Ordering::Release);
+}
+
+/// The pump's thread (see `keep_ticking`).
+fn pump(gen: usize, hwnd: isize) {
+    use windows::Win32::System::Threading::*;
+    let current = || PUMP_ON.load(Ordering::Acquire) && PUMP_GEN.load(Ordering::Acquire) == gen;
+    unsafe {
+        // Woken on time even while the PC is busy: the glass trails less.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        let timer =
+            CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+                .or_else(|_| CreateWaitableTimerW(None, false, PCWSTR::null()))
+                .ok();
+        let wait = |d: Duration| match timer {
+            Some(t) => {
+                let due = -((d.as_nanos() / 100) as i64);
+                if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                    WaitForSingleObject(t, 100);
+                } else {
+                    std::thread::sleep(d);
+                }
+            }
+            None => std::thread::sleep(d),
+        };
+        let mut sent = Instant::now();
+        while current() {
+            let t = Instant::now();
+            // Back once the compositor has put its next frame on screen (and
+            // so the screen copy has it). With nothing to compose it comes
+            // back at once: then the pump paces itself.
+            let composed = DwmFlush().is_ok() && t.elapsed() >= Duration::from_micros(500);
+            if !composed {
+                wait(Duration::from_millis(2));
+                if sent.elapsed() < PACE {
+                    continue;
+                }
+            }
+            if !current() {
+                break;
+            }
+            if !PUMP_PENDING.swap(true, Ordering::AcqRel) {
+                let to = HWND(hwnd as *mut c_void);
+                if PostMessageW(Some(to), WM_GLASS_TICK, WPARAM(gen), LPARAM(0)).is_ok() {
+                    if composed {
+                        PUMP_FRAMES.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        PUMP_PACED.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else {
+                    // The window's gone (Cascade is closing): stop.
+                    PUMP_PENDING.store(false, Ordering::Release);
+                    break;
+                }
+            }
+            sent = Instant::now();
+        }
+        if let Some(t) = timer {
+            let _ = CloseHandle(t);
+        }
+    }
+}
+
+/// A tick from the pump, on the UI thread.
+fn on_pump(gen: usize) {
+    PUMP_PENDING.store(false, Ordering::Release);
+    if gen != PUMP_GEN.load(Ordering::Acquire) || !PUMP_ON.load(Ordering::Acquire) {
+        return;
+    }
+    // In use (which nothing should make): the next tick tries again.
+    if with(tick) == Some(false) {
+        stop_ticking();
+    }
 }
 
 unsafe extern "system" fn on_tick(_: HWND, _: u32, id: usize, _: u32) {
@@ -456,6 +571,33 @@ unsafe extern "system" fn on_tick(_: HWND, _: u32, id: usize, _: u32) {
     if !on {
         let _ = KillTimer(None, id);
         let _ = TICKER.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// The window the pump's ticks go to: message-only, on the UI thread.
+fn pump_window() {
+    if PUMP_HWND.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    unsafe {
+        let Ok(instance) = GetModuleHandleW(None) else { return };
+        let made = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("CascadeGlass"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance.into()),
+            None,
+        );
+        if let Ok(h) = made {
+            PUMP_HWND.store(h.0 as isize, Ordering::Release);
+        }
     }
 }
 
@@ -566,6 +708,7 @@ fn init(s: &mut State) -> Result<(), String> {
         return Err("no screens to duplicate".into());
     }
     register_class();
+    pump_window();
     Ok(())
 }
 
@@ -711,6 +854,12 @@ fn make_gpu(code: &[Vec<u8>], adapter: &IDXGIAdapter1, luid: i64) -> Result<Gpu,
         .map_err(|e| format!("no Direct3D 11 device: {e}"))?;
         let (device, ctx): (ID3D11Device, ID3D11DeviceContext) = (device.ok_or("no device")?, ctx.ok_or("no context")?);
         let dxgi: IDXGIDevice = device.cast().map_err(|e| e.to_string())?;
+        // At most one frame of the glass queued on the card: drawn from the
+        // newest screen copy and on screen at the compositor's next frame,
+        // not up to three frames later.
+        if let Ok(d1) = device.cast::<IDXGIDevice1>() {
+            let _ = d1.SetMaximumFrameLatency(1);
+        }
         let factory: IDXGIFactory2 = adapter.GetParent().map_err(|e| e.to_string())?;
         let dcomp: IDCompositionDevice =
             DCompositionCreateDevice(&dxgi).map_err(|e| format!("no DirectComposition: {e}"))?;
@@ -869,6 +1018,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // Clicks go to the panel over it (or past it).
         WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_GLASS_TICK => {
+            on_pump(wp.0);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, m, wp, lp),
     }
 }
@@ -979,6 +1132,7 @@ impl Pane {
                 gpu: None,
                 output: None,
                 res: None,
+                shown_once: false,
             });
             Pane { id }
         })
@@ -1104,7 +1258,14 @@ fn show(
         hide(s, id);
         return Shown::Yes { again: false };
     }
-    let Some(oi) = output_for(s, rect) else { return Shown::No };
+    let Some(oi) = output_for(s, rect) else {
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        s.log(&format!(
+            "a {w}x{h} panel at {},{} isn't on a screen it can copy: DWM's blur instead",
+            rect.left, rect.top
+        ));
+        return Shown::No;
+    };
     if s.outputs[oi].unsupported {
         return Shown::No;
     }
@@ -1129,6 +1290,11 @@ fn show(
                 return Shown::No;
             }
         }
+    }
+    if !s.panes[pi].shown_once {
+        s.panes[pi].shown_once = true;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        crate::config::log(&format!("liquid glass: pane {id} on, first at {w}x{h} at {},{}", rect.left, rect.top));
     }
     let p = &mut s.panes[pi];
     let moved = p.rect != rect || p.shape != shape || p.radius != radius || p.look != look || !p.visible;
@@ -1959,6 +2125,26 @@ fn write_stats(s: &mut State, now: Instant) {
     }
     let st = std::mem::take(&mut s.stats);
     let secs = now.duration_since(since).as_secs_f32().max(0.001);
+    let (framed, paced) = (PUMP_FRAMES.swap(0, Ordering::Relaxed), PUMP_PACED.swap(0, Ordering::Relaxed));
+    let driver = if TICKER.load(Ordering::Relaxed) != 0 {
+        "15 ms timer (no pump)".to_string()
+    } else {
+        format!("pump: {:.0}/s on composed frames, {:.0}/s paced", framed as f32 / secs, paced as f32 / secs)
+    };
+    // Every pane, shown or not: a panel missing its glass shows here as
+    // hidden, or not at all.
+    let panes: Vec<String> = s
+        .panes
+        .iter()
+        .map(|p| {
+            let (w, h) = (p.rect.right - p.rect.left, p.rect.bottom - p.rect.top);
+            if p.visible {
+                format!("{w}x{h} at {},{}", p.rect.left, p.rect.top)
+            } else {
+                "hidden".to_string()
+            }
+        })
+        .collect();
     let panels: Vec<String> = s
         .contents
         .iter()
@@ -1976,7 +2162,7 @@ fn write_stats(s: &mut State, now: Instant) {
         .collect();
     crate::config::log(&format!(
         "liquid glass: over {secs:.0}s: {:.0} ticks/s, {} new screen pictures ({} pointer only, {} polls with nothing new, {} lost), \
-         {} parts worked out again ({} under panels), {} pane redraws ({} busy); panels: {}",
+         {} parts worked out again ({} under panels), {} pane redraws ({} busy); {driver}; panes: {}; panels: {}",
         st.ticks as f32 / secs,
         st.frames,
         st.pointer,
@@ -1986,6 +2172,7 @@ fn write_stats(s: &mut State, now: Instant) {
         st.under,
         st.renders,
         st.busy,
+        if panes.is_empty() { "none".to_string() } else { panes.join(", ") },
         if panels.is_empty() { "none".to_string() } else { panels.join(", ") }
     ));
     s.stats.since = Some(now);
