@@ -6,6 +6,9 @@ Settings > Updates > What's new opens the list.
 
 ## 2026-12-04
 
+**Added**
+- **Eject for USB drives, memory cards and discs** (untested on Windows): right-click a removable drive in Files (in This PC or in the sidebar) and Eject is now in the menu, with Format and Properties beside it, as in Explorer. It locks and dismounts the drive and asks Windows to stop the device, so it is safe to unplug; discs open their tray. If the drive is busy, a message says so and names the programs running from it (and what Windows says is holding it). A Files tab open on the drive moves to This PC first, so Files itself never keeps it busy. Works from the desktop's drive icons in shell mode too.
+
 **Fixed**
 - **Folder sizes in Files are the real total** (untested on Windows): a folder could say 12.9 KB with a 1 GB file inside, because the size came only from instant search's index, which can miss a file that was written or grown since it last looked. The index now gives a quick first answer, and every folder is then added up from its files on a background thread (the window never waits) and that total replaces it. A folder with no answer yet shows *Calculating...* in the Size column and the details pane.
 - **Files' scrollbar can be dragged** (untested on Windows): the scrollbar at the right of the list was only drawn, so pressing on it started a selection box instead, and dragging it did nothing. Now, as in Explorer, dragging the thumb scrolls the list with it (straight away, no glide), clicking above or below the thumb scrolls a page that way and keeps paging while it's held, and the bar widens on a faint track while the pointer is on it. Works in Details and Icons views; the mouse wheel is unchanged.

@@ -26,6 +26,7 @@ mod dictate;
 mod diskmap;
 mod disktree;
 mod dock;
+mod eject;
 mod drop;
 mod ducker;
 mod edges;
@@ -195,6 +196,10 @@ pub mod msg {
     pub const INTRO: u32 = WM_APP + 53;
     /// Liquid Glass on screen stopped working (see `glass::fell_back`): place the panels again.
     pub const GLASS_FELL: u32 = WM_APP + 54;
+    /// An eject of a drive is about to start (wParam: its letter): Files lets go of the drive.
+    pub const EJECT_LEAVE: u32 = WM_APP + 55;
+    /// An eject of a drive ended (wParam: its letter; lParam: 1 when it worked): Files reads its drives again.
+    pub const EJECT_DONE: u32 = WM_APP + 56;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 

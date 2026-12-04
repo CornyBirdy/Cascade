@@ -1472,6 +1472,9 @@ pub fn show_asked(owner: HWND) {
     let _ = tx.send(id);
 }
 
+/// The id of the Eject Cascade adds when the shell's menu has none.
+const EJECT_ID: usize = 0x7FFF_FFE8;
+
 fn item_menu_(owner: HWND, paths: &[String]) {
     unsafe {
         let Some(cm) = context_menu(paths) else { return };
@@ -1492,7 +1495,32 @@ fn item_menu_(owner: HWND, paths: &[String]) {
         let texts = crate::menu::texts(&entries);
         let mut shown = crate::menu::compact(entries);
         crate::bulkrename::add_to_menu(&mut shown);
+        // A drive that can be ejected always has Eject, if the shell's menu left it out.
+        let drive = (paths.len() == 1).then(|| crate::eject::letter_of_root(&paths[0])).flatten();
+        if drive.is_some_and(crate::eject::can_eject)
+            && !shown.iter().any(|e| matches!(e, crate::menu::Entry::Item(i) if i.text.eq_ignore_ascii_case("eject")))
+        {
+            let at = shown
+                .iter()
+                .rposition(|e| matches!(e, crate::menu::Entry::Item(i) if i.text.eq_ignore_ascii_case("properties")))
+                .map_or(shown.len(), |p| p.saturating_sub(1));
+            shown.insert(
+                at,
+                crate::menu::Entry::Item(crate::menu::Item {
+                    id: EJECT_ID,
+                    text: "Eject".into(),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
         let id = ask_ui(shown) as u32;
+        if id as usize == EJECT_ID {
+            if let Some(letter) = drive {
+                crate::eject::start(owner, letter);
+            }
+            return;
+        }
         let mut buf = [0u8; 64];
         let verb_ok = (FIRST..0x8000).contains(&id)
             && cm
@@ -1518,6 +1546,13 @@ fn item_menu_(owner: HWND, paths: &[String]) {
             .find(|(i, _)| *i == id as usize)
             .map(|(_, t)| t.replace('&', "").trim_end_matches(['.', '\u{2026}']).trim().to_lowercase())
             .unwrap_or_default();
+        // Eject: Cascade's own, which tells what's holding the drive when it's busy.
+        if (is(b"eject\0") || text == "eject") && paths.len() == 1 {
+            if let Some(letter) = crate::eject::letter_of_root(&paths[0]) {
+                crate::eject::start(owner, letter);
+                return;
+            }
+        }
         let open_as = is(b"openas\0") || text.starts_with("choose another app") || text == "open with";
         if open_as && paths.len() == 1 && crate::openwith::wanted() {
             crate::openwith::pick(Some(owner), &paths[0]);
