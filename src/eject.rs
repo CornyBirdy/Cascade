@@ -237,7 +237,7 @@ pub fn eject(letter: char) -> Outcome {
             return Outcome::Busy { programs: programs_on(letter), veto: String::new() };
         }
         let _ = ioctl(h, FSCTL_DISMOUNT_VOLUME, None, None);
-        let allow = PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: false.into() };
+        let allow = PREVENT_MEDIA_REMOVAL { PreventMediaRemoval: false };
         let _ = ioctl(
             h,
             IOCTL_STORAGE_MEDIA_REMOVAL,
