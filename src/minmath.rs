@@ -194,44 +194,126 @@ pub fn genie_fits(place: Rect, button: Rect, edge: Edge) -> bool {
     near - far > 8.0 && entry - far > 24.0 && place.w() > 8.0 && place.h() > 8.0
 }
 
+/// The genie's shape at one moment (`t` through it), in the edge's own
+/// (across, along) terms: what `genie` cuts into slices and `genie_line`
+/// reads a line at a time, so the two can't disagree.
+struct Funnel {
+    /// The window's across span, and its along span (far side to near side).
+    u0: f32,
+    u1: f32,
+    far: f32,
+    len: f32,
+    /// The button's across span, and where it ends along.
+    bu0: f32,
+    bu1: f32,
+    exit: f32,
+    /// From the far side to where the button begins.
+    reach: f32,
+    /// How far the window has poured towards the button, and how bent it is.
+    shift: f32,
+    bend: f32,
+}
+
+impl Funnel {
+    fn new(place: Rect, button: Rect, edge: Edge, t: f32) -> Funnel {
+        let t = t.clamp(0.0, 1.0);
+        let (u0, u1, far, near) = edge.span(place);
+        let (bu0, bu1, entry, exit) = edge.span(button);
+        // First the window bends (its near side pulled in), then it pours in;
+        // the two overlap a little, as the Mac's does.
+        let pour = ease_in(((t - 0.28) / 0.72).clamp(0.0, 1.0));
+        Funnel {
+            u0,
+            u1,
+            far,
+            len: (near - far).max(1.0),
+            bu0,
+            bu1,
+            exit,
+            reach: (entry - far).max(1.0),
+            shift: pour * (exit - far),
+            bend: smooth(t / 0.45),
+        }
+    }
+
+    /// The funnel's across span at `w` along.
+    fn side(&self, w: f32) -> (f32, f32) {
+        let k = smooth((w - self.far) / self.reach) * self.bend;
+        (self.u0 + (self.bu0 - self.u0) * k, self.u1 + (self.bu1 - self.u1) * k)
+    }
+}
+
+fn genie_opacity(t: f32) -> f32 {
+    1.0 - 0.35 * smooth((t.clamp(0.0, 1.0) - 0.75) / 0.25)
+}
+
 /// The genie, `t` through it, the window cut into `n` slices; the slices
 /// already in the button are left out, so near the end there are none.
 /// Also how solid the picture is (it fades a little as it disappears in).
 pub fn genie(place: Rect, button: Rect, edge: Edge, t: f32, n: usize) -> (Vec<Strip>, f32) {
-    let t = t.clamp(0.0, 1.0);
     let n = n.max(1);
-    let (u0, u1, far, near) = edge.span(place);
-    let (bu0, bu1, entry, exit) = edge.span(button);
-    let len = (near - far).max(1.0);
-    // The funnel runs from the window's far side to where the button begins.
-    let reach = (entry - far).max(1.0);
-    // First the window bends (its near side pulled in), then it pours in;
-    // the two overlap a little, as the Mac's does.
-    let bend = smooth(t / 0.45);
-    let pour = ease_in(((t - 0.28) / 0.72).clamp(0.0, 1.0));
-    let shift = pour * (exit - far);
-    let side = |w: f32| {
-        let k = smooth((w - far) / reach) * bend;
-        (u0 + (bu0 - u0) * k, u1 + (bu1 - u1) * k)
-    };
+    let f = Funnel::new(place, button, edge, t);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let (a, b) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
-        let (w0, mut w1) = (far + a * len + shift, far + b * len + shift);
-        if w0 >= exit {
+        let (w0, mut w1) = (f.far + a * f.len + f.shift, f.far + b * f.len + f.shift);
+        if w0 >= f.exit {
             break;
         }
         let mut to = b;
-        if w1 > exit {
+        if w1 > f.exit {
             // Half in the button: only the part still outside shows.
-            to = a + (b - a) * (exit - w0) / (w1 - w0);
-            w1 = exit;
+            to = a + (b - a) * (f.exit - w0) / (w1 - w0);
+            w1 = f.exit;
         }
-        let (l, r) = side((w0 + w1) / 2.0);
+        let (l, r) = f.side((w0 + w1) / 2.0);
         out.push(Strip { from: a, to, dst: edge.screen(l, r, w0, w1) });
     }
-    let opacity = 1.0 - 0.35 * smooth((t - 0.75) / 0.25);
-    (out, opacity)
+    (out, genie_opacity(t))
+}
+
+/// One line of the genie's picture: the line `from` of the way across the
+/// window from its far side (0) to the side nearest the button (1), drawn
+/// stretched from `l` to `r` across (screen x for a taskbar above or below,
+/// screen y for one at the side).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub from: f32,
+    pub l: f32,
+    pub r: f32,
+}
+
+/// Reads the genie a screen line at a time, for drawing it pixel row by
+/// pixel row (a smooth funnel, where slices make steps): `t` through it,
+/// what's on the screen line whose middle is `at` (screen y for a taskbar
+/// above or below, screen x for one at the side). None where the line misses
+/// the picture (past its far side, or already in the button).
+pub struct GenieLines {
+    f: Funnel,
+    edge: Edge,
+}
+
+impl GenieLines {
+    pub fn new(place: Rect, button: Rect, edge: Edge, t: f32) -> GenieLines {
+        GenieLines { f: Funnel::new(place, button, edge, t), edge }
+    }
+
+    pub fn opacity(t: f32) -> f32 {
+        genie_opacity(t)
+    }
+
+    pub fn at(&self, at: f32) -> Option<Line> {
+        let w = match self.edge {
+            Edge::Bottom | Edge::Right => at,
+            Edge::Top | Edge::Left => -at,
+        };
+        let from = (w - self.f.far - self.f.shift) / self.f.len;
+        if !(0.0..1.0).contains(&from) || w >= self.f.exit {
+            return None;
+        }
+        let (l, r) = self.f.side(w);
+        Some(Line { from, l, r })
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +419,36 @@ mod tests {
         assert!(genie_fits(PLACE, BUTTON, Edge::Bottom));
         // The button's on the far side of a window covering the screen: no funnel.
         assert!(!genie_fits(Rect::new(0.0, 1030.0, 1920.0, 1080.0), BUTTON, Edge::Bottom));
+    }
+
+    #[test]
+    fn lines_match_the_slices() {
+        let buttons = [
+            (Edge::Bottom, BUTTON),
+            (Edge::Top, Rect::new(560.0, 0.0, 600.0, 40.0)),
+            (Edge::Left, Rect::new(0.0, 500.0, 40.0, 540.0)),
+            (Edge::Right, Rect::new(1880.0, 500.0, 1920.0, 540.0)),
+        ];
+        for (edge, button) in buttons {
+            for t in [0.0, 0.3, 0.6, 0.85] {
+                let (strips, _) = genie(PLACE, button, edge, t, 200);
+                let lines = GenieLines::new(PLACE, button, edge, t);
+                for s in &strips {
+                    let d = s.dst;
+                    let (mid, l, r) =
+                        if edge.rows() { ((d.t + d.b) / 2.0, d.l, d.r) } else { ((d.l + d.r) / 2.0, d.t, d.b) };
+                    let line = lines.at(mid).expect("a line where a slice is");
+                    assert!(close(line.l, l) && close(line.r, r), "{edge:?} {t}");
+                    // The same share of the window (the slice's middle).
+                    let want = (s.from + s.to) / 2.0;
+                    assert!((line.from - want).abs() < 0.01, "{edge:?} {t}: {} vs {want}", line.from);
+                }
+            }
+        }
+        // Outside the window: nothing.
+        let lines = GenieLines::new(PLACE, BUTTON, Edge::Bottom, 0.0);
+        assert!(lines.at(PLACE.t - 5.0).is_none() && lines.at(PLACE.b + 5.0).is_none());
+        assert_eq!(lines.at(PLACE.t + 0.5).map(|l| (l.l, l.r)), Some((PLACE.l, PLACE.r)));
     }
 
     #[test]
