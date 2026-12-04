@@ -475,6 +475,30 @@ const ICON_STEPS: [f32; 5] = [0.65, 0.85, 1.0, 1.4, 1.9];
 /// How long a refresh shows as busy at least, so it can be seen.
 const BUSY_MIN: std::time::Duration = std::time::Duration::from_millis(600);
 const TIMER_BUSY: usize = 7;
+/// Pages the list again while a press on the scrollbar's track is held.
+const TIMER_PAGE: usize = 8;
+/// How far in from the list's right edge the scrollbar can be grabbed.
+const SB_GRAB: f32 = 14.0;
+
+/// The scrollbar's thumb in a track `track` long, for a list that scrolls
+/// `maxs` further than shows, at `scroll`: where it starts (from the track's
+/// top) and how long it is.
+fn thumb_span(track: f32, maxs: f32, scroll: f32) -> (f32, f32) {
+    let thumb = (track * track / (track + maxs.max(0.0))).max(30.0).min(track);
+    let at = if maxs > 0.0 { (track - thumb) * (scroll / maxs).clamp(0.0, 1.0) } else { 0.0 };
+    (at, thumb)
+}
+
+/// Where the list scrolls to with the thumb dragged `dy` from where it was
+/// when the list was at `from`: the thumb stays under the pointer.
+fn thumb_drag(track: f32, maxs: f32, from: f32, dy: f32) -> f32 {
+    let (_, thumb) = thumb_span(track, maxs, 0.0);
+    let room = track - thumb;
+    if room <= 0.0 || maxs <= 0.0 {
+        return from.clamp(0.0, maxs.max(0.0));
+    }
+    (from + dy * maxs / room).clamp(0.0, maxs)
+}
 
 const COLS: [(&str, f32); 4] = [("Name", 0.0), ("Date modified", 170.0), ("Type", 170.0), ("Size", 100.0)];
 /// The Recycle Bin's columns, as Explorer's first four: Name, Original Location, Date Deleted, Size.
@@ -530,6 +554,8 @@ enum Hit {
     Item(usize),
     /// The details pane.
     Pane,
+    /// The list's scrollbar (there only while there's more than fits).
+    ScrollBar,
     Empty,
 }
 
@@ -807,6 +833,12 @@ struct State {
     /// A press on an item that may become a drag out: where, which item, and
     /// what letting go without dragging does to the selection.
     press: Option<(f32, f32, usize, Release)>,
+    /// The scrollbar's thumb being dragged: where the press was (y) and the
+    /// scroll then.
+    sb_drag: Option<(f32, f32)>,
+    /// A press held on the scrollbar's track, above or below the thumb: where
+    /// the pointer is on it (y). The list pages towards it.
+    sb_page: Option<f32>,
     rename: Option<(HWND, String)>,
     last_click: Option<(usize, Instant)>,
     side: Vec<(char, String, Loc)>,
@@ -1242,6 +1274,68 @@ impl State {
         (self.content_height() - visible).max(0.0)
     }
 
+    /// The scrollbar: its track (top and length) and its thumb (top and
+    /// length), in window units. None while everything fits.
+    fn scrollbar(&self) -> Option<(f32, f32, f32, f32)> {
+        let maxs = self.max_scroll();
+        if maxs <= 0.0 {
+            return None;
+        }
+        let (_, cy0, _, chh) = self.content();
+        let top = self.rows_top();
+        let track = chh - (top - cy0);
+        let (at, thumb) = thumb_span(track, maxs, self.t().scroll);
+        Some((top, track, top + at, thumb))
+    }
+
+    /// Where the list is going: the end of a glide still on its way, else
+    /// where it is.
+    fn scroll_goal(&self) -> f32 {
+        match self.motion.glide {
+            Some(g) if g.tab == self.cur && g.set == self.t().scroll => g.goal,
+            _ => self.t().scroll,
+        }
+    }
+
+    /// A page of the list towards `y` on the scrollbar's track (a press held
+    /// there), as Windows' scrollbars do. False once the thumb has reached it.
+    fn page_toward(&mut self, y: f32) -> bool {
+        let Some((top, track, _, _)) = self.scrollbar() else { return false };
+        let base = self.scroll_goal();
+        let (at, thumb) = thumb_span(track, self.max_scroll(), base);
+        let to = if y < top + at {
+            base - track
+        } else if y >= top + at + thumb {
+            base + track
+        } else {
+            return false;
+        };
+        self.scroll_to(to);
+        true
+    }
+
+    /// The press on the scrollbar's track is still held: another page.
+    fn page_tick(&mut self) {
+        // Let go somewhere the window didn't hear of (another window took
+        // the mouse): stop, rather than paging on to the end.
+        let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        match self.sb_page {
+            Some(y) if held => {
+                self.page_toward(y);
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_PAGE, 50, None);
+                }
+            }
+            _ => {
+                self.sb_page = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PAGE);
+                }
+                appwin::redraw(self.hwnd);
+            }
+        }
+    }
+
     fn set_title(&self) {
         let t = format!("{} \u{2014} Files", self.t().loc.title());
         unsafe {
@@ -1469,7 +1563,12 @@ impl State {
 
     /// What's under the pointer again, after the list moved under it.
     fn rehover(&mut self) {
-        if self.band.is_some() || self.press.is_some() || self.col_drag.is_some() {
+        if self.band.is_some()
+            || self.press.is_some()
+            || self.col_drag.is_some()
+            || self.sb_drag.is_some()
+            || self.sb_page.is_some()
+        {
             return;
         }
         let mut pt = POINT::default();
@@ -2811,6 +2910,11 @@ impl State {
             }
             return None;
         }
+        if let Some((top, track, _, _)) = self.scrollbar() {
+            if x >= x0 + cw - SB_GRAB && y >= top && y < top + track {
+                return Some(Hit::ScrollBar);
+            }
+        }
         let scroll = self.t().scroll;
         for pos in self.visible() {
             let (ix, iy, iw, ih) = self.item_rect(pos);
@@ -3508,13 +3612,16 @@ impl State {
             p.rrect(l, tp, bw, bh, 0.0, accent.alpha(0.25));
             p.stroke_rrect(l + 0.5, tp + 0.5, bw - 1.0, bh - 1.0, 0.0, accent, 1.0);
         }
-        // Scrollbar: Windows 11's thin one.
-        let maxs = self.max_scroll();
-        if maxs > 0.0 {
-            let track = chh - (top - cy0);
-            let thumb = (track * track / (track + maxs)).max(30.0);
-            let ty_ = top + (track - thumb) * (scroll / maxs);
-            p.rrect(x0 + cw - 7.0, ty_ + 2.0, 3.0, thumb - 4.0, 1.5, pal.scroll);
+        // Scrollbar: Windows 11's thin one, wider on a faint track while the
+        // pointer is on it or it's held.
+        if let Some((sb_top, track, ty_, thumb)) = self.scrollbar() {
+            let wide = hov == Some(Hit::ScrollBar) || self.sb_drag.is_some() || self.sb_page.is_some();
+            if wide {
+                p.rrect(x0 + cw - 12.0, sb_top, 12.0, track, 0.0, pal.hover);
+                p.rrect(x0 + cw - 9.0, ty_ + 2.0, 6.0, thumb - 4.0, 3.0, pal.scroll);
+            } else {
+                p.rrect(x0 + cw - 7.0, ty_ + 2.0, 3.0, thumb - 4.0, 1.5, pal.scroll);
+            }
         }
         p.unclip();
 
@@ -3854,6 +3961,25 @@ impl State {
                     SetCapture(self.hwnd);
                 }
             }
+            Some(Hit::ScrollBar) => {
+                if let Some((_, _, ty_, thumb)) = self.scrollbar() {
+                    if y >= ty_ && y < ty_ + thumb {
+                        // The thumb: the list follows it, straight away.
+                        self.motion.glide = None;
+                        self.sb_drag = Some((y, self.t().scroll));
+                    } else {
+                        // The track: a page that way, and more while it's held.
+                        self.sb_page = Some(y);
+                        self.page_toward(y);
+                        unsafe {
+                            SetTimer(Some(self.hwnd), TIMER_PAGE, 400, None);
+                        }
+                    }
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
+            }
             Some(Hit::Pane) | None => {}
         }
         appwin::redraw(self.hwnd);
@@ -3875,6 +4001,24 @@ impl State {
                 }
             }
             appwin::redraw(self.hwnd);
+            return false;
+        }
+        if let Some((from_y, from)) = self.sb_drag {
+            if let Some((_, track, _, _)) = self.scrollbar() {
+                let maxs = self.max_scroll();
+                // On whole pixels, as the glide keeps it, so text stays sharp.
+                let k = appwin::scale(self.hwnd);
+                let to = ((thumb_drag(track, maxs, from, y - from_y) * k).round() / k).clamp(0.0, maxs);
+                if to != self.t().scroll {
+                    self.motion.glide = None;
+                    self.tab().scroll = to;
+                    appwin::redraw(self.hwnd);
+                }
+            }
+            return false;
+        }
+        if self.sb_page.is_some() {
+            self.sb_page = Some(y);
             return false;
         }
         if let Some((px, py, _, _)) = self.press {
@@ -3937,9 +4081,19 @@ impl State {
         if self.band.take().is_some() {
             appwin::redraw(self.hwnd);
         }
+        let paged = self.sb_page.take().is_some();
+        if paged {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PAGE);
+            }
+        }
+        if self.sb_drag.take().is_some() || paged {
+            appwin::redraw(self.hwnd);
+        }
         unsafe {
             let _ = ReleaseCapture();
         }
+        self.rehover();
     }
 
     fn on_right(&mut self, x: f32, y: f32) {
@@ -4035,10 +4189,7 @@ impl State {
         let row = if self.view == View::Details { self.row_h() } else { ROW_H };
         let step = delta as f32 / 120.0 * row * 3.0;
         // Wheel turns add up while the list is still gliding.
-        let base = match self.motion.glide {
-            Some(g) if g.tab == self.cur && g.set == self.t().scroll => g.goal,
-            _ => self.t().scroll,
-        };
+        let base = self.scroll_goal();
         let to = (base - step).clamp(0.0, m);
         if self.motion.on {
             self.scroll_to(to);
@@ -4430,7 +4581,7 @@ fn spot_at(s: &State, pt: &POINTL) -> Option<Spot> {
             let item = t.items.get(i)?;
             Some(Spot::Item(pos, item.path.clone(), item.folder))
         }
-        Hit::Empty | Hit::Header(_) | Hit::HeaderEdge(_) => here(),
+        Hit::Empty | Hit::Header(_) | Hit::HeaderEdge(_) | Hit::ScrollBar => here(),
         Hit::Side(i) => shell_name(&s.side.get(i)?.2).map(|n| Spot::Side(i, n)),
         Hit::Crumb(i) => {
             let (_, loc) = crumbs(&s.t().loc).into_iter().nth(i)?;
@@ -4911,6 +5062,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER if wp.0 == TIMER_BUSY => {
             with(|s| s.tick());
         }
+        WM_TIMER if wp.0 == TIMER_PAGE => {
+            with(|s| s.page_tick());
+            return LRESULT(0);
+        }
         WM_XBUTTONUP => {
             let back = (wp.0 >> 16) & 0xFFFF == 1;
             with(|s| if back { s.back() } else { s.forward() });
@@ -5018,6 +5173,8 @@ pub fn run(start: Option<String>) {
                 hovered: None,
                 band: None,
                 press: None,
+                sb_drag: None,
+                sb_page: None,
                 rename: None,
                 last_click: None,
                 side: sidebar(&pins),
@@ -5118,6 +5275,33 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thumb_spans_the_track() {
+        // At the top, the thumb starts at the top; at the end, it ends at the end.
+        let (at, thumb) = thumb_span(600.0, 1400.0, 0.0);
+        assert_eq!(at, 0.0);
+        assert!((thumb - 180.0).abs() < 0.01);
+        let (at, thumb) = thumb_span(600.0, 1400.0, 1400.0);
+        assert!((at + thumb - 600.0).abs() < 0.01);
+        // A very long list still has a thumb that can be grabbed.
+        assert_eq!(thumb_span(600.0, 1.0e6, 0.0).1, 30.0);
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_the_list() {
+        // Dragging the thumb the whole free length of the track goes from the top to the end.
+        let (_, thumb) = thumb_span(600.0, 1400.0, 0.0);
+        assert!((thumb_drag(600.0, 1400.0, 0.0, 600.0 - thumb) - 1400.0).abs() < 0.01);
+        // Halfway is halfway, and it goes back up as well as down.
+        assert!((thumb_drag(600.0, 1400.0, 0.0, (600.0 - thumb) / 2.0) - 700.0).abs() < 0.01);
+        assert!((thumb_drag(600.0, 1400.0, 700.0, -(600.0 - thumb) / 2.0)).abs() < 0.01);
+        // Past either end, it stops there.
+        assert_eq!(thumb_drag(600.0, 1400.0, 0.0, 5000.0), 1400.0);
+        assert_eq!(thumb_drag(600.0, 1400.0, 700.0, -5000.0), 0.0);
+        // Nothing to scroll: it stays put.
+        assert_eq!(thumb_drag(600.0, 0.0, 0.0, 100.0), 0.0);
+    }
 
     #[test]
     fn the_list_glides_and_arrives() {

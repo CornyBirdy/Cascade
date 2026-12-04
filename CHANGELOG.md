@@ -8,6 +8,7 @@ Settings > Updates > What's new opens the list.
 
 **Fixed**
 - **Folder sizes in Files are the real total** (untested on Windows): a folder could say 12.9 KB with a 1 GB file inside, because the size came only from instant search's index, which can miss a file that was written or grown since it last looked. The index now gives a quick first answer, and every folder is then added up from its files on a background thread (the window never waits) and that total replaces it. A folder with no answer yet shows *Calculating...* in the Size column and the details pane.
+- **Files' scrollbar can be dragged** (untested on Windows): the scrollbar at the right of the list was only drawn, so pressing on it started a selection box instead, and dragging it did nothing. Now, as in Explorer, dragging the thumb scrolls the list with it (straight away, no glide), clicking above or below the thumb scrolls a page that way and keeps paging while it's held, and the bar widens on a faint track while the pointer is on it. Works in Details and Icons views; the mouse wheel is unchanged.
 
 ## 2026-12-03
 
