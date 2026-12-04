@@ -28,7 +28,7 @@ pub struct Progress {
     /// job over several files reports each file's own 0 to 1 here, so the
     /// time left is worked out over the whole job rather than the file.
     pub span: Option<(f32, f32)>,
-    eta: Eta,
+    pub(super) eta: Eta,
 }
 
 impl Progress {
@@ -42,7 +42,7 @@ impl Progress {
 /// Time left, worked out from how fast the job has gone so far and smoothed
 /// so the figure drifts down rather than jumping about.
 #[derive(Default)]
-struct Eta {
+pub(super) struct Eta {
     began: Option<std::time::Instant>,
     /// (seconds since it began, how far) at the last report.
     last: Option<(f64, f32)>,
@@ -96,7 +96,7 @@ impl Eta {
 fn left_text(secs: f64) -> String {
     let s = secs.round().max(1.0) as u64;
     if s < 45 {
-        format!("about {} sec", (s + 4) / 5 * 5)
+        format!("about {} sec", s.div_ceil(5) * 5)
     } else if s < 90 {
         "about 1 min".into()
     } else if s < 3600 {
