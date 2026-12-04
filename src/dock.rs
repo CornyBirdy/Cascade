@@ -553,13 +553,13 @@ fn app_window(h: HWND, own_pid: u32, any_desktop: bool) -> bool {
         if GetWindowTextLengthW(h) == 0 || cloaked != 0 {
             return false;
         }
-        let mut class = [0u16; 64];
-        let n = GetClassNameW(h, &mut class) as usize;
-        let class = String::from_utf16_lossy(&class[..n]);
+        let class = window_class(h);
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
-        // Cascade's own settings and snip editor windows are normal app windows.
-        if pid == own_pid && !matches!(class.as_str(), "CascadeSettings" | "CascadeSnipEditor") {
+        // Cascade's own settings and snip editor windows are normal app
+        // windows, and so is the progress of a copy started on the desktop
+        // (it's Files', see `own_app_of`).
+        if pid == own_pid && !matches!(class.as_str(), "CascadeSettings" | "CascadeSnipEditor" | PROGRESS_CLASS) {
             return false;
         }
         !matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
@@ -630,14 +630,31 @@ pub fn window_app_id(h: HWND) -> Option<String> {
     }
 }
 
+/// The class of Windows' copy, move and delete progress window (the one
+/// `IFileOperation`, a shell "paste" or a drop puts up). Windows opens it in
+/// the process that asked for the copy, so a copy in Files is a window of
+/// Cascade.exe with no app id of its own.
+const PROGRESS_CLASS: &str = "OperationStatusWindow";
+
+/// `h`'s window class.
+fn window_class(h: HWND) -> String {
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(h, &mut class) } as usize;
+    String::from_utf16_lossy(&class[..n])
+}
+
 /// One of Cascade's own apps (Files, Photos...) as its own app, not "Cascade".
 fn own_app_of(h: HWND, path: &str) -> Option<String> {
     let own = std::env::current_exe().ok()?;
     if !own.to_string_lossy().eq_ignore_ascii_case(path) {
         return None;
     }
-    let aumid = app_user_model_id(h)?;
-    crate::appwin::own_app(&aumid).map(|_| crate::appwin::own_app_id(&aumid))
+    if let Some(aumid) = app_user_model_id(h).filter(|a| crate::appwin::own_app(a).is_some()) {
+        return Some(crate::appwin::own_app_id(&aumid));
+    }
+    // A copy, move or delete's progress is Files', wherever in Cascade it was
+    // started (Files, the desktop), as Explorer's is File Explorer's.
+    (window_class(h) == PROGRESS_CLASS).then(|| crate::appwin::own_app_id("Cascade.Files"))
 }
 
 pub(crate) fn app_user_model_id(h: HWND) -> Option<String> {

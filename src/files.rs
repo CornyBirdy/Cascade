@@ -475,6 +475,30 @@ const ICON_STEPS: [f32; 5] = [0.65, 0.85, 1.0, 1.4, 1.9];
 /// How long a refresh shows as busy at least, so it can be seen.
 const BUSY_MIN: std::time::Duration = std::time::Duration::from_millis(600);
 const TIMER_BUSY: usize = 7;
+/// Pages the list again while a press on the scrollbar's track is held.
+const TIMER_PAGE: usize = 8;
+/// How far in from the list's right edge the scrollbar can be grabbed.
+const SB_GRAB: f32 = 14.0;
+
+/// The scrollbar's thumb in a track `track` long, for a list that scrolls
+/// `maxs` further than shows, at `scroll`: where it starts (from the track's
+/// top) and how long it is.
+fn thumb_span(track: f32, maxs: f32, scroll: f32) -> (f32, f32) {
+    let thumb = (track * track / (track + maxs.max(0.0))).max(30.0).min(track);
+    let at = if maxs > 0.0 { (track - thumb) * (scroll / maxs).clamp(0.0, 1.0) } else { 0.0 };
+    (at, thumb)
+}
+
+/// Where the list scrolls to with the thumb dragged `dy` from where it was
+/// when the list was at `from`: the thumb stays under the pointer.
+fn thumb_drag(track: f32, maxs: f32, from: f32, dy: f32) -> f32 {
+    let (_, thumb) = thumb_span(track, maxs, 0.0);
+    let room = track - thumb;
+    if room <= 0.0 || maxs <= 0.0 {
+        return from.clamp(0.0, maxs.max(0.0));
+    }
+    (from + dy * maxs / room).clamp(0.0, maxs)
+}
 
 const COLS: [(&str, f32); 4] = [("Name", 0.0), ("Date modified", 170.0), ("Type", 170.0), ("Size", 100.0)];
 /// The Recycle Bin's columns, as Explorer's first four: Name, Original Location, Date Deleted, Size.
@@ -530,6 +554,8 @@ enum Hit {
     Item(usize),
     /// The details pane.
     Pane,
+    /// The list's scrollbar (there only while there's more than fits).
+    ScrollBar,
     Empty,
 }
 
@@ -807,6 +833,12 @@ struct State {
     /// A press on an item that may become a drag out: where, which item, and
     /// what letting go without dragging does to the selection.
     press: Option<(f32, f32, usize, Release)>,
+    /// The scrollbar's thumb being dragged: where the press was (y) and the
+    /// scroll then.
+    sb_drag: Option<(f32, f32)>,
+    /// A press held on the scrollbar's track, above or below the thumb: where
+    /// the pointer is on it (y). The list pages towards it.
+    sb_page: Option<f32>,
     rename: Option<(HWND, String)>,
     last_click: Option<(usize, Instant)>,
     side: Vec<(char, String, Loc)>,
@@ -838,6 +870,8 @@ struct State {
     /// What can be undone and redone (renames and new items).
     undo: Vec<Undo>,
     redo: Vec<Undo>,
+    /// A line the status bar shows for a few seconds (what Ctrl+Z did or couldn't).
+    note: Option<String>,
     /// Explorer's colours (light or dark, as Windows' app mode is) and type.
     pal: Pal,
     ty: Type,
@@ -858,7 +892,19 @@ enum Undo {
     Created(String),
     /// Items renamed together by Bulk rename: (where it was, where it is now) each.
     Bulk(Vec<(String, String)>),
+    /// Items sent to the Recycle Bin: (where each was, the bin's own name for it).
+    Recycled(Vec<(String, String)>),
+    /// Items deleted for good: nothing to bring back (a marker, so Ctrl+Z says so).
+    Permanent(usize),
 }
+
+/// What a Ctrl+Z restore from the Recycle Bin brought back (read after `RESTORED`).
+struct Restored {
+    back: Vec<(String, String)>,
+    failed: usize,
+}
+
+static RESTORED_Q: Mutex<Vec<Restored>> = Mutex::new(Vec::new());
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -882,6 +928,11 @@ static SIZES: Mutex<Vec<(u32, String, u64)>> = Mutex::new(Vec::new());
 /// The listing whose folders are being sized (an older sizing stops).
 static SIZING: AtomicU32 = AtomicU32::new(0);
 const SIZED: u32 = WM_APP + 105;
+/// A delete from this window has finished (see `deskicons::delete_tracked`).
+const DELETED: u32 = WM_APP + 106;
+/// A Ctrl+Z restore from the Recycle Bin has finished.
+const RESTORED: u32 = WM_APP + 107;
+const TIMER_NOTE: usize = 8;
 static NEXT_GEN: AtomicU32 = AtomicU32::new(1);
 /// The folder being watched for changes (its generation; a newer one stops the old watcher).
 static WATCH_GEN: AtomicU32 = AtomicU32::new(0);
@@ -1223,6 +1274,68 @@ impl State {
         (self.content_height() - visible).max(0.0)
     }
 
+    /// The scrollbar: its track (top and length) and its thumb (top and
+    /// length), in window units. None while everything fits.
+    fn scrollbar(&self) -> Option<(f32, f32, f32, f32)> {
+        let maxs = self.max_scroll();
+        if maxs <= 0.0 {
+            return None;
+        }
+        let (_, cy0, _, chh) = self.content();
+        let top = self.rows_top();
+        let track = chh - (top - cy0);
+        let (at, thumb) = thumb_span(track, maxs, self.t().scroll);
+        Some((top, track, top + at, thumb))
+    }
+
+    /// Where the list is going: the end of a glide still on its way, else
+    /// where it is.
+    fn scroll_goal(&self) -> f32 {
+        match self.motion.glide {
+            Some(g) if g.tab == self.cur && g.set == self.t().scroll => g.goal,
+            _ => self.t().scroll,
+        }
+    }
+
+    /// A page of the list towards `y` on the scrollbar's track (a press held
+    /// there), as Windows' scrollbars do. False once the thumb has reached it.
+    fn page_toward(&mut self, y: f32) -> bool {
+        let Some((top, track, _, _)) = self.scrollbar() else { return false };
+        let base = self.scroll_goal();
+        let (at, thumb) = thumb_span(track, self.max_scroll(), base);
+        let to = if y < top + at {
+            base - track
+        } else if y >= top + at + thumb {
+            base + track
+        } else {
+            return false;
+        };
+        self.scroll_to(to);
+        true
+    }
+
+    /// The press on the scrollbar's track is still held: another page.
+    fn page_tick(&mut self) {
+        // Let go somewhere the window didn't hear of (another window took
+        // the mouse): stop, rather than paging on to the end.
+        let held = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0;
+        match self.sb_page {
+            Some(y) if held => {
+                self.page_toward(y);
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_PAGE, 50, None);
+                }
+            }
+            _ => {
+                self.sb_page = None;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PAGE);
+                }
+                appwin::redraw(self.hwnd);
+            }
+        }
+    }
+
     fn set_title(&self) {
         let t = format!("{} \u{2014} Files", self.t().loc.title());
         unsafe {
@@ -1450,7 +1563,12 @@ impl State {
 
     /// What's under the pointer again, after the list moved under it.
     fn rehover(&mut self) {
-        if self.band.is_some() || self.press.is_some() || self.col_drag.is_some() {
+        if self.band.is_some()
+            || self.press.is_some()
+            || self.col_drag.is_some()
+            || self.sb_drag.is_some()
+            || self.sb_page.is_some()
+        {
             return;
         }
         let mut pt = POINT::default();
@@ -1741,6 +1859,18 @@ impl State {
     /// Ctrl+Z: takes back the last rename or new item.
     fn undo(&mut self) {
         let Some(last) = self.undo.pop() else { return };
+        match &last {
+            Undo::Permanent(n) => {
+                let what = if *n == 1 { "An item was".to_string() } else { format!("{n} items were") };
+                self.say(format!("Can't undo: {what} deleted permanently"));
+                return;
+            }
+            Undo::Recycled(pairs) => {
+                self.restore_from_bin(pairs.clone());
+                return;
+            }
+            _ => {}
+        }
         let done = match &last {
             Undo::Rename(from, to) => {
                 let ok = !std::path::Path::new(from).exists() && std::fs::rename(to, from).is_ok();
@@ -1750,6 +1880,7 @@ impl State {
                 let back = crate::renamer::apply(&crate::renamer::reversed(pairs));
                 (!back.done.is_empty()).then(|| Undo::Bulk(crate::renamer::reversed(&back.done)))
             }
+            Undo::Recycled(_) | Undo::Permanent(_) => None,
             Undo::Created(path) => {
                 let p = std::path::Path::new(path);
                 // Only what's still empty goes, so nothing put in it since is lost.
@@ -1770,6 +1901,12 @@ impl State {
     /// Ctrl+Y: does again what Ctrl+Z took back.
     fn redo_last(&mut self) {
         let Some(last) = self.redo.pop() else { return };
+        if let Undo::Recycled(pairs) = &last {
+            // Deleting them again (a new Recycle Bin entry each, found when it's done).
+            let paths: Vec<String> = pairs.iter().map(|(o, _)| o.clone()).collect();
+            crate::deskicons::delete_tracked(self.hwnd, &paths, false, true, DELETED);
+            return;
+        }
         let done = match &last {
             Undo::Rename(from, to) => {
                 let ok = !std::path::Path::new(to).exists() && std::fs::rename(from, to).is_ok();
@@ -1779,6 +1916,7 @@ impl State {
                 let again = crate::renamer::apply(pairs);
                 (!again.done.is_empty()).then_some(Undo::Bulk(again.done))
             }
+            Undo::Recycled(_) | Undo::Permanent(_) => None,
             Undo::Created(path) => {
                 let p = std::path::Path::new(path);
                 let ok = !p.exists()
@@ -1794,6 +1932,78 @@ impl State {
             self.undo.push(d);
             self.load();
         }
+    }
+
+    /// Shows `text` in the status bar for a few seconds.
+    fn say(&mut self, text: String) {
+        self.note = Some(text);
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_NOTE, 7000, None);
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    /// Ctrl+Z on a delete: puts the items back from the Recycle Bin, where
+    /// they were (Windows asks about any clash), on a thread of its own.
+    fn restore_from_bin(&mut self, pairs: Vec<(String, String)>) {
+        let hwnd = self.hwnd.0 as isize;
+        self.say("Restoring from the Recycle Bin\u{2026}".into());
+        std::thread::spawn(move || {
+            let bins: Vec<String> = pairs.iter().map(|(_, b)| b.clone()).collect();
+            crate::deskicons::bin_restore(HWND(hwnd as *mut _), &bins);
+            let (back, lost): (Vec<_>, Vec<_>) =
+                pairs.into_iter().partition(|(o, _)| std::path::Path::new(o).exists());
+            RESTORED_Q.lock().unwrap_or_else(|e| e.into_inner()).push(Restored { back, failed: lost.len() });
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), RESTORED, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// A restore finished: what came back can be deleted again with Ctrl+Y.
+    fn restored(&mut self) {
+        let queue = std::mem::take(&mut *RESTORED_Q.lock().unwrap_or_else(|e| e.into_inner()));
+        for r in queue {
+            let n = r.back.len();
+            let text = match (n, r.failed) {
+                (0, f) => format!(
+                    "Couldn't restore {}: emptied from the Recycle Bin, or the name is taken",
+                    if f == 1 { "the item".to_string() } else { format!("{f} items") }
+                ),
+                (n, 0) => format!("Restored {n} item{}", if n == 1 { "" } else { "s" }),
+                (n, f) => format!("Restored {n}, but {f} couldn't be (emptied from the Recycle Bin, or the name is taken)"),
+            };
+            if n > 0 {
+                self.redo.push(Undo::Recycled(r.back));
+            }
+            self.say(text);
+        }
+        self.load();
+    }
+
+    /// A delete finished: Recycle Bin ones are put on the undo list, for-good ones noted as not undoable.
+    fn deleted(&mut self) {
+        for r in crate::deskicons::take_delete_reports() {
+            let n = r.recycled.len();
+            if n > 0 {
+                self.undo.push(Undo::Recycled(r.recycled));
+            }
+            if r.permanent > 0 {
+                self.undo.push(Undo::Permanent(r.permanent));
+                let p = r.permanent;
+                self.say(format!(
+                    "{p} item{} deleted permanently (can't be undone)",
+                    if p == 1 { "" } else { "s" }
+                ));
+            }
+            if !r.redo {
+                self.redo.clear();
+            }
+            if r.redo && n == 0 {
+                self.say("Couldn't delete them again".into());
+            }
+        }
+        self.load();
     }
 
     fn up(&mut self) {
@@ -1830,9 +2040,10 @@ impl State {
     }
 
     /// Works out how big each folder in the current one is, as TreeSize
-    /// does: at once from the instant-search index when it's running (it
-    /// keeps every folder's total), else by adding up each folder's files
-    /// in the background, one folder at a time, biggest news first.
+    /// does: a first answer at once from the instant-search index when it's
+    /// running, then the true total of each folder's files added up in the
+    /// background, one folder at a time. Until a folder has an answer it
+    /// shows "Calculating...".
     fn size_folders(&mut self) {
         let t = self.t();
         let Some(dir) = t.loc.dir() else { return };
@@ -1860,8 +2071,10 @@ impl State {
                         post(format!("{base}\\{name}"), size);
                     }
                 }
-                return;
             }
+            // The index is only a quick first answer (it can miss a file that
+            // grew or was added since it last looked): every folder is then
+            // added up for real, and that total replaces the index's.
             for f in folders {
                 let mut total = 0u64;
                 let mut stack = vec![std::path::PathBuf::from(&f)];
@@ -2058,7 +2271,7 @@ impl State {
                 crate::deskicons::delete_then(self.hwnd, &paths, true, move || refresh_after(hwnd));
                 return;
             }
-            crate::deskicons::delete(self.hwnd, &paths, for_good);
+            crate::deskicons::delete_tracked(self.hwnd, &paths, for_good, false, DELETED);
         }
     }
 
@@ -2697,6 +2910,11 @@ impl State {
             }
             return None;
         }
+        if let Some((top, track, _, _)) = self.scrollbar() {
+            if x >= x0 + cw - SB_GRAB && y >= top && y < top + track {
+                return Some(Hit::ScrollBar);
+            }
+        }
         let scroll = self.t().scroll;
         for pos in self.visible() {
             let (ix, iy, iw, ih) = self.item_rect(pos);
@@ -3295,6 +3513,7 @@ impl State {
         crate::deskicons::cut_refresh();
         let cut_on = crate::deskicons::any_cut();
         let bin = self.in_bin();
+        let sizing = t.loc.dir().is_some();
         for (pos, bmp) in &pics.items {
             let i = t.order[*pos];
             let item = &t.items[i];
@@ -3318,6 +3537,7 @@ impl State {
                     let size = match (item.size, item.space) {
                         (_, Some((free, total))) => format!("{} free of {}", size_text(free), size_text(total)),
                         (Some(s), _) => size_text(s),
+                        (None, _) if item.folder && !bin && sizing => "Calculating...".to_string(),
                         _ => String::new(),
                     };
                     let cells =
@@ -3392,13 +3612,16 @@ impl State {
             p.rrect(l, tp, bw, bh, 0.0, accent.alpha(0.25));
             p.stroke_rrect(l + 0.5, tp + 0.5, bw - 1.0, bh - 1.0, 0.0, accent, 1.0);
         }
-        // Scrollbar: Windows 11's thin one.
-        let maxs = self.max_scroll();
-        if maxs > 0.0 {
-            let track = chh - (top - cy0);
-            let thumb = (track * track / (track + maxs)).max(30.0);
-            let ty_ = top + (track - thumb) * (scroll / maxs);
-            p.rrect(x0 + cw - 7.0, ty_ + 2.0, 3.0, thumb - 4.0, 1.5, pal.scroll);
+        // Scrollbar: Windows 11's thin one, wider on a faint track while the
+        // pointer is on it or it's held.
+        if let Some((sb_top, track, ty_, thumb)) = self.scrollbar() {
+            let wide = hov == Some(Hit::ScrollBar) || self.sb_drag.is_some() || self.sb_page.is_some();
+            if wide {
+                p.rrect(x0 + cw - 12.0, sb_top, 12.0, track, 0.0, pal.hover);
+                p.rrect(x0 + cw - 9.0, ty_ + 2.0, 6.0, thumb - 4.0, 3.0, pal.scroll);
+            } else {
+                p.rrect(x0 + cw - 7.0, ty_ + 2.0, 3.0, thumb - 4.0, 1.5, pal.scroll);
+            }
         }
         p.unclip();
 
@@ -3418,7 +3641,9 @@ impl State {
         }
         let sel = t.selected();
         let n = t.order.len();
-        let mut parts = vec![if busy {
+        let mut parts = vec![if let Some(note) = &self.note {
+            note.clone()
+        } else if busy {
             "Refreshing\u{2026}".to_string()
         } else {
             format!("{n} item{}", if n == 1 { "" } else { "s" })
@@ -3507,6 +3732,9 @@ impl State {
                 let size = match (item.size, item.space) {
                     (_, Some((free, total))) => format!("{} free of {}", size_text(free), size_text(total)),
                     (Some(s), _) => size_text(s),
+                    (None, _) if item.folder && t.loc.dir().is_some() && !self.in_bin() => {
+                        "Calculating...".to_string()
+                    }
                     _ => String::new(),
                 };
                 line("Type", &item.kind, &mut y);
@@ -3733,6 +3961,25 @@ impl State {
                     SetCapture(self.hwnd);
                 }
             }
+            Some(Hit::ScrollBar) => {
+                if let Some((_, _, ty_, thumb)) = self.scrollbar() {
+                    if y >= ty_ && y < ty_ + thumb {
+                        // The thumb: the list follows it, straight away.
+                        self.motion.glide = None;
+                        self.sb_drag = Some((y, self.t().scroll));
+                    } else {
+                        // The track: a page that way, and more while it's held.
+                        self.sb_page = Some(y);
+                        self.page_toward(y);
+                        unsafe {
+                            SetTimer(Some(self.hwnd), TIMER_PAGE, 400, None);
+                        }
+                    }
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
+            }
             Some(Hit::Pane) | None => {}
         }
         appwin::redraw(self.hwnd);
@@ -3754,6 +4001,24 @@ impl State {
                 }
             }
             appwin::redraw(self.hwnd);
+            return false;
+        }
+        if let Some((from_y, from)) = self.sb_drag {
+            if let Some((_, track, _, _)) = self.scrollbar() {
+                let maxs = self.max_scroll();
+                // On whole pixels, as the glide keeps it, so text stays sharp.
+                let k = appwin::scale(self.hwnd);
+                let to = ((thumb_drag(track, maxs, from, y - from_y) * k).round() / k).clamp(0.0, maxs);
+                if to != self.t().scroll {
+                    self.motion.glide = None;
+                    self.tab().scroll = to;
+                    appwin::redraw(self.hwnd);
+                }
+            }
+            return false;
+        }
+        if self.sb_page.is_some() {
+            self.sb_page = Some(y);
             return false;
         }
         if let Some((px, py, _, _)) = self.press {
@@ -3816,9 +4081,19 @@ impl State {
         if self.band.take().is_some() {
             appwin::redraw(self.hwnd);
         }
+        let paged = self.sb_page.take().is_some();
+        if paged {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PAGE);
+            }
+        }
+        if self.sb_drag.take().is_some() || paged {
+            appwin::redraw(self.hwnd);
+        }
         unsafe {
             let _ = ReleaseCapture();
         }
+        self.rehover();
     }
 
     fn on_right(&mut self, x: f32, y: f32) {
@@ -3914,10 +4189,7 @@ impl State {
         let row = if self.view == View::Details { self.row_h() } else { ROW_H };
         let step = delta as f32 / 120.0 * row * 3.0;
         // Wheel turns add up while the list is still gliding.
-        let base = match self.motion.glide {
-            Some(g) if g.tab == self.cur && g.set == self.t().scroll => g.goal,
-            _ => self.t().scroll,
-        };
+        let base = self.scroll_goal();
         let to = (base - step).clamp(0.0, m);
         if self.motion.on {
             self.scroll_to(to);
@@ -4309,7 +4581,7 @@ fn spot_at(s: &State, pt: &POINTL) -> Option<Spot> {
             let item = t.items.get(i)?;
             Some(Spot::Item(pos, item.path.clone(), item.folder))
         }
-        Hit::Empty | Hit::Header(_) | Hit::HeaderEdge(_) => here(),
+        Hit::Empty | Hit::Header(_) | Hit::HeaderEdge(_) | Hit::ScrollBar => here(),
         Hit::Side(i) => shell_name(&s.side.get(i)?.2).map(|n| Spot::Side(i, n)),
         Hit::Crumb(i) => {
             let (_, loc) = crumbs(&s.t().loc).into_iter().nth(i)?;
@@ -4657,6 +4929,12 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         EDIT_KEY => {
             with(|s| s.on_edit_key(wp.0, lp.0 != 0));
         }
+        DELETED => {
+            with(|s| s.deleted());
+        }
+        RESTORED => {
+            with(|s| s.restored());
+        }
         crate::bulkrename::DONE => {
             with(|s| s.bulk_done());
         }
@@ -4772,8 +5050,21 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
             with(|s| s.on_wheel(delta));
         }
+        WM_TIMER if wp.0 == TIMER_NOTE => {
+            with(|s| {
+                unsafe {
+                    let _ = KillTimer(Some(s.hwnd), TIMER_NOTE);
+                }
+                s.note = None;
+                appwin::redraw(s.hwnd);
+            });
+        }
         WM_TIMER if wp.0 == TIMER_BUSY => {
             with(|s| s.tick());
+        }
+        WM_TIMER if wp.0 == TIMER_PAGE => {
+            with(|s| s.page_tick());
+            return LRESULT(0);
         }
         WM_XBUTTONUP => {
             let back = (wp.0 >> 16) & 0xFFFF == 1;
@@ -4801,6 +5092,13 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 /// `cascade.exe --files [folder]`.
 pub fn run(start: Option<String>) {
+    // Every window this process opens is Files' on Windows' taskbar, not
+    // "Cascade": above all the progress of a copy, move or delete, which
+    // Windows opens here with no app id of its own (Cascade's taskbar sees
+    // to that one itself, see `dock::own_app_of`).
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!("Cascade.Files"));
+    }
     appwin::init();
     let Ok(gfx) = Gfx::new() else { return };
     let ty = Type::new(&gfx);
@@ -4882,6 +5180,8 @@ pub fn run(start: Option<String>) {
                 hovered: None,
                 band: None,
                 press: None,
+                sb_drag: None,
+                sb_page: None,
                 rename: None,
                 last_click: None,
                 side: sidebar(&pins),
@@ -4900,6 +5200,7 @@ pub fn run(start: Option<String>) {
                 exts: store.exts,
                 undo: Vec::new(),
                 redo: Vec::new(),
+                note: None,
                 store,
                 pal: DARK,
                 ty,
@@ -4981,6 +5282,33 @@ fn pump() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thumb_spans_the_track() {
+        // At the top, the thumb starts at the top; at the end, it ends at the end.
+        let (at, thumb) = thumb_span(600.0, 1400.0, 0.0);
+        assert_eq!(at, 0.0);
+        assert!((thumb - 180.0).abs() < 0.01);
+        let (at, thumb) = thumb_span(600.0, 1400.0, 1400.0);
+        assert!((at + thumb - 600.0).abs() < 0.01);
+        // A very long list still has a thumb that can be grabbed.
+        assert_eq!(thumb_span(600.0, 1.0e6, 0.0).1, 30.0);
+    }
+
+    #[test]
+    fn dragging_the_thumb_scrolls_the_list() {
+        // Dragging the thumb the whole free length of the track goes from the top to the end.
+        let (_, thumb) = thumb_span(600.0, 1400.0, 0.0);
+        assert!((thumb_drag(600.0, 1400.0, 0.0, 600.0 - thumb) - 1400.0).abs() < 0.01);
+        // Halfway is halfway, and it goes back up as well as down.
+        assert!((thumb_drag(600.0, 1400.0, 0.0, (600.0 - thumb) / 2.0) - 700.0).abs() < 0.01);
+        assert!((thumb_drag(600.0, 1400.0, 700.0, -(600.0 - thumb) / 2.0)).abs() < 0.01);
+        // Past either end, it stops there.
+        assert_eq!(thumb_drag(600.0, 1400.0, 0.0, 5000.0), 1400.0);
+        assert_eq!(thumb_drag(600.0, 1400.0, 700.0, -5000.0), 0.0);
+        // Nothing to scroll: it stays put.
+        assert_eq!(thumb_drag(600.0, 0.0, 0.0, 100.0), 0.0);
+    }
 
     #[test]
     fn the_list_glides_and_arrives() {

@@ -1336,6 +1336,95 @@ pub fn delete_then(owner: HWND, paths: &[String], for_good: bool, done: impl FnO
     });
 }
 
+/// What one delete from Files left behind, for Ctrl+Z (see `delete_tracked`).
+pub struct DeleteReport {
+    /// It was a Ctrl+Y (doing a delete again), so the redo list stays.
+    pub redo: bool,
+    /// (where it was, the Recycle Bin's own name for it) for each item that is
+    /// now in the Recycle Bin.
+    pub recycled: Vec<(String, String)>,
+    /// How many went for good (Shift+Delete, too big for the bin, or no bin on that drive).
+    pub permanent: usize,
+}
+
+static REPORTS: std::sync::Mutex<Vec<DeleteReport>> = std::sync::Mutex::new(Vec::new());
+
+/// What finished deletes left, oldest first. Read after the message `delete_tracked` posts.
+pub fn take_delete_reports() -> Vec<DeleteReport> {
+    std::mem::take(&mut *REPORTS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// `delete`, then tells the window `notify` (a message with no arguments) what
+/// became of each item, so a Recycle Bin delete can be undone: the items that
+/// went, found in the Recycle Bin by where they came from.
+pub fn delete_tracked(owner: HWND, paths: &[String], for_good: bool, redo: bool, notify: u32) {
+    let paths_v: Vec<String> = paths.to_vec();
+    let hwnd = owner.0 as isize;
+    delete_then(owner, paths, for_good, move || {
+        let mut gone = Vec::new();
+        for p in &paths_v {
+            if regitem(p).is_some() {
+                continue;
+            }
+            if !std::path::Path::new(p).exists() {
+                gone.push(p.clone());
+            }
+        }
+        let mut recycled = if for_good || gone.is_empty() { Vec::new() } else { unsafe { bin_lookup(&gone) } };
+        // Only what the bin really holds counts as recycled.
+        recycled.retain(|(o, _)| gone.iter().any(|g| g.eq_ignore_ascii_case(o)));
+        let permanent = gone.len().saturating_sub(recycled.len());
+        REPORTS.lock().unwrap_or_else(|e| e.into_inner()).push(DeleteReport { redo, recycled, permanent });
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), notify, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// For each of the paths `originals` that's in the Recycle Bin (the newest
+/// copy if it has several): (where it was, the bin's own name for it).
+unsafe fn bin_lookup(originals: &[String]) -> Vec<(String, String)> {
+    let mut best: std::collections::HashMap<String, (u64, String)> = std::collections::HashMap::new();
+    let want: Vec<String> = originals.iter().map(|p| p.trim_end_matches('\\').to_lowercase()).collect();
+    let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) else {
+        return Vec::new();
+    };
+    let Ok(list) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return Vec::new() };
+    loop {
+        let mut batch = [None; 1];
+        let mut got = 0u32;
+        if list.Next(&mut batch, Some(&mut got)).is_err() || got == 0 {
+            break;
+        }
+        let Some(it) = batch[0].take() else { break };
+        let text = |kind| it.GetDisplayName(kind).ok().map(|p| p.to_string().unwrap_or_default());
+        let name = text(SIGDN_NORMALDISPLAY).unwrap_or_default();
+        let (mut orig, mut deleted) = (name.clone(), 0u64);
+        if let Ok(i2) = it.cast::<IShellItem2>() {
+            if !name.contains('\\') {
+                let dir = i2.GetString(&crate::filesio::PKEY_DELETED_FROM).ok().map(|p| p.to_string().unwrap_or_default());
+                orig = format!("{}\\{}", dir.unwrap_or_default().trim_end_matches('\\'), name);
+            }
+            if let Ok(ft) = i2.GetFileTime(&crate::filesio::PKEY_DATE_DELETED) {
+                deleted = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
+            }
+        }
+        let key = orig.trim_end_matches('\\').to_lowercase();
+        if !want.contains(&key) {
+            continue;
+        }
+        let bin_path = text(SIGDN_FILESYSPATH).filter(|s| !s.is_empty()).or_else(|| text(SIGDN_DESKTOPABSOLUTEPARSING));
+        let Some(bin_path) = bin_path else { continue };
+        if best.get(&key).is_none_or(|(d, _)| deleted >= *d) {
+            best.insert(key, (deleted, bin_path));
+        }
+    }
+    originals
+        .iter()
+        .filter_map(|o| best.get(&o.trim_end_matches('\\').to_lowercase()).map(|(_, b)| (o.clone(), b.clone())))
+        .collect()
+}
+
 /// Ctrl+V: what's on the clipboard, into the Desktop folder. On a thread of
 /// its own: the shell's paste is the whole copy, however long it takes.
 pub fn paste(owner: HWND) {
