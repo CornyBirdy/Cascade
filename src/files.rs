@@ -5092,6 +5092,13 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 /// `cascade.exe --files [folder]`.
 pub fn run(start: Option<String>) {
+    // Every window this process opens is Files' on Windows' taskbar, not
+    // "Cascade": above all the progress of a copy, move or delete, which
+    // Windows opens here with no app id of its own (Cascade's taskbar sees
+    // to that one itself, see `dock::own_app_of`).
+    unsafe {
+        let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(w!("Cascade.Files"));
+    }
     appwin::init();
     let Ok(gfx) = Gfx::new() else { return };
     let ty = Type::new(&gfx);
