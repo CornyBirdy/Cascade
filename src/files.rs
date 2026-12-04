@@ -838,6 +838,8 @@ struct State {
     /// What can be undone and redone (renames and new items).
     undo: Vec<Undo>,
     redo: Vec<Undo>,
+    /// A line the status bar shows for a few seconds (what Ctrl+Z did or couldn't).
+    note: Option<String>,
     /// Explorer's colours (light or dark, as Windows' app mode is) and type.
     pal: Pal,
     ty: Type,
@@ -858,7 +860,19 @@ enum Undo {
     Created(String),
     /// Items renamed together by Bulk rename: (where it was, where it is now) each.
     Bulk(Vec<(String, String)>),
+    /// Items sent to the Recycle Bin: (where each was, the bin's own name for it).
+    Recycled(Vec<(String, String)>),
+    /// Items deleted for good: nothing to bring back (a marker, so Ctrl+Z says so).
+    Permanent(usize),
 }
+
+/// What a Ctrl+Z restore from the Recycle Bin brought back (read after `RESTORED`).
+struct Restored {
+    back: Vec<(String, String)>,
+    failed: usize,
+}
+
+static RESTORED_Q: Mutex<Vec<Restored>> = Mutex::new(Vec::new());
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -882,6 +896,11 @@ static SIZES: Mutex<Vec<(u32, String, u64)>> = Mutex::new(Vec::new());
 /// The listing whose folders are being sized (an older sizing stops).
 static SIZING: AtomicU32 = AtomicU32::new(0);
 const SIZED: u32 = WM_APP + 105;
+/// A delete from this window has finished (see `deskicons::delete_tracked`).
+const DELETED: u32 = WM_APP + 106;
+/// A Ctrl+Z restore from the Recycle Bin has finished.
+const RESTORED: u32 = WM_APP + 107;
+const TIMER_NOTE: usize = 8;
 static NEXT_GEN: AtomicU32 = AtomicU32::new(1);
 /// The folder being watched for changes (its generation; a newer one stops the old watcher).
 static WATCH_GEN: AtomicU32 = AtomicU32::new(0);
@@ -1741,6 +1760,18 @@ impl State {
     /// Ctrl+Z: takes back the last rename or new item.
     fn undo(&mut self) {
         let Some(last) = self.undo.pop() else { return };
+        match &last {
+            Undo::Permanent(n) => {
+                let what = if *n == 1 { "An item was".to_string() } else { format!("{n} items were") };
+                self.say(format!("Can't undo: {what} deleted permanently"));
+                return;
+            }
+            Undo::Recycled(pairs) => {
+                self.restore_from_bin(pairs.clone());
+                return;
+            }
+            _ => {}
+        }
         let done = match &last {
             Undo::Rename(from, to) => {
                 let ok = !std::path::Path::new(from).exists() && std::fs::rename(to, from).is_ok();
@@ -1750,6 +1781,7 @@ impl State {
                 let back = crate::renamer::apply(&crate::renamer::reversed(pairs));
                 (!back.done.is_empty()).then(|| Undo::Bulk(crate::renamer::reversed(&back.done)))
             }
+            Undo::Recycled(_) | Undo::Permanent(_) => None,
             Undo::Created(path) => {
                 let p = std::path::Path::new(path);
                 // Only what's still empty goes, so nothing put in it since is lost.
@@ -1770,6 +1802,12 @@ impl State {
     /// Ctrl+Y: does again what Ctrl+Z took back.
     fn redo_last(&mut self) {
         let Some(last) = self.redo.pop() else { return };
+        if let Undo::Recycled(pairs) = &last {
+            // Deleting them again (a new Recycle Bin entry each, found when it's done).
+            let paths: Vec<String> = pairs.iter().map(|(o, _)| o.clone()).collect();
+            crate::deskicons::delete_tracked(self.hwnd, &paths, false, true, DELETED);
+            return;
+        }
         let done = match &last {
             Undo::Rename(from, to) => {
                 let ok = !std::path::Path::new(to).exists() && std::fs::rename(from, to).is_ok();
@@ -1779,6 +1817,7 @@ impl State {
                 let again = crate::renamer::apply(pairs);
                 (!again.done.is_empty()).then_some(Undo::Bulk(again.done))
             }
+            Undo::Recycled(_) | Undo::Permanent(_) => None,
             Undo::Created(path) => {
                 let p = std::path::Path::new(path);
                 let ok = !p.exists()
@@ -1794,6 +1833,78 @@ impl State {
             self.undo.push(d);
             self.load();
         }
+    }
+
+    /// Shows `text` in the status bar for a few seconds.
+    fn say(&mut self, text: String) {
+        self.note = Some(text);
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_NOTE, 7000, None);
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    /// Ctrl+Z on a delete: puts the items back from the Recycle Bin, where
+    /// they were (Windows asks about any clash), on a thread of its own.
+    fn restore_from_bin(&mut self, pairs: Vec<(String, String)>) {
+        let hwnd = self.hwnd.0 as isize;
+        self.say("Restoring from the Recycle Bin\u{2026}".into());
+        std::thread::spawn(move || {
+            let bins: Vec<String> = pairs.iter().map(|(_, b)| b.clone()).collect();
+            crate::deskicons::bin_restore(HWND(hwnd as *mut _), &bins);
+            let (back, lost): (Vec<_>, Vec<_>) =
+                pairs.into_iter().partition(|(o, _)| std::path::Path::new(o).exists());
+            RESTORED_Q.lock().unwrap_or_else(|e| e.into_inner()).push(Restored { back, failed: lost.len() });
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), RESTORED, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    /// A restore finished: what came back can be deleted again with Ctrl+Y.
+    fn restored(&mut self) {
+        let queue = std::mem::take(&mut *RESTORED_Q.lock().unwrap_or_else(|e| e.into_inner()));
+        for r in queue {
+            let n = r.back.len();
+            let text = match (n, r.failed) {
+                (0, f) => format!(
+                    "Couldn't restore {}: emptied from the Recycle Bin, or the name is taken",
+                    if f == 1 { "the item".to_string() } else { format!("{f} items") }
+                ),
+                (n, 0) => format!("Restored {n} item{}", if n == 1 { "" } else { "s" }),
+                (n, f) => format!("Restored {n}, but {f} couldn't be (emptied from the Recycle Bin, or the name is taken)"),
+            };
+            if n > 0 {
+                self.redo.push(Undo::Recycled(r.back));
+            }
+            self.say(text);
+        }
+        self.load();
+    }
+
+    /// A delete finished: Recycle Bin ones are put on the undo list, for-good ones noted as not undoable.
+    fn deleted(&mut self) {
+        for r in crate::deskicons::take_delete_reports() {
+            let n = r.recycled.len();
+            if n > 0 {
+                self.undo.push(Undo::Recycled(r.recycled));
+            }
+            if r.permanent > 0 {
+                self.undo.push(Undo::Permanent(r.permanent));
+                let p = r.permanent;
+                self.say(format!(
+                    "{p} item{} deleted permanently (can't be undone)",
+                    if p == 1 { "" } else { "s" }
+                ));
+            }
+            if !r.redo {
+                self.redo.clear();
+            }
+            if r.redo && n == 0 {
+                self.say("Couldn't delete them again".into());
+            }
+        }
+        self.load();
     }
 
     fn up(&mut self) {
@@ -2061,7 +2172,7 @@ impl State {
                 crate::deskicons::delete_then(self.hwnd, &paths, true, move || refresh_after(hwnd));
                 return;
             }
-            crate::deskicons::delete(self.hwnd, &paths, for_good);
+            crate::deskicons::delete_tracked(self.hwnd, &paths, for_good, false, DELETED);
         }
     }
 
@@ -3423,7 +3534,9 @@ impl State {
         }
         let sel = t.selected();
         let n = t.order.len();
-        let mut parts = vec![if busy {
+        let mut parts = vec![if let Some(note) = &self.note {
+            note.clone()
+        } else if busy {
             "Refreshing\u{2026}".to_string()
         } else {
             format!("{n} item{}", if n == 1 { "" } else { "s" })
@@ -4665,6 +4778,12 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         EDIT_KEY => {
             with(|s| s.on_edit_key(wp.0, lp.0 != 0));
         }
+        DELETED => {
+            with(|s| s.deleted());
+        }
+        RESTORED => {
+            with(|s| s.restored());
+        }
         crate::bulkrename::DONE => {
             with(|s| s.bulk_done());
         }
@@ -4779,6 +4898,15 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
             with(|s| s.on_wheel(delta));
+        }
+        WM_TIMER if wp.0 == TIMER_NOTE => {
+            with(|s| {
+                unsafe {
+                    let _ = KillTimer(Some(s.hwnd), TIMER_NOTE);
+                }
+                s.note = None;
+                appwin::redraw(s.hwnd);
+            });
         }
         WM_TIMER if wp.0 == TIMER_BUSY => {
             with(|s| s.tick());
@@ -4908,6 +5036,7 @@ pub fn run(start: Option<String>) {
                 exts: store.exts,
                 undo: Vec::new(),
                 redo: Vec::new(),
+                note: None,
                 store,
                 pal: DARK,
                 ty,
