@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-04
+
+**Fixed**
+- **Files' scrollbar can be dragged** (untested on Windows): the scrollbar at the right of the list was only drawn, so pressing on it started a selection box instead, and dragging it did nothing. Now, as in Explorer, dragging the thumb scrolls the list with it (straight away, no glide), clicking above or below the thumb scrolls a page that way and keeps paging while it's held, and the bar widens on a faint track while the pointer is on it. Works in Details and Icons views; the mouse wheel is unchanged.
+
 ## 2026-12-03
 
 **Added**
