@@ -44,6 +44,8 @@ pub struct Answer {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    /// The term just parsed ended in a percent sign ("15%").
+    pct: bool,
 }
 
 impl Parser<'_> {
@@ -67,9 +69,12 @@ impl Parser<'_> {
         let mut v = self.term()?;
         loop {
             if self.eat(b'+') {
-                v += self.term()?;
+                let t = self.term()?;
+                // 26.7+15% is 26.7 plus 15% of 26.7.
+                v += if self.pct { v * t } else { t };
             } else if self.eat(b'-') {
-                v -= self.term()?;
+                let t = self.term()?;
+                v -= if self.pct { v * t } else { t };
             } else {
                 return Some(v);
             }
@@ -78,16 +83,37 @@ impl Parser<'_> {
 
     fn term(&mut self) -> Option<f64> {
         let mut v = self.power()?;
+        self.pct = false;
         loop {
             if self.eat(b'*') || self.eat(b'x') {
                 v *= self.power()?;
+                self.pct = false;
             } else if self.eat(b'/') {
                 v /= self.power()?;
-            } else if self.eat(b'%') {
-                v %= self.power()?;
+                self.pct = false;
+            } else if self.peek() == Some(b'%') {
+                self.i += 1;
+                let rest = &self.s[self.i..];
+                let trimmed = rest.iter().position(|c| *c != b' ').map_or(&rest[rest.len()..], |n| &rest[n..]);
+                if trimmed.starts_with(b"of") && trimmed.get(2).is_none_or(|c| !c.is_ascii_alphabetic()) {
+                    // 15% of 80
+                    self.peek();
+                    self.i += 2;
+                    v = v / 100.0 * self.power()?;
+                    self.pct = false;
+                } else if trimmed.first().is_some_and(|c| c.is_ascii_digit() || *c == b'.' || *c == b'(' || (c.is_ascii_alphabetic() && *c != b'x')) {
+                    // 7 % 3 is the remainder.
+                    v %= self.power()?;
+                    self.pct = false;
+                } else {
+                    // 15% on its own is a fraction.
+                    v /= 100.0;
+                    self.pct = true;
+                }
             } else if self.peek() == Some(b'(') {
                 // 2(3+4)
                 v *= self.power()?;
+                self.pct = false;
             } else {
                 return Some(v);
             }
@@ -187,7 +213,7 @@ pub fn calc(q: &str) -> Option<f64> {
     if !has_op || !s.bytes().all(|c| c.is_ascii()) {
         return None;
     }
-    let mut p = Parser { s: s.as_bytes(), i: 0 };
+    let mut p = Parser { s: s.as_bytes(), i: 0, pct: false };
     let v = p.expr()?;
     (p.peek().is_none() && v.is_finite()).then_some(v)
 }
@@ -206,7 +232,7 @@ pub fn eval(q: &str) -> Option<f64> {
     if s.is_empty() || !s.bytes().all(|c| c.is_ascii()) {
         return None;
     }
-    let mut p = Parser { s: s.as_bytes(), i: 0 };
+    let mut p = Parser { s: s.as_bytes(), i: 0, pct: false };
     let v = p.expr()?;
     (p.peek().is_none() && v.is_finite()).then_some(v)
 }
@@ -456,6 +482,15 @@ mod tests {
     #[test]
     fn sums() {
         assert_eq!(calc("12*4+3"), Some(51.0));
+        let close = |q: &str, want: f64| assert!((calc(q).unwrap() - want).abs() < 1e-9, "{q}");
+        close("26.7+15%", 30.705);
+        close("200-10%", 180.0);
+        close("15% of 80", 12.0);
+        close("50%*8", 4.0);
+        close("50% x 8", 4.0);
+        close("50%", 0.5);
+        close("(100+10%)*2", 220.0);
+        close("7%3", 1.0);
         assert_eq!(calc("2^10"), Some(1024.0));
         assert_eq!(calc("2^3^2"), Some(512.0));
         assert_eq!(calc("(1+2)*3"), Some(9.0));

@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, SetFocus, TrackMouseEvent, INPUT, INPUT_MOUSE, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, SendInput, SetFocus, TrackMouseEvent, INPUT, INPUT_MOUSE, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -721,6 +721,8 @@ pub struct Launcher {
     query: String,
     /// Ctrl+A picked all of `query`: typing replaces it, Backspace clears it.
     all_selected: bool,
+    /// Where typing goes in `query` (a byte offset); `None` is the end.
+    caret: Option<usize>,
     results: Vec<usize>,
     /// What the search answers besides apps: the first `answers_top` go
     /// above the apps, the rest below them.
@@ -825,6 +827,7 @@ impl Launcher {
             recent: Vec::new(),
             query: String::new(),
             all_selected: false,
+            caret: None,
             results: Vec::new(),
             answers: Vec::new(),
             answers_top: 0,
@@ -970,6 +973,7 @@ impl Launcher {
             spawn_recent();
         }
         self.query.clear();
+        self.caret = None;
         self.all_selected = false;
         self.tools_page = false;
         self.tool = None;
@@ -1296,6 +1300,7 @@ impl Launcher {
         self.tool_qr = None;
         self.from_column = false;
         self.query.clear();
+        self.caret = None;
         self.all_selected = false;
         self.close_popups();
         self.filter();
@@ -1327,6 +1332,7 @@ impl Launcher {
                 match input {
                     Some(text) => {
                         self.query = text;
+                        self.caret = None;
                         self.all_selected = false;
                     }
                     None => {
@@ -1334,10 +1340,12 @@ impl Launcher {
                         match clip.filter(|c| !c.trim().is_empty() && c.len() <= 20_000) {
                             Some(c) => {
                                 self.query = c;
+                                self.caret = None;
                                 self.all_selected = true;
                             }
                             None => {
                                 self.query.clear();
+                                self.caret = None;
                                 self.all_selected = false;
                             }
                         }
@@ -1368,6 +1376,7 @@ impl Launcher {
         self.tool = None;
         self.tool_qr = None;
         self.query.clear();
+        self.caret = None;
         self.all_selected = false;
         self.filter();
         self.dirty = true;
@@ -1582,6 +1591,7 @@ impl Launcher {
                 crate::clipboard::copy(&self.query);
                 if c == '\u{18}' {
                     self.query.clear();
+                    self.caret = None;
                     self.all_selected = false;
                     self.filter();
                     self.dirty = true;
@@ -1591,14 +1601,26 @@ impl Launcher {
                 self.close_popups();
                 if self.all_selected {
                     self.query.clear();
+                    self.caret = None;
                     self.all_selected = false;
                 }
-                self.query.push(c);
+                let at = self.caret_at();
+                self.query.insert(at, c);
+                self.caret = Some(at + c.len_utf8());
                 self.filter();
                 self.dirty = true;
             }
             _ => {}
         }
+    }
+
+    /// The text cursor as a valid byte offset into the query.
+    fn caret_at(&self) -> usize {
+        let mut at = self.caret.unwrap_or(self.query.len()).min(self.query.len());
+        while !self.query.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
     }
 
     /// Returns an action for keys that do something.
@@ -1607,6 +1629,10 @@ impl Launcher {
         const DELETE: u16 = 0x2E;
         const ENTER: u16 = 0x0D;
         const ESC: u16 = 0x1B;
+        const LEFT: u16 = 0x25;
+        const RIGHT: u16 = 0x27;
+        const HOME: u16 = 0x24;
+        const END: u16 = 0x23;
         const UP: u16 = 0x26;
         const DOWN: u16 = 0x28;
         const TAB: u16 = 0x09;
@@ -1624,6 +1650,7 @@ impl Launcher {
             }
             ESC if self.searching() => {
                 self.query.clear();
+                self.caret = None;
                 self.all_selected = false;
                 self.filter();
             }
@@ -1631,9 +1658,17 @@ impl Launcher {
             BACK | DELETE => {
                 if self.all_selected {
                     self.query.clear();
+                    self.caret = None;
                     self.all_selected = false;
                 } else if vk == BACK {
-                    self.query.pop();
+                    let at = self.caret_at();
+                    if let Some(c) = self.query[..at].chars().next_back() {
+                        self.query.remove(at - c.len_utf8());
+                        self.caret = Some(at - c.len_utf8());
+                    }
+                } else if self.caret_at() < self.query.len() {
+                    let at = self.caret_at();
+                    self.query.remove(at);
                 }
                 self.filter();
             }
@@ -1643,6 +1678,22 @@ impl Launcher {
                     Some(Row::Answer(j)) => self.pick_answer(j),
                     _ => None,
                 };
+            }
+            LEFT | RIGHT | HOME | END if !self.query.is_empty() => {
+                // The text cursor moves; Up and Down are for the results.
+                let ctrl = unsafe { GetKeyState(0x11) } < 0;
+                let (at, len) = (self.caret_at(), self.query.len());
+                let to = match vk {
+                    HOME => 0,
+                    END => len,
+                    _ if self.all_selected => if vk == LEFT { 0 } else { len },
+                    LEFT if ctrl => word_before(&self.query, at),
+                    RIGHT if ctrl => word_after(&self.query, at),
+                    LEFT => self.query[..at].char_indices().next_back().map_or(0, |(i, _)| i),
+                    _ => self.query[at..].chars().next().map_or(len, |c| at + c.len_utf8()),
+                };
+                self.all_selected = false;
+                self.caret = Some(to);
             }
             UP => self.selected = self.selected.saturating_sub(1),
             DOWN => self.selected = (self.selected + 1).min(self.row_count().saturating_sub(1)),
@@ -1988,7 +2039,8 @@ impl Launcher {
                 }
                 p.text(&self.query, &f.body, sx + 40.0, 18.0, sw - 60.0, sh, Align::Left, Color::white(0.95));
                 if !self.all_selected {
-                    p.line(sx + 40.0 + tw + 1.0, 28.0, sx + 40.0 + tw + 1.0, 46.0, Color::white(0.8), 1.2);
+                    let cx = gfx.measure(&self.query[..self.caret_at()], &f.body).min(sw - 62.0);
+                    p.line(sx + 40.0 + cx + 1.0, 28.0, sx + 40.0 + cx + 1.0, 46.0, Color::white(0.8), 1.2);
                 }
             }
 
@@ -3064,4 +3116,18 @@ mod tests {
         assert_eq!(letter_of("7-Zip"), '#');
         assert_eq!(letter_of(""), '#');
     }
+}
+
+/// Where Ctrl+Left lands: the start of the word before `at`.
+fn word_before(s: &str, at: usize) -> usize {
+    let head = s[..at].trim_end_matches(|c: char| !c.is_alphanumeric());
+    head.trim_end_matches(|c: char| c.is_alphanumeric()).len()
+}
+
+/// Where Ctrl+Right lands: the end of the next word after `at`.
+fn word_after(s: &str, at: usize) -> usize {
+    let tail = &s[at..];
+    let rest = tail.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let rest = rest.trim_start_matches(|c: char| c.is_alphanumeric());
+    s.len() - rest.len()
 }
