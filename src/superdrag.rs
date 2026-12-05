@@ -5,8 +5,16 @@
 //! the mouse up, watches for the left button going down while Win is held.
 //! That click is kept from the window under it (it is the start of a drag, not
 //! a click), and while the button stays down the window follows the pointer.
-//! The moves are posted to the window rather than waited for, so one that has
-//! stopped answering can't hold up the mouse.
+//! The moves go to a thread of the drag's own, which moves the window and
+//! waits for it to finish before taking the newest place the pointer has
+//! reached: a window gets one move per frame it can draw, not a backlog of a
+//! thousand a second to work through, and one that has stopped answering
+//! holds up only that thread, never the mouse.
+//!
+//! The click that starts a drag is swallowed, so Windows never sees the left
+//! button go down: `GetAsyncKeyState(VK_LBUTTON)` says it's up the whole
+//! drag. Its release is watched for here instead (a missed one ends the drag
+//! at the next click, or when the PC wakes or unlocks).
 //!
 //! The hook is only in while Win is held (the key hook says when it goes down
 //! and up), so the rest of the time no mouse movement anywhere on the PC
@@ -23,15 +31,18 @@
 //! when it runs (Windows doesn't let Cascade move them itself); the desktop
 //! and the taskbar are left to the click.
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RWIN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LWIN, VK_RWIN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The hook's thread (its id, to tell it to stop) while it's installed.
@@ -53,6 +64,14 @@ static ADMIN_FRONT: AtomicBool = AtomicBool::new(false);
 /// Thread messages: put the mouse hook in, or take it out if it isn't needed.
 const ARM: u32 = WM_APP + 1;
 const DISARM: u32 = WM_APP + 2;
+/// Thread message: forget the drag going on (its release can't have been seen).
+const CANCEL: u32 = WM_APP + 3;
+
+thread_local! {
+    /// The drag's mover (see `mover`), on the hook's thread: dropping it lets
+    /// the mover finish its last move and stop.
+    static MOVES: RefCell<Option<Sender<(i32, i32)>>> = const { RefCell::new(None) };
+}
 
 /// Whether the mouse hook is needed now: Win is held, a drag is going on, or
 /// an admin window has the keyboard (Win can't be seen then).
@@ -80,6 +99,78 @@ pub fn win_key(right: bool, down: bool) {
     if (before != 0) != (WIN_KEYS.load(Ordering::Relaxed) != 0) {
         sync();
     }
+}
+
+/// The PC woke or was unlocked: a drag whose release went to the lock screen
+/// is over. Any thread.
+pub fn cancel() {
+    let tid = TID.load(Ordering::Relaxed);
+    if tid != 0 && WINDOW.load(Ordering::Relaxed) != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, CANCEL, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Ends the drag going on (hook thread).
+fn end() {
+    WINDOW.store(0, Ordering::Relaxed);
+    HELD.store(false, Ordering::Relaxed);
+    MOVES.with(|m| m.borrow_mut().take());
+    crate::wobble::release();
+}
+
+/// Moves the window of one drag (`hv`) on a thread of its own: to the front,
+/// out of maximised (`restore`: where it goes, and the pointer) when it was,
+/// then to each place the hook sends. A move waits for the window to make it,
+/// and any sent meanwhile are skipped for the newest.
+fn mover(hv: isize, restore: Option<(RECT, POINT)>, moves: Receiver<(i32, i32)>) {
+    let h = HWND(hv as *mut _);
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    unsafe {
+        // To the front, without taking the keyboard from anyone.
+        let _ = SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if let Some((r, pt)) = restore {
+            unmaximise(h, r, pt);
+            let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, flags);
+        }
+    }
+    while let Ok(mut to) = moves.recv() {
+        while let Ok(newer) = moves.try_recv() {
+            to = newer;
+        }
+        unsafe {
+            let _ = SetWindowPos(h, None, to.0, to.1, 0, 0, flags);
+        }
+    }
+}
+
+/// Brings a maximised window out of it straight at `r` (its normal size, under
+/// the pointer at `pt`), as Windows does when one is dragged by its title bar,
+/// rather than at its old normal place first. The caller moves it to `r`
+/// again after, in case Windows read the place a little differently.
+unsafe fn unmaximise(h: HWND, r: RECT, pt: POINT) {
+    let mut place = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    if GetWindowPlacement(h, &mut place).is_ok() {
+        // A placement is in workspace coordinates (from the corner of the
+        // screen's work area, past a bar along its top or left), except a
+        // tool window's.
+        let (mut dx, mut dy) = (0, 0);
+        let tool = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !tool && GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            dx = mi.rcWork.left - mi.rcMonitor.left;
+            dy = mi.rcWork.top - mi.rcMonitor.top;
+        }
+        place.rcNormalPosition =
+            RECT { left: r.left - dx, top: r.top - dy, right: r.right - dx, bottom: r.bottom - dy };
+        place.showCmd = SW_RESTORE.0 as u32;
+        place.flags = WINDOWPLACEMENT_FLAGS(0);
+        if SetWindowPlacement(h, &place).is_ok() {
+            return;
+        }
+    }
+    let _ = ShowWindow(h, SW_RESTORE);
 }
 
 /// A window came to the front: with admin rights, the hook stays in while
@@ -153,6 +244,14 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let injected = info.flags & LLMHF_INJECTED != 0;
+        // A click while a drag is still going on: its release was never seen
+        // (it went to the lock screen, say). That drag is over, and this click
+        // is a click, or the start of a new drag.
+        if wp.0 as u32 == WM_LBUTTONDOWN && !injected && WINDOW.load(Ordering::Relaxed) != 0 {
+            end();
+            sync();
+            crate::config::log("super drag: a drag's release was missed; it ended at the next click");
+        }
         match wp.0 as u32 {
             WM_LBUTTONDOWN if !injected && (down(VK_LWIN) || down(VK_RWIN)) => {
                 let picked = pick(info.pt);
@@ -165,6 +264,7 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     if GetWindowRect(h, &mut r).is_ok() {
                         let admin = crate::helper::window_above_us(h);
                         VIA_HELPER.store(admin, Ordering::Relaxed);
+                        let mut restore = None;
                         // Maximised: out of it, at its normal size, with the pointer
                         // over the same part of it (across), near its top.
                         if IsZoomed(h).as_bool() {
@@ -182,66 +282,62 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                             if admin {
                                 crate::helper::request_move(h, left, top, true);
                             } else {
-                                let _ = ShowWindowAsync(h, SW_RESTORE);
-                                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                                let _ = SetWindowPos(h, None, left, top, 0, 0, flags);
+                                restore = Some((r, info.pt));
                             }
+                        } else if !admin {
+                            // Wobbly windows wobble here too (not admin ones:
+                            // they can't be reached, nor maximised ones).
+                            crate::wobble::start(h);
                         }
                         for (slot, v) in FROM.iter().zip([info.pt.x, info.pt.y, r.left, r.top]) {
                             slot.store(v, Ordering::Relaxed);
                         }
+                        // The window's mover (the helper moves admin ones).
+                        let tx = if admin {
+                            None
+                        } else {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let hv = h.0 as isize;
+                            std::thread::Builder::new()
+                                .name("super drag".into())
+                                .spawn(move || mover(hv, restore, rx))
+                                .ok()
+                                .map(|_| tx)
+                        };
+                        if tx.is_none() && !admin {
+                            // No thread for it: posted moves, as a last resort.
+                            if let Some((r, _)) = restore {
+                                let _ = ShowWindowAsync(h, SW_RESTORE);
+                                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                                let _ = SetWindowPos(h, None, r.left, r.top, 0, 0, flags);
+                            }
+                        }
+                        MOVES.with(|m| *m.borrow_mut() = tx);
                         WINDOW.store(h.0 as isize, Ordering::Relaxed);
                         HELD.store(true, Ordering::Relaxed);
-                        // Wobbly windows wobble here too (not admin ones: they can't be reached).
-                        if !admin {
-                            crate::wobble::start(h);
-                        }
                         // Win is part of a combination now: letting go of it
                         // won't open Windows' Start menu.
                         crate::keyhook::mask_win();
-                        // To the front, without taking the keyboard from anyone.
-                        let _ = SetWindowPos(
-                            h,
-                            Some(HWND_TOP),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                        );
                         return LRESULT(1);
                     }
                 }
             }
             WM_MOUSEMOVE if WINDOW.load(Ordering::Relaxed) != 0 => {
-                // The release was never seen (a lock screen, a hook that was
-                // dropped): the drag is over.
-                if !down(VK_LBUTTON) {
-                    WINDOW.store(0, Ordering::Relaxed);
-                    HELD.store(false, Ordering::Relaxed);
-                    sync();
-                } else {
-                    let h = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
-                    let f = |i: usize| FROM[i].load(Ordering::Relaxed);
-                    let (x, y) = (f(2) + info.pt.x - f(0), f(3) + info.pt.y - f(1));
-                    if VIA_HELPER.load(Ordering::Relaxed) {
-                        crate::helper::request_move(h, x, y, false);
-                        return CallNextHookEx(None, code, wp, lp);
-                    }
-                    let _ = SetWindowPos(
-                        h,
-                        None,
-                        x,
-                        y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-                    );
+                // No asking Windows whether the button is still down here: it
+                // never saw it go down (the click was swallowed), so it says
+                // up. The release comes as WM_LBUTTONUP below.
+                let h = HWND(WINDOW.load(Ordering::Relaxed) as *mut _);
+                let f = |i: usize| FROM[i].load(Ordering::Relaxed);
+                let (x, y) = (f(2) + info.pt.x - f(0), f(3) + info.pt.y - f(1));
+                if VIA_HELPER.load(Ordering::Relaxed) {
+                    crate::helper::request_move(h, x, y, false);
+                } else if !MOVES.with(|m| m.borrow().as_ref().is_some_and(|tx| tx.send((x, y)).is_ok())) {
+                    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                    let _ = SetWindowPos(h, None, x, y, 0, 0, flags);
                 }
             }
-            WM_LBUTTONUP if HELD.swap(false, Ordering::Relaxed) => {
-                WINDOW.store(0, Ordering::Relaxed);
-                crate::wobble::release();
+            WM_LBUTTONUP if HELD.load(Ordering::Relaxed) => {
+                end();
                 // Win let go during the drag: the hook comes out now.
                 sync();
                 return LRESULT(1);
@@ -306,6 +402,14 @@ fn start() -> Option<(u32, JoinHandle<()>)> {
                 DISARM if !wanted() => {
                     if let Some(h) = hook.take() {
                         let _ = UnhookWindowsHookEx(h);
+                    }
+                }
+                CANCEL => {
+                    end();
+                    if !wanted() {
+                        if let Some(h) = hook.take() {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
                     }
                 }
                 ARM | DISARM => {}

@@ -3004,6 +3004,7 @@ impl App {
 
     fn refresh_after_wake(&mut self) {
         keyhook::reinstall();
+        crate::superdrag::cancel();
         self.update_display();
         let fullscreen = shell::fullscreen_now();
         if fullscreen != self.fullscreen {
