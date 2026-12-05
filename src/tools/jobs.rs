@@ -24,6 +24,87 @@ pub struct Progress {
     pub how: String,
     /// Every command this job has run: (as it reads, in full to copy).
     pub commands: Vec<(String, String)>,
+    /// Where this step sits in the whole job, as (start, share) of 0 to 1: a
+    /// job over several files reports each file's own 0 to 1 here, so the
+    /// time left is worked out over the whole job rather than the file.
+    pub span: Option<(f32, f32)>,
+    pub(super) eta: Eta,
+}
+
+impl Progress {
+    /// "about 3 min left", "Calculating…" while it's too early to say, or
+    /// nothing when it can't tell how far it is.
+    pub fn time_left(&self) -> Option<String> {
+        self.eta.text()
+    }
+}
+
+/// Time left, worked out from how fast the job has gone so far and smoothed
+/// so the figure drifts down rather than jumping about.
+#[derive(Default)]
+pub(super) struct Eta {
+    began: Option<std::time::Instant>,
+    /// (seconds since it began, how far) at the last report.
+    last: Option<(f64, f32)>,
+    /// Smoothed seconds left.
+    left: Option<f64>,
+}
+
+impl Eta {
+    fn reset(&mut self) {
+        *self = Eta::default();
+    }
+
+    fn feed(&mut self, frac: f32) {
+        let now = self.began.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f64();
+        self.update(now, frac);
+    }
+
+    fn update(&mut self, now: f64, frac: f32) {
+        if let Some((_, was)) = self.last {
+            // Went backwards (a retry on the processor): start measuring again.
+            if frac + 0.02 < was {
+                let began = self.began;
+                self.reset();
+                self.began = began;
+                self.last = Some((now, frac));
+                return;
+            }
+        }
+        let dt = self.last.map_or(0.0, |(t, _)| now - t);
+        self.last = Some((now, frac));
+        if now < 4.0 || frac < 0.02 {
+            return;
+        }
+        let raw = now * (1.0 - frac as f64) / frac as f64;
+        self.left = Some(match self.left {
+            // Counts down with the clock, and leans a little on the new guess.
+            Some(prev) => ((prev - dt).max(0.0) * 0.85 + raw * 0.15).max(0.0),
+            None => raw,
+        });
+    }
+
+    fn text(&self) -> Option<String> {
+        let (now, frac) = self.last?;
+        if let Some(left) = self.left {
+            return Some(if frac >= 0.995 { "Nearly done".into() } else { format!("{} left", left_text(left)) });
+        }
+        (now >= 1.5).then(|| "Calculating…".into())
+    }
+}
+
+fn left_text(secs: f64) -> String {
+    let s = secs.round().max(1.0) as u64;
+    if s < 45 {
+        format!("about {} sec", s.div_ceil(5) * 5)
+    } else if s < 90 {
+        "about 1 min".into()
+    } else if s < 3600 {
+        format!("about {} min", (s + 30) / 60)
+    } else {
+        let m = (s + 30) / 60;
+        format!("about {} h {:02} min", m / 60, m % 60)
+    }
 }
 
 pub type Shared = Arc<Mutex<Progress>>;
@@ -32,6 +113,19 @@ pub fn say(p: &Shared, done: f32, line: impl Into<String>) {
     if let Ok(mut g) = p.lock() {
         g.done = done;
         g.line = line.into();
+        if done < 0.0 {
+            g.eta.reset();
+        } else {
+            let (a, w) = g.span.unwrap_or((0.0, 1.0));
+            g.eta.feed((a + done.clamp(0.0, 1.0) * w).clamp(0.0, 1.0));
+        }
+    }
+}
+
+/// Says the coming `say`s are for the `i`th of `n` steps of a longer job.
+fn step(p: &Shared, i: usize, n: usize) {
+    if let Ok(mut g) = p.lock() {
+        g.span = Some((i as f32 / n.max(1) as f32, 1.0 / n.max(1) as f32));
     }
 }
 
@@ -1151,6 +1245,7 @@ fn media(job: &Job, p: &Shared) -> Result<Done, String> {
             break;
         }
         let label = if n > 1 { format!("{} ({}/{n})", name(file), i + 1) } else { name(file) };
+        step(p, i, n);
         say(p, 0.0, label.clone());
         let mut fell_back = false;
         let r = (|| -> Result<PathBuf, String> {
@@ -1558,5 +1653,45 @@ mod tests {
         o.insert("find", "IMG_".to_string());
         o.insert("replace", "Photo ".to_string());
         assert_eq!(rename_plan(&files, &o)[1].1, "Photo 002.jpg");
+    }
+}
+
+#[cfg(test)]
+mod eta_tests {
+    use super::*;
+
+    #[test]
+    fn waits_then_estimates() {
+        let mut e = Eta::default();
+        e.update(1.0, 0.1);
+        assert!(e.left.is_none());
+        e.update(10.0, 0.25);
+        // 10 s for a quarter: 30 s to go.
+        assert!((e.left.unwrap() - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn smooths_and_counts_down() {
+        let mut e = Eta::default();
+        e.update(10.0, 0.25);
+        e.update(11.0, 0.26);
+        let l = e.left.unwrap();
+        assert!(l < 30.0 && l > 27.0, "{l}");
+    }
+
+    #[test]
+    fn restarts_when_it_goes_back() {
+        let mut e = Eta::default();
+        e.update(10.0, 0.5);
+        e.update(12.0, 0.0);
+        assert!(e.left.is_none());
+    }
+
+    #[test]
+    fn words() {
+        assert_eq!(left_text(12.0), "about 15 sec");
+        assert_eq!(left_text(60.0), "about 1 min");
+        assert_eq!(left_text(200.0), "about 3 min");
+        assert_eq!(left_text(3900.0), "about 1 h 05 min");
     }
 }
