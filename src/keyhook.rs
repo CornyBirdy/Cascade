@@ -355,6 +355,11 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 request_check();
             }
         }
+        // Volume keys at the top or bottom change nothing, so Windows sends no
+        // notification: tell Cascade so its pop-up still shows. The key goes on.
+        if down && !injected && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0) {
+            notify(msg::VOLUME_KEY, vk as usize);
+        }
         if injected {
             // Window-drag tools press a key of their own while Win is held,
             // to keep Windows' Start menu shut: that makes it a combination.

@@ -324,7 +324,8 @@ pub enum Hot {
 /// Live system state shown on the right of the taskbar.
 #[derive(Clone, Copy, Default)]
 pub struct Status {
-    pub wifi: Option<bool>,
+    /// How the network looks (see `netstate`); None until it's been read.
+    pub net: Option<crate::netstate::Icon>,
     pub volume: f32,
     pub muted: bool,
     pub battery: Option<(u8, bool)>,
@@ -2760,26 +2761,10 @@ impl Dock {
                 let first = p.snap(g.status.x + 6.0 + STATUS_ICON / 2.0);
                 let across = p.snap(g.c0 + bh / 2.0);
                 let centre = |n: usize| self.at(first + n as f32 * STATUS_ICON, across);
-                let sw = p.px(1.5);
                 let (x, cy) = centre(0);
-                match status.wifi {
-                    Some(on) => {
-                        let c = if on { white } else { Color::white(0.4) };
-                        let base = cy + 5.0;
-                        p.arc(x, base, 4.5, -2.4, -0.74, c, sw);
-                        p.arc(x, base, 8.5, -2.4, -0.74, c, sw);
-                        p.circle(x, base, 1.5, c);
-                    }
-                    None => {
-                        // Wired: a small monitor.
-                        let sw = p.px(1.0);
-                        let (lx, ty) = (p.snap_line(x - 7.0, sw), p.snap_line(cy - 6.0, sw));
-                        p.stroke_rrect(lx, ty, 14.0, 10.0, 1.5, white, sw);
-                        let sx = p.snap_line(x, sw);
-                        p.line(sx, ty + 10.0, sx, p.snap_line(cy + 7.0, sw), white, sw);
-                        let fy = p.snap_line(cy + 7.0, sw);
-                        p.line(lx + 3.0, fy, lx + 11.0, fy, white, sw);
-                    }
+                match status.net {
+                    Some(icon) => crate::ui::net_icon(&p, x, cy, icon, white, Color::white(0.28)),
+                    None => crate::ui::net_icon(&p, x, cy, crate::netstate::Icon::NoNetwork, white, Color::white(0.28)),
                 }
                 let (x, cy) = centre(1);
                 crate::ui::speaker(&p, x, cy, 15.0, status.volume, status.muted, white);

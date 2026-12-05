@@ -1154,8 +1154,14 @@ fn runs_or_edits(t: &str) -> bool {
 /// and what other apps added (7-Zip, WinRAR, Resize, Share...) goes under
 /// "More options". Ids are kept, so a pick is carried out as before.
 pub fn compact(entries: Vec<Entry>) -> Vec<Entry> {
-    const KEEP: [&str; 14] = [
+    const KEEP: [&str; 19] = [
         "open",
+        // A drive's: Windows 11 keeps these out of "Show more options".
+        "eject",
+        "format...",
+        "format\u{2026}",
+        "disconnect",
+        "map network drive",
         "open with",
         "open with\u{2026}",
         "edit with photos",

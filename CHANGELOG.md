@@ -4,7 +4,22 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-05
+
+**Added**
+- **Network icons that say what's wrong** (untested on Windows): the Wi-Fi tile in Controls and the taskbar's network icon now show Ethernet, Wi-Fi with 1 to 3 arcs lit by signal, connected with *no internet* (an amber badge, for Wi-Fi and for Ethernet), Wi-Fi *not connected*, *searching*, Wi-Fi *off*, airplane mode, and no network. The Wi-Fi tile's second line says the same in words, and on a PC with no Wi-Fi it shows the Ethernet link instead of "Unavailable".
+
+**Changed**
+- **Controls' tiles and quick toggles look better** (untested on Windows): the three tiles tint when on, and the five quick toggles (Airplane, Night light, Hotspot, DND, Auto duck) now have an icon above their label.
+
+**Fixed**
+- **The volume and brightness pop-ups show on every key press** (untested on Windows): at full volume or full brightness (or silent and dimmest), a press changed nothing, so Windows said nothing and no pop-up came. The volume keys now always show it, and the brightness pop-up no longer waits for the level to change.
+
 ## 2026-12-04
+
+**Added**
+- **Tools show the time left** (untested on Windows): while a tool runs with a progress bar (video and audio conversion, compression, downloads of FFmpeg and the like, and the batch picture tools), the line under the bar now adds *about 3 min left*. It says *Calculating…* until it has a few seconds of progress to go on, is smoothed so it counts down rather than jumping, and over several files it works out the time for the whole batch, not each file.
+- **Eject for USB drives, memory cards and discs** (untested on Windows): right-click a removable drive in Files (in This PC or in the sidebar) and Eject is now in the menu, with Format and Properties beside it, as in Explorer. It locks and dismounts the drive and asks Windows to stop the device, so it is safe to unplug; discs open their tray. If the drive is busy, a message says so and names the programs running from it (and what Windows says is holding it). A Files tab open on the drive moves to This PC first, so Files itself never keeps it busy. Works from the desktop's drive icons in shell mode too.
 
 **Fixed**
 - **Folder sizes in Files are the real total** (untested on Windows): a folder could say 12.9 KB with a 1 GB file inside, because the size came only from instant search's index, which can miss a file that was written or grown since it last looked. The index now gives a quick first answer, and every folder is then added up from its files on a background thread (the window never waits) and that total replaces it. A folder with no answer yet shows *Calculating...* in the Size column and the details pane.

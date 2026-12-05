@@ -1409,6 +1409,30 @@ impl State {
         appwin::redraw(self.hwnd);
     }
 
+    /// An eject of drive `letter` is starting: every tab on it moves to This PC,
+    /// as a folder shown (and watched) on the drive would keep it busy.
+    fn leave_drive(&mut self, letter: char) {
+        let on = |loc: &Loc| {
+            loc.dir()
+                .and_then(|d| d.chars().next())
+                .is_some_and(|c| c.eq_ignore_ascii_case(&letter))
+                && loc.dir().is_some_and(|d| d.chars().nth(1) == Some(':'))
+        };
+        let mut moved = false;
+        for tab in &mut self.tabs {
+            if on(&tab.loc) {
+                tab.loc = filesio::this_pc();
+                tab.scroll = 0.0;
+                tab.anchor = None;
+                moved = true;
+            }
+        }
+        if moved {
+            self.clear_search();
+            self.load();
+        }
+    }
+
     /// Follows the current folder on disk, reloading when it changes.
     fn watch(&self) {
         use windows::Win32::Storage::FileSystem::*;
@@ -1691,6 +1715,11 @@ impl State {
     /// taken off and moved up and down.
     fn side_menu(&mut self, i: usize) {
         use crate::menu::{item, show, Entry, Item as MI, Place};
+        // A drive has the shell's own menu, as in Explorer's navigation pane: Eject, Format, Properties...
+        if let Some(root) = self.side[i].2.dir().filter(|d| crate::eject::letter_of_root(d).is_some()) {
+            crate::deskicons::item_menu(self.hwnd, &[root]);
+            return;
+        }
         let pinned = i >= 1 && i <= self.pin_n;
         let mut entries = vec![item(1, "Open"), item(2, "Open in new tab")];
         if pinned {
@@ -1704,9 +1733,9 @@ impl State {
                 ..Default::default()
             }));
         }
+        let loc = self.side[i].2.clone();
         entries.push(Entry::Separator);
         entries.push(item(6, "Restore the usual folders"));
-        let loc = self.side[i].2.clone();
         let choice = show(self.hwnd, entries, Place::Cursor);
         match choice {
             1 => self.go(loc),
@@ -4970,6 +4999,17 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         msg::DESK_RENAME => {
             with(|s| s.start_rename());
+        }
+        msg::EJECT_LEAVE => {
+            with(|s| s.leave_drive(wp.0 as u8 as char));
+        }
+        msg::EJECT_DONE => {
+            with(|s| {
+                s.set_side();
+                if s.t().loc == filesio::this_pc() || s.t().loc == Loc::Home {
+                    s.load();
+                }
+            });
         }
         msg::DESK_ICONS => {
             with(|s| {
