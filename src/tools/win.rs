@@ -1196,11 +1196,14 @@ impl App for ToolWin {
         // Start, or how it's going.
         y += 4.0;
         if self.running() {
-            let (done, line, how) = self.progress.lock().map(|g| (g.done, g.line.clone(), g.how.clone())).unwrap_or((
+            let (done, mut line, how) = self.progress.lock().map(|g| (g.done, g.line.clone(), g.how.clone())).unwrap_or((
                 -1.0,
                 String::new(),
                 String::new(),
             ));
+            if let Some(left) = self.progress.lock().ok().and_then(|g| g.time_left()) {
+                line = format!("{line}  ·  {left}");
+            }
             let bw = cw - 110.0;
             p.rrect(PAD, y + 12.0, bw, 6.0, 3.0, st.wash(0.1));
             if done >= 0.0 {
