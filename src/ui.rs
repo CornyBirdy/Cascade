@@ -321,11 +321,11 @@ const QUICK: [(&str, &str); 5] = [
 const TILE_Y: f32 = 12.0;
 const TILE_H: f32 = 50.0;
 const QUICK_Y: f32 = 68.0;
-const QUICK_BTN_H: f32 = 30.0;
-const VOL_CY: f32 = 114.0;
-const BRI_CY: f32 = 144.0;
+const QUICK_BTN_H: f32 = 44.0;
+const VOL_CY: f32 = 130.0;
+const BRI_CY: f32 = 160.0;
 /// Height of Controls without the mixer (and tab bar).
-const CONTROLS_H: f32 = 166.0;
+const CONTROLS_H: f32 = 182.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -426,6 +426,8 @@ struct App {
     brightness_ok: bool,
     brightness_tx: Sender<u32>,
     radios: Radios,
+    /// How the PC is connected (see `netstate`).
+    link: crate::netstate::Link,
     radio_tx: Sender<RadioCmd>,
     /// The Wi-Fi networks in range, shown in Controls' Wi-Fi list while it's open.
     wifi_tx: Sender<wifi::Cmd>,
@@ -865,6 +867,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         }
         msg::OPEN_LAUNCHER => {
             with_app(|a| a.toggle_launcher());
+            return LRESULT(0);
+        }
+        msg::VOLUME_KEY => {
+            with_app(|a| {
+                if a.cfg.volume_osd && !(a.expanded && a.mode == Mode::Controls) {
+                    a.show_peek(PeekKind::Volume);
+                }
+            });
             return LRESULT(0);
         }
         msg::SHORTCUT => {
@@ -1412,6 +1422,7 @@ impl App {
         }
         let brightness_tx = brightness::spawn_setter();
         let radio_tx = radios::spawn();
+        crate::netstate::spawn();
         if cfg.weather {
             weather::spawn(cfg.weather_location.clone(), cfg.fahrenheit);
         }
@@ -1481,6 +1492,7 @@ impl App {
             brightness_ok: false,
             brightness_tx,
             radios: Radios::default(),
+            link: crate::netstate::Link::default(),
             radio_tx,
             wifi_tx: wifi::spawn(),
             wifi: wifi::Report::default(),
@@ -2856,12 +2868,11 @@ impl App {
                     self.after_wake();
                 }
                 if let Some(level) = unsafe { brightness::power_setting_level(wp, lp) } {
-                    let changed = level != self.brightness;
                     self.brightness = level;
                     let in_controls = self.expanded && self.mode == Mode::Controls;
                     if in_controls {
                         self.dirty = true;
-                    } else if changed && self.brightness_ok && self.cfg.brightness_osd {
+                    } else if self.brightness_ok && self.cfg.brightness_osd {
                         self.show_peek(PeekKind::Brightness);
                     }
                 }
@@ -2912,6 +2923,11 @@ impl App {
                     self.on_device(c);
                 }
                 return Some(LRESULT(1));
+            }
+            msg::NETWORK => {
+                self.link = crate::netstate::Link::unpack(wp.0);
+                self.dock.dirty = true;
+                self.dirty = true;
             }
             msg::RADIOS => {
                 let was = self.radios.wifi;
@@ -3380,6 +3396,11 @@ impl App {
     /// The mixer's rows: the output (and the list of them when open), then
     /// up to `MIX_APPS` apps.
     /// Whether a quick toggle is on (`ducker` is Cascade's, the rest Windows').
+    /// The picture for how the PC is connected.
+    fn net_icon(&self) -> crate::netstate::Icon {
+        crate::netstate::pick(self.link, self.radios.wifi, self.wifi.scanning, self.quick_on("win_airplane"))
+    }
+
     fn quick_on(&self, key: &str) -> bool {
         if key == "ducker" {
             self.cfg.ducker
@@ -6125,7 +6146,7 @@ impl App {
         let top_frame = self.top_bar.as_ref().is_some_and(|t| t.wants_frame());
         if self.dock.wants_frame() || top_frame {
             let status =
-                dock::Status { wifi: self.radios.wifi, volume: self.vol.0, muted: self.vol.1, battery: battery() };
+                dock::Status { net: Some(self.net_icon()), volume: self.vol.0, muted: self.vol.1, battery: battery() };
             self.sync_art();
             let weather = self.weather.as_ref().filter(|_| self.cfg.weather);
             let art = self.art.as_ref().map(|(_, b, _)| b.clone());
@@ -7240,29 +7261,46 @@ impl App {
             (Hot::Bluetooth, "Bluetooth", self.radios.bluetooth),
             (Hot::Notifications, "Notifications", None),
         ];
+        let net = self.net_icon();
+        let amber = Color(1.0, 0.72, 0.28, 1.0);
         for (i, (hot, label, state)) in tiles.into_iter().enumerate() {
             let x = ox + 18.0 + i as f32 * (tile_w + 8.0);
             let y = TILE_Y;
             let hovered = self.hovered == Some(hot);
-            p.rrect(x, y, tile_w, TILE_H, 14.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
-            let on = state == Some(true);
-            let (icx, icy) = (x + 24.0, y + TILE_H / 2.0);
-            p.circle(icx, icy, 15.0, if on { theme::accent().alpha(alpha) } else { Color::white(0.14 * alpha) });
+            // The Wi-Fi tile also speaks for a cable: on a PC with no Wi-Fi it
+            // shows the Ethernet link instead of "Unavailable".
+            let wired = hot == Hot::Wifi && state.is_none() && !matches!(net, crate::netstate::Icon::NoNetwork);
+            let on = state == Some(true) || wired;
+            let weak = hot == Hot::Wifi
+                && matches!(
+                    net,
+                    crate::netstate::Icon::WifiNoInternet { .. } | crate::netstate::Icon::EthernetNoInternet
+                );
+            let tint = if weak { amber } else { theme::accent() };
+            let base = if hovered { 0.13 } else { 0.08 };
+            p.rrect(x, y, tile_w, TILE_H, 16.0, Color::white(base * alpha));
+            if on {
+                p.rrect(x, y, tile_w, TILE_H, 16.0, tint.alpha(0.14 * alpha));
+                p.stroke_rrect(x + 0.5, y + 0.5, tile_w - 1.0, TILE_H - 1.0, 16.0, tint.alpha(0.55 * alpha), 1.0);
+            }
+            let (icx, icy) = (x + 25.0, y + TILE_H / 2.0);
+            p.circle(icx, icy, 16.0, if on { tint.alpha(alpha) } else { Color::white(0.14 * alpha) });
             let white = Color::white(0.95 * alpha);
             match hot {
-                Hot::Wifi => wifi(p, icx, icy, white),
+                Hot::Wifi => net_icon(p, icx, icy, net, white, Color::white(0.32 * alpha)),
                 Hot::Bluetooth => bluetooth(p, icx, icy, white),
                 _ => bell(p, icx, icy, white),
             }
-            // The Wi-Fi tile names the network you're on, and has a chevron
-            // that opens the list of them.
-            let joined = (hot == Hot::Wifi && state == Some(true))
+            // The Wi-Fi tile names the network you're on (or says what's
+            // wrong), and has a chevron that opens the list of them.
+            let joined = (hot == Hot::Wifi)
                 .then(|| self.wifi.nets.iter().find(|n| n.connected).map(|n| n.ssid.as_str()))
                 .flatten();
             let paired = (hot == Hot::Bluetooth && state == Some(true)).then(|| self.bt_connected()).flatten();
             let status = match (hot, state) {
                 (Hot::Notifications, _) => "Open",
-                (Hot::Wifi, Some(true)) if joined.is_some() => joined.unwrap_or("On"),
+                (Hot::Wifi, _) if matches!(net, crate::netstate::Icon::Wifi { .. }) => joined.unwrap_or("Connected"),
+                (Hot::Wifi, _) => crate::netstate::label(net).unwrap_or("On"),
                 (Hot::Bluetooth, Some(true)) if paired.is_some() => paired.unwrap_or("On"),
                 (_, Some(true)) => "On",
                 (_, Some(false)) => "Off",
@@ -7274,13 +7312,14 @@ impl App {
                 Hot::Bluetooth if state.is_some() => Some(Hot::BtMore),
                 _ => None,
             };
-            let text_w = if more.is_some() { tile_w - 50.0 - WIFI_MORE_W + 8.0 } else { tile_w - 50.0 };
-            p.text(label, &fonts.label, x + 46.0, y + 7.0, text_w, 18.0, Align::Left, white);
-            p.text(status, &fonts.small, x + 46.0, y + 25.0, text_w, 16.0, Align::Left, Color::white(0.55 * alpha));
+            let text_w = if more.is_some() { tile_w - 52.0 - WIFI_MORE_W + 8.0 } else { tile_w - 52.0 };
+            p.text(label, &fonts.label, x + 48.0, y + 7.0, text_w, 18.0, Align::Left, white);
+            let sub = if weak { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
+            p.text(status, &fonts.small, x + 48.0, y + 25.0, text_w, 16.0, Align::Left, sub);
             if let Some(more) = more {
                 let mx = x + tile_w - WIFI_MORE_W;
                 if self.hovered == Some(more) {
-                    p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 10.0, Color::white(0.10 * alpha));
+                    p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 12.0, Color::white(0.10 * alpha));
                 }
                 let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
                 p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
@@ -7298,8 +7337,10 @@ impl App {
             } else {
                 Color::white(if hovered { 0.13 } else { 0.08 } * alpha)
             };
-            p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 10.0, fill);
-            p.text(label, &fonts.small, x + 2.0, QUICK_Y, qw - 4.0, QUICK_BTN_H, Align::Center, Color::white(0.92 * alpha));
+            p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 12.0, fill);
+            let white = Color::white(0.95 * alpha);
+            quick_icon(p, key, x + qw / 2.0, QUICK_Y + 15.0, white);
+            p.text(label, &fonts.small, x + 2.0, QUICK_Y + 25.0, qw - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // Sliders.
         let rows = [
@@ -7605,7 +7646,7 @@ struct WifiLayout {
     total: f32,
 }
 
-const MIX_TOP: f32 = 160.0;
+const MIX_TOP: f32 = 176.0;
 const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
@@ -7766,6 +7807,108 @@ fn sun(p: &Painter, cx: f32, cy: f32, s: f32, c: Color) {
     }
 }
 
+/// The picture for how the PC is connected (see `netstate::pick`): `c` for
+/// what's lit, `dim` for what isn't.
+pub(crate) fn net_icon(p: &Painter, cx: f32, cy: f32, icon: crate::netstate::Icon, c: Color, dim: Color) {
+    use crate::netstate::Icon;
+    let amber = Color(1.0, 0.72, 0.28, c.3.max(0.0));
+    // Three arcs over a dot, `lit` of them in `c`.
+    let arcs = |lit: u8, dot: Color| {
+        let base = cy + 6.0;
+        for (i, r) in [4.5f32, 8.0, 11.5].into_iter().enumerate() {
+            p.arc(cx, base, r, -2.4, -0.74, if (i as u8) < lit { c } else { dim }, 1.8);
+        }
+        p.circle(cx, base, 1.7, dot);
+    };
+    // A small round badge in the lower right.
+    let badge = |col: Color| {
+        p.circle(cx + 8.0, cy + 8.0, 5.5, col);
+        p.line(cx + 8.0, cy + 5.2, cx + 8.0, cy + 8.2, Color(0.1, 0.1, 0.1, c.3), 1.5);
+        p.circle(cx + 8.0, cy + 10.2, 0.9, Color(0.1, 0.1, 0.1, c.3));
+    };
+    let plug = |col: Color| {
+        p.stroke_rrect(cx - 6.5, cy - 7.0, 13.0, 10.0, 2.0, col, 1.6);
+        for dx in [-3.0f32, 0.0, 3.0] {
+            p.line(cx + dx, cy - 7.0, cx + dx, cy - 3.5, col, 1.3);
+        }
+        p.line(cx, cy + 3.0, cx, cy + 8.0, col, 1.6);
+    };
+    match icon {
+        Icon::Wifi { lit } => arcs(lit, c),
+        Icon::WifiNoInternet { lit } => {
+            arcs(lit, c);
+            badge(amber);
+        }
+        Icon::WifiOff => {
+            arcs(0, dim);
+            p.line(cx - 8.0, cy - 7.0, cx + 8.0, cy + 9.0, c, 1.8);
+        }
+        Icon::Searching => {
+            arcs(0, dim);
+            // Three dots for "looking".
+            for dx in [-4.0f32, 0.0, 4.0] {
+                p.circle(cx + dx, cy - 9.0, 1.1, c);
+            }
+        }
+        Icon::NotConnected => {
+            arcs(1, c);
+            // A small cross where the other arcs would be.
+            p.line(cx + 4.0, cy + 3.0, cx + 9.0, cy + 8.0, amber, 1.6);
+            p.line(cx + 9.0, cy + 3.0, cx + 4.0, cy + 8.0, amber, 1.6);
+        }
+        Icon::Ethernet => plug(c),
+        Icon::EthernetNoInternet => {
+            plug(c);
+            badge(amber);
+        }
+        Icon::Globe => {
+            p.stroke_circle(cx, cy, 8.0, c, 1.5);
+            p.line(cx - 8.0, cy, cx + 8.0, cy, c, 1.2);
+            p.arc(cx, cy, 8.0, -1.9, 1.9, c, 1.2);
+            p.line(cx, cy - 8.0, cx, cy + 8.0, c, 1.2);
+        }
+        Icon::NoNetwork => {
+            p.stroke_circle(cx, cy, 8.0, c, 1.5);
+            p.line(cx - 8.0, cy, cx + 8.0, cy, c, 1.2);
+            p.line(cx - 7.0, cy - 8.0, cx + 7.0, cy + 8.0, c, 1.8);
+        }
+        Icon::Airplane => airplane(p, cx, cy, c),
+    }
+}
+
+/// A plane seen from above.
+fn airplane(p: &Painter, cx: f32, cy: f32, c: Color) {
+    p.line(cx, cy - 8.0, cx, cy + 8.0, c, 2.4);
+    p.line(cx, cy - 1.0, cx - 8.5, cy + 4.0, c, 2.0);
+    p.line(cx, cy - 1.0, cx + 8.5, cy + 4.0, c, 2.0);
+    p.line(cx, cy + 6.5, cx - 4.0, cy + 9.0, c, 1.6);
+    p.line(cx, cy + 6.5, cx + 4.0, cy + 9.0, c, 1.6);
+}
+
+/// The picture on one of Controls' quick toggles (see `QUICK`).
+fn quick_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+    match key {
+        "win_airplane" => airplane(p, cx, cy, c),
+        "win_night" => {
+            // A crescent moon.
+            p.arc(cx, cy, 6.0, 0.7, 5.6, c, 2.8);
+        }
+        "win_hotspot" => {
+            p.circle(cx, cy, 2.0, c);
+            for r in [5.0f32, 8.5] {
+                p.arc(cx, cy, r, -0.7, 0.7, c, 1.6);
+                p.arc(cx, cy, r, std::f32::consts::PI - 0.7, std::f32::consts::PI + 0.7, c, 1.6);
+            }
+        }
+        "win_dnd" => {
+            p.stroke_circle(cx, cy, 7.5, c, 1.7);
+            p.line(cx - 3.5, cy, cx + 3.5, cy, c, 2.0);
+        }
+        _ => speaker(p, cx, cy, 15.0, 0.4, false, c),
+    }
+}
+
+#[allow(dead_code)]
 fn wifi(p: &Painter, cx: f32, cy: f32, c: Color) {
     let base = cy + 5.0;
     let (a0, a1) = (-2.4, -0.74);

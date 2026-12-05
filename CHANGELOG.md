@@ -4,6 +4,17 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-05
+
+**Added**
+- **Network icons that say what's wrong** (untested on Windows): the Wi-Fi tile in Controls and the taskbar's network icon now show Ethernet, Wi-Fi with 1 to 3 arcs lit by signal, connected with *no internet* (an amber badge, for Wi-Fi and for Ethernet), Wi-Fi *not connected*, *searching*, Wi-Fi *off*, airplane mode, and no network. The Wi-Fi tile's second line says the same in words, and on a PC with no Wi-Fi it shows the Ethernet link instead of "Unavailable".
+
+**Changed**
+- **Controls' tiles and quick toggles look better** (untested on Windows): the three tiles tint when on, and the five quick toggles (Airplane, Night light, Hotspot, DND, Auto duck) now have an icon above their label.
+
+**Fixed**
+- **The volume and brightness pop-ups show on every key press** (untested on Windows): at full volume or full brightness (or silent and dimmest), a press changed nothing, so Windows said nothing and no pop-up came. The volume keys now always show it, and the brightness pop-up no longer waits for the level to change.
+
 ## 2026-12-04
 
 **Fixed**

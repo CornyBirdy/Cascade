@@ -51,6 +51,7 @@ mod library;
 mod lockscreen;
 mod media;
 mod menu;
+mod netstate;
 mod mft;
 mod minanim;
 mod minmath;
@@ -195,6 +196,10 @@ pub mod msg {
     pub const INTRO: u32 = WM_APP + 53;
     /// Liquid Glass on screen stopped working (see `glass::fell_back`): place the panels again.
     pub const GLASS_FELL: u32 = WM_APP + 54;
+    /// A volume key was pressed (see `keyhook`): show the volume pop-up even when the level didn't change.
+    pub const VOLUME_KEY: u32 = WM_APP + 55;
+    /// How the PC is connected changed (see `netstate`).
+    pub const NETWORK: u32 = WM_APP + 56;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
