@@ -80,7 +80,7 @@ pub fn pick(link: Link, wifi_radio: Option<bool>, scanning: bool, airplane: bool
         Link::Ethernet { internet: true } => Icon::Ethernet,
         Link::Ethernet { internet: false } => Icon::EthernetNoInternet,
         Link::Wifi { bars, internet } => {
-            let lit = ((bars as u32 * 3 + 4) / 5).clamp(1, 3) as u8;
+            let lit = (bars as u32 * 3).div_ceil(5).clamp(1, 3) as u8;
             if internet {
                 Icon::Wifi { lit }
             } else {
@@ -147,7 +147,7 @@ fn read() -> Link {
                 Link::Wifi { .. } => 1,
                 _ => 0,
             };
-        if best.map_or(true, |(r, _)| rank > r) {
+        if best.is_none_or(|(r, _)| rank > r) {
             best = Some((rank, link));
         }
     }
