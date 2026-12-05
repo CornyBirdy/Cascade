@@ -52,6 +52,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -1221,15 +1222,30 @@ fn refresh_active(s: &mut State, content: HWND) {
     }
 }
 
-/// The screen under the middle of `r`.
+/// The screen holding most of `r`. Not the one under its middle: a panel
+/// against a screen edge (the notch's lip) runs past the edge to hide its
+/// own corners there, and a thin one has its middle off the screen, which
+/// used to send it to DWM's blur for good. What lies past the screen's edge
+/// reads as unknown (see `render`), and is off screen anyway.
 fn screen_at(outputs: &[Output], r: RECT) -> Option<usize> {
-    let cx = (r.left + r.right) / 2;
-    let cy = (r.top + r.bottom) / 2;
-    outputs.iter().position(|o| cx >= o.rect.left && cx < o.rect.right && cy >= o.rect.top && cy < o.rect.bottom)
+    let area = |o: &Output| intersect(o.rect, r).map_or(0i64, |x| (x.right - x.left) as i64 * (x.bottom - x.top) as i64);
+    outputs
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (i, area(o)))
+        .filter(|&(_, a)| a > 0)
+        .max_by_key(|&(_, a)| a)
+        .map(|(i, _)| i)
 }
 
-/// The screen under the middle of `r`, finding the screens again (at most
-/// once a second) if none is.
+/// Whether any part of `r` is on a screen at all (a panel slid out past its
+/// edge, as the notch does while signing in, isn't).
+fn on_any_screen(r: RECT) -> bool {
+    !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_invalid()
+}
+
+/// The screen holding most of `r`, finding the screens again (at most once
+/// a second) if none does.
 fn output_for(s: &mut State, r: RECT) -> Option<usize> {
     if let Some(i) = screen_at(&s.outputs, r) {
         return Some(i);
@@ -1259,6 +1275,13 @@ fn show(
         return Shown::Yes { again: false };
     }
     let Some(oi) = output_for(s, rect) else {
+        if !on_any_screen(rect) {
+            // Wholly off every screen (sliding in or out past an edge):
+            // nothing of it shows, so nothing to draw, but it isn't a reason
+            // to give up on the glass for good.
+            hide(s, id);
+            return Shown::Yes { again: false };
+        }
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
         s.log(&format!(
             "a {w}x{h} panel at {},{} isn't on a screen it can copy: DWM's blur instead",
