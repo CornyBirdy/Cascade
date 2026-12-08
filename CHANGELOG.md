@@ -4,6 +4,14 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-08
+
+**Added**
+- **Compress to ZIP file and Extract all** (untested on Windows): a file or folder's right-click menu now has Compress to ZIP file (beside Copy as path), and a zip has Extract all... (under Open), as Windows 11's Explorer. Windows 11 keeps those out of the menu Cascade reads, so Cascade adds them and does the work with Windows' own tar.exe: the zip lands beside the original, named after it ("Archive.zip" for several items); Extract all makes a folder named after the zip.
+
+**Changed**
+- **More options is organised** (untested on Windows): each command shows once (no more doubled File Locksmith and PowerRename), and they sit under small headings: Pin and library, Archives, Developer, Media, Share and restore, Tools, Other.
+
 ## 2026-12-05
 
 **Added**
