@@ -4,6 +4,14 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-08
+
+**Fixed**
+- **A stuck icon no longer holds the others up** (untested on Windows): Files, the dock and Start asked Windows for each icon and thumbnail with no time limit, so one file that hung (a network drive that's asleep, a USB drive spinning up, a broken thumbnail handler, a cloud file) held up every icon behind it, sometimes for good. Now an icon gets 2.5 seconds (a thumbnail 6, the dock and Start 3) before the plain icon for its kind of file stands in, and the rest carry on. Once one file on a network share or USB drive is stuck, the others on it get plain icons straight away rather than each waiting its turn, and they're all fetched again as soon as the drive answers; the stuck one's real icon still shows up if it comes late.
+
+**Changed**
+- **Icons load faster** (untested on Windows): in Files, rows scrolled past before their icon or thumbnail was fetched are dropped from the queue rather than still fetched, so after a fast scroll (or moving to another folder) the icons on screen come first and no time is spent on the rest. A file waiting on its thumbnail shows its plain icon meanwhile (and keeps it if there's no thumbnail), as Explorer does, rather than an empty square. Icons for kinds of files and the plain folder are kept for every Files window, so a new window shows them at once. Four threads fetch icons in Files instead of three, and the dock and Start load icons on three threads instead of one, and read much less of each program to size its icon.
+
 ## 2026-12-05
 
 **Added**
