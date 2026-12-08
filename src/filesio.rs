@@ -207,6 +207,28 @@ pub fn date_text(ft: u64) -> String {
     }
 }
 
+/// A drive's name as Explorer shows it: its label and letter, "Windows (C:)"
+/// ("Local Disk (D:)" when it has no label). Falls back to the bare letter.
+pub fn drive_name(root: &str) -> String {
+    let mut info = SHFILEINFOW::default();
+    unsafe {
+        SHGetFileInfoW(
+            &HSTRING::from(root),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_DISPLAYNAME,
+        );
+    }
+    let n = info.szDisplayName.iter().position(|&c| c == 0).unwrap_or(0);
+    let name = String::from_utf16_lossy(&info.szDisplayName[..n]);
+    if name.is_empty() {
+        root.trim_end_matches('\\').to_string()
+    } else {
+        name
+    }
+}
+
 /// "Text Document" for ".txt": Windows' name for a kind of file (asked once per extension).
 fn type_name(ext: &str, dir: bool) -> String {
     static CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
