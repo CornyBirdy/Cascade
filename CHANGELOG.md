@@ -4,6 +4,15 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-09
+
+**Added**
+- **Cascade's own Run box** (untested on Windows): Win+R (and Run in the Win+X menu, and "run" in Start's search) now opens Cascade's Run box in place of Windows', so nothing goes through File Explorer. Type a program (with anything to start it with), a folder, a file or a website and press Enter. Folders, `shell:` places, `.`, `..`, `~` and `explorer <folder>` open in Cascade's Files (unless File Explorer is your file manager); in shell mode `calc`, `notepad` and `mspaint` open Cascade's own versions. The box sits at the bottom left as Windows' does, in the apps' look, suggests files and folders as you type, lists your recent commands (Windows' own Run history, so the two share it; the arrow keys walk it, a double click runs one), says in the box when a name can't be found, and has Browse and an *As administrator* tick (Ctrl+Shift+Enter does the same). Settings > Windows & keys > Win+R turns it off.
+- **Add your own shortcuts to Start** (untested on Windows): Settings > Start menu > Your shortcuts > *Add…* opens a small box: pick (or type) an app, file, folder or website, give it a name (filled in for you), and it joins All apps and search, pinned to Start if you like. *Remove…* takes one you added back out (and off Pinned). They are ordinary shortcuts in your Start Menu folder, so Windows' Start shows them too.
+
+**Fixed**
+- **Folder shortcuts open in Files**: a shortcut (.lnk) to a folder, from Start or anywhere Cascade opens it, now opens the folder in Cascade's Files rather than File Explorer.
+
 ## 2026-12-05
 
 **Added**

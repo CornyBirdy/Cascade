@@ -324,6 +324,8 @@ shortcut_win_a = false
 shortcut_win_v = true
 # Win+Tab: Task View, the windows of this desktop and your virtual desktops.
 shortcut_win_tab = true
+# Win+R: Cascade's own Run box in place of Windows' (folders open in Files).
+run_box = true
 # Show your desktops in the middle of the screen for a moment as you switch
 # between them (Ctrl+Win+Left/Right), the one you're on lit.
 desktop_osd = true
@@ -584,6 +586,7 @@ pub struct Config {
     pub shortcut_win_a: bool,
     pub shortcut_win_v: bool,
     pub shortcut_win_tab: bool,
+    pub run_box: bool,
     pub desktop_osd: bool,
     pub desktops_style: String,
     pub admin_helper: bool,
@@ -786,6 +789,7 @@ impl Default for Config {
             shortcut_win_a: false,
             shortcut_win_v: true,
             shortcut_win_tab: true,
+            run_box: true,
             desktop_osd: true,
             desktops_style: "dots".into(),
             focus_minutes: 25,
@@ -1162,6 +1166,7 @@ impl Config {
                 "shortcut_win_a" => set_b(&mut c.shortcut_win_a),
                 "shortcut_win_v" => set_b(&mut c.shortcut_win_v),
                 "shortcut_win_tab" => set_b(&mut c.shortcut_win_tab),
+                "run_box" => set_b(&mut c.run_box),
                 "desktop_osd" => set_b(&mut c.desktop_osd),
                 "desktops_style" if matches!(v, "dots" | "numbers") => c.desktops_style = v.into(),
                 "focus_minutes" => set_u(&mut c.focus_minutes, 1.0, 240.0),
@@ -1371,6 +1376,7 @@ impl Config {
             "shortcut_win_a" => b(self.shortcut_win_a),
             "shortcut_win_v" => b(self.shortcut_win_v),
             "shortcut_win_tab" => b(self.shortcut_win_tab),
+            "run_box" => b(self.run_box),
             "desktop_osd" => b(self.desktop_osd),
             "desktops_style" => self.desktops_style.clone(),
             "focus_minutes" => self.focus_minutes.to_string(),

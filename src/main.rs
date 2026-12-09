@@ -73,6 +73,7 @@ mod recorder;
 mod recui;
 mod renamer;
 mod rgb;
+mod run;
 mod rx;
 mod settings;
 mod shell;
@@ -83,6 +84,7 @@ mod snapdrag;
 mod snip;
 mod snipedit;
 mod spring;
+mod startlinks;
 mod superdrag;
 mod switcher;
 mod sysmon;
@@ -291,6 +293,15 @@ fn main() {
     }
     if args.iter().any(|a| a == "--clock") {
         apps::clock::run();
+        return;
+    }
+    // Cascade's Run box (Win+R) and its Add to Start box (see `run`, `startlinks`).
+    if args.iter().any(|a| a == "--run") {
+        run::run_window();
+        return;
+    }
+    if args.iter().any(|a| a == "--add-to-start") {
+        startlinks::run_window();
         return;
     }
     if args.iter().any(|a| a == "--soundrec") {
