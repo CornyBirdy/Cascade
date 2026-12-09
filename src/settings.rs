@@ -2523,6 +2523,14 @@ pub struct Settings {
     pad: RefCell<Vec<Vec<(f32, f32, f32)>>>,
     pad_down: bool,
     pen_seq: u64,
+    /// The trigger app's level for the Auto ducker's slider: the meter, the
+    /// level shown (dB, quick up and slow down; None: no app chosen), when it
+    /// was last read, and the apps it watches (and when they were last read).
+    duck_meter: crate::ducker::Meter,
+    duck_db: Option<f32>,
+    duck_read: Instant,
+    duck_apps: Vec<String>,
+    duck_apps_at: Option<Instant>,
     /// Rows that just came into view (a setting turned on brought them):
     /// when, so they grow open rather than appear at once.
     appear: RefCell<HashMap<&'static str, Instant>>,
@@ -3061,16 +3069,65 @@ impl Settings {
                 pen_moved = true;
             }
         }
+        // With the Auto ducker's cutoff in view, the trigger app's level is followed.
+        let listening = self.listen_ducker(dt);
         unsafe {
-            if busy || pen_moved {
+            if busy || pen_moved || listening == Some(true) {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
-            if !busy && !watching && toast.is_none() {
+            if !busy && !watching && listening.is_none() && toast.is_none() {
                 let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
                 self.animating.set(false);
             }
         }
-        busy || watching || toast.is_some()
+        busy || watching || listening.is_some() || toast.is_some()
+    }
+
+    /// Reads the trigger app's level while the Auto ducker's "Counts as sound
+    /// above" slider is on screen (about 20 times a second; otherwise nothing
+    /// is read). None: not watching; Some(whether the meter moved).
+    fn listen_ducker(&mut self, dt: f32) -> Option<bool> {
+        const EVERY: f32 = 0.05;
+        const FLOOR: f32 = -90.0;
+        let row = {
+            let fit = self.fit.borrow();
+            if fit.section != Some(self.section) {
+                None
+            } else {
+                fit.rows.iter().position(|r| r.key == "ducker_threshold")
+            }
+        };
+        let on_screen = row.is_some_and(|i| {
+            let h = self.fit.borrow().heights.get(i).copied().unwrap_or(0.0);
+            let y = self.row_y(i);
+            y + h > 0.0 && y < self.view_h()
+        });
+        if !on_screen {
+            self.duck_db = None;
+            self.duck_apps_at = None;
+            return None;
+        }
+        // The apps it listens to are read from the settings now and then (a pick closes with a reload).
+        if self.duck_apps_at.is_none_or(|t| t.elapsed().as_secs_f32() > 1.0) {
+            self.duck_apps = crate::ducker::parse_list(&crate::config::Config::load().get("ducker_trigger"));
+            self.duck_apps_at = Some(Instant::now());
+        }
+        if self.duck_read.elapsed().as_secs_f32() < EVERY {
+            return Some(false);
+        }
+        self.duck_read = Instant::now();
+        let now = self.duck_meter.peak(&self.duck_apps).map(|p| if p > 0.0 { (20.0 * p.log10()).max(FLOOR) } else { FLOOR });
+        let was = self.duck_db;
+        // Up at once, down at about 60 dB a second.
+        self.duck_db = match (was, now) {
+            (_, None) => None,
+            (Some(w), Some(n)) if n < w => Some((w - 60.0 * dt.max(EVERY)).max(n)),
+            (_, n) => n,
+        };
+        Some(match (was, self.duck_db) {
+            (Some(a), Some(b)) => (a - b).abs() > 0.2,
+            (a, b) => a.is_some() != b.is_some(),
+        })
     }
 
     /// The pen's latest reading: it draws on the test pad while it touches inside it.
@@ -3138,6 +3195,11 @@ impl Settings {
                 pad: RefCell::default(),
                 pad_down: false,
                 pen_seq: 0,
+                duck_meter: crate::ducker::Meter::default(),
+                duck_db: None,
+                duck_read: Instant::now(),
+                duck_apps: Vec::new(),
+                duck_apps_at: None,
                 mica: RefCell::new(None),
                 appear: RefCell::default(),
                 edits: Vec::new(),
@@ -4638,6 +4700,19 @@ impl Settings {
                 let knob = 7.5 + 1.5 * self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
                 p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
                 p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
+                if r.key == "ducker_threshold" {
+                    // The trigger app's level now, on the same scale, under the
+                    // track: it turns the accent colour once it's past the cutoff.
+                    let (my, mh) = (ty + 11.0, 5.0);
+                    p.rrect(cx, my, cwid, mh, 2.5, Color::white(0.07));
+                    if let Some(db) = self.duck_db {
+                        let l = ((db - min) / (max - min)).clamp(0.0, 1.0);
+                        if l > 0.0 {
+                            let col = if db > v { theme::accent() } else { Color::white(0.45) };
+                            p.rrect(cx, my, (cwid * l).max(mh), mh, 2.5, col);
+                        }
+                    }
+                }
                 p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
