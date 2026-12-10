@@ -287,6 +287,25 @@ fn design(id: &str) -> Option<Design> {
             (Box(0.08, 0.30, 0.84, 0.16, 0.07), hex(0xC62828)),
             (Box(0.44, 0.40, 0.12, 0.12, 0.02), hex(0xFFC83D)),
         ],
+        // A window with a prompt in it, and an arrow running out of it.
+        "cascade.run" => vec![
+            (Box(0.08, 0.14, 0.72, 0.62, 0.07), hex(0x2B7BD6)),
+            (Box(0.13, 0.27, 0.62, 0.44, 0.03), hex(0x1B2A3A)),
+            (Line(0.21, 0.38, 0.30, 0.47, 0.05), w),
+            (Line(0.30, 0.47, 0.21, 0.56, 0.05), w),
+            (Line(0.36, 0.58, 0.50, 0.58, 0.05), hex(0xA8DAFF)),
+            (Line(0.58, 0.86, 0.88, 0.56, 0.09), hex(0xFFC83D)),
+            (Tri([(0.92, 0.50), (0.92, 0.72), (0.70, 0.50)]), hex(0xFFC83D)),
+        ],
+        // Start's tiles, one of them a plus.
+        "cascade.addtostart" => vec![
+            (Box(0.10, 0.10, 0.36, 0.36, 0.07), hex(0x2B7BD6)),
+            (Box(0.54, 0.10, 0.36, 0.36, 0.07), hex(0x2B7BD6)),
+            (Box(0.10, 0.54, 0.36, 0.36, 0.07), hex(0x2B7BD6)),
+            (Box(0.54, 0.54, 0.36, 0.36, 0.07), hex(0x2E9E4F)),
+            (Line(0.72, 0.62, 0.72, 0.82, 0.07), w),
+            (Line(0.62, 0.72, 0.82, 0.72, 0.07), w),
+        ],
         // A gear.
         "cascade.settings" => {
             let mut v = Vec::new();

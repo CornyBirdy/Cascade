@@ -4,10 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
-## 2026-12-08
+## 2026-12-09
 
 **Added**
 - **Compress to ZIP file and Extract all** (untested on Windows): a file or folder's right-click menu now has Compress to ZIP file (beside Copy as path), and a zip has Extract all... (under Open), as Windows 11's Explorer. Windows 11 keeps those out of the menu Cascade reads, so Cascade adds them and does the work with Windows' own tar.exe: the zip lands beside the original, named after it ("Archive.zip" for several items); Extract all makes a folder named after the zip.
+- **Cascade's own Run box** (untested on Windows): Win+R (and Run in the Win+X menu, and "run" in Start's search) now opens Cascade's Run box in place of Windows', so nothing goes through File Explorer. Type a program (with anything to start it with), a folder, a file or a website and press Enter. Folders, `shell:` places, `.`, `..`, `~` and `explorer <folder>` open in Cascade's Files (unless File Explorer is your file manager); in shell mode `calc`, `notepad` and `mspaint` open Cascade's own versions. The box sits at the bottom left as Windows' does, in the apps' look, suggests files and folders as you type, lists your recent commands (Windows' own Run history, so the two share it; the arrow keys walk it, a double click runs one), says in the box when a name can't be found, and has Browse and an *As administrator* tick (Ctrl+Shift+Enter does the same). Settings > Windows & keys > Win+R turns it off.
+- **Add your own shortcuts to Start** (untested on Windows): Settings > Start menu > Your shortcuts > *Add…* opens a small box: pick (or type) an app, file, folder or website, give it a name (filled in for you), and it joins All apps and search, pinned to Start if you like. *Remove…* takes one you added back out (and off Pinned). They are ordinary shortcuts in your Start Menu folder, so Windows' Start shows them too.
 
 **Changed**
 - **More options is organised** (untested on Windows): each command shows once (no more doubled File Locksmith and PowerRename), and they sit under small headings: Pin and library, Archives, Developer, Media, Share and restore, Tools, Other.
@@ -15,6 +17,7 @@ Settings > Updates > What's new opens the list.
 
 **Fixed**
 - **A stuck icon no longer holds the others up** (untested on Windows): Files, the dock and Start asked Windows for each icon and thumbnail with no time limit, so one file that hung (a network drive that's asleep, a USB drive spinning up, a broken thumbnail handler, a cloud file) held up every icon behind it, sometimes for good. Now an icon gets 2.5 seconds (a thumbnail 6, the dock and Start 3) before the plain icon for its kind of file stands in, and the rest carry on. Once one file on a network share or USB drive is stuck, the others on it get plain icons straight away rather than each waiting its turn, and they're all fetched again as soon as the drive answers; the stuck one's real icon still shows up if it comes late.
+- **Folder shortcuts open in Files**: a shortcut (.lnk) to a folder, from Start or anywhere Cascade opens it, now opens the folder in Cascade's Files rather than File Explorer.
 
 ## 2026-12-05
 

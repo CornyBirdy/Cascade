@@ -1265,6 +1265,15 @@ fn rows(section: usize) -> Vec<Row> {
                 "Drag Pinned, Recent and Tools to put them in order, or into Left out. Click one to show or hide it.",
                 Board(self::Board::Start),
             ),
+            heading("h_shortcuts", "Your shortcuts"),
+            row(
+                "start_add_shortcut",
+                "Add a shortcut",
+                "An app, file, folder or website, with the name you want. It joins All apps and search, and can be pinned.",
+                Button("Add\u{2026}"),
+            ),
+            row("start_remove_shortcut", "Shortcuts you've added", "", Button("Remove\u{2026}")),
+            heading("h_start_parts", "What Start shows"),
             row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
             row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
             row(
@@ -1382,6 +1391,13 @@ fn rows(section: usize) -> Vec<Row> {
                 "Task View: this desktop's windows to pick from, and your virtual desktops to switch to or add.",
                 Toggle,
             ),
+            row(
+                "run_box",
+                "Win+R",
+                "Cascade's Run box: type a program, folder, file or website. Folders open in Files, not File Explorer. Run in the Win+X menu opens it too.",
+                Toggle,
+            ),
+            row("run_open", "Try the Run box", "", Button("Open Run")),
             row(
                 "shortcuts_note",
                 "Turned off",
@@ -2229,6 +2245,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (4, "start_tools_place" | "start_search_tools") => on("start_show_tools"),
         (4, k) if k.starts_with("start_place_") => on("start_show_sidebar"),
         (4, "start_sidebar_compact" | "start_show_profile" | "start_show_cascade") => on("start_show_sidebar"),
+        (page::KEYS, "run_open") => on("run_box"),
         (4, "profile_picture_choose") => on("start_show_sidebar") && on("start_show_profile"),
         (4, "profile_picture_clear") => {
             on("start_show_sidebar") && on("start_show_profile") && !get("profile_picture").trim().is_empty()
@@ -2854,6 +2871,7 @@ impl Settings {
         let d = match key {
             "screens_info" => Some(crate::mouseedge::info()),
             "resources" => Some(crate::usage::summary()),
+            "start_remove_shortcut" => Some(crate::startlinks::summary()),
             k if k.starts_with("win_") => crate::winset::desc(k),
             _ => None,
         };
@@ -3687,7 +3705,7 @@ impl Settings {
             }
         } else if r.key == "about" && build > 0 {
             format!("{} Build {build}.", r.desc)
-        } else if r.key == "screens_info" || r.key == "resources" {
+        } else if r.key == "screens_info" || r.key == "resources" || r.key == "start_remove_shortcut" {
             self.slow_desc(r.key).unwrap_or_default()
         } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
             text
