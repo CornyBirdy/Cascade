@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-11
+
+**Fixed**
+- **Open apps go under their pins in the dock** (untested on Windows): an app pinned from Start (Opera, Discord and the like) showed a second icon of its own once it was open, because the pin is Start's entry while the window is the program it starts (Opera's launcher starts `opera.exe` in a version folder, Discord's `Update.exe` starts `Discord.exe`). Windows now go under the pin with the running line, as on Windows' taskbar: when the window carries the Start entry's app id, when its program is the one the entry starts, or when it's that program's own app in the folder it's started from. Unpinning from the top bar unpins that pin too.
+
 ## 2026-12-05
 
 **Added**

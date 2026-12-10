@@ -32,6 +32,10 @@ const PKEY_PACKAGE_PATH: PROPERTYKEY =
 /// System.Tile.SmallLogoPath: its small logo, inside that folder.
 const PKEY_SMALL_LOGO: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x86D40B4D_9069_443C_819A_2A54090DCCEC), pid: 2 };
+/// System.AppUserModel.ID: the app id a Start menu entry or shortcut gives
+/// its program, which the program's windows carry too.
+const PKEY_APP_ID: PROPERTYKEY =
+    PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
 
 #[derive(Clone)]
 pub struct IconResult {
@@ -39,6 +43,9 @@ pub struct IconResult {
     pub name: String,
     /// Premultiplied BGRA, ICON_SIZE square. Empty if the icon failed.
     pub pixels: Vec<u8>,
+    /// What a Start menu entry or shortcut stands for, so the dock can put
+    /// the windows of the program it starts under it (see `dock::PinLink`).
+    pub link: crate::dock::PinLink,
 }
 
 pub fn spawn() -> Sender<String> {
@@ -65,7 +72,7 @@ pub fn spawn() -> Sender<String> {
                     }
                     _ => Vec::new(),
                 };
-                let ptr = Box::into_raw(Box::new(IconResult { id, name, pixels }));
+                let ptr = Box::into_raw(Box::new(IconResult { id, name, pixels, link: Default::default() }));
                 if !msg::post(msg::ICON, 0, ptr as isize) {
                     drop(Box::from_raw(ptr));
                 }
@@ -83,13 +90,27 @@ pub fn spawn() -> Sender<String> {
             }
             .unwrap_or_default();
             let name = display_name(&id, item.as_ref());
-            let ptr = Box::into_raw(Box::new(IconResult { id, name, pixels }));
+            let link = item.as_ref().map(|i| link_of(i)).unwrap_or_default();
+            let ptr = Box::into_raw(Box::new(IconResult { id, name, pixels, link }));
             if !msg::post(msg::ICON, 0, ptr as isize) {
                 drop(Box::from_raw(ptr));
             }
         }
     });
     tx
+}
+
+/// The app id and program a Start menu entry or shortcut gives (nothing for
+/// a plain program).
+unsafe fn link_of(item: &IShellItem) -> crate::dock::PinLink {
+    let Ok(item) = item.cast::<IShellItem2>() else { return Default::default() };
+    let read = |key: &PROPERTYKEY| -> Option<String> {
+        let p = item.GetString(key).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        (!s.is_empty()).then(|| s.to_lowercase())
+    };
+    crate::dock::PinLink { app_id: read(&PKEY_APP_ID), target: read(&PKEY_LINK_TARGET) }
 }
 
 pub(crate) unsafe fn load_icon(item: &IShellItem, wic: &IWICImagingFactory) -> Result<Vec<u8>> {
