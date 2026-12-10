@@ -14,7 +14,7 @@
 //!
 //! **Locking** (`lock_animation`): Lock in Start, Win+X or the power menu
 //! first brings up Cascade's lock (the blurred wallpaper with the clock in
-//! the `lock_clock` style), and then Windows locks. It's only a picture: the
+//! the `lock_clock` style, held for a moment), and then Windows locks. It's only a picture: the
 //! PC is locked by Windows, at once, as before. Windows' own lock and
 //! sign-in screens run outside the shell (in Winlogon), and Cascade never
 //! draws on them or stands in for them.
@@ -27,8 +27,9 @@
 //! - Kept out of sight while locked, the parts come back once the desktop is
 //!   the one taking input again, whether or not Windows' unlock message is
 //!   heard (a thread checks every half second, and so does every redraw).
-//! - The lock comes up in a third of a second and then Windows locks; if
-//!   Windows doesn't lock (a policy forbids it), the cover goes again.
+//! - The lock comes up in a third of a second, stays about half a second, and
+//!   then Windows locks; if Windows doesn't lock (a policy forbids it), the
+//!   cover goes again.
 //! - Windows' *Animation effects* off (reduce motion) or `animations = false`
 //!   turns all of it off.
 
@@ -525,6 +526,9 @@ fn paint(gfx: &mut Gfx, sheet: &mut Sheet, look: Look) -> windows::core::Result<
 pub fn draw_clock(p: &Painter, c: Clock, time: &str, date: &str, x: f32, y: f32, w: f32, h: f32) {
     let shadow = Color(0.0, 0.0, 0.0, 0.28);
     let ink = Color::white(0.97);
+    // Windows' own lock shows the time without "AM"/"PM"; so does this (and
+    // the stacked style splits at the colon, so a suffix would land in the minutes).
+    let time = &digits_only(time);
     let line = |text: &str, size: f32, bold: bool, tx: f32, ty: f32, tw: f32, th: f32, align: Align| {
         if let Some(f) = p.font(size.max(4.0), bold) {
             let d = (size * 0.03).max(1.0);
@@ -556,6 +560,17 @@ pub fn draw_clock(p: &Painter, c: Clock, time: &str, date: &str, x: f32, y: f32,
             line(time, s, false, lx, y + h * 0.66, w * 0.9, s * 1.3, Align::Left);
             line(date, h * 0.035, false, lx + s * 0.04, y + h * 0.66 + s * 1.25, w * 0.9, h * 0.06, Align::Left);
         }
+    }
+}
+
+/// `time` without a 12-hour clock's AM or PM ("10:17 AM" becomes "10:17");
+/// as it was when there are no digits to keep.
+fn digits_only(time: &str) -> String {
+    let kept: String = time.chars().filter(|c| c.is_ascii_digit() || *c == ':').collect();
+    if kept.is_empty() {
+        time.to_string()
+    } else {
+        kept
     }
 }
 
@@ -720,7 +735,8 @@ fn cover_thread(gen: u32, kind: Kind) {
                     for s in &sheets {
                         s.show(a, 0.0, false);
                     }
-                    if t >= intromath::LOCK_IN || called_off(gen) {
+                    // Up, and held a moment so the clock can be read, before Windows locks.
+                    if t >= intromath::LOCK_IN + intromath::LOCK_HOLD || called_off(gen) {
                         break;
                     }
                     next_frame();

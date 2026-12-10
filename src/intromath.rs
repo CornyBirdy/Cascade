@@ -136,6 +136,8 @@ pub enum Part {
 pub const COVER: f32 = 0.6;
 /// How long Cascade's lock takes to come up before Windows locks.
 pub const LOCK_IN: f32 = 0.32;
+/// How long Cascade's lock stays up, once it's up, before Windows locks.
+pub const LOCK_HOLD: f32 = 0.45;
 /// When every part is at rest, whatever the style.
 pub const TOTAL: f32 = 1.2;
 

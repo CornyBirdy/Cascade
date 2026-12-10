@@ -20,6 +20,8 @@ use crate::config;
 const SAVE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(3); // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
 const SPI_GETMOUSEWHEELROUTING: u32 = 0x201C;
 const SPI_SETMOUSEWHEELROUTING: u32 = 0x201D;
+const SPI_GETWHEELSCROLLCHARS: u32 = 0x006C;
+const SPI_SETWHEELSCROLLCHARS: u32 = 0x006D;
 
 /// A parameter read into a u32 (or an i32/BOOL, which are the same size).
 fn spi_get(action: SYSTEM_PARAMETERS_INFO_ACTION) -> u32 {
@@ -148,6 +150,14 @@ pub fn get(key: &str) -> Option<String> {
         "win_mouse_dblclick" => {
             unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() }.to_string()
         }
+        "win_mouse_sideways" => {
+            spi_get(SYSTEM_PARAMETERS_INFO_ACTION(SPI_GETWHEELSCROLLCHARS)).clamp(1, 100).to_string()
+        }
+        "win_mouse_trails" => b(spi_get(SPI_GETMOUSETRAILS) > 1),
+        "win_mouse_sonar" => b(spi_get(SPI_GETMOUSESONAR) != 0),
+        "win_mouse_vanish" => b(spi_get(SPI_GETMOUSEVANISH) != 0),
+        "win_mouse_snap" => b(spi_get(SPI_GETSNAPTODEFBUTTON) != 0),
+        "win_mouse_shadow" => b(spi_get(SPI_GETCURSORSHADOW) != 0),
         "win_kb_delay" => spi_get(SPI_GETKEYBOARDDELAY).to_string(),
         "win_kb_rate" => spi_get(SPI_GETKEYBOARDSPEED).to_string(),
         "win_kb_blink" => unsafe { GetCaretBlinkTime() }.to_string(),
@@ -188,6 +198,15 @@ pub fn set(key: &str, v: &str) -> Option<()> {
             let ms = num(v)?.clamp(200, 900);
             spi_set_ui(SPI_SETDOUBLECLICKTIME, ms);
         }
+        "win_mouse_sideways" => {
+            spi_set_ui(SYSTEM_PARAMETERS_INFO_ACTION(SPI_SETWHEELSCROLLCHARS), num(v)?.clamp(1, 100))
+        }
+        // A trail of five pointers; 0 is none.
+        "win_mouse_trails" => spi_set_ui(SPI_SETMOUSETRAILS, if on { 5 } else { 0 }),
+        "win_mouse_sonar" => spi_set_pv(SPI_SETMOUSESONAR, on as u32),
+        "win_mouse_vanish" => spi_set_pv(SPI_SETMOUSEVANISH, on as u32),
+        "win_mouse_snap" => spi_set_ui(SPI_SETSNAPTODEFBUTTON, on as u32),
+        "win_mouse_shadow" => spi_set_pv(SPI_SETCURSORSHADOW, on as u32),
         "win_kb_delay" => spi_set_ui(SPI_SETKEYBOARDDELAY, num(v)?.min(3)),
         "win_kb_rate" => spi_set_ui(SPI_SETKEYBOARDSPEED, num(v)?.min(31)),
         "win_kb_blink" => {
