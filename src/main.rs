@@ -8,6 +8,7 @@ mod appicons;
 mod apps;
 mod appwin;
 mod audio;
+mod autoplay;
 mod avatar;
 mod backdrop;
 mod banner;

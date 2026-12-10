@@ -481,6 +481,8 @@ struct App {
     deskosd: DeskOsd,
     /// Shell mode: notification pop-ups (made the first time one's needed).
     banner: Option<crate::banner::Banner>,
+    /// Cascade's AutoPlay box (see `autoplay`), made when a drive first needs asking about.
+    autoplay: Option<crate::autoplay::Prompt>,
     /// Shell mode: the emoji panel (made the first time it's opened), the
     /// window it types into, and what it's about to type.
     emoji: Option<crate::emoji::EmojiPanel>,
@@ -1527,6 +1529,7 @@ impl App {
             quick: QuickMenu::new(quick_hwnd, quick_backdrop),
             deskosd: DeskOsd::new(osd_hwnd, osd_backdrop),
             banner: None,
+            autoplay: None,
             emoji: None,
             deskicons: None,
             emoji_target: HWND::default(),
@@ -1848,6 +1851,9 @@ impl App {
         self.deskosd.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         if let Some(b) = &mut self.banner {
             b.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+        }
+        if let Some(p) = &mut self.autoplay {
+            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         }
         if let Some(e) = &mut self.emoji {
             e.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
@@ -2182,6 +2188,72 @@ impl App {
             }
             Some(crate::emoji::Action::Close) => e.hide(),
             None => {}
+        }
+        Some(LRESULT(0))
+    }
+
+    /// Drives came or went (`WM_DEVICECHANGE`): the ones that came are looked
+    /// at (see `autoplay`), and a box about one that went is put away.
+    fn on_volumes(&mut self, v: crate::autoplay::Volumes) {
+        for letter in v.letters {
+            if v.arrived {
+                if self.cfg.autoplay {
+                    crate::autoplay::arrived(self.hwnd, letter);
+                }
+            } else if let Some(p) = &mut self.autoplay {
+                p.drive_gone(letter);
+            }
+        }
+    }
+
+    /// Drives were looked at (see `autoplay::arrived`): do what's set for
+    /// each, or ask.
+    fn on_autoplay(&mut self) {
+        use crate::autoplay::Decision;
+        for (info, decision) in crate::autoplay::take() {
+            match decision {
+                Decision::Do(action) => crate::autoplay::perform(self.hwnd, &info, action),
+                Decision::Ask => self.show_autoplay(info),
+            }
+        }
+    }
+
+    /// Asks what to do about a drive (see `autoplay::Prompt`).
+    fn show_autoplay(&mut self, info: crate::autoplay::Info) {
+        if self.autoplay.is_none() {
+            let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            let mut p = crate::autoplay::Prompt::new(hwnd, backdrop);
+            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+            self.autoplay = Some(p);
+        }
+        let work = shell::work_area_of(self.dock.monitor());
+        let k = self.dock.k();
+        if let Some(p) = &mut self.autoplay {
+            p.show(info, work, k);
+        }
+    }
+
+    fn handle_autoplay(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let p = self.autoplay.as_mut()?;
+        match m {
+            WM_TIMER if wp.0 == crate::autoplay::TIMER_HIDE => p.on_timer(),
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                p.on_move(x, y);
+            }
+            WM_MOUSELEAVE => p.on_leave(),
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(pick) = p.on_click(x, y) {
+                    crate::autoplay::perform(self.hwnd, &pick.info, pick.action);
+                }
+            }
+            _ => return None,
         }
         Some(LRESULT(0))
     }
@@ -2641,6 +2713,9 @@ impl App {
         if self.banner.as_ref().is_some_and(|b| b.hwnd == hwnd) {
             return self.handle_banner(m, wp, lp);
         }
+        if self.autoplay.as_ref().is_some_and(|p| p.hwnd == hwnd) {
+            return self.handle_autoplay(m, wp, lp);
+        }
         if hwnd == self.deskosd.hwnd {
             if m == WM_TIMER && wp.0 == deskosd::TIMER_HIDE {
                 self.deskosd.on_timer();
@@ -2922,8 +2997,12 @@ impl App {
                 if let Some(c) = unsafe { devices::parse(wp, lp) } {
                     self.on_device(c);
                 }
+                if let Some(v) = unsafe { crate::autoplay::parse(wp, lp) } {
+                    self.on_volumes(v);
+                }
                 return Some(LRESULT(1));
             }
+            m if m == crate::autoplay::ready_msg() => self.on_autoplay(),
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -4523,6 +4602,7 @@ impl App {
                 });
             }
             Change::Action("edit_devices") => devices::edit_list(),
+            Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}
         }
         if let Some(s) = &self.settings {
@@ -6064,6 +6144,7 @@ impl App {
             || self.quick.wants_frame()
             || self.deskosd.wants_frame()
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
+            || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
             || self.emoji.as_ref().is_some_and(|e| e.wants_frame())
             || self.deskicons.as_ref().is_some_and(|d| d.dirty)
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
@@ -6222,6 +6303,10 @@ impl App {
         if let Some(b) = self.banner.as_mut().filter(|b| b.wants_frame()) {
             fast |= b.step(dt);
             let _ = b.render(&mut self.gfx);
+        }
+        if let Some(p) = self.autoplay.as_mut().filter(|p| p.wants_frame()) {
+            fast |= p.step(dt);
+            let _ = p.render(&mut self.gfx);
         }
         if let Some(e) = self.emoji.as_mut().filter(|e| e.wants_frame()) {
             fast |= e.step(dt);

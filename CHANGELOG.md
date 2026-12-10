@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-10
+
+**Added**
+- **AutoPlay for USB drives, memory cards and discs** (untested on Windows): as the shell, plugging in a drive did nothing, because Windows' AutoPlay box is Explorer's. Cascade now answers with its own, a small themed pop-up at the bottom right: the drive's name and what it is (removable drive, camera memory card, audio CD, DVD or Blu-ray movie, disc), then *Open folder to view files* (in Files), *Import photos and videos* for a card with a `DCIM` folder (copied into Pictures, in a folder named for the day and the card, with Windows' copy progress, then opened), *Play* for a movie disc or audio CD something is set to play, *Eject*, and *Take no action*. Tick *Always do this for ...* to keep the choice. It follows Windows' own AutoPlay settings: nothing shows when AutoPlay is off in Windows (or by policy), a kind set to *Open folder* or *Take no action* is done without asking, and those two chosen with *Always do this* are written back to Windows' setting. Import and Play choices are kept in `autoplay.txt` in the data folder. Nothing in a drive's `autorun.inf` is run. Settings > Windows & keys > Drives turns it off or forgets the choices. Only when Cascade is the shell: with Explorer as the shell, Windows' own box answers.
+
 ## 2026-12-05
 
 **Added**
