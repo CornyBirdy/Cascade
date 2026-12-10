@@ -698,7 +698,6 @@ pub enum Art {
     Share,
     Pen,
     Screens,
-    Lights,
     Popup,
     /// Signing in: the taskbar, notch and icons coming in.
     Login,
@@ -737,7 +736,7 @@ const fn card(
 
 use crate::settings::page;
 
-pub const FEATURES: [Card; 23] = [
+pub const FEATURES: [Card; 22] = [
     card(
         "super_drag",
         "Super drag",
@@ -914,17 +913,6 @@ pub const FEATURES: [Card; 23] = [
         page::DISPLAY,
         Art::Screens,
     ),
-    Card {
-        key: "lighting_open",
-        on: "",
-        off: "",
-        name: "RGB lighting",
-        desc: "Corsair, ASUS Aura, RGB Fusion, Razer, Logitech and more, without their apps.",
-        cat: 4,
-        badges: &["Lives under Glass & colour"],
-        page: page::LOOK,
-        art: Art::Lights,
-    },
 ];
 
 /// The animations, as cards on the Motion page.
@@ -1879,23 +1867,6 @@ pub fn art(
                 &[(x + w * 0.76, y + h * 0.46), (x + w * 0.72, y + h * 0.42), (x + w * 0.72, y + h * 0.5)],
                 accent,
             );
-        }
-        Art::Lights => {
-            p.rrect(x, y, w, h, 0.0, Color(0.05, 0.05, 0.07, 1.0));
-            let hues = [(1.0, 0.25, 0.4), (1.0, 0.6, 0.2), (0.4, 0.9, 0.4), (0.25, 0.6, 1.0), (0.7, 0.4, 1.0)];
-            for (i, (r, g, b)) in hues.iter().enumerate() {
-                let cx = x + w * (0.14 + 0.18 * i as f32);
-                if let Some(br) = p.elliptic(
-                    cx,
-                    y + h * 0.5,
-                    w * 0.16,
-                    h * 0.5,
-                    &[(0.0, Color(*r, *g, *b, 0.7)), (1.0, Color(*r, *g, *b, 0.0))],
-                ) {
-                    p.fill_rrect_with(cx - w * 0.16, y, w * 0.32, h, 0.0, &br);
-                }
-                p.rrect(cx - w * 0.06, y + h * 0.46, w * 0.12, h * 0.08, 2.0, Color(*r, *g, *b, 1.0));
-            }
         }
     }
     p.unclip();

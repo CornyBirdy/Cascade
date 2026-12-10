@@ -1248,3 +1248,21 @@ pub fn copy_text(text: &str) {
         let _ = CloseClipboard();
     }
 }
+
+/// Windows' colour picker, starting at `c` (0xRRGGBB). Modal: call it from a
+/// thread of its own.
+pub fn pick_colour(owner: HWND, c: u32) -> Option<u32> {
+    use windows::Win32::UI::Controls::Dialogs::*;
+    static CUSTOM: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0x00FFFFFF; 16]);
+    let mut custom = CUSTOM.lock().unwrap_or_else(|e| e.into_inner());
+    let bgr = |c: u32| ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
+    let mut cc = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: windows::Win32::Foundation::COLORREF(bgr(c)),
+        lpCustColors: custom.as_mut_ptr() as *mut windows::Win32::Foundation::COLORREF,
+        Flags: CC_RGBINIT | CC_FULLOPEN,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&mut cc).as_bool() }.then(|| bgr(cc.rgbResult.0))
+}

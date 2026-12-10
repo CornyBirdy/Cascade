@@ -62,10 +62,9 @@ const AVATAR_PX: u32 = 64;
 /// Opens Cascade's settings window (listed with the apps).
 pub const SETTINGS_TARGET: &str = "cascade:settings";
 /// Cascade's own apps in Start: (name, target, the flag that starts them).
-pub const OWN_APPS: [(&str, &str, &str); 12] = [
+pub const OWN_APPS: [(&str, &str, &str); 11] = [
     ("Files", "cascade:files", "--files"),
     ("Disk Viewer", "cascade:disk", "--disk"),
-    ("Lighting", "cascade:lighting", "--rgb"),
     ("Calculator", "cascade:calc", "--calc"),
     ("Camera", "cascade:camera", "--camera"),
     ("Notepad", "cascade:notepad", "--notepad"),
@@ -940,11 +939,10 @@ impl Launcher {
 
     fn icon_id<'a>(&'a self, target: &'a str) -> &'a str {
         // Cascade's own apps each have their own icon (see `appicons`).
-        const ICONS: [(&str, &str); 13] = [
+        const ICONS: [(&str, &str); 12] = [
             (SETTINGS_TARGET, "cascade-app:Cascade.Settings"),
             ("cascade:files", "cascade-app:Cascade.Files"),
             ("cascade:disk", "cascade-app:Cascade.DiskUsage"),
-            ("cascade:lighting", "cascade-app:Cascade.Lighting"),
             ("cascade:calc", "cascade-app:Cascade.Calculator"),
             ("cascade:camera", "cascade-app:Cascade.Camera"),
             ("cascade:notepad", "cascade-app:Cascade.Notepad"),

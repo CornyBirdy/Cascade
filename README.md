@@ -154,20 +154,6 @@ If you're ever left with a blank screen anyway: **Ctrl+Shift+Esc** opens Task Ma
 
 It's experimental: `cascade.log` (Settings → About → Data folder) records what shell mode did, in lines beginning *shell mode:*, *shell guard:*, *desktops:*, *wallpaper:* and *snip:*.
 
-## Lighting
-
-RGB for every brand, right in Cascade's settings (**Settings > Personalisation > Lighting**, or **Lighting** in Start), so iCUE, Synapse, G Hub, Armoury Crate, RGB Fusion and the rest can go.
-
-- **Profiles** down the side: make, rename, duplicate and delete them; link programs to one and it comes on while they're in front.
-- **Lighting**: a profile is layers of effects, the top one over the rest: static colours, gradients, rainbows and waves, visor, rain, marquee, twinkle, strobe, heartbeat, fire, plasma, temperature (CPU or graphics card), audio visualiser and pulse, screen ambience, and keys that light as you type. Each layer covers all devices or the ones you pick, with its own colours, speed, size, direction, opacity and blend. A live preview shows every device lit.
-- **Layout**: drag your devices to where they sit on your desk and resize them, so a wave runs across all of them as one. Fans can be rings, and any device can be flipped or left out.
-- **Devices**: leave a device on the profile's layers, or give it one of its own hardware modes (with its colours, speed, brightness and direction, saved to the device so it keeps it with Cascade closed). Fan and strip headers take their LED counts here.
-- **Settings**: on or off, brightness, frame rate, switching with programs, off while the PC is locked or its screens are off.
-
-It drives the hardware through [OpenRGB](https://openrgb.org) (free and open source), which supports Corsair, ASUS Aura, Gigabyte RGB Fusion, Razer, Logitech, HyperX, MSI, NZXT, SteelSeries and hundreds of other devices. The first time Lighting opens it fetches OpenRGB into Cascade's data folder by itself (or use your own copy), starts it out of sight and stays connected; Cascade's lighting engine (`cascade.exe --rgb-engine`, at normal priority) feeds it. Keyboards, mice, headsets and USB controllers work as they are; **RAM, motherboard and graphics card lighting** need *Administrator rights* (Lighting > Settings), which installs the [PawnIO](https://pawnio.eu) driver and sets OpenRGB to start with the rights, under one Windows prompt. Close the vendors' own apps (Lighting lists the ones running) and stop them starting with Windows: they hold their devices and fight for them.
-
-Everything on the page lights under the pointer and moves smoothly; the settings window widens to fit it when it's narrow.
-
 ## Apps
 
 Cascade brings its own versions of Windows' everyday apps, each in a process of its own and its own app on the taskbar (they're in Start; in shell mode, where Store apps can't run, text, music and video files open in them too):
