@@ -46,6 +46,7 @@ mod intromath;
 mod keyhook;
 mod lang;
 mod launcher;
+mod legacy;
 mod lens;
 mod lensmath;
 mod library;
@@ -72,7 +73,6 @@ mod radios;
 mod recorder;
 mod recui;
 mod renamer;
-mod rgb;
 mod rx;
 mod settings;
 mod shell;
@@ -268,18 +268,6 @@ fn main() {
         bulkrename::run(list);
         return;
     }
-    if args.iter().any(|a| a == "--rgb-engine") {
-        rgb::engine::run();
-        return;
-    }
-    if args.iter().any(|a| a == "--openrgb") {
-        rgb::hw::run_elevated();
-        return;
-    }
-    if args.iter().any(|a| a == "--rgb") {
-        rgb::app::run();
-        return;
-    }
     // Windows' everyday apps, Cascade's way (see `apps`).
     if args.iter().any(|a| a == "--calc") {
         apps::calc::run();
@@ -369,6 +357,8 @@ fn main() {
             // and the sign-in task's both start): only one asked for by name
             // opens the settings.
             shellmode::detect();
+    // Older builds had a Lighting page (OpenRGB): clear out what it left behind.
+    legacy::spawn_cleanup();
             let quiet = shellmode::active() && !std::env::args().any(|a| a == "--settings");
             // Already running (e.g. "Cascade Settings" from the Start menu):
             // ask that copy to show its settings.
@@ -381,17 +371,6 @@ fn main() {
     }
     update::cleanup();
     shellmode::detect();
-    // The lighting engine, once Lighting has been set up and is on (see `rgb::engine`).
-    // After an update the old engine still runs the old copy: start it afresh.
-    std::thread::spawn(move || {
-        if rgb::model::Lighting::path().exists() && rgb::model::Lighting::load().settings.on {
-            if updated {
-                rgb::engine::ensure(false);
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-            rgb::engine::ensure(true);
-        }
-    });
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // For dropping files on the taskbar (see `drop`).

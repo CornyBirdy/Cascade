@@ -126,7 +126,7 @@ fn frame_colours(hwnd: HWND) {
 //
 // Apps that draw with `theme::app()` (Calculator, Clock, Notepad, Paint and
 // the rest, and the photo viewer) say so with `follow_style` before their
-// window is made; the Disk viewer, the tools and the lighting pane keep the
+// window is made; the Disk viewer and the tools keep the
 // dark look they were drawn for.
 
 static STYLED: AtomicBool = AtomicBool::new(false);

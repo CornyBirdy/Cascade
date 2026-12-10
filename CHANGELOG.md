@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-10
+
+**Removed**
+- **Lighting (RGB) and OpenRGB**: the Lighting page, the app in Start, the lighting engine and the OpenRGB copy Cascade used to fetch are gone, because OpenRGB didn't work well enough with some products. At idle this stops two extra processes (OpenRGB and the lighting engine). On the next start Cascade closes what an older build left running and deletes `OpenRGB` and `lighting.json` from its data folder (about 48 MB). If Administrator rights were turned on in Lighting, the PawnIO driver it installed stays (remove it in Settings > Apps if nothing else uses it).
+
 ## 2026-12-05
 
 **Added**
