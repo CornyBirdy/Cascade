@@ -1901,14 +1901,14 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "lock_note",
                 "Two lock screens",
-                "Windows' own lock and sign-in screens belong to Windows: only their picture can change. Cascade's lock comes up when you lock from Cascade, just before Windows locks.",
+                "Windows' own lock and sign-in screens belong to Windows: only their picture can change, and they always show Windows' own clock. Cascade's lock, with the clock you pick here, comes up for a moment when you lock from Cascade, just before Windows locks, and lifts away when you're back. Win+L goes straight to Windows'.",
                 Note,
             ),
             heading("h_cascade_lock", "Cascade's lock"),
             row(
                 "lock_animation",
                 "Cascade's lock",
-                "Lock in Start, Win+X and the power menu brings up Cascade's lock first, then Windows locks (straight away, as before). Off: Windows locks with no lead-in.",
+                "Lock in Start, Win+X and the power menu brings up Cascade's lock for about a second, then Windows locks. Off: Windows locks with no lead-in.",
                 Toggle,
             ),
             row("lock_clock_look", "Clock", "The clock on Cascade's lock, over your wallpaper softened.", Tiles(Picker::LockClock)),

@@ -14,6 +14,7 @@ use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+    TIME_NOTIMEMARKER,
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
@@ -1294,9 +1295,21 @@ fn when(e: &ics::Event, now: i64) -> String {
     }
 }
 
-/// The time and the long date now, as the taskbar's clock has them (for Cascade's lock).
+/// The time and the long date now, for Cascade's lock: the time as Windows'
+/// own lock screen has it, without seconds or AM/PM ("10:17").
 pub(crate) fn clock_now() -> (String, String) {
-    clock(false)
+    let mut t = [0u16; 64];
+    unsafe {
+        let n = GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS | TIME_NOTIMEMARKER,
+            None,
+            PCWSTR::null(),
+            Some(&mut t),
+        );
+        let time = String::from_utf16_lossy(&t[..(n.max(1) - 1) as usize]).trim().to_string();
+        (time, date_text(w!("dddd d MMMM")))
+    }
 }
 
 fn clock(seconds: bool) -> (String, String) {
