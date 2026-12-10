@@ -4,7 +4,7 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
-## 2026-12-10
+## 2026-12-11
 
 **Added**
 - **Compress to ZIP file and Extract all** (untested on Windows): a file or folder's right-click menu now has Compress to ZIP file (beside Copy as path), and a zip has Extract all... (under Open), as Windows 11's Explorer. Windows 11 keeps those out of the menu Cascade reads, so Cascade adds them and does the work with Windows' own tar.exe: the zip lands beside the original, named after it ("Archive.zip" for several items); Extract all makes a folder named after the zip.
@@ -19,6 +19,7 @@ Settings > Updates > What's new opens the list.
 **Fixed**
 - **A stuck icon no longer holds the others up** (untested on Windows): Files, the dock and Start asked Windows for each icon and thumbnail with no time limit, so one file that hung (a network drive that's asleep, a USB drive spinning up, a broken thumbnail handler, a cloud file) held up every icon behind it, sometimes for good. Now an icon gets 2.5 seconds (a thumbnail 6, the dock and Start 3) before the plain icon for its kind of file stands in, and the rest carry on. Once one file on a network share or USB drive is stuck, the others on it get plain icons straight away rather than each waiting its turn, and they're all fetched again as soon as the drive answers; the stuck one's real icon still shows up if it comes late.
 - **Folder shortcuts open in Files**: a shortcut (.lnk) to a folder, from Start or anywhere Cascade opens it, now opens the folder in Cascade's Files rather than File Explorer.
+- **Open apps go under their pins in the dock** (untested on Windows): an app pinned from Start (Opera, Discord and the like) showed a second icon of its own once it was open, because the pin is Start's entry while the window is the program it starts (Opera's launcher starts `opera.exe` in a version folder, Discord's `Update.exe` starts `Discord.exe`). Windows now go under the pin with the running line, as on Windows' taskbar: when the window carries the Start entry's app id, when its program is the one the entry starts, or when it's that program's own app in the folder it's started from. Unpinning from the top bar unpins that pin too.
 
 **Removed**
 - **Lighting (RGB) and OpenRGB**: the Lighting page, the app in Start, the lighting engine and the OpenRGB copy Cascade used to fetch are gone, because OpenRGB didn't work well enough with some products. At idle this stops two extra processes (OpenRGB and the lighting engine). On the next start Cascade closes what an older build left running and deletes `OpenRGB` and `lighting.json` from its data folder (about 48 MB). If Administrator rights were turned on in Lighting, the PawnIO driver it installed stays (remove it in Settings > Apps if nothing else uses it).

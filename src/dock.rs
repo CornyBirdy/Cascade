@@ -380,6 +380,9 @@ pub struct Dock {
     pub apps: Vec<DockApp>,
     icons: HashMap<String, Icon>,
     names: HashMap<String, String>,
+    /// What each Start menu entry or shortcut (by lowercased id) stands for,
+    /// to put its program's windows under its pin.
+    links: HashMap<String, PinLink>,
     icon_tx: Sender<String>,
     pid_paths: HashMap<u32, String>,
 
@@ -633,6 +636,35 @@ pub fn window_app_id(h: HWND) -> Option<String> {
     }
 }
 
+/// What a pinned Start menu entry or shortcut stands for (lowercased): the
+/// app id it gives its program, and the program it starts.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct PinLink {
+    pub app_id: Option<String>,
+    pub target: Option<String>,
+}
+
+/// Whether program `path` is the app that launcher `target` starts: it's in
+/// the launcher's folder or below, and named after that folder (`opera.exe`
+/// under `Opera\launcher.exe`, `Discord.exe` under `Discord\Update.exe`,
+/// `opera.exe` under `Opera GX\launcher.exe`). Never for programs in Windows'
+/// own folder, where everything shares one. Both lowercased.
+fn same_install(target: &str, path: &str) -> bool {
+    let (Some((dir, _)), Some((pdir, file))) = (target.rsplit_once('\\'), path.rsplit_once('\\')) else {
+        return false;
+    };
+    if pdir != dir && !pdir.strip_prefix(dir).is_some_and(|rest| rest.starts_with('\\')) {
+        return false;
+    }
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
+    if dir == windir || dir.strip_prefix(&windir).is_some_and(|rest| rest.starts_with('\\')) {
+        return false;
+    }
+    let Some(stem) = file.strip_suffix(".exe").filter(|s| s.len() >= 3) else { return false };
+    let folder: String = dir.rsplit('\\').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+    folder.starts_with(stem)
+}
+
 /// The class of Windows' copy, move and delete progress window (the one
 /// `IFileOperation`, a shell "paste" or a drop puts up). Windows opens it in
 /// the process that asked for the copy, so a copy in Files is a window of
@@ -847,6 +879,7 @@ impl Dock {
             apps: Vec::new(),
             icons: HashMap::new(),
             names: HashMap::new(),
+            links: HashMap::new(),
             icon_tx,
             pid_paths: HashMap::new(),
             enabled: false,
@@ -1068,6 +1101,15 @@ impl Dock {
         self.apps.iter().any(|a| a.pinned && a.id.eq_ignore_ascii_case(id))
     }
 
+    /// The pin that app `id` with `windows` (the top bar's app in front) is
+    /// on this taskbar: its own, or the Start menu entry its windows are under.
+    pub fn pin_of(&self, id: &str, windows: &[HWND]) -> Option<String> {
+        self.apps
+            .iter()
+            .find(|a| a.pinned && (a.id.eq_ignore_ascii_case(id) || a.windows.iter().any(|w| windows.contains(w))))
+            .map(|a| a.id.clone())
+    }
+
     /// Pins or unpins an app by id (used by the launcher).
     pub fn set_pinned(&mut self, id: &str, pin: bool) {
         match self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(id)) {
@@ -1103,7 +1145,9 @@ impl Dock {
         }
     }
 
-    pub fn on_icon(&mut self, r: IconResult) {
+    /// Takes on a loaded icon and name. True when it says which windows a pin
+    /// stands for, so they should be regrouped under it (`scan`).
+    pub fn on_icon(&mut self, r: IconResult) -> bool {
         let key = r.id.to_ascii_lowercase();
         if r.stand_in {
             // A plain icon while the real one is stuck: only where there's none yet.
@@ -1114,9 +1158,13 @@ impl Dock {
                 icon.bitmaps.clear();
                 self.dirty = true;
             }
-            return;
+            return false;
         }
         self.names.insert(key.clone(), r.name);
+        let regroup = (r.link.app_id.is_some() || r.link.target.is_some())
+            && self.links.get(&key) != Some(&r.link)
+            && self.apps.iter().any(|a| a.pinned && a.id.eq_ignore_ascii_case(&key));
+        self.links.insert(key.clone(), r.link);
         let icon = self.icons.entry(key).or_default();
         // A real icon that failed after all keeps the stand-in rather than nothing.
         if !r.pixels.is_empty() || !icon.stand_in {
@@ -1125,6 +1173,7 @@ impl Dock {
         }
         icon.bitmaps.clear();
         self.dirty = true;
+        regroup
     }
 
     pub fn name(&self, i: usize) -> String {
@@ -1498,7 +1547,8 @@ impl Dock {
             } else {
                 own_app_of(h, &path).unwrap_or(path)
             };
-            match self.apps.iter_mut().find(|a| a.id.eq_ignore_ascii_case(&id)) {
+            let found = self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(&id));
+            match found.or_else(|| self.pin_for(h, &id)).map(|i| &mut self.apps[i]) {
                 Some(a) => a.windows.push(h),
                 None => {
                     let mut a = DockApp::new(id.clone(), false);
@@ -1517,6 +1567,39 @@ impl Dock {
         }
         self.foreground = unsafe { GetForegroundWindow() };
         self.dirty = true;
+    }
+
+    /// The pin window `h` (of the app `id`) belongs under when that's not
+    /// `id` itself: a Start menu entry or shortcut pins the app as
+    /// `shell:AppsFolder\...` or a .lnk, while its windows are its program's.
+    /// They go together, as on Windows' own taskbar, when the window carries
+    /// the entry's app id (most do), or its program is the one the entry
+    /// starts, or is that program's own app in the folder it's started from
+    /// (Opera's launcher.exe starts 124.0\opera.exe, Discord's Update.exe
+    /// starts app-1.0\Discord.exe).
+    fn pin_for(&self, h: HWND, id: &str) -> Option<usize> {
+        if id.starts_with("cascade-app:") {
+            return None;
+        }
+        let path = id.to_lowercase();
+        let pins: Vec<(usize, &PinLink)> = (0..self.apps.len())
+            .filter(|&i| self.apps[i].pinned)
+            .filter_map(|i| Some((i, self.links.get(&self.apps[i].id.to_ascii_lowercase())?)))
+            .filter(|(_, l)| l.app_id.is_some() || l.target.is_some())
+            .collect();
+        if pins.is_empty() {
+            return None;
+        }
+        let app_id = app_user_model_id(h).map(|a| a.to_lowercase());
+        let same_app = |i: usize, l: &PinLink| {
+            app_id.as_ref().is_some_and(|w| {
+                l.app_id.as_ref() == Some(w) || self.apps[i].id.eq_ignore_ascii_case(&format!("shell:AppsFolder\\{w}"))
+            }) || l.target.as_deref() == Some(path.as_str())
+        };
+        pins.iter()
+            .find(|(i, l)| same_app(*i, l))
+            .or_else(|| pins.iter().find(|(_, l)| l.target.as_deref().is_some_and(|t| same_install(t, &path))))
+            .map(|(i, _)| *i)
     }
 
     pub fn tracks(&self, h: HWND) -> bool {
@@ -3203,6 +3286,23 @@ mod tests {
         d.k = 1.0;
         d.edge = Edge::Top;
         d
+    }
+
+    #[test]
+    fn launcher_pins_take_their_apps_windows() {
+        let opera = r"c:\users\a\appdata\local\programs\opera\launcher.exe";
+        assert!(same_install(opera, r"c:\users\a\appdata\local\programs\opera\124.0.5705.42\opera.exe"));
+        let discord = r"c:\users\a\appdata\local\discord\update.exe";
+        assert!(same_install(discord, r"c:\users\a\appdata\local\discord\app-1.0.9213\discord.exe"));
+        let gx = r"c:\users\a\appdata\local\programs\opera gx\launcher.exe";
+        assert!(same_install(gx, r"c:\users\a\appdata\local\programs\opera gx\124.0\opera.exe"));
+        // Not another app that happens to live beside or below it.
+        assert!(!same_install(discord, r"c:\users\a\appdata\local\discord\app-1.0.9213\crashpad.exe"));
+        assert!(!same_install(opera, r"c:\users\a\appdata\local\programs\steam\steam.exe"));
+        assert!(!same_install(opera, r"c:\users\a\appdata\local\programs\operabackup\opera.exe"));
+        // Nor anything of Windows' own, which all shares one folder.
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
+        assert!(!same_install(&format!(r"{windir}\explorer.exe"), &format!(r"{windir}\windows\windows.exe")));
     }
 
     #[test]
