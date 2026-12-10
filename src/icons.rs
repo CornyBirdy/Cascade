@@ -32,6 +32,10 @@ const PKEY_PACKAGE_PATH: PROPERTYKEY =
 /// System.Tile.SmallLogoPath: its small logo, inside that folder.
 const PKEY_SMALL_LOGO: PROPERTYKEY =
     PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x86D40B4D_9069_443C_819A_2A54090DCCEC), pid: 2 };
+/// System.AppUserModel.ID: the app id a Start menu entry or shortcut gives
+/// its program, which the program's windows carry too.
+const PKEY_APP_ID: PROPERTYKEY =
+    PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
 
 #[derive(Clone)]
 pub struct IconResult {
@@ -42,6 +46,9 @@ pub struct IconResult {
     /// A plain icon standing in for one that's taking too long (the real
     /// one may still come): it never replaces an icon already there.
     pub stand_in: bool,
+    /// What a Start menu entry or shortcut stands for, so the dock can put
+    /// the windows of the program it starts under it (see `dock::PinLink`).
+    pub link: crate::dock::PinLink,
 }
 
 /// One icon for the dock or Start to load: an app id or a file, or (the
@@ -110,7 +117,7 @@ unsafe fn load(wic: Option<&IWICImagingFactory>, id: &str, own: Option<&str>) ->
                 _ => Vec::new(),
             },
         };
-        return IconResult { id: id.to_string(), name, pixels, stand_in: false };
+        return IconResult { id: id.to_string(), name, pixels, stand_in: false, link: Default::default() };
     }
     let item: Option<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(id), None).ok();
     let is_own = own == Some(id.to_lowercase().as_str());
@@ -123,7 +130,21 @@ unsafe fn load(wic: Option<&IWICImagingFactory>, id: &str, own: Option<&str>) ->
     }
     .unwrap_or_default();
     let name = display_name(id, item.as_ref());
-    IconResult { id: id.to_string(), name, pixels, stand_in: false }
+    let link = item.as_ref().map(|i| link_of(i)).unwrap_or_default();
+    IconResult { id: id.to_string(), name, pixels, stand_in: false, link }
+}
+
+/// The app id and program a Start menu entry or shortcut gives (nothing for
+/// a plain program).
+unsafe fn link_of(item: &IShellItem) -> crate::dock::PinLink {
+    let Ok(item) = item.cast::<IShellItem2>() else { return Default::default() };
+    let read = |key: &PROPERTYKEY| -> Option<String> {
+        let p = item.GetString(key).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        (!s.is_empty()).then(|| s.to_lowercase())
+    };
+    crate::dock::PinLink { app_id: read(&PKEY_APP_ID), target: read(&PKEY_LINK_TARGET) }
 }
 
 /// What shows while an app's real icon is stuck: the plain icon for its
@@ -135,7 +156,7 @@ unsafe fn stand_in(wic: Option<&IWICImagingFactory>, id: &str) -> IconResult {
         _ => Vec::new(),
     };
     let name = id.rsplit(['\\', '/']).next().unwrap_or(id).trim_end_matches(".exe").to_string();
-    IconResult { id: id.to_string(), name, pixels, stand_in: true }
+    IconResult { id: id.to_string(), name, pixels, stand_in: true, link: Default::default() }
 }
 
 /// The plain icon Windows shows for a kind of file (by `name`'s ending) or

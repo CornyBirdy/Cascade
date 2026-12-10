@@ -1056,11 +1056,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::ICON => {
             let icon = Box::from_raw(lp.0 as *mut IconResult);
             with_app(move |a| {
+                let mut regroup = false;
                 for d in &mut a.screens {
-                    d.on_icon((*icon).clone());
+                    regroup |= d.on_icon((*icon).clone());
                 }
-                a.dock.on_icon(*icon);
+                regroup |= a.dock.on_icon(*icon);
                 a.launcher.dirty = true;
+                // A pin now knows its program: its windows go under it.
+                if regroup {
+                    a.scan_docks();
+                }
             });
             return LRESULT(0);
         }
@@ -4125,7 +4130,7 @@ impl App {
             if let Some(i) = d.hovered_app() {
                 let a = &d.apps[i];
                 // The top bar's app is the one in front: pinned or not on the taskbar.
-                let pinned = if di == TOP_BAR { self.dock.is_pinned(&a.id) } else { a.pinned };
+                let pinned = if di == TOP_BAR { self.dock.pin_of(&a.id, &a.windows).is_some() } else { a.pinned };
                 let target = RightClick::App { id: a.id.clone(), name: d.name(i), pinned, windows: a.windows.len() };
                 self.menu_dock = di;
                 return target;
@@ -4735,9 +4740,18 @@ impl App {
     fn on_app_cmd(&mut self, id: &str, cmd: AppCmd) {
         let di = self.menu_dock;
         if di == TOP_BAR && cmd == AppCmd::TogglePin {
-            // Pinning the app in front from the top bar pins it on the taskbar.
-            let pinned = self.dock.is_pinned(id);
-            self.dock.set_pinned(id, !pinned);
+            // Pinning the app in front from the top bar pins it on the taskbar
+            // (and unpinning it unpins the pin its windows are under there).
+            let windows = self
+                .top_bar
+                .as_ref()
+                .and_then(|t| t.apps.iter().find(|a| a.id == id))
+                .map(|a| a.windows.clone())
+                .unwrap_or_default();
+            match self.dock.pin_of(id, &windows) {
+                Some(pin) => self.dock.set_pinned(&pin, false),
+                None => self.dock.set_pinned(id, true),
+            }
             return;
         }
         let d = self.dock_mut(di);
