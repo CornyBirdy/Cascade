@@ -1495,6 +1495,7 @@ fn item_menu_(owner: HWND, paths: &[String]) {
         let texts = crate::menu::texts(&entries);
         let mut shown = crate::menu::compact(entries);
         crate::bulkrename::add_to_menu(&mut shown);
+        crate::archive::add_to_menu(&mut shown, paths);
         // A drive that can be ejected always has Eject, if the shell's menu left it out.
         let drive = (paths.len() == 1).then(|| crate::eject::letter_of_root(&paths[0])).flatten();
         if drive.is_some_and(crate::eject::can_eject)
@@ -1561,6 +1562,17 @@ fn item_menu_(owner: HWND, paths: &[String]) {
         // Rename in bulk: Cascade's own window, which tells the one that opened it what it did.
         if id as usize == crate::bulkrename::MENU_ID {
             crate::bulkrename::start(owner, paths);
+            return;
+        }
+        // Compress to ZIP file, Extract all: Windows 11's own, done here.
+        if id as usize == crate::archive::ZIP_ID {
+            crate::archive::compress(paths);
+            return;
+        }
+        if id as usize == crate::archive::UNZIP_ID {
+            if let Some(z) = paths.first() {
+                crate::archive::extract(z);
+            }
             return;
         }
         // The shell's Delete expects Explorer's view to carry it out: Cascade does it.

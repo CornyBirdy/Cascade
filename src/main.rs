@@ -5,6 +5,7 @@
 compile_error!("Cascade is a Windows app.");
 
 mod appicons;
+mod archive;
 mod apps;
 mod appwin;
 mod audio;
