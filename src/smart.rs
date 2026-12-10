@@ -370,6 +370,7 @@ const COMMANDS: &[(&str, &[&str], CommandRun)] = &[
     ("Restart", &["restart", "reboot"], CommandRun::Power("restart")),
     ("Shut down", &["shut down", "shutdown", "power off", "turn off"], CommandRun::Power("shutdown")),
     ("Task Manager", &["task manager", "taskmgr"], CommandRun::Open("taskmgr.exe")),
+    ("Run", &["run", "run box", "run dialog"], CommandRun::Open("cascade-app:Cascade.Run")),
     ("Settings", &["settings"], CommandRun::Open("ms-settings:")),
     ("Control Panel", &["control panel"], CommandRun::Open("control.exe")),
     ("Device Manager", &["device manager"], CommandRun::Open("devmgmt.msc")),

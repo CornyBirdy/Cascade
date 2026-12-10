@@ -1,8 +1,8 @@
 //! Global keyboard hook: opens the Cascade launcher on a lone Win key press,
 //! drives the Alt+Tab switcher, and takes the Win+key shortcuts Cascade has
-//! its own menus for (Win+X, Win+N, Win+A, Win+V, Win+Tab, each only when
-//! turned on). Every
-//! other Win+key (Win+E, Win+R...) is left completely alone, except that
+//! its own menus for (Win+X, Win+N, Win+A, Win+V, Win+Tab, and Win+R for
+//! its Run box, each only when turned on). Every
+//! other Win+key (Win+E, Win+D...) is left completely alone, except that
 //! while Cascade is the shell, Win+Shift+S and Print Screen (the snip) are
 //! taken here too, so they work over any app.
 //!
@@ -594,6 +594,7 @@ pub fn shortcuts(cfg: &crate::config::Config) -> u32 {
         | bit(b'N', cfg.shortcut_win_n && cfg.dock)
         | bit(b'A', cfg.shortcut_win_a)
         | bit(b'V', cfg.shortcut_win_v)
+        | bit(b'R', cfg.run_box)
         | if cfg.shortcut_win_tab { TAB_BIT } else { 0 }
 }
 

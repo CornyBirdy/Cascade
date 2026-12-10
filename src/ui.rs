@@ -851,6 +851,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(MA_NOACTIVATE as isize);
             }
         }
+        // Cascade's Run box hands over what to run, and the Add to Start box
+        // what to pin (see `run`, `startlinks`).
+        WM_COPYDATA if crate::helper::main_window() == Some(hwnd) => {
+            let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+            if let Some(r) = crate::run::on_copydata(cds) {
+                return r;
+            }
+            if cds.dwData == crate::run::COPY_PIN {
+                let path = crate::run::copied_text(cds);
+                let done = with_app(|a| a.dock.set_pinned(&path, true)).is_some();
+                return LRESULT(done as isize);
+            }
+        }
+        m if m == crate::run::run_now() => {
+            crate::run::on_run_now(wp, lp);
+            return LRESULT(0);
+        }
         msg::SWITCH => {
             with_app(|a| a.on_switch(wp.0));
             return LRESULT(0);
@@ -919,7 +936,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::WIN_ACTION => {
             if let Some(key) = crate::winset::take_queued() {
                 let owner = with_app(|a| a.settings.as_ref().map(|s| s.hwnd)).flatten().unwrap_or(hwnd);
-                crate::winset::action(key, owner);
+                if key == "start_remove_shortcut" {
+                    // Taken out of Start: off Pinned too.
+                    if let Some(path) = crate::startlinks::pick_remove(owner) {
+                        with_app(|a| a.dock.set_pinned(&path, false));
+                    }
+                } else {
+                    crate::winset::action(key, owner);
+                }
                 with_app(|a| {
                     if let Some(s) = &a.settings {
                         s.invalidate();
@@ -4523,6 +4547,10 @@ impl App {
                 });
             }
             Change::Action("edit_devices") => devices::edit_list(),
+            Change::Action("start_add_shortcut") => crate::startlinks::open(),
+            // A menu waits for an answer: run outside the settings window's handler.
+            Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
+            Change::Action("run_open") => crate::run::open(),
             Change::Action(_) => {}
         }
         if let Some(s) = &self.settings {
@@ -5687,6 +5715,7 @@ impl App {
                 self.open_controls();
             }
             b'\t' => self.toggle_task_view(),
+            b'R' => crate::run::open(),
             b'V' => match &mut self.clips {
                 Some(c) if c.open => c.hide(),
                 _ => self.open_clips(),
@@ -5838,9 +5867,10 @@ impl App {
             Action::Search if self.cfg.launcher => self.open_launcher(),
             Action::Search => shell::win_combo(b'S' as u16),
             // As the shell, these two are Cascade's own to do.
-            Action::Run if shellmode::active() => shellmode::run_dialog(),
+            Action::Run if self.cfg.run_box || shellmode::active() => shellmode::run_dialog(),
             Action::Desktop if shellmode::active() => shellmode::show_desktop(),
-            Action::Run => shell::open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+            // Straight to Windows: through `shell::open`, a shell: link goes to Files.
+            Action::Run => shell::open_direct("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
             Action::Desktop => shell::win_combo(b'D' as u16),
             Action::Power(p) => shell::power(p),
         }

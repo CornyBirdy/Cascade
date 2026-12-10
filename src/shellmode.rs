@@ -1894,6 +1894,14 @@ pub fn open_files() {
 /// picture whose app needs Explorer), and if so opens it there.
 pub fn open_in_cascade(target: &str) -> bool {
     let t = target.trim().trim_matches('"');
+    // A shortcut to a folder (one added to Start, say) opens the folder.
+    let linked = t
+        .to_ascii_lowercase()
+        .ends_with(".lnk")
+        .then(|| unsafe { link_target(Path::new(t)) })
+        .flatten()
+        .filter(|d| Path::new(d).is_dir());
+    let t = linked.as_deref().unwrap_or(t);
     let folder = std::path::Path::new(t).is_dir()
         || t.starts_with("::{")
         || t.to_ascii_lowercase().starts_with("shell:") && !t.to_ascii_lowercase().starts_with("shell:appsfolder");
@@ -1953,9 +1961,14 @@ fn store_default(ext: &str) -> bool {
         || exe.ends_with("launchwinapp.exe")
 }
 
-/// The Run box (Win+R). Explorer's own shows it; this is the same dialog,
-/// asked of Windows directly.
+/// The Run box (Win+R): Cascade's own (see `run`), unless that's turned
+/// off; then Windows' dialog, asked of Windows directly (Explorer's shows it
+/// otherwise), which opens folders in File Explorer.
 pub fn run_dialog() {
+    if crate::config::Config::load().run_box {
+        crate::run::open();
+        return;
+    }
     static OPEN: AtomicBool = AtomicBool::new(false);
     if OPEN.swap(true, Ordering::AcqRel) {
         return;
