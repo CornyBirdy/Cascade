@@ -1404,6 +1404,19 @@ fn rows(section: usize) -> Vec<Row> {
                 "The key opens Windows' own menu, as usual. Other Win+key shortcuts are never touched.",
                 Note,
             ),
+            heading("h_autoplay", "Drives"),
+            row(
+                "autoplay",
+                "AutoPlay",
+                "Plugging in a USB drive, memory card or disc asks what to do: open it in Files, import photos, play, eject. Follows Windows' AutoPlay settings. Only when Cascade is the shell, where Windows can't show its own.",
+                Toggle,
+            ),
+            row(
+                "autoplay_forget",
+                "Forget AutoPlay choices",
+                "Takes back every \"Always do this\" made in Cascade's AutoPlay box. Windows' own AutoPlay settings stay.",
+                Button("Forget"),
+            ),
         ],
         6 => vec![
             heading("h_bar", "Taskbar"),
@@ -2223,6 +2236,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (2, "lip_visualizer") => on("live_activity") && (lip || side),
         (2, "hide_windows_flyout") => on("volume_osd") || on("brightness_osd"),
         (2, "usb_unplug" | "edit_devices") => get("usb_popups") != "off",
+        (page::KEYS, "autoplay_forget") => on("autoplay"),
         (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_level" | "ducker_release") => {
             on("ducker")
         }

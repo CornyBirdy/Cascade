@@ -187,6 +187,10 @@ controls_mixer = true
 usb_popups = known
 # ...and when one is unplugged.
 usb_unplug = true
+# Without Explorer as the shell, Cascade's own AutoPlay box when a USB drive,
+# memory card or disc is plugged in (open it, import photos, play, eject).
+# Windows' AutoPlay settings are followed.
+autoplay = true
 expand_delay_ms = 120
 collapse_delay_ms = 300
 # Resting size of the classic notch in pixels at 100% scaling, and an overall
@@ -527,6 +531,7 @@ pub struct Config {
     pub controls_mixer: bool,
     pub usb_popups: String,
     pub usb_unplug: bool,
+    pub autoplay: bool,
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub idle_width: f32,
@@ -706,6 +711,7 @@ impl Default for Config {
             controls_mixer: true,
             usb_popups: "known".into(),
             usb_unplug: true,
+            autoplay: true,
             expand_delay_ms: 120,
             collapse_delay_ms: 300,
             idle_width: 180.0,
@@ -1073,6 +1079,7 @@ impl Config {
                 "controls_mixer" => set_b(&mut c.controls_mixer),
                 "usb_popups" if matches!(v, "known" | "all" | "off") => c.usb_popups = v.into(),
                 "usb_unplug" => set_b(&mut c.usb_unplug),
+                "autoplay" => set_b(&mut c.autoplay),
                 "expand_delay_ms" => set_u(&mut c.expand_delay_ms, 0.0, 5000.0),
                 "collapse_delay_ms" => set_u(&mut c.collapse_delay_ms, 0.0, 5000.0),
                 "idle_width" => set_f(&mut c.idle_width, 60.0, 400.0),
@@ -1292,6 +1299,7 @@ impl Config {
             "controls_mixer" => b(self.controls_mixer),
             "usb_popups" => self.usb_popups.clone(),
             "usb_unplug" => b(self.usb_unplug),
+            "autoplay" => b(self.autoplay),
             "expand_delay_ms" => self.expand_delay_ms.to_string(),
             "collapse_delay_ms" => self.collapse_delay_ms.to_string(),
             "idle_width" => self.idle_width.to_string(),
