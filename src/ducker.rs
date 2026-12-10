@@ -280,6 +280,33 @@ fn run(stop: Arc<AtomicBool>) {
     }
 }
 
+// ---------------------------------------------------------------- meter --
+
+/// A look at how loud the trigger apps are, for Settings' live meter beside
+/// "Counts as sound above". It reads the same session meters the ducker
+/// does (`sessions`), so the bar and the cutoff are on the same scale.
+#[derive(Default)]
+pub struct Meter {
+    names: HashMap<u32, String>,
+}
+
+impl Meter {
+    /// The loudest peak (0 to 1, linear) among the active sessions of the
+    /// `trigger` apps, as the ducker would count it; 0 when they're quiet or
+    /// not playing, None when no app is chosen or the output can't be read.
+    /// Called on the UI thread, where COM is already set up.
+    pub fn peak(&mut self, trigger: &[String]) -> Option<f32> {
+        if trigger.is_empty() {
+            return None;
+        }
+        if self.names.len() > 256 {
+            self.names.clear();
+        }
+        let list = sessions(&mut self.names).ok()?;
+        Some(list.iter().filter(|s| s.active && listed(&s.name, trigger)).fold(0.0, |m, s| m.max(s.peak)))
+    }
+}
+
 // -------------------------------------------------------------- picking --
 
 /// The apps with an audio session now (playing, or ready to: Discord in a
