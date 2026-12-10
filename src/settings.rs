@@ -328,26 +328,6 @@ fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color) {
     }
 }
 
-/// The settings window's backdrop, for a window inside it (the Lighting
-/// pane), so it sits on the same Mica: `w`×`h` layout units at scale `k`.
-pub(crate) fn paint_backdrop(p: &Painter, hwnd: HWND, k: f32, w: f32, h: f32) {
-    let Some((screen, bw, bh, px)) = MICA_DONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    let Some(bmp) = p.bitmap(bw, bh, &px) else { return };
-    let mut origin = POINT::default();
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut origin);
-    }
-    p.image(
-        &bmp,
-        (screen.left - origin.x) as f32 / k,
-        (screen.top - origin.y) as f32 / k,
-        (screen.right - screen.left) as f32 / k,
-        (screen.bottom - screen.top) as f32 / k,
-        1.0,
-    );
-    p.rrect(0.0, 0.0, w, h, 0.0, mica_tint());
-}
-
 /// A box blur of `radius` over BGRA pixels, across then down.
 fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
     let mut line = Vec::new();
@@ -379,11 +359,8 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
 /// The page that lists what the search box found: one past the real sections,
 /// so it has no sidebar entry. Its rows are the matching rows of the others.
 const SEARCH: usize = SECTIONS.len();
-/// Lighting (RGB), a page under Personalisation: its content is the Lighting
-/// pane (see `rgb::app`), a child window placed over the page.
-pub const LIGHTING: usize = SECTIONS.len() + 1;
-/// First-run setup: its steps are pages after Lighting, with no sidebar (see `setup_rows`).
-pub const SETUP: usize = SECTIONS.len() + 2;
+/// First-run setup: its steps are pages after the search page, with no sidebar (see `setup_rows`).
+pub const SETUP: usize = SECTIONS.len() + 1;
 const SETUP_STEPS: usize = 5;
 /// The bar along the bottom of setup (Back, Skip, Next).
 const SETUP_BAR: f32 = 68.0;
@@ -1900,13 +1877,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
             heading("h_wall", "Background"),
             row("win_wallpaper", "Wallpaper", "A picture for the desktop.", Button("Choose\u{2026}")),
-            heading("h_rgb", "Lighting"),
-            row(
-                "lighting_open",
-                "RGB lighting",
-                "Profiles, effects and layout for Corsair, ASUS Aura, RGB Fusion, Razer, Logitech, HyperX and more, without their apps.",
-                Button("Open"),
-            ),
             row("more_look", "More options", "The Start menu's own tint, accent on title bars, transparency and how the wallpaper fits. The lock screen has a page of its own.", More),
             heading("h_glass_more", "Glass, exactly"),
             row(
@@ -2606,9 +2576,6 @@ pub struct Settings {
     /// Whether each look is the one in use, worked out once per values read
     /// (comparing every setting of every look on every frame showed up).
     in_use: RefCell<HashMap<(bool, usize), bool>>,
-    /// The Lighting pane (made the first time its page opens), and where it was put.
-    lighting: std::cell::Cell<Option<HWND>>,
-    lighting_at: std::cell::Cell<(i32, i32, i32, i32)>,
     /// Pages whose "More options" fold is open.
     expanded: HashSet<usize>,
     /// The Features page's filter (0 all, then each category, then those on).
@@ -2721,7 +2688,7 @@ impl Settings {
     /// Opens the window (class `CascadeSettings`, registered by the app).
     /// Shows page `section` (see `SECTIONS`).
     pub fn show_section(&mut self, section: usize) {
-        if section < SECTIONS.len() || section == LIGHTING {
+        if section < SECTIONS.len() {
             if self.in_setup() {
                 self.place_search();
             }
@@ -2756,9 +2723,6 @@ impl Settings {
         self.scroll_to = 0.0;
         self.hovered = None;
         self.apply = None;
-        if section == LIGHTING {
-            self.room_for_lighting();
-        }
         // The sidebar scrolls to show the page.
         if let Some(pos) = nav_pos(section) {
             let y = nav_y(pos) - self.nav_scroll;
@@ -2808,10 +2772,7 @@ impl Settings {
 
     /// Where the sidebar's marker is going.
     fn nav_target(&self) -> f32 {
-        match self.section {
-            LIGHTING => nav_pos(page::LOOK).map_or(self.nav_mark, nav_y),
-            s => nav_pos(s).map_or(self.nav_mark, nav_y),
-        }
+        nav_pos(self.section).map_or(self.nav_mark, nav_y)
     }
 
     /// How far on/off state `on` of item `k` of row `key` is drawn (0 to 1):
@@ -3254,8 +3215,6 @@ impl Settings {
                 animating: std::cell::Cell::new(false),
                 moving: Cell::new(false),
                 in_use: RefCell::default(),
-                lighting: std::cell::Cell::new(None),
-                lighting_at: std::cell::Cell::new((0, 0, 0, 0)),
                 expanded: HashSet::new(),
                 filter: 0,
                 apply: None,
@@ -3502,7 +3461,6 @@ impl Settings {
     pub fn moved(&self) {
         if self.mica.borrow().is_some() {
             unsafe {
-                // The Lighting pane too: it sits on the same backdrop.
                 let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             }
         }
@@ -3510,87 +3468,10 @@ impl Settings {
 
     /// The page's title.
     fn title(&self) -> &'static str {
-        if self.section == LIGHTING {
-            return "Lighting";
-        }
         if self.in_setup() {
             return SETUP_TITLES[self.section - SETUP];
         }
         SECTIONS.get(self.section).copied().unwrap_or("Search results")
-    }
-
-    /// Lighting wants a wide window: a narrow one grows to the right (moving
-    /// left only as far as it must to stay on its screen). The window's own
-    /// WM_SIZE can't reach this (it comes while the settings are borrowed),
-    /// so the new size is taken here.
-    fn room_for_lighting(&mut self) {
-        const WANT: f32 = 1320.0;
-        if self.cw >= WANT - 1.0 {
-            return;
-        }
-        unsafe {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let work = mi.rcWork;
-            let extra = ((WANT - self.cw) * self.k).ceil() as i32;
-            let width = (r.right - r.left + extra).min(work.right - work.left);
-            if width <= r.right - r.left {
-                return;
-            }
-            let x = r.left.min(work.right - width).max(work.left);
-            let _ = SetWindowPos(self.hwnd, None, x, r.top, width, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        self.on_size();
-    }
-
-    /// Shows, places or hides the Lighting pane for the page that's open.
-    fn place_lighting(&self) {
-        let open = self.section == LIGHTING;
-        let pane = match self.lighting.get() {
-            Some(h) if unsafe { IsWindow(Some(h)).as_bool() } => Some(h),
-            _ if open => {
-                let h = crate::rgb::app::embed(self.hwnd);
-                self.lighting.set(h);
-                h
-            }
-            _ => None,
-        };
-        let Some(pane) = pane else { return };
-        unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-            let clip = WS_CLIPCHILDREN.0;
-            if open {
-                // The settings window doesn't paint over the pane.
-                if style & clip == 0 {
-                    SetWindowLongW(self.hwnd, GWL_STYLE, (style | clip) as i32);
-                }
-                let k = self.k;
-                let at = (
-                    ((SIDEBAR + 16.0) * k) as i32,
-                    (86.0 * k) as i32,
-                    ((self.cw - SIDEBAR - 32.0) * k) as i32,
-                    ((self.ch - 86.0 - 16.0) * k) as i32,
-                );
-                if at != self.lighting_at.get() || !IsWindowVisible(pane).as_bool() {
-                    self.lighting_at.set(at);
-                    let _ = SetWindowPos(
-                        pane,
-                        None,
-                        at.0,
-                        at.1,
-                        at.2,
-                        at.3,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-            } else if IsWindowVisible(pane).as_bool() {
-                let _ = ShowWindow(pane, SW_HIDE);
-                SetWindowLongW(self.hwnd, GWL_STYLE, (style & !clip) as i32);
-            }
-        }
     }
 
     /// Something changed (a setting, the page): draws again with values
@@ -4468,7 +4349,6 @@ impl Settings {
         {
             self.place_edits();
         }
-        self.place_lighting();
         let (cwin, chin) = (self.cw, self.ch);
         let r = (|| {
             theme::set_layers(get("app_layers") == "true");
@@ -4514,7 +4394,7 @@ impl Settings {
                                 continue;
                             }
                         };
-                        let active = i == self.section || (self.section == LIGHTING && i == page::LOOK);
+                        let active = i == self.section;
                         let lit = self.glow(Hit::Nav(i));
                         let a = if active { 0.06 + 0.02 * lit } else { 0.04 * lit };
                         if a > 0.0 {
@@ -4543,7 +4423,7 @@ impl Settings {
                         p.text(SECTIONS[i], &f.body, 56.0, y, SIDEBAR - 68.0, NAV_H, Align::Left, c);
                     }
                     // The marker beside the open page, gliding to it.
-                    if nav_pos(self.section).is_some() || self.section == LIGHTING {
+                    if nav_pos(self.section).is_some() {
                         // It stretches as it travels, as Windows 11's does.
                         let my = self.nav_mark - ns + NAV_H / 2.0;
                         let mh = 16.0 + ((self.nav_target() - self.nav_mark).abs() * 0.4).min(20.0);

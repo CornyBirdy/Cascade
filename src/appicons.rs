@@ -247,17 +247,6 @@ fn design(id: &str) -> Option<Design> {
             (Line(0.56, 0.42, 0.45, 0.55, 0.11), hex(0xB0BEC5)),
             (Line(0.45, 0.55, 0.37, 0.64, 0.12), hex(0x43A047)),
         ],
-        // A light bulb, lit.
-        "cascade.lighting" => vec![
-            (Circle(0.5, 0.42, 0.24), hex(0xFFC83D)),
-            (Box(0.40, 0.58, 0.20, 0.16, 0.03), hex(0xFFC83D)),
-            (Box(0.39, 0.72, 0.22, 0.12, 0.04), hex(0x8D99A3)),
-            (Line(0.5, 0.06, 0.5, 0.11, 0.045), hex(0xFFC83D)),
-            (Line(0.12, 0.42, 0.18, 0.42, 0.045), hex(0xFFC83D)),
-            (Line(0.82, 0.42, 0.88, 0.42, 0.045), hex(0xFFC83D)),
-            (Line(0.22, 0.16, 0.26, 0.20, 0.045), hex(0xFFC83D)),
-            (Line(0.78, 0.16, 0.74, 0.20, 0.045), hex(0xFFC83D)),
-        ],
         // Scissors cutting out a selection.
         "cascade.snip" => vec![
             (Line(0.10, 0.10, 0.30, 0.10, 0.05), hex(0x3B82F6)),

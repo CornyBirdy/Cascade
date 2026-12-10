@@ -4579,7 +4579,7 @@ impl App {
                 let owner = self.settings.as_ref().map_or(0, |s| s.hwnd.0 as isize);
                 let start = theme::parse_accent(&self.cfg.accent).unwrap_or(0x0078D4);
                 std::thread::spawn(move || {
-                    if let Some(c) = crate::rgb::app::pick_colour(HWND(owner as *mut _), start) {
+                    if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
                         Config::set("accent", &format!("#{c:06X}"));
                         crate::winset::set("win_accent", &format!("#{c:06X}"));
                         msg::post(msg::RELOAD, 0, 0);
@@ -4610,11 +4610,6 @@ impl App {
             Change::Action("update_check_now") => {
                 update::set_status("Checking\u{2026}");
                 update::spawn_check();
-            }
-            Change::Action("lighting_open") => {
-                if let Some(st) = &mut self.settings {
-                    st.show_section(crate::settings::LIGHTING);
-                }
             }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
