@@ -779,15 +779,25 @@ pub fn load(loc: &Loc, show_hidden: bool) -> Vec<Item> {
 
 // --------------------------------------------------------------- icons --
 
-/// Icons that have come back: (key, pixels, size).
-pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>, u32)>>>;
+/// Icons that have come back: (key, pixels, size, stand-in). A stand-in is a
+/// plain icon for one that's taking too long (see `shellpool`): it never
+/// replaces a picture already there, and the real one may still come later.
+pub type Arrived = std::sync::Arc<Mutex<Vec<(String, Vec<u8>, u32, bool)>>>;
 
-/// One icon or thumbnail asked for: (key, path, thumbnail, size in pixels).
+/// One icon or thumbnail asked for.
+#[derive(Clone)]
 struct Job {
+    /// Told apart from any other job, even one for the same key.
+    id: u64,
     key: String,
     path: String,
     thumb: bool,
+    folder: bool,
     px: u32,
+    /// Make the plain stand-in for it, not the real picture.
+    stand_in: bool,
+    /// Asked again after its place stopped being slow: done even off screen.
+    retry: bool,
 }
 
 #[derive(Default)]
@@ -795,113 +805,321 @@ struct QueueState {
     jobs: Vec<Job>,
     /// The keys the window is showing right now (see `IconQueue::want`).
     wanted: std::collections::HashSet<String>,
+    /// Keys taken off the queue because they went off screen, for the
+    /// window to ask for again if they come back (`IconQueue::dropped`).
+    dropped: Vec<String>,
+    /// Places (see `places`) with a job stuck in them, and how many.
+    slow: HashMap<String, usize>,
+    /// The stuck jobs still waiting on the shell, and the places each
+    /// counted as slow.
+    stuck: HashMap<u64, Vec<String>>,
+    /// Jobs given a stand-in because their place was slow: queued again
+    /// once the place answers.
+    parked: Vec<Job>,
     closed: bool,
 }
 
 type Shared = std::sync::Arc<(Mutex<QueueState>, std::sync::Condvar)>;
 
+fn lock(q: &Shared) -> std::sync::MutexGuard<'_, QueueState> {
+    q.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The icons and thumbnails Files has asked for, worked through by a few
 /// threads. What's on screen goes first (the window says which with `want`
 /// after each frame), icons ahead of thumbnails, in the order asked: so after
 /// a scroll the new rows' icons aren't waiting behind the ones scrolled past,
-/// and a slow video thumbnail doesn't hold the plain icons up. Dropping it
-/// stops the threads.
+/// and a slow video thumbnail doesn't hold the plain icons up. What has gone
+/// off screen before its turn is dropped, not done. Dropping the queue stops
+/// the threads.
 pub struct IconQueue {
     shared: Shared,
+    out: Arrived,
+    hwnd: isize,
+    msg: u32,
 }
 
 impl IconQueue {
     /// Asks for `path`'s icon (or thumbnail) at `px`, to come back as `key`.
-    pub fn request(&self, key: String, path: String, thumb: bool, px: u32) {
-        let (lock, cv) = &*self.shared;
-        if let Ok(mut q) = lock.lock() {
-            q.jobs.push(Job { key, path, thumb, px });
-            cv.notify_one();
+    /// `folder` says it's a folder (for its stand-in, should it get stuck).
+    pub fn request(&self, key: String, path: String, thumb: bool, folder: bool, px: u32) {
+        // A kind of file's icon another window already has.
+        if let Some(pixels) = shared_icon(&key) {
+            deliver(&self.out, self.hwnd, self.msg, key, pixels, px, false);
+            return;
         }
+        let (_, cv) = &*self.shared;
+        let mut q = lock(&self.shared);
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        q.jobs.push(Job { id, key, path, thumb, folder, px, stand_in: false, retry: false });
+        cv.notify_one();
     }
 
-    /// The keys on screen now, replacing the last lot.
+    /// The keys on screen now, replacing the last lot. Whatever's waiting
+    /// that isn't among them is dropped (see `dropped`).
     pub fn want(&self, keys: std::collections::HashSet<String>) {
-        if let Ok(mut q) = self.shared.0.lock() {
-            q.wanted = keys;
-        }
+        let mut q = lock(&self.shared);
+        let QueueState { jobs, wanted, dropped, .. } = &mut *q;
+        *wanted = keys;
+        jobs.retain(|j| {
+            let keep = j.retry || wanted.contains(&j.key);
+            if !keep {
+                dropped.push(j.key.clone());
+            }
+            keep
+        });
+    }
+
+    /// The keys dropped from the queue since last asked: they'll never
+    /// come, so the window asks again when it next shows them.
+    pub fn dropped(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.shared).dropped)
     }
 }
 
 impl Drop for IconQueue {
     fn drop(&mut self) {
-        if let Ok(mut q) = self.shared.0.lock() {
-            q.closed = true;
-        }
+        lock(&self.shared).closed = true;
         self.shared.1.notify_all();
     }
 }
 
 /// How many threads ask the shell for icons at once.
-const ICON_THREADS: usize = 3;
+const ICON_THREADS: usize = 4;
+
+/// How long an icon may take before a plain one stands in for it.
+const ICON_LIMIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// How long a thumbnail may take (a big video's takes a while) before the
+/// file's icon shows instead.
+const THUMB_LIMIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// Icons that are the same in every Files window (a kind of file's, the
+/// plain folder's), kept for as long as Cascade runs so a new window shows
+/// them straight away.
+static SHARED_ICONS: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+
+fn shareable(key: &str) -> bool {
+    key.starts_with("ext:") || key.starts_with(PLAIN_FOLDER)
+}
+
+fn shared_icon(key: &str) -> Option<Vec<u8>> {
+    if !shareable(key) {
+        return None;
+    }
+    SHARED_ICONS.lock().ok()?.as_ref()?.get(key).cloned()
+}
+
+fn keep_shared(key: &str, pixels: &[u8]) {
+    if !shareable(key) || pixels.is_empty() {
+        return;
+    }
+    if let Ok(mut c) = SHARED_ICONS.lock() {
+        let c = c.get_or_insert_with(HashMap::new);
+        if c.len() >= 2000 {
+            c.clear();
+        }
+        c.insert(key.to_string(), pixels.to_vec());
+    }
+}
+
+/// Hands an icon to the window, with one message for a run of them (the
+/// window takes them all at once).
+fn deliver(out: &Arrived, hwnd: isize, msg: u32, key: String, pixels: Vec<u8>, px: u32, stand_in: bool) {
+    let first = match out.lock() {
+        Ok(mut d) => {
+            d.push((key, pixels, px, stand_in));
+            d.len() == 1
+        }
+        Err(_) => false,
+    };
+    if first {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                msg,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// The drive or share a path is on: "C:\" or "\\server\share"; empty
+/// for one of Windows' own places (::{GUID}...).
+fn root_of(path: &str) -> String {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        return format!("{}:\\", (b[0] as char).to_ascii_uppercase());
+    }
+    if let Some(rest) = path.strip_prefix("\\\\") {
+        if !rest.starts_with("?\\") && !rest.starts_with(".\\") {
+            let mut parts = rest.splitn(3, '\\');
+            let (server, share) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            return format!("\\\\{server}\\{share}").to_lowercase();
+        }
+    }
+    String::new()
+}
+
+/// Whether a drive or share is one that can be slow to answer: a network
+/// share, a USB stick or disc, anything that isn't a disk inside the PC.
+/// Asked of Windows at most every half minute per drive.
+fn far_away(root: &str) -> bool {
+    if root.starts_with("\\\\") {
+        return true;
+    }
+    if root.is_empty() {
+        return false;
+    }
+    static SEEN: Mutex<Option<HashMap<String, (std::time::Instant, bool)>>> = Mutex::new(None);
+    if let Some((at, far)) = SEEN.lock().ok().and_then(|s| s.as_ref().and_then(|m| m.get(root).copied())) {
+        if at.elapsed().as_secs() < 30 {
+            return far;
+        }
+    }
+    let kind = unsafe { GetDriveTypeW(&HSTRING::from(root)) };
+    // 3 is a fixed disk, 6 a RAM disk; the rest (network, removable, disc,
+    // unknown) can stall.
+    let far = !matches!(kind, 3 | 6);
+    if let Ok(mut s) = SEEN.lock() {
+        s.get_or_insert_with(HashMap::new).insert(root.to_string(), (std::time::Instant::now(), far));
+    }
+    far
+}
+
+/// Where a job could get stuck, so that once one job is stuck there the
+/// others waiting on the same thing get stand-ins at once rather than each
+/// getting stuck in turn: its drive, if that's a network share or a USB
+/// stick; otherwise its kind of file (one kind's thumbnail handler or
+/// icon handler hanging). Folders on the PC's own disks have none.
+fn places(job: &Job) -> Vec<String> {
+    let root = root_of(&job.path);
+    if far_away(&root) {
+        return vec![format!("root:{root}")];
+    }
+    let ext = ext_of(&job.path);
+    if job.folder || ext.len() < 2 {
+        return Vec::new();
+    }
+    vec![format!("{}:{ext}", if job.thumb { "thumb" } else { "icon" })]
+}
+
+/// The next job: on screen first, icons before thumbnails, then the order asked.
+fn next_job(q: &Shared) -> Option<Job> {
+    let (_, cv) = &**q;
+    let mut st = lock(q);
+    loop {
+        if st.closed {
+            return None;
+        }
+        let best = (0..st.jobs.len()).min_by_key(|&i| {
+            let j = &st.jobs[i];
+            (!st.wanted.contains(&j.key), j.thumb, i)
+        });
+        if let Some(i) = best {
+            return Some(st.jobs.remove(i));
+        }
+        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// What shows while a job's real picture is stuck: for a thumbnail nothing
+/// (the window shows the file's icon), for an icon the plain one for its
+/// kind of file, which doesn't touch the file.
+unsafe fn stand_in(wic: &IWICImagingFactory, job: &Job) -> Vec<u8> {
+    if job.thumb {
+        return Vec::new();
+    }
+    crate::icons::generic_icon(wic, &job.path, job.folder, job.px).unwrap_or_default()
+}
+
+unsafe fn run_job(q: &Shared, out: &Arrived, hwnd: isize, msg: u32, wic: &IWICImagingFactory, job: &Job) {
+    if job.stand_in {
+        deliver(out, hwnd, msg, job.key.clone(), stand_in(wic, job), job.px, true);
+        return;
+    }
+    // Its place has a job stuck in it: a stand-in now, the real picture
+    // once the place answers.
+    let places = places(job);
+    let parked = {
+        let mut st = lock(q);
+        let slow = !st.slow.is_empty() && places.iter().any(|p| st.slow.contains_key(p));
+        if slow {
+            st.parked.push(job.clone());
+        }
+        slow
+    };
+    if parked {
+        deliver(out, hwnd, msg, job.key.clone(), stand_in(wic, job), job.px, true);
+        return;
+    }
+    let pixels = image(wic, &job.path, job.thumb, job.px).unwrap_or_default();
+    keep_shared(&job.key, &pixels);
+    deliver(out, hwnd, msg, job.key.clone(), pixels, job.px, false);
+    // It had been stuck: its place answers again, so whatever was parked
+    // there is asked for again.
+    let (_, cv) = &**q;
+    let mut st = lock(q);
+    if let Some(places) = st.stuck.remove(&job.id) {
+        for p in &places {
+            if let Some(n) = st.slow.get_mut(p) {
+                *n -= 1;
+                if *n == 0 {
+                    st.slow.remove(p);
+                }
+            }
+        }
+        let parked = std::mem::take(&mut st.parked);
+        let (back, still): (Vec<Job>, Vec<Job>) =
+            parked.into_iter().partition(|j| !self::places(j).iter().any(|p| st.slow.contains_key(p)));
+        st.parked = still;
+        if !back.is_empty() {
+            st.jobs.extend(back.into_iter().map(|j| Job { retry: true, ..j }));
+            cv.notify_all();
+        }
+    }
+}
+
+/// A job has run past its limit (called on the watchdog's thread): its
+/// place counts as slow until it's done, and a stand-in is made for it.
+fn stuck_job(q: &Shared, job: &Job) -> Option<Job> {
+    if job.stand_in {
+        return None;
+    }
+    let places = places(job);
+    let mut st = lock(q);
+    for p in &places {
+        *st.slow.entry(p.clone()).or_default() += 1;
+    }
+    st.stuck.insert(job.id, places);
+    Some(Job { stand_in: true, ..job.clone() })
+}
 
 /// Starts the threads that fetch icons and thumbnails: ask through the
-/// queue, collect (key, premultiplied BGRA `size` square, size) from
-/// `Arrived`; `hwnd` is sent `msg` when some have come. The shell is asked
-/// for the size wanted, so it draws (or picks) the icon at that size and
-/// nothing is shrunk afterwards.
+/// queue, collect (key, premultiplied BGRA `size` square, size, stand-in)
+/// from `Arrived`; `hwnd` is sent `msg` when some have come. The shell is
+/// asked for the size wanted, so it draws (or picks) the icon at that size
+/// and nothing is shrunk afterwards. A job that hangs gets a stand-in after
+/// a few seconds and doesn't hold the others up (see `shellpool`).
 pub fn icon_worker(hwnd: HWND, msg: u32) -> (IconQueue, Arrived) {
     let shared: Shared = std::sync::Arc::new((Mutex::new(QueueState::default()), std::sync::Condvar::new()));
     let done: Arrived = std::sync::Arc::new(Mutex::new(Vec::new()));
     let hwnd = hwnd.0 as isize;
-    for _ in 0..ICON_THREADS {
-        let shared = shared.clone();
-        let out = done.clone();
-        std::thread::spawn(move || unsafe {
+    let (for_next, for_run, for_stuck, out) = (shared.clone(), shared.clone(), shared.clone(), done.clone());
+    crate::shellpool::start(crate::shellpool::Spec {
+        threads: ICON_THREADS,
+        init: Box::new(|| unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let Ok(wic) =
-                CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-            else {
-                return;
-            };
-            loop {
-                let job = {
-                    let (lock, cv) = &*shared;
-                    let Ok(mut q) = lock.lock() else { return };
-                    loop {
-                        if q.closed {
-                            return;
-                        }
-                        // On screen first, icons before thumbnails, then the order asked.
-                        let best = (0..q.jobs.len()).min_by_key(|&i| {
-                            let j = &q.jobs[i];
-                            (!q.wanted.contains(&j.key), j.thumb, i)
-                        });
-                        if let Some(i) = best {
-                            break q.jobs.remove(i);
-                        }
-                        q = match cv.wait(q) {
-                            Ok(q) => q,
-                            Err(_) => return,
-                        };
-                    }
-                };
-                let pixels = image(&wic, &job.path, job.thumb, job.px).unwrap_or_default();
-                let first = match out.lock() {
-                    Ok(mut d) => {
-                        d.push((job.key, pixels, job.px));
-                        d.len() == 1
-                    }
-                    Err(_) => false,
-                };
-                // One message for a run of arrivals: the window takes them all at once.
-                if first {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(HWND(hwnd as *mut _)),
-                        msg,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            }
-        });
-    }
-    (IconQueue { shared }, done)
+            CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()
+        }),
+        next: Box::new(move || next_job(&for_next)),
+        run: Box::new(move |wic, job| unsafe { run_job(&for_run, &out, hwnd, msg, wic, job) }),
+        limit: Box::new(|job| if job.thumb { THUMB_LIMIT } else { ICON_LIMIT }),
+        stuck: Box::new(move |job| stuck_job(&for_stuck, job)),
+    });
+    (IconQueue { shared, out: done.clone(), hwnd, msg }, done)
 }
 
 unsafe fn image(wic: &IWICImagingFactory, path: &str, thumb: bool, px: u32) -> Option<Vec<u8>> {
@@ -984,4 +1202,37 @@ pub fn has_thumbnail(name: &str) -> bool {
             | ".webm"
             | ".pdf"
     ) || handlers(&ext).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roots_are_the_drive_or_the_share() {
+        assert_eq!(root_of(r"c:\Users\you\a.txt"), r"C:\");
+        assert_eq!(root_of(r"\\NAS\Media\Films\a.mkv"), r"\\nas\media");
+        assert_eq!(root_of(r"\\nas\media"), r"\\nas\media");
+        assert_eq!(root_of("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"), "");
+        assert_eq!(root_of(r"\\?\C:\a"), "");
+    }
+
+    #[test]
+    fn stuck_places_are_the_share_or_the_kind() {
+        let job = |path: &str, thumb: bool, folder: bool| Job {
+            id: 0,
+            key: String::new(),
+            path: path.into(),
+            thumb,
+            folder,
+            px: 16,
+            stand_in: false,
+            retry: false,
+        };
+        assert_eq!(places(&job(r"\\nas\media\a.mkv", true, false)), vec![r"root:\\nas\media".to_string()]);
+        // Folders on the PC's own disk have none: one stuck folder preview
+        // mustn't stop every other's.
+        assert!(places(&job(r"\\?\x\folder", true, true)).is_empty());
+        assert!(places(&job("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", false, true)).is_empty());
+    }
 }
