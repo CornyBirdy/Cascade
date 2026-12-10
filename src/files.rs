@@ -51,6 +51,8 @@ const TAB_TOP: f32 = 8.0;
 const BAR_H: f32 = 48.0;
 const CMD_H: f32 = 48.0;
 const SIDE_W: f32 = 230.0;
+/// The pop-up navigation pane hangs this far in from the window's left edge.
+const POP_X: f32 = 8.0;
 /// The navigation pane's rows.
 const SIDE_ROW: f32 = 32.0;
 /// The details pane on the right.
@@ -309,6 +311,8 @@ struct ViewStore {
     /// closer (compact view), and file name extensions (0 as Windows has
     /// them, 1 shown, 2 hidden).
     hide_nav: bool,
+    /// The navigation pane drops down as a notch-style pop-up instead of docking.
+    nav_pop: bool,
     details: bool,
     compact: bool,
     exts: u8,
@@ -385,6 +389,8 @@ impl ViewStore {
                     v.trim().parse::<f32>().ok().map(|n| n.clamp(ICON_STEPS[0], ICON_STEPS[ICON_STEPS.len() - 1]));
             } else if let Some(v) = line.strip_prefix("nav=") {
                 s.hide_nav = v.trim() == "0";
+            } else if let Some(v) = line.strip_prefix("navpop=") {
+                s.nav_pop = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("details=") {
                 s.details = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("compact=") {
@@ -419,6 +425,7 @@ impl ViewStore {
             out.push_str(&format!("colfrac={},{},{},{}\n", c[0], c[1], c[2], c[3]));
         }
         out.push_str(&format!("nav={}\n", !self.hide_nav as u8));
+        out.push_str(&format!("navpop={}\n", self.nav_pop as u8));
         out.push_str(&format!("details={}\n", self.details as u8));
         out.push_str(&format!("compact={}\n", self.compact as u8));
         out.push_str(&format!("exts={}\n", self.exts));
@@ -863,6 +870,10 @@ struct State {
     pin_n: usize,
     /// The navigation pane (the sidebar), the details pane, compact rows.
     nav: bool,
+    /// The navigation pane is a pop-up (see `POP_X`): whether it's open, and how far it has dropped (0 to 1, a little over as it settles).
+    nav_pop: bool,
+    pop_open: bool,
+    pop: crate::spring::Spring,
     details: bool,
     compact: bool,
     /// File name extensions: 0 as Windows has them, 1 shown, 2 hidden.
@@ -999,7 +1010,8 @@ fn sidebar(pins: &[String]) -> Vec<(char, String, Loc)> {
             let root = format!("{l}:\\");
             let kind = unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&HSTRING::from(root.as_str())) };
             if matches!(kind, 2..=4) {
-                out.push(('\u{EDA2}', format!("{l}:"), Loc::Path(root)));
+                // Named as Explorer's pane has them: "Windows (C:)".
+                out.push(('\u{EDA2}', filesio::drive_name(&root), Loc::Path(root)));
             }
         }
     }
@@ -1067,9 +1079,52 @@ impl State {
         (side, y0, (w - side - pane).max(120.0), h - y0 - STATUS_H)
     }
 
+    /// The navigation pane is a pop-up that can open.
+    fn pop_on(&self) -> bool {
+        self.nav && self.nav_pop
+    }
+
+    /// Opens or closes the pop-up navigation pane: it drops from the top
+    /// of the list with a spring, as the notch's pop-ups do.
+    fn set_pop(&mut self, open: bool) {
+        let open = open && self.pop_on();
+        self.pop_open = open;
+        self.pop.set(if open { 1.0 } else { 0.0 });
+        if !self.motion.on {
+            self.pop.snap(open as u8 as f32);
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    /// How tall the pop-up is when fully dropped: its rows and a little
+    /// padding, but never past the window.
+    fn pop_full_h(&self) -> f32 {
+        let (_, wh) = appwin::client(self.hwnd);
+        let y0 = TABS_H + BAR_H + CMD_H;
+        let rows = self.side_layout().last().map_or(0.0, |&(_, y)| y + SIDE_ROW - y0);
+        (rows + 12.0).min((wh - STATUS_H - y0 - 8.0).max(60.0))
+    }
+
+    /// Where the pop-up is now (window units): x, y, width, height so far.
+    fn pop_rect(&self) -> (f32, f32, f32, f32) {
+        let y0 = TABS_H + BAR_H + CMD_H;
+        (POP_X, y0, SIDE_W, self.pop_full_h() * self.pop.value.clamp(0.0, 1.0))
+    }
+
+    /// What to repaint as the pop-up moves: its column, ears and bounce included.
+    fn pop_zone(&self, _w: f32, wh: f32) -> (f32, f32, f32, f32) {
+        let y0 = TABS_H + BAR_H + CMD_H;
+        (0.0, y0, POP_X + SIDE_W + 24.0, wh - STATUS_H - y0)
+    }
+
+    /// Whether the pop-up is showing at all (dropped even a little).
+    fn pop_shown(&self) -> bool {
+        self.pop_on() && (self.pop_open || self.pop.value > 0.01)
+    }
+
     /// The navigation pane's width (none when it's hidden).
     fn side_w(&self) -> f32 {
-        if self.nav {
+        if self.nav && !self.nav_pop {
             SIDE_W
         } else {
             0.0
@@ -1381,6 +1436,7 @@ impl State {
         self.store.cols = Some(self.col_share);
         self.store.scale = Some(self.icon_scale);
         self.store.hide_nav = !self.nav;
+        self.store.nav_pop = self.nav_pop;
         self.store.details = self.details;
         self.store.compact = self.compact;
         self.store.exts = self.exts;
@@ -1526,7 +1582,7 @@ impl State {
         if !m.on {
             return false;
         }
-        if m.glide.is_some() {
+        if m.glide.is_some() || !self.pop.settled() {
             return true;
         }
         let lit = self.hovered.and_then(glow_key);
@@ -1543,6 +1599,7 @@ impl State {
                 let top = self.rows_top();
                 (x0, top, cw, cy0 + ch - top)
             }
+            Hit::Side(_) if self.pop_on() => self.pop_zone(w, wh),
             Hit::Side(_) => (0.0, y0, SIDE_W, wh - STATUS_H - y0),
             Hit::Tab(_) | Hit::NewTab => (0.0, 0.0, w, TABS_H),
             Hit::Back | Hit::Forward | Hit::Up | Hit::Refresh => (0.0, TABS_H, w, BAR_H),
@@ -1649,6 +1706,9 @@ impl State {
                     self.rehover();
                 }
             }
+        }
+        if self.pop.step(dt) {
+            dirty.push(self.pop_zone(w, wh));
         }
         let lit = self.hovered.and_then(glow_key);
         if let Some(k) = lit {
@@ -2504,6 +2564,7 @@ impl State {
                 "Show",
                 vec![
                     check(21, "Navigation pane", self.nav),
+                    check(24, "Navigation pane as pop-up", self.nav_pop),
                     check(22, "Details pane", self.details),
                     Entry::Separator,
                     check(23, "File name extensions", self.shows_extensions()),
@@ -2530,7 +2591,15 @@ impl State {
                 self.load();
             }
             20 => self.compact = !self.compact,
-            21 => self.nav = !self.nav,
+            21 => {
+                self.nav = !self.nav;
+                self.set_pop(false);
+            }
+            24 => {
+                self.nav_pop = !self.nav_pop;
+                self.nav = true;
+                self.set_pop(self.nav_pop);
+            }
             22 => self.details = !self.details,
             23 => {
                 self.exts = if self.shows_extensions() { 2 } else { 1 };
@@ -2846,6 +2915,19 @@ impl State {
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let (w, h) = appwin::client(self.hwnd);
+        if self.pop_open && self.pop_on() {
+            let (px, py, pw, ph) = self.pop_rect();
+            if x >= px && x < px + pw && y >= py && y < py + ph {
+                let hit = self.side_layout().into_iter().find(|&(_, ry)| y >= ry && y < ry + SIDE_ROW);
+                return hit.map(|(i, _)| {
+                    if self.side[i].2 == filesio::this_pc() && x - px < 28.0 {
+                        Hit::SideFold
+                    } else {
+                        Hit::Side(i)
+                    }
+                });
+            }
+        }
         if y < TABS_H {
             if let Some(b) = appwin::caption_at(x, y, w, CAP_H) {
                 return Some(Hit::Caption(b));
@@ -2911,7 +2993,7 @@ impl State {
         if self.details && x >= w - PANE_W {
             return Some(Hit::Pane);
         }
-        if self.nav && x < SIDE_W {
+        if self.nav && !self.nav_pop && x < SIDE_W {
             for (i, ry) in self.side_layout() {
                 if y >= ry && y < ry + SIDE_ROW {
                     if self.side[i].2 == filesio::this_pc() && x < 28.0 {
@@ -3452,12 +3534,10 @@ impl State {
         // The navigation pane.
         let y0 = TABS_H + BAR_H + CMD_H;
         let foot = h - STATUS_H;
-        if self.nav {
-            p.rrect(0.0, y0, SIDE_W, foot - y0, 0.0, pal.nav);
-            if pal.layers {
-                p.line(SIDE_W - 0.5, y0, SIDE_W - 0.5, foot, pal.sep, 1.0);
-            }
-            p.clip(0.0, y0, SIDE_W, foot - y0);
+        // The pane's rows, in a column SIDE_W wide: docked in the window, or
+        // dropped from the top of the list as a pop-up (drawn last, on top).
+        let side_rows = |clip_h: f32| {
+            p.clip(0.0, y0, SIDE_W, clip_h);
             let hl_w = SIDE_W - 11.0;
             for (i, ry) in self.side_layout() {
                 let (g, name, loc) = &self.side[i];
@@ -3485,6 +3565,13 @@ impl State {
                 }
             }
             p.unclip();
+        };
+        if self.nav && !self.nav_pop {
+            p.rrect(0.0, y0, SIDE_W, foot - y0, 0.0, pal.nav);
+            if pal.layers {
+                p.line(SIDE_W - 0.5, y0, SIDE_W - 0.5, foot, pal.sep, 1.0);
+            }
+            side_rows(foot - y0);
         }
 
         // The list: the columns' titles, then the rows (or tiles).
@@ -3724,6 +3811,21 @@ impl State {
         if self.details {
             self.draw_pane(p, w, h, &pics.pane);
         }
+        if self.pop_shown() {
+            let (px, py, _, ph) = self.pop_rect();
+            if ph > 1.0 {
+                // A soft shadow, then the notch's silhouette (flat on the
+                // list's top edge, rounded below, ears flaring into it).
+                for k in 1..=6 {
+                    let k = k as f32;
+                    p.rrect(px - k, py, SIDE_W + 2.0 * k, ph + k * 1.5, 12.0 + k, rgb(0x000000).alpha(0.05));
+                }
+                p.notch(crate::gfx::Edge::Top, py, px, SIDE_W, ph, 12.0, 8.0, pal.nav);
+                p.translate(px, 0.0);
+                side_rows(ph);
+                p.translate(0.0, 0.0);
+            }
+        }
     }
 
     /// The details pane: a big picture of what's selected (its thumbnail or
@@ -3882,6 +3984,17 @@ impl State {
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
         }
+        if self.pop_open && self.pop_on() {
+            // The pop-up takes the click; one outside it just closes it.
+            let (px, py, pw, ph) = self.pop_rect();
+            let inside = x >= px && x < px + pw && y >= py && y < py + ph;
+            if !matches!(self.hit(x, y), Some(Hit::Side(_) | Hit::SideFold | Hit::CrumbRoot)) {
+                if !inside {
+                    self.set_pop(false);
+                }
+                return;
+            }
+        }
         match self.hit(x, y) {
             Some(Hit::Tab(i)) => self.switch(i),
             Some(Hit::TabClose(i)) => self.close_tab(i),
@@ -3900,11 +4013,13 @@ impl State {
                 }
             }
             Some(Hit::SideFold) => self.side_open = !self.side_open,
+            Some(Hit::CrumbRoot) if self.pop_on() => self.set_pop(!self.pop_open),
             Some(Hit::CrumbRoot) => self.root_menu(),
             Some(Hit::CrumbMore) => self.hidden_crumbs_menu(),
             Some(Hit::Caption(b)) => appwin::caption_press(self.hwnd, b),
             Some(Hit::Side(i)) => {
                 let loc = self.side[i].2.clone();
+                self.set_pop(false);
                 self.go(loc);
             }
             Some(Hit::Header(i)) => {
@@ -4242,6 +4357,7 @@ impl State {
                 crate::deskicons::cancel_cut();
                 appwin::redraw(self.hwnd);
             }
+            VK_ESCAPE if self.pop_open => self.set_pop(false),
             VK_ESCAPE => self.tab().sel.iter_mut().for_each(|s| *s = false),
             VK_LEFT if alt => self.back(),
             VK_RIGHT if alt => self.forward(),
@@ -5235,6 +5351,9 @@ pub fn run(start: Option<String>) {
                 refresh_at: None,
                 pin_n: pins.len(),
                 nav: !store.hide_nav,
+                nav_pop: store.nav_pop,
+                pop_open: false,
+                pop: crate::spring::Spring::new(0.0, 380.0, 26.0),
                 details: store.details,
                 compact: store.compact,
                 exts: store.exts,
