@@ -77,6 +77,7 @@ mod rx;
 mod settings;
 mod shell;
 mod shellmode;
+mod shellpool;
 mod smart;
 mod snapanim;
 mod snapdrag;

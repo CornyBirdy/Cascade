@@ -172,6 +172,8 @@ impl DockApp {
 #[derive(Default)]
 struct Icon {
     pixels: Option<Vec<u8>>,
+    /// The pixels are a plain stand-in (see `IconResult::stand_in`).
+    stand_in: bool,
     generation: u32,
     /// Bitmaps already shrunk to the pixel sizes in use: (px, bitmap).
     bitmaps: Vec<(u32, ID2D1Bitmap)>,
@@ -1103,9 +1105,24 @@ impl Dock {
 
     pub fn on_icon(&mut self, r: IconResult) {
         let key = r.id.to_ascii_lowercase();
+        if r.stand_in {
+            // A plain icon while the real one is stuck: only where there's none yet.
+            let icon = self.icons.entry(key).or_default();
+            if icon.pixels.is_none() && !r.pixels.is_empty() {
+                icon.pixels = Some(r.pixels);
+                icon.stand_in = true;
+                icon.bitmaps.clear();
+                self.dirty = true;
+            }
+            return;
+        }
         self.names.insert(key.clone(), r.name);
         let icon = self.icons.entry(key).or_default();
-        icon.pixels = (!r.pixels.is_empty()).then_some(r.pixels);
+        // A real icon that failed after all keeps the stand-in rather than nothing.
+        if !r.pixels.is_empty() || !icon.stand_in {
+            icon.pixels = (!r.pixels.is_empty()).then_some(r.pixels);
+            icon.stand_in = false;
+        }
         icon.bitmaps.clear();
         self.dirty = true;
     }

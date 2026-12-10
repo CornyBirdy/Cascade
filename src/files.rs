@@ -3137,7 +3137,7 @@ impl State {
         }
         self.want.insert(key.clone());
         if self.asked.insert(key.clone()) {
-            self.icon_tx.request(key, target, false, px);
+            self.icon_tx.request(key, target, false, true, px);
         }
         None
     }
@@ -3220,6 +3220,7 @@ impl State {
         let px = self.px(dip);
         let item = &self.tabs[self.cur].items[i];
         let thumb = big && !item.folder && filesio::has_thumbnail(&item.path);
+        let folder = item.folder;
         // A folder in the big view is drawn the way Explorer does: with a
         // peek at the pictures inside. Until that arrives (or if the shell
         // has none) it shows its plain folder icon.
@@ -3237,32 +3238,48 @@ impl State {
             plain.clone()
         };
         let path = item.path.clone();
+        let pictured = thumb || folder_thumb;
         let got = self.icons.get(&key).cloned();
         if let Some(b) = got {
-            if b.is_some() || !folder_thumb {
+            if b.is_some() || !pictured {
                 return b;
             }
-            // The shell had no preview for this folder: its plain icon.
-            return self.icons.get(&plain).cloned().flatten();
+            // The shell had no picture for it (or it's still stuck): its plain icon.
+            return self.plain_icon(plain, path, folder, px);
         }
         self.want.insert(key.clone());
         if self.asked.insert(key.clone()) {
-            self.icon_tx.request(key, path.clone(), thumb || folder_thumb, px);
+            self.icon_tx.request(key, path.clone(), pictured, folder, px);
         }
-        if folder_thumb {
-            self.want.insert(plain.clone());
-            if self.asked.insert(plain.clone()) {
-                self.icon_tx.request(plain.clone(), path, false, px);
-            }
-            return self.icons.get(&plain).cloned().flatten();
+        // Until its thumbnail comes, a file (or folder) shows its plain icon,
+        // as Explorer does: usually there already, shared by its kind.
+        if pictured {
+            return self.plain_icon(plain, path, folder, px);
+        }
+        None
+    }
+
+    /// The plain icon under `key`, asked for if it isn't here yet.
+    fn plain_icon(&mut self, key: String, path: String, folder: bool, px: u32) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.icons.get(&key) {
+            return b.clone();
+        }
+        self.want.insert(key.clone());
+        if self.asked.insert(key.clone()) {
+            self.icon_tx.request(key, path, false, folder, px);
         }
         None
     }
 
     fn icons_arrived(&mut self) {
-        let done: Vec<(String, Vec<u8>, u32)> =
+        let done: Vec<(String, Vec<u8>, u32, bool)> =
             self.icon_done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-        for (key, pixels, s) in done {
+        for (key, pixels, s, stand_in) in done {
+            // A stand-in (or a stuck one that failed after all) never
+            // replaces a picture already shown.
+            if (stand_in || pixels.is_empty()) && matches!(self.icons.get(&key), Some(Some(_))) {
+                continue;
+            }
             let b =
                 (!pixels.is_empty()).then(|| self.gfx.as_ref().and_then(|g| g.bitmap(s, s, &pixels).ok())).flatten();
             self.icons.insert(key, b);
@@ -3282,6 +3299,13 @@ impl State {
             self.icons.clear();
             self.asked.clear();
             self.gfx_generation = generation;
+        }
+        // What went off screen before its turn was never fetched: asked for
+        // again if it shows.
+        for key in self.icon_tx.dropped() {
+            if !self.icons.contains_key(&key) {
+                self.asked.remove(&key);
+            }
         }
         let vis = self.visible();
         let big = self.view == View::Icons;

@@ -39,57 +39,145 @@ pub struct IconResult {
     pub name: String,
     /// Premultiplied BGRA, ICON_SIZE square. Empty if the icon failed.
     pub pixels: Vec<u8>,
+    /// A plain icon standing in for one that's taking too long (the real
+    /// one may still come): it never replaces an icon already there.
+    pub stand_in: bool,
 }
 
+/// One icon for the dock or Start to load: an app id or a file, or (the
+/// watchdog's stand-in for one that got stuck) just a plain icon for it.
+#[derive(Clone)]
+struct Job {
+    id: String,
+    stand_in: bool,
+}
+
+/// How long one app's icon may take before a plain one stands in for it
+/// (a program on a network drive that's asleep, a stuck shell extension).
+const ICON_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Starts the threads that load app icons and names for the dock and Start:
+/// send an app id or a path, and an `IconResult` comes back as `msg::ICON`.
+/// A few threads share the work, so a slow icon doesn't hold up the rest,
+/// and one that hangs is stood in for (see `shellpool`).
 pub fn spawn() -> Sender<String> {
     let (tx, rx) = channel::<String>();
-    std::thread::spawn(move || unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let wic: Option<IWICImagingFactory> =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok();
-        // Cascade's own exe is drawn from its embedded icon: the shell's icon
-        // cache keeps showing the old picture after an update swaps the file.
-        let own = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase());
-        while let Ok(id) = rx.recv() {
-            // One of Cascade's own apps: its name and Windows' icon for it.
-            if let Some(aumid) = id.strip_prefix("cascade-app:") {
-                let name = crate::appwin::own_app(aumid).map(|a| a.0.to_string()).unwrap_or_default();
-                // Drawn at the size wanted, so it fits its slot exactly.
-                let drawn = crate::appicons::pixels(aumid, ICON_SIZE);
-                let pixels = match (&wic, drawn.is_none().then(|| crate::appwin::own_app_icon(aumid, true)).flatten()) {
-                    _ if drawn.is_some() => drawn.unwrap_or_default(),
-                    (Some(wic), Some(icon)) => {
-                        let r = wic.CreateBitmapFromHICON(icon).and_then(|b| to_pixels(wic, &b)).unwrap_or_default();
-                        let _ = DestroyIcon(icon);
-                        r
-                    }
-                    _ => Vec::new(),
-                };
-                let ptr = Box::into_raw(Box::new(IconResult { id, name, pixels }));
-                if !msg::post(msg::ICON, 0, ptr as isize) {
-                    drop(Box::from_raw(ptr));
-                }
-                continue;
-            }
-            let item: Option<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(id.as_str()), None).ok();
-            let is_own = own.as_deref() == Some(id.to_lowercase().as_str());
-            let pixels = match (&item, &wic) {
-                (_, Some(wic)) if is_own => own_icon(wic).or_else(|_| load_icon(item.as_ref().ok_or(E_FAIL)?, wic)),
-                (Some(item), Some(wic)) => store_icon(item, wic)
-                    .or_else(|| small_icon(item, wic))
-                    .map(Ok)
-                    .unwrap_or_else(|| load_icon(item, wic)),
-                _ => Ok(Vec::new()),
-            }
-            .unwrap_or_default();
-            let name = display_name(&id, item.as_ref());
-            let ptr = Box::into_raw(Box::new(IconResult { id, name, pixels }));
+    let rx = std::sync::Mutex::new(rx);
+    // Cascade's own exe is drawn from its embedded icon: the shell's icon
+    // cache keeps showing the old picture after an update swaps the file.
+    let own = std::env::current_exe().ok().map(|p| p.to_string_lossy().to_lowercase());
+    crate::shellpool::start(crate::shellpool::Spec {
+        threads: 3,
+        init: Box::new(|| unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            Some(CoCreateInstance::<_, IWICImagingFactory>(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok())
+        }),
+        next: Box::new(move || {
+            let id = rx.lock().ok()?.recv().ok()?;
+            Some(Job { id, stand_in: false })
+        }),
+        run: Box::new(move |wic, job| unsafe {
+            let r = if job.stand_in {
+                stand_in(wic.as_ref(), &job.id)
+            } else {
+                load(wic.as_ref(), &job.id, own.as_deref())
+            };
+            let ptr = Box::into_raw(Box::new(r));
             if !msg::post(msg::ICON, 0, ptr as isize) {
                 drop(Box::from_raw(ptr));
             }
-        }
+        }),
+        limit: Box::new(|_| ICON_LIMIT),
+        stuck: Box::new(|job| (!job.stand_in).then(|| Job { id: job.id.clone(), stand_in: true })),
     });
     tx
+}
+
+/// An app's (or file's) icon and name.
+unsafe fn load(wic: Option<&IWICImagingFactory>, id: &str, own: Option<&str>) -> IconResult {
+    // One of Cascade's own apps: its name and Windows' icon for it.
+    if let Some(aumid) = id.strip_prefix("cascade-app:") {
+        let name = crate::appwin::own_app(aumid).map(|a| a.0.to_string()).unwrap_or_default();
+        // Drawn at the size wanted, so it fits its slot exactly.
+        let pixels = match crate::appicons::pixels(aumid, ICON_SIZE) {
+            Some(p) => p,
+            None => match (wic, crate::appwin::own_app_icon(aumid, true)) {
+                (Some(wic), Some(icon)) => {
+                    let r = wic.CreateBitmapFromHICON(icon).and_then(|b| to_pixels(wic, &b)).unwrap_or_default();
+                    let _ = DestroyIcon(icon);
+                    r
+                }
+                _ => Vec::new(),
+            },
+        };
+        return IconResult { id: id.to_string(), name, pixels, stand_in: false };
+    }
+    let item: Option<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(id), None).ok();
+    let is_own = own == Some(id.to_lowercase().as_str());
+    let pixels = match (&item, wic) {
+        (_, Some(wic)) if is_own => own_icon(wic).or_else(|_| load_icon(item.as_ref().ok_or(E_FAIL)?, wic)),
+        (Some(item), Some(wic)) => {
+            store_icon(item, wic).or_else(|| small_icon(item, wic)).map(Ok).unwrap_or_else(|| load_icon(item, wic))
+        }
+        _ => Ok(Vec::new()),
+    }
+    .unwrap_or_default();
+    let name = display_name(id, item.as_ref());
+    IconResult { id: id.to_string(), name, pixels, stand_in: false }
+}
+
+/// What shows while an app's real icon is stuck: the plain icon for its
+/// kind of file (no disk or shell extension touched), and its file name.
+unsafe fn stand_in(wic: Option<&IWICImagingFactory>, id: &str) -> IconResult {
+    let file = id.contains(":\\") || id.starts_with("\\\\");
+    let pixels = match wic {
+        Some(wic) if file => generic_icon(wic, id, false, ICON_SIZE).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    let name = id.rsplit(['\\', '/']).next().unwrap_or(id).trim_end_matches(".exe").to_string();
+    IconResult { id: id.to_string(), name, pixels, stand_in: true }
+}
+
+/// The plain icon Windows shows for a kind of file (by `name`'s ending) or
+/// for a folder, at `px` square, from the system's icon lists. It never
+/// touches the file itself, so it's safe to ask for one on a drive that
+/// isn't answering: what stands in while a real icon is stuck.
+pub(crate) unsafe fn generic_icon(wic: &IWICImagingFactory, name: &str, folder: bool, px: u32) -> Option<Vec<u8>> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+    let mut info = SHFILEINFOW::default();
+    let (fake, attrs) = if folder {
+        ("folder".to_string(), FILE_ATTRIBUTE_DIRECTORY)
+    } else {
+        let leaf = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        let ext = leaf.rfind('.').filter(|&i| i > 0).map_or("", |i| &leaf[i..]);
+        (format!("x{ext}"), FILE_ATTRIBUTE_NORMAL)
+    };
+    let found = SHGetFileInfoW(
+        &HSTRING::from(fake),
+        attrs,
+        Some(&mut info),
+        std::mem::size_of::<SHFILEINFOW>() as u32,
+        SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+    );
+    if found == 0 {
+        return None;
+    }
+    // The smallest of the system's lists that's at least as big as wanted.
+    let mut best: Option<IImageList> = None;
+    for which in [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO] {
+        let Ok(list) = SHGetImageList::<IImageList>(which as i32) else { continue };
+        let (mut cx, mut cy) = (0, 0);
+        let big_enough = list.GetIconSize(&mut cx, &mut cy).is_ok() && cx as u32 >= px;
+        best = Some(list);
+        if big_enough {
+            break;
+        }
+    }
+    let icon = best?.GetIcon(info.iIcon, ILD_TRANSPARENT.0).ok()?;
+    let r = wic.CreateBitmapFromHICON(icon).and_then(|b| to_pixels_sized(wic, &b, px)).ok();
+    let _ = DestroyIcon(icon);
+    r
 }
 
 pub(crate) unsafe fn load_icon(item: &IShellItem, wic: &IWICImagingFactory) -> Result<Vec<u8>> {
@@ -278,31 +366,48 @@ fn largest_in(path: &str, index: i32) -> Option<u32> {
         let into = res_rva.checked_sub(va)?;
         (into < size.max(raw_len)).then(|| ((raw + into) as u64, raw_len.saturating_sub(into)))
     })?;
-    let res = read(file_at, res_len.min(stored) as usize)?;
-    // A resource directory's entries, named ones first: (name or id, offset).
-    let entries = |at: usize| -> Option<Vec<(u32, u32)>> {
-        let n = u16_at(&res, at + 12)? as usize + u16_at(&res, at + 14)? as usize;
-        (0..n).map(|i| Some((u32_at(&res, at + 16 + i * 8)?, u32_at(&res, at + 20 + i * 8)?))).collect()
-    };
-    const SUBDIR: u32 = 0x8000_0000;
-    const RT_GROUP_ICON: u32 = 14;
-    let (_, groups) = entries(0)?.into_iter().find(|&(id, off)| id == RT_GROUP_ICON && off & SUBDIR != 0)?;
-    let groups = entries((groups & !SUBDIR) as usize)?;
-    let (_, mut off) = if index >= 0 {
-        *groups.get(index as usize)?
-    } else {
-        *groups.iter().find(|&&(id, _)| id == index.unsigned_abs())?
-    };
-    // Down through the group's first language to its data.
-    for _ in 0..4 {
-        if off & SUBDIR == 0 {
-            break;
+    // Only the few pieces of the resources needed are read, not the whole
+    // section (megabytes in some programs).
+    let limit = res_len.min(stored) as usize;
+    let mut res = |off: usize, len: usize| -> Option<Vec<u8>> {
+        if off.checked_add(len)? > limit {
+            return None;
         }
-        off = entries((off & !SUBDIR) as usize)?.first()?.1;
-    }
-    let (data_rva, data_len) = (u32_at(&res, off as usize)?, u32_at(&res, off as usize + 4)? as usize);
+        read(file_at + off as u64, len)
+    };
+    // A resource directory's entries, named ones first: (name or id, offset).
+    let off = {
+        let mut entries = |at: usize| -> Option<Vec<(u32, u32)>> {
+            let head = res(at, 16)?;
+            let n = u16_at(&head, 12)? as usize + u16_at(&head, 14)? as usize;
+            let list = res(at + 16, n * 8)?;
+            (0..n).map(|i| Some((u32_at(&list, i * 8)?, u32_at(&list, i * 8 + 4)?))).collect()
+        };
+        const SUBDIR: u32 = 0x8000_0000;
+        const RT_GROUP_ICON: u32 = 14;
+        let (_, groups) = entries(0)?.into_iter().find(|&(id, off)| id == RT_GROUP_ICON && off & SUBDIR != 0)?;
+        let groups = entries((groups & !SUBDIR) as usize)?;
+        let (_, mut off) = if index >= 0 {
+            *groups.get(index as usize)?
+        } else {
+            *groups.iter().find(|&&(id, _)| id == index.unsigned_abs())?
+        };
+        // Down through the group's first language to its data.
+        for _ in 0..4 {
+            if off & SUBDIR == 0 {
+                break;
+            }
+            off = entries((off & !SUBDIR) as usize)?.first()?.1;
+        }
+        off
+    };
+    let entry = res(off as usize, 8)?;
+    let (data_rva, data_len) = (u32_at(&entry, 0)?, u32_at(&entry, 4)? as usize);
     let at = data_rva.checked_sub(res_rva)? as usize;
-    widest(res.get(at..at.checked_add(data_len)?)?, 14)
+    if data_len > 64 << 10 {
+        return None;
+    }
+    widest(&res(at, data_len)?, 14)
 }
 
 /// Cascade's own icon, straight from the exe's resources.
