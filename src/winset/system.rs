@@ -244,6 +244,17 @@ fn capability(key: &str) -> Option<&'static str> {
         "win_cap_files" => "broadFileSystemAccess",
         "win_cap_screenshots" => "graphicsCaptureProgrammatic",
         "win_cap_radios" => "radios",
+        "win_cap_notifications" => "userNotificationListener",
+        "win_cap_diagnostics" => "appDiagnostics",
+        "win_cap_email" => "email",
+        "win_cap_messaging" => "chat",
+        "win_cap_tasks" => "userDataTasks",
+        "win_cap_music" => "musicLibrary",
+        "win_cap_downloads" => "downloadsFolder",
+        "win_cap_motion" => "activity",
+        "win_cap_bluetooth" => "bluetooth",
+        "win_cap_usb" => "usb",
+        "win_cap_borders" => "graphicsCaptureWithoutBorder",
         _ => return None,
     })
 }
@@ -264,6 +275,25 @@ fn switch(key: &str) -> Option<(&'static str, &'static str, u32)> {
         "win_tailored" => {
             ("Software\\Microsoft\\Windows\\CurrentVersion\\Privacy", "TailoredExperiencesWithDiagnosticDataEnabled", 1)
         }
+        "win_notif_sounds" => (
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings",
+            "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND",
+            1,
+        ),
+        "win_notif_lock" => {
+            ("Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications", "LockScreenToastEnabled", 1)
+        }
+        "win_recent_items" => {
+            ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "Start_TrackDocs", 1)
+        }
+        "win_full_path" => ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState", "FullPath", 1),
+        "win_compact_view" => ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "UseCompactMode", 1),
+        "win_snap_layouts" => {
+            ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "EnableSnapAssistFlyout", 1)
+        }
+        "win_snap_suggest" => ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "SnapAssist", 1),
+        // On is 0: the value says whether shaking is *dis*allowed.
+        "win_shake" => ("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", "DisallowShaking", 0),
         _ => return None,
     })
 }
@@ -283,7 +313,17 @@ pub fn get(key: &str) -> Option<String> {
     }
     if let Some((k, v, on)) = switch(key) {
         // Unset: Windows' default (extensions hidden, no history, hidden files hidden...).
-        let default = matches!(key, "win_ad_id" | "win_track_launches");
+        let default = matches!(
+            key,
+            "win_ad_id"
+                | "win_track_launches"
+                | "win_notif_sounds"
+                | "win_notif_lock"
+                | "win_recent_items"
+                | "win_snap_layouts"
+                | "win_snap_suggest"
+                | "win_shake"
+        );
         return Some(b(reg_dword(HKEY_CURRENT_USER, k, v).map_or(default, |x| x == on)));
     }
     Some(match key {
@@ -304,6 +344,9 @@ pub fn get(key: &str) -> Option<String> {
             "fDenyTSConnections",
         ) == Some(0)),
         "win_no_lock_screen" => b(reg_dword(HKEY_LOCAL_MACHINE, NO_LOCK, "NoLockScreen") == Some(1)),
+        "win_snap" => {
+            b(reg_text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "WindowArrangementActive").is_none_or(|v| v != "0"))
+        }
         _ => return None,
     })
 }
@@ -364,6 +407,13 @@ pub fn set(key: &str, v: &str) -> Option<()> {
         return Some(());
     }
     match key {
+        "win_snap" => unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SystemParametersInfoW, SPI_SETWINARRANGING, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            };
+            set_reg_text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "WindowArrangementActive", if on { "1" } else { "0" });
+            let _ = SystemParametersInfoW(SPI_SETWINARRANGING, on as u32, None, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(3));
+        },
         "win_time_24h" => {
             set_locale(LOCALE_SSHORTTIME, if on { "HH:mm" } else { "h:mm tt" });
             set_locale(LOCALE_STIMEFORMAT, if on { "HH:mm:ss" } else { "h:mm:ss tt" });

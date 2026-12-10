@@ -383,6 +383,46 @@ thread_local! {
     static FOUND: RefCell<Found> = const { RefCell::new(Found { rows: Vec::new(), from: Vec::new() }) };
 }
 
+/// Other words people look a setting up by (what it's called elsewhere, or
+/// what it's for), so a search for "mouse acceleration" finds "Enhance
+/// pointer precision" however the setting itself is named.
+fn aliases(key: &str) -> &'static str {
+    match key {
+        "win_mouse_precision" => "mouse acceleration accel pointer precision enhance raw input sensitivity",
+        "win_mouse_speed" => "mouse sensitivity dpi cursor speed pointer",
+        "win_mouse_wheel" => "mouse scroll wheel speed scrolling lines",
+        "win_mouse_sideways" => "mouse horizontal scroll tilt wheel",
+        "win_mouse_primary" => "mouse left handed right handed swap buttons",
+        "win_mouse_dblclick" => "mouse double click speed",
+        "win_mouse_trails" => "mouse cursor trail",
+        "win_mouse_sonar" => "mouse locate find cursor pointer ctrl",
+        "win_mouse_vanish" => "mouse hide cursor typing",
+        "win_mouse_snap" => "mouse snap default button dialog",
+        "win_mouse_shadow" => "mouse cursor shadow",
+        "win_kb_delay" | "win_kb_rate" => "keyboard key repeat typing speed",
+        "win_kb_blink" => "keyboard caret text cursor blink",
+        "win_kb_cues" => "keyboard accelerator underline alt",
+        "win_night" | "win_night_strength" | "win_night_schedule" => "blue light warm colours eye strain",
+        "win_scale" => "dpi zoom text size bigger",
+        "win_resolution" => "monitor screen size pixels",
+        "win_refresh" => "monitor hz fps 144 165 240 smooth",
+        "win_hdr" => "hdr10 high dynamic range",
+        "win_time_24h" => "military time clock format 12 hour",
+        "win_dnd" | "win_toasts" => "focus assist quiet hours notifications",
+        "win_airplane" => "flight mode radios",
+        "win_camera" => "webcam privacy",
+        "win_mic_access" | "win_mic" | "win_input" => "microphone mic privacy recording",
+        "win_game_mode" | "win_gpu_hags" | "win_gpu_vrr" | "win_gpu_windowed" => "games fps latency performance",
+        "win_snap" | "win_snap_layouts" | "win_snap_suggest" => "multitasking windows tile arrange",
+        "win_signin_wake" => "password lock sleep wake require sign in",
+        "win_notif_lock" | "win_notif_sounds" => "notifications toast lock screen sound",
+        "win_file_ext" | "win_hidden" | "win_full_path" | "win_compact_view" | "win_recent_items" => {
+            "file explorer folder options"
+        }
+        _ => "",
+    }
+}
+
 /// Finds the settings that match every word of `query` in their name,
 /// description, key or section.
 fn search(query: &str) {
@@ -398,8 +438,16 @@ fn search(query: &str) {
                         Ctl::Tiles(p) => p.options().iter().map(|(l, _)| *l).collect::<Vec<_>>().join(" "),
                         _ => String::new(),
                     };
-                    let text =
-                        format!("{} {} {} {} {}", r.title, r.desc, r.key.replace('_', " "), name, extra).to_lowercase();
+                    let text = format!(
+                        "{} {} {} {} {} {}",
+                        r.title,
+                        r.desc,
+                        r.key.replace('_', " "),
+                        name,
+                        extra,
+                        aliases(r.key)
+                    )
+                    .to_lowercase();
                     words.iter().all(|w| text.contains(w))
                 })
                 .collect();
@@ -451,7 +499,7 @@ pub fn find(query: &str) -> Vec<(String, &'static str, usize)> {
     let mut out = Vec::new();
     for (s, name) in SECTIONS.iter().enumerate() {
         for r in searchable(s) {
-            let text = format!("{} {}", r.title, name).to_lowercase();
+            let text = format!("{} {} {}", r.title, name, aliases(r.key)).to_lowercase();
             if words.iter().all(|w| text.contains(w.as_str())) {
                 out.push((r.title.to_string(), *name, s));
             }
@@ -1726,6 +1774,35 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_net_reset", "Network reset", "Sets every adapter back to Windows' defaults (needs a restart).", Button("Reset now")),
         ],
         page::DEVICES => vec![
+            heading("h_bt", "Bluetooth"),
+            row("win_bt", "Bluetooth", "", Toggle),
+            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
+            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
+            row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
+            heading("h_mouse", "Mouse"),
+            row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
+            row("win_mouse_speed", "Pointer speed", "", slider(1.0, 20.0, 1.0, Unit::Count)),
+            row(
+                "win_mouse_precision",
+                "Mouse acceleration",
+                "Windows calls it Enhance pointer precision: the pointer goes further the faster you move the mouse. Turn it off for games and steady aim.",
+                Toggle,
+            ),
+            row("win_mouse_wheel", "Lines to scroll", "How far one notch of the wheel scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
+            row("win_mouse_sideways", "Characters to scroll sideways", "How far one notch of a sideways wheel (or tilt) scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
+            row("win_mouse_inactive", "Scroll inactive windows", "The wheel scrolls what's under the pointer, not only the window in front.", Toggle),
+            row("win_mouse_dblclick", "Double-click speed", "The longest gap between the two clicks.", slider(200.0, 900.0, 10.0, Unit::Ms)),
+            row("win_mouse_trails", "Pointer trails", "Leaves a short trail behind the pointer, easier to follow.", Toggle),
+            row("win_mouse_sonar", "Find the pointer with Ctrl", "Press Ctrl to ring the pointer, if you've lost it on a big screen.", Toggle),
+            row("win_mouse_vanish", "Hide the pointer while typing", "It comes back when you move the mouse.", Toggle),
+            row("win_mouse_snap", "Snap to the default button", "In dialog boxes the pointer jumps to the button you'd most likely press.", Toggle),
+            row("win_mouse_shadow", "Pointer shadow", "A soft shadow under the pointer.", Toggle),
+            row("win_mouse_pointers", "Pointers", "The pointer scheme and its look (Windows' Mouse properties).", Button("Open")),
+            heading("h_keyboard", "Keyboard"),
+            row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
+            row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
+            row("win_kb_blink", "Cursor blink rate", "The gap between blinks of the text cursor.", slider(100.0, 1200.0, 50.0, Unit::Ms)),
+            row("win_kb_cues", "Underline access keys", "Shows the underlined letter for Alt shortcuts in menus.", Toggle),
             heading("h_quickshare", "Quick Share"),
             row(
                 "quickshare",
@@ -1820,24 +1897,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("tablet_key10", "Button 10", "", Text { secret: false }),
             row("tablet_key11", "Button 11", "", Text { secret: false }),
             row("tablet_key12", "Button 12", "", Text { secret: false }),
-            heading("h_bt", "Bluetooth"),
-            row("win_bt", "Bluetooth", "", Toggle),
-            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
-            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
-            row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
-            heading("h_mouse", "Mouse"),
-            row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
-            row("win_mouse_speed", "Pointer speed", "", slider(1.0, 20.0, 1.0, Unit::Count)),
-            row("win_mouse_precision", "Enhance pointer precision", "Pointer acceleration: off for games and steady aim.", Toggle),
-            row("win_mouse_wheel", "Lines to scroll", "How far one notch of the wheel scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
-            row("win_mouse_inactive", "Scroll inactive windows", "The wheel scrolls what's under the pointer, not only the window in front.", Toggle),
-            row("win_mouse_dblclick", "Double-click speed", "The longest gap between the two clicks.", slider(200.0, 900.0, 10.0, Unit::Ms)),
-            row("win_mouse_pointers", "Pointers", "The pointer scheme and shadow (Windows' Mouse properties).", Button("Open")),
-            heading("h_keyboard", "Keyboard"),
-            row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
-            row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
-            row("win_kb_blink", "Cursor blink rate", "The gap between blinks of the text cursor.", slider(100.0, 1200.0, 50.0, Unit::Ms)),
-            row("win_kb_cues", "Underline access keys", "Shows the underlined letter for Alt shortcuts in menus.", Toggle),
         ],
         // Everything about the look, Cascade's and Windows', on one page: the
         // theme (the title and description show the one picked), its colours, the glass.
@@ -2011,6 +2070,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_sbutton_ac", "Sleep button", "On keyboards that have one.", Pick),
             row("win_lid_ac", "Closing the lid", "Plugged in.", Pick),
             row("win_lid_dc", "Closing the lid on battery", "", Pick),
+            row("win_signin_wake", "Ask for a password after sleep", "When Windows wakes from sleep (or the screen saver) it asks you to sign in again.", Toggle),
             row("win_power_cpl", "More power settings", "Windows' classic Power Options: each plan's advanced settings.", Button("Open")),
         ],
         page::TIME => vec![
@@ -2063,6 +2123,8 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_notify", "Notifications"),
             row("win_dnd", "Do not disturb", "Notification pop-ups stay quiet; they still go in the list.", Toggle),
             row("win_toasts", "Notifications from apps", "Windows' own switch for every app's notifications.", Toggle),
+            row("win_notif_sounds", "Notification sounds", "Let notifications play a sound.", Toggle),
+            row("win_notif_lock", "Notifications on the lock screen", "Show them on the lock screen, before you sign in.", Toggle),
             heading("h_general", "General"),
             row("win_ad_id", "Advertising ID", "Lets apps show ads based on what you do.", Toggle),
             row("win_track_launches", "Track app launches", "Lets Windows sort Start and search by what you use.", Toggle),
@@ -2087,6 +2149,17 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_cap_files", "File system", "Let apps that ask open any file you can.", Toggle),
             row("win_cap_screenshots", "Screenshots", "Let apps take pictures of the screen.", Toggle),
             row("win_cap_radios", "Radios", "Let apps turn Wi-Fi and Bluetooth on and off.", Toggle),
+            row("win_cap_notifications", "Notification access", "Let apps read your notifications.", Toggle),
+            row("win_cap_diagnostics", "App diagnostics", "Let apps see what other apps are doing.", Toggle),
+            row("win_cap_email", "Email", "Let apps read your email.", Toggle),
+            row("win_cap_messaging", "Messaging", "Let apps read and send text messages.", Toggle),
+            row("win_cap_tasks", "Tasks", "Let apps read your to-do lists.", Toggle),
+            row("win_cap_music", "Music library", "Let apps open your Music folder.", Toggle),
+            row("win_cap_downloads", "Downloads folder", "Let apps open your Downloads folder.", Toggle),
+            row("win_cap_motion", "Motion", "Let apps use movement and activity sensors.", Toggle),
+            row("win_cap_bluetooth", "Bluetooth devices", "Let apps talk to Bluetooth devices that aren't paired.", Toggle),
+            row("win_cap_usb", "USB devices", "Let apps use USB devices that aren't claimed by Windows.", Toggle),
+            row("win_cap_borders", "Screenshot borders", "Let apps take screenshots without Windows' yellow border.", Toggle),
         ],
         page::DEBLOAT => vec![
             row("win_db_status", "Debloat", "", Note),
@@ -2146,6 +2219,14 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_files", "Files"),
             row("win_file_ext", "Show file extensions", "\u{201c}photo.jpg\u{201d} rather than \u{201c}photo\u{201d}, on the desktop and in Open boxes.", Toggle),
             row("win_hidden", "Show hidden files", "On the desktop and in Open boxes.", Toggle),
+            row("win_recent_items", "Recent files", "Keeps the files you open, for Jump Lists and Quick access.", Toggle),
+            row("win_full_path", "Full path in the title bar", "File Explorer's title shows the whole address.", Toggle),
+            row("win_compact_view", "Compact view", "Less space between items in File Explorer.", Toggle),
+            heading("h_multitask", "Multitasking"),
+            row("win_snap", "Snap windows", "Drag a window to an edge or corner to fit it there (Win+arrows).", Toggle),
+            row("win_snap_layouts", "Snap layouts", "Pointing at a window's maximise button shows layouts.", Toggle),
+            row("win_snap_suggest", "Snap suggestions", "After snapping a window, Windows offers what to put beside it.", Toggle),
+            row("win_shake", "Shake a window to minimise the rest", "Grab a window's title bar and shake it.", Toggle),
             heading("h_recovery", "Recovery"),
             row("win_restore", "System Restore", "Puts system files and settings back to an earlier point.", Button("Open")),
             row("win_advanced_startup", "Advanced startup", "Restarts into recovery: safe mode, startup settings, UEFI.", Button("Restart now")),
@@ -6544,6 +6625,15 @@ mod tests {
         // Nothing typed, nothing listed.
         search("   ");
         assert!(rows(SEARCH).is_empty());
+    }
+
+    #[test]
+    fn search_finds_settings_by_their_other_names() {
+        for q in ["mouse acceleration", "acceleration", "pointer precision", "sensitivity"] {
+            search(q);
+            assert!(rows(SEARCH).iter().any(|r| r.key == "win_mouse_precision"), "{q} should find mouse acceleration");
+        }
+        assert!(find("mouse acceleration").iter().any(|(t, _, _)| t == "Mouse acceleration"));
     }
 
     #[test]

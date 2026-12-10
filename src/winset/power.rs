@@ -215,6 +215,10 @@ const SAVER: GUID = GUID::from_u128(0xde830923_a562_41af_a086_e3a2c6bad2da);
 const SAVER_AT: GUID = GUID::from_u128(0xe69653ca_cf7f_4f05_aa73_cb833fa90ad4);
 const SAVER_DIM: GUID = GUID::from_u128(0x13d09884_f74e_474a_a852_b6bde8ad03a8);
 
+/// "Require a password on wakeup" (the console lock, in no subgroup): 1 asks, 0 doesn't.
+const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+const CONSOLE_LOCK: GUID = GUID::from_u128(0x0e796bdb_100d_47d6_a2d5_f7d2daa51f51);
+
 /// What a button or the lid can do, as Windows numbers them.
 const ACTIONS: [&str; 5] = ["Do nothing", "Sleep", "Hibernate", "Shut down", "Turn off the display"];
 const SAVER_LEVELS: [u32; 7] = [0, 10, 20, 30, 40, 50, 100];
@@ -278,7 +282,30 @@ fn on_battery_pc() -> bool {
     unsafe { GetPwrCapabilities(&mut caps) && caps.SystemBatteriesPresent }
 }
 
+/// Whether waking from sleep asks to sign in (plugged in; the Settings page sets both).
+fn sign_in_on_wake() -> bool {
+    let Some(scheme) = active() else { return true };
+    let mut v = 1u32;
+    let ok = unsafe {
+        PowerReadACValueIndex(None, Some(&scheme), Some(&NO_SUBGROUP), Some(&CONSOLE_LOCK), &mut v) == ERROR_SUCCESS
+    };
+    !ok || v != 0
+}
+
+fn set_sign_in_on_wake(on: bool) {
+    let Some(scheme) = active() else { return };
+    unsafe {
+        let a = PowerWriteACValueIndex(None, &scheme, Some(&NO_SUBGROUP), Some(&CONSOLE_LOCK), on as u32).0;
+        let d = PowerWriteDCValueIndex(None, &scheme, Some(&NO_SUBGROUP), Some(&CONSOLE_LOCK), on as u32);
+        let _ = PowerSetActiveScheme(None, Some(&scheme));
+        config::log(&format!("power: sign in on wake = {on} (results {a}, {d})"));
+    }
+}
+
 pub fn get(key: &str) -> Option<String> {
+    if key == "win_signin_wake" {
+        return Some(sign_in_on_wake().to_string());
+    }
     let v = read_extra(key);
     extra(key)?;
     Some(match key {
@@ -310,6 +337,7 @@ pub fn shown(key: &str) -> Option<bool> {
 
 pub fn set(key: &str, v: &str) -> Option<()> {
     match key {
+        "win_signin_wake" => set_sign_in_on_wake(v == "true"),
         // Dim the screen in energy saver: 30% brightness, or as it was (100).
         "win_saver_dim" => write_extra(key, if v == "true" { 30 } else { 100 }),
         _ => return None,
