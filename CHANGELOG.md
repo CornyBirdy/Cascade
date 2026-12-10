@@ -4,6 +4,16 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-11
+
+**Added**
+- **Mouse acceleration, and the rest of the mouse** (untested on Windows): Settings > Bluetooth & devices now opens on Bluetooth, Mouse and Keyboard. *Enhance pointer precision* is now called **Mouse acceleration** (searching "mouse acceleration", "sensitivity" or "dpi" finds it, in Settings and in Start). New beside it: pointer trails, find the pointer with Ctrl, hide the pointer while typing, snap to the default button, pointer shadow, and characters to scroll sideways.
+- **More of Windows' settings** (untested on Windows): ask for a password after sleep (Power & battery); notification sounds and notifications on the lock screen, plus app access to notifications, app diagnostics, email, messaging, tasks, music, Downloads, motion, Bluetooth and USB devices, and screenshot borders (Privacy & security); recent files, full path in the title bar and compact view for File Explorer, and a Multitasking group (snap windows, snap layouts, snap suggestions, shake to minimise) on System.
+- **Search knows other names for settings** (mouse acceleration, blue light, flight mode, focus assist, military time, and so on).
+
+**Fixed**
+- **Cascade's lock clock** (untested on Windows): the stacked clock put "AM" in the minutes ("10 / 17 AM"); every lock clock now shows just the time, like Windows' own. The lock also stays up for about half a second before Windows locks, so the clock can be read.
+
 ## 2026-12-05
 
 **Added**
