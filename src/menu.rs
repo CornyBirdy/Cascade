@@ -1207,10 +1207,57 @@ pub fn compact(entries: Vec<Entry>) -> Vec<Entry> {
         id: 0x7FFF_FFF0,
         text: "More options".into(),
         enabled: true,
-        sub: extra,
+        sub: tidy_more(extra),
         ..Default::default()
     });
     out.splice(at..at, [more, Entry::Separator]);
+    out
+}
+
+/// Which group of "More options" an extension's command belongs to (by its words).
+fn more_group(text: &str) -> usize {
+    let t = text.replace(['&', '\u{2026}'], "").trim().to_lowercase();
+    let has = |w: &[&str]| w.iter().any(|w| t.contains(w));
+    match () {
+        _ if has(&["pin to", "include in library", "add to favorites", "add to quick"]) => 0,
+        _ if has(&["7-zip", "winrar", "winzip", "peazip", "bandizip", "archive", "extract", "zip", "rar"]) => 1,
+        _ if has(&["terminal", "git ", "visual studio", "vs code", "open with code", "powershell", "command prompt", "cmd"]) => 2,
+        _ if has(&["vlc", "playlist", "play with", "enqueue", "media player"]) => 3,
+        _ if has(&["share", "give access", "restore previous", "defender", "virus"]) => 4,
+        _ if has(&["powerrename", "locksmith", "treesize", "unlock", "everything", "hash", "checksum"]) => 5,
+        _ => 6,
+    }
+}
+
+/// "More options" put in order: each extension command once (the same words
+/// twice, as File Locksmith or PowerRename often come, show once), the
+/// separators the extensions scatter gone, and a small heading over each
+/// kind: pinning, archives, developer, media, sharing, tools, the rest.
+/// Windows' own Compress and Extract are left out: Cascade has them up top.
+fn tidy_more(extra: Vec<Entry>) -> Vec<Entry> {
+    const TITLES: [&str; 7] = ["Pin and library", "Archives", "Developer", "Media", "Share and restore", "Tools", "Other"];
+    let mut seen: Vec<String> = Vec::new();
+    let mut groups: Vec<Vec<Entry>> = vec![Vec::new(); TITLES.len()];
+    for e in extra {
+        let Entry::Item(i) = &e else { continue };
+        let key = i.text.replace(['&', '\u{2026}'], "").trim().to_lowercase();
+        if key.starts_with("compress to") || key.starts_with("extract all") || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        groups[more_group(&i.text)].push(e);
+    }
+    let used = groups.iter().filter(|g| !g.is_empty()).count();
+    let mut out = Vec::new();
+    for (g, title) in groups.into_iter().zip(TITLES) {
+        if g.is_empty() {
+            continue;
+        }
+        if used > 1 {
+            out.push(Entry::Header(title.into()));
+        }
+        out.extend(g);
+    }
     out
 }
 
@@ -1250,6 +1297,23 @@ mod tests {
             })
             .collect();
         assert_eq!(top, vec!["Open", "Run with PowerShell", "Edit", "More options", "Properties"]);
+    }
+
+    #[test]
+    fn more_options_are_grouped_and_deduped() {
+        let e = vec![
+            item(1, "Rename with PowerRename"),
+            item(2, "Pin to Start"),
+            item(3, "7-Zip"),
+            item(4, "Rename with PowerRename"),
+            Entry::Separator,
+            item(5, "Open Git Bash here"),
+            item(6, "Play with VLC"),
+        ];
+        let out = tidy_more(e);
+        let heads: Vec<&str> = out.iter().filter_map(|e| if let Entry::Header(h) = e { Some(h.as_str()) } else { None }).collect();
+        assert_eq!(heads, vec!["Pin and library", "Archives", "Developer", "Media", "Tools"]);
+        assert_eq!(out.len(), 5 + 5);
     }
 
     #[test]

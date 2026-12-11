@@ -14,6 +14,7 @@ use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+    TIME_NOTIMEMARKER,
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
@@ -481,6 +482,8 @@ struct App {
     deskosd: DeskOsd,
     /// Shell mode: notification pop-ups (made the first time one's needed).
     banner: Option<crate::banner::Banner>,
+    /// Cascade's AutoPlay box (see `autoplay`), made when a drive first needs asking about.
+    autoplay: Option<crate::autoplay::Prompt>,
     /// Shell mode: the emoji panel (made the first time it's opened), the
     /// window it types into, and what it's about to type.
     emoji: Option<crate::emoji::EmojiPanel>,
@@ -851,6 +854,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 return LRESULT(MA_NOACTIVATE as isize);
             }
         }
+        // Cascade's Run box hands over what to run, and the Add to Start box
+        // what to pin (see `run`, `startlinks`).
+        WM_COPYDATA if crate::helper::main_window() == Some(hwnd) => {
+            let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+            if let Some(r) = crate::run::on_copydata(cds) {
+                return r;
+            }
+            if cds.dwData == crate::run::COPY_PIN {
+                let path = crate::run::copied_text(cds);
+                let done = with_app(|a| a.dock.set_pinned(&path, true)).is_some();
+                return LRESULT(done as isize);
+            }
+        }
+        m if m == crate::run::run_now() => {
+            crate::run::on_run_now(wp, lp);
+            return LRESULT(0);
+        }
         msg::SWITCH => {
             with_app(|a| a.on_switch(wp.0));
             return LRESULT(0);
@@ -919,7 +939,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::WIN_ACTION => {
             if let Some(key) = crate::winset::take_queued() {
                 let owner = with_app(|a| a.settings.as_ref().map(|s| s.hwnd)).flatten().unwrap_or(hwnd);
-                crate::winset::action(key, owner);
+                if key == "start_remove_shortcut" {
+                    // Taken out of Start: off Pinned too.
+                    if let Some(path) = crate::startlinks::pick_remove(owner) {
+                        with_app(|a| a.dock.set_pinned(&path, false));
+                    }
+                } else {
+                    crate::winset::action(key, owner);
+                }
                 with_app(|a| {
                     if let Some(s) = &a.settings {
                         s.invalidate();
@@ -1030,11 +1057,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::ICON => {
             let icon = Box::from_raw(lp.0 as *mut IconResult);
             with_app(move |a| {
+                let mut regroup = false;
                 for d in &mut a.screens {
-                    d.on_icon((*icon).clone());
+                    regroup |= d.on_icon((*icon).clone());
                 }
-                a.dock.on_icon(*icon);
+                regroup |= a.dock.on_icon(*icon);
                 a.launcher.dirty = true;
+                // A pin now knows its program: its windows go under it.
+                if regroup {
+                    a.scan_docks();
+                }
             });
             return LRESULT(0);
         }
@@ -1294,9 +1326,21 @@ fn when(e: &ics::Event, now: i64) -> String {
     }
 }
 
-/// The time and the long date now, as the taskbar's clock has them (for Cascade's lock).
+/// The time and the long date now, for Cascade's lock: the time as Windows'
+/// own lock screen has it, without seconds or AM/PM ("10:17").
 pub(crate) fn clock_now() -> (String, String) {
-    clock(false)
+    let mut t = [0u16; 64];
+    unsafe {
+        let n = GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS | TIME_NOTIMEMARKER,
+            None,
+            PCWSTR::null(),
+            Some(&mut t),
+        );
+        let time = String::from_utf16_lossy(&t[..(n.max(1) - 1) as usize]).trim().to_string();
+        (time, date_text(w!("dddd d MMMM")))
+    }
 }
 
 fn clock(seconds: bool) -> (String, String) {
@@ -1527,6 +1571,7 @@ impl App {
             quick: QuickMenu::new(quick_hwnd, quick_backdrop),
             deskosd: DeskOsd::new(osd_hwnd, osd_backdrop),
             banner: None,
+            autoplay: None,
             emoji: None,
             deskicons: None,
             emoji_target: HWND::default(),
@@ -1848,6 +1893,9 @@ impl App {
         self.deskosd.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         if let Some(b) = &mut self.banner {
             b.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+        }
+        if let Some(p) = &mut self.autoplay {
+            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         }
         if let Some(e) = &mut self.emoji {
             e.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
@@ -2182,6 +2230,72 @@ impl App {
             }
             Some(crate::emoji::Action::Close) => e.hide(),
             None => {}
+        }
+        Some(LRESULT(0))
+    }
+
+    /// Drives came or went (`WM_DEVICECHANGE`): the ones that came are looked
+    /// at (see `autoplay`), and a box about one that went is put away.
+    fn on_volumes(&mut self, v: crate::autoplay::Volumes) {
+        for letter in v.letters {
+            if v.arrived {
+                if self.cfg.autoplay {
+                    crate::autoplay::arrived(self.hwnd, letter);
+                }
+            } else if let Some(p) = &mut self.autoplay {
+                p.drive_gone(letter);
+            }
+        }
+    }
+
+    /// Drives were looked at (see `autoplay::arrived`): do what's set for
+    /// each, or ask.
+    fn on_autoplay(&mut self) {
+        use crate::autoplay::Decision;
+        for (info, decision) in crate::autoplay::take() {
+            match decision {
+                Decision::Do(action) => crate::autoplay::perform(self.hwnd, &info, action),
+                Decision::Ask => self.show_autoplay(info),
+            }
+        }
+    }
+
+    /// Asks what to do about a drive (see `autoplay::Prompt`).
+    fn show_autoplay(&mut self, info: crate::autoplay::Info) {
+        if self.autoplay.is_none() {
+            let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            let mut p = crate::autoplay::Prompt::new(hwnd, backdrop);
+            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+            self.autoplay = Some(p);
+        }
+        let work = shell::work_area_of(self.dock.monitor());
+        let k = self.dock.k();
+        if let Some(p) = &mut self.autoplay {
+            p.show(info, work, k);
+        }
+    }
+
+    fn handle_autoplay(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let p = self.autoplay.as_mut()?;
+        match m {
+            WM_TIMER if wp.0 == crate::autoplay::TIMER_HIDE => p.on_timer(),
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                p.on_move(x, y);
+            }
+            WM_MOUSELEAVE => p.on_leave(),
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(pick) = p.on_click(x, y) {
+                    crate::autoplay::perform(self.hwnd, &pick.info, pick.action);
+                }
+            }
+            _ => return None,
         }
         Some(LRESULT(0))
     }
@@ -2641,6 +2755,9 @@ impl App {
         if self.banner.as_ref().is_some_and(|b| b.hwnd == hwnd) {
             return self.handle_banner(m, wp, lp);
         }
+        if self.autoplay.as_ref().is_some_and(|p| p.hwnd == hwnd) {
+            return self.handle_autoplay(m, wp, lp);
+        }
         if hwnd == self.deskosd.hwnd {
             if m == WM_TIMER && wp.0 == deskosd::TIMER_HIDE {
                 self.deskosd.on_timer();
@@ -2922,8 +3039,12 @@ impl App {
                 if let Some(c) = unsafe { devices::parse(wp, lp) } {
                     self.on_device(c);
                 }
+                if let Some(v) = unsafe { crate::autoplay::parse(wp, lp) } {
+                    self.on_volumes(v);
+                }
                 return Some(LRESULT(1));
             }
+            m if m == crate::autoplay::ready_msg() => self.on_autoplay(),
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -4022,7 +4143,7 @@ impl App {
             if let Some(i) = d.hovered_app() {
                 let a = &d.apps[i];
                 // The top bar's app is the one in front: pinned or not on the taskbar.
-                let pinned = if di == TOP_BAR { self.dock.is_pinned(&a.id) } else { a.pinned };
+                let pinned = if di == TOP_BAR { self.dock.pin_of(&a.id, &a.windows).is_some() } else { a.pinned };
                 let target = RightClick::App { id: a.id.clone(), name: d.name(i), pinned, windows: a.windows.len() };
                 self.menu_dock = di;
                 return target;
@@ -4476,7 +4597,7 @@ impl App {
                 let owner = self.settings.as_ref().map_or(0, |s| s.hwnd.0 as isize);
                 let start = theme::parse_accent(&self.cfg.accent).unwrap_or(0x0078D4);
                 std::thread::spawn(move || {
-                    if let Some(c) = crate::rgb::app::pick_colour(HWND(owner as *mut _), start) {
+                    if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
                         Config::set("accent", &format!("#{c:06X}"));
                         crate::winset::set("win_accent", &format!("#{c:06X}"));
                         msg::post(msg::RELOAD, 0, 0);
@@ -4508,11 +4629,6 @@ impl App {
                 update::set_status("Checking\u{2026}");
                 update::spawn_check();
             }
-            Change::Action("lighting_open") => {
-                if let Some(st) = &mut self.settings {
-                    st.show_section(crate::settings::LIGHTING);
-                }
-            }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
@@ -4523,6 +4639,11 @@ impl App {
                 });
             }
             Change::Action("edit_devices") => devices::edit_list(),
+            Change::Action("start_add_shortcut") => crate::startlinks::open(),
+            // A menu waits for an answer: run outside the settings window's handler.
+            Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
+            Change::Action("run_open") => crate::run::open(),
+            Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}
         }
         if let Some(s) = &self.settings {
@@ -4632,9 +4753,18 @@ impl App {
     fn on_app_cmd(&mut self, id: &str, cmd: AppCmd) {
         let di = self.menu_dock;
         if di == TOP_BAR && cmd == AppCmd::TogglePin {
-            // Pinning the app in front from the top bar pins it on the taskbar.
-            let pinned = self.dock.is_pinned(id);
-            self.dock.set_pinned(id, !pinned);
+            // Pinning the app in front from the top bar pins it on the taskbar
+            // (and unpinning it unpins the pin its windows are under there).
+            let windows = self
+                .top_bar
+                .as_ref()
+                .and_then(|t| t.apps.iter().find(|a| a.id == id))
+                .map(|a| a.windows.clone())
+                .unwrap_or_default();
+            match self.dock.pin_of(id, &windows) {
+                Some(pin) => self.dock.set_pinned(&pin, false),
+                None => self.dock.set_pinned(id, true),
+            }
             return;
         }
         let d = self.dock_mut(di);
@@ -5687,6 +5817,7 @@ impl App {
                 self.open_controls();
             }
             b'\t' => self.toggle_task_view(),
+            b'R' => crate::run::open(),
             b'V' => match &mut self.clips {
                 Some(c) if c.open => c.hide(),
                 _ => self.open_clips(),
@@ -5838,9 +5969,10 @@ impl App {
             Action::Search if self.cfg.launcher => self.open_launcher(),
             Action::Search => shell::win_combo(b'S' as u16),
             // As the shell, these two are Cascade's own to do.
-            Action::Run if shellmode::active() => shellmode::run_dialog(),
+            Action::Run if self.cfg.run_box || shellmode::active() => shellmode::run_dialog(),
             Action::Desktop if shellmode::active() => shellmode::show_desktop(),
-            Action::Run => shell::open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+            // Straight to Windows: through `shell::open`, a shell: link goes to Files.
+            Action::Run => shell::open_direct("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
             Action::Desktop => shell::win_combo(b'D' as u16),
             Action::Power(p) => shell::power(p),
         }
@@ -6064,6 +6196,7 @@ impl App {
             || self.quick.wants_frame()
             || self.deskosd.wants_frame()
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
+            || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
             || self.emoji.as_ref().is_some_and(|e| e.wants_frame())
             || self.deskicons.as_ref().is_some_and(|d| d.dirty)
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
@@ -6222,6 +6355,10 @@ impl App {
         if let Some(b) = self.banner.as_mut().filter(|b| b.wants_frame()) {
             fast |= b.step(dt);
             let _ = b.render(&mut self.gfx);
+        }
+        if let Some(p) = self.autoplay.as_mut().filter(|p| p.wants_frame()) {
+            fast |= p.step(dt);
+            let _ = p.render(&mut self.gfx);
         }
         if let Some(e) = self.emoji.as_mut().filter(|e| e.wants_frame()) {
             fast |= e.step(dt);

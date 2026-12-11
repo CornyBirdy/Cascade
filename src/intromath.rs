@@ -134,8 +134,11 @@ pub enum Part {
 
 /// How long the cover takes to go (seconds).
 pub const COVER: f32 = 0.6;
-/// How long Cascade's lock takes to come up before Windows locks.
-pub const LOCK_IN: f32 = 0.32;
+/// How long Cascade's lock takes to come up (its picture fading in and its
+/// clock rising into place).
+pub const LOCK_IN: f32 = 0.55;
+/// How long it then stays, so it's seen, before Windows locks.
+pub const LOCK_HOLD: f32 = 0.45;
 /// When every part is at rest, whatever the style.
 pub const TOTAL: f32 = 1.2;
 
@@ -207,7 +210,15 @@ pub fn cover(style: Style, t: f32) -> (f32, f32) {
 
 /// Cascade's lock coming up, `t` seconds after Lock: how opaque it is.
 pub fn lock_in(t: f32) -> f32 {
-    ease_out_cubic(t / LOCK_IN)
+    ease_out_cubic(t / (LOCK_IN * 0.6))
+}
+
+/// Cascade's lock's clock coming up, `t` seconds after Lock: how opaque it
+/// is and how far below its place it still is (a share of the screen's
+/// height). It follows the picture in and settles as the lock finishes.
+pub fn lock_clock_in(t: f32) -> (f32, f32) {
+    let p = ((t - LOCK_IN * 0.15) / (LOCK_IN * 0.85)).clamp(0.0, 1.0);
+    (smooth(p / 0.7), 0.04 * (1.0 - ease_out_cubic(p)))
 }
 
 /// Blurs premultiplied BGRA pixels in place: a box `r` pixels each side,
@@ -326,6 +337,8 @@ mod tests {
         }
         assert_eq!(lock_in(0.0), 0.0);
         assert_eq!(lock_in(LOCK_IN), 1.0);
+        assert_eq!(lock_clock_in(0.0).0, 0.0);
+        assert_eq!(lock_clock_in(LOCK_IN), (1.0, 0.0), "the clock is in place by the end");
     }
 
     #[test]

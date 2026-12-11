@@ -328,26 +328,6 @@ fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color) {
     }
 }
 
-/// The settings window's backdrop, for a window inside it (the Lighting
-/// pane), so it sits on the same Mica: `w`×`h` layout units at scale `k`.
-pub(crate) fn paint_backdrop(p: &Painter, hwnd: HWND, k: f32, w: f32, h: f32) {
-    let Some((screen, bw, bh, px)) = MICA_DONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    let Some(bmp) = p.bitmap(bw, bh, &px) else { return };
-    let mut origin = POINT::default();
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut origin);
-    }
-    p.image(
-        &bmp,
-        (screen.left - origin.x) as f32 / k,
-        (screen.top - origin.y) as f32 / k,
-        (screen.right - screen.left) as f32 / k,
-        (screen.bottom - screen.top) as f32 / k,
-        1.0,
-    );
-    p.rrect(0.0, 0.0, w, h, 0.0, mica_tint());
-}
-
 /// A box blur of `radius` over BGRA pixels, across then down.
 fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
     let mut line = Vec::new();
@@ -379,11 +359,8 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
 /// The page that lists what the search box found: one past the real sections,
 /// so it has no sidebar entry. Its rows are the matching rows of the others.
 const SEARCH: usize = SECTIONS.len();
-/// Lighting (RGB), a page under Personalisation: its content is the Lighting
-/// pane (see `rgb::app`), a child window placed over the page.
-pub const LIGHTING: usize = SECTIONS.len() + 1;
-/// First-run setup: its steps are pages after Lighting, with no sidebar (see `setup_rows`).
-pub const SETUP: usize = SECTIONS.len() + 2;
+/// First-run setup: its steps are pages after the search page, with no sidebar (see `setup_rows`).
+pub const SETUP: usize = SECTIONS.len() + 1;
 const SETUP_STEPS: usize = 5;
 /// The bar along the bottom of setup (Back, Skip, Next).
 const SETUP_BAR: f32 = 68.0;
@@ -406,6 +383,46 @@ thread_local! {
     static FOUND: RefCell<Found> = const { RefCell::new(Found { rows: Vec::new(), from: Vec::new() }) };
 }
 
+/// Other words people look a setting up by (what it's called elsewhere, or
+/// what it's for), so a search for "mouse acceleration" finds "Enhance
+/// pointer precision" however the setting itself is named.
+fn aliases(key: &str) -> &'static str {
+    match key {
+        "win_mouse_precision" => "mouse acceleration accel pointer precision enhance raw input sensitivity",
+        "win_mouse_speed" => "mouse sensitivity dpi cursor speed pointer",
+        "win_mouse_wheel" => "mouse scroll wheel speed scrolling lines",
+        "win_mouse_sideways" => "mouse horizontal scroll tilt wheel",
+        "win_mouse_primary" => "mouse left handed right handed swap buttons",
+        "win_mouse_dblclick" => "mouse double click speed",
+        "win_mouse_trails" => "mouse cursor trail",
+        "win_mouse_sonar" => "mouse locate find cursor pointer ctrl",
+        "win_mouse_vanish" => "mouse hide cursor typing",
+        "win_mouse_snap" => "mouse snap default button dialog",
+        "win_mouse_shadow" => "mouse cursor shadow",
+        "win_kb_delay" | "win_kb_rate" => "keyboard key repeat typing speed",
+        "win_kb_blink" => "keyboard caret text cursor blink",
+        "win_kb_cues" => "keyboard accelerator underline alt",
+        "win_night" | "win_night_strength" | "win_night_schedule" => "blue light warm colours eye strain",
+        "win_scale" => "dpi zoom text size bigger",
+        "win_resolution" => "monitor screen size pixels",
+        "win_refresh" => "monitor hz fps 144 165 240 smooth",
+        "win_hdr" => "hdr10 high dynamic range",
+        "win_time_24h" => "military time clock format 12 hour",
+        "win_dnd" | "win_toasts" => "focus assist quiet hours notifications",
+        "win_airplane" => "flight mode radios",
+        "win_camera" => "webcam privacy",
+        "win_mic_access" | "win_mic" | "win_input" => "microphone mic privacy recording",
+        "win_game_mode" | "win_gpu_hags" | "win_gpu_vrr" | "win_gpu_windowed" => "games fps latency performance",
+        "win_snap" | "win_snap_layouts" | "win_snap_suggest" => "multitasking windows tile arrange",
+        "win_signin_wake" => "password lock sleep wake require sign in",
+        "win_notif_lock" | "win_notif_sounds" => "notifications toast lock screen sound",
+        "win_file_ext" | "win_hidden" | "win_full_path" | "win_compact_view" | "win_recent_items" => {
+            "file explorer folder options"
+        }
+        _ => "",
+    }
+}
+
 /// Finds the settings that match every word of `query` in their name,
 /// description, key or section.
 fn search(query: &str) {
@@ -421,8 +438,16 @@ fn search(query: &str) {
                         Ctl::Tiles(p) => p.options().iter().map(|(l, _)| *l).collect::<Vec<_>>().join(" "),
                         _ => String::new(),
                     };
-                    let text =
-                        format!("{} {} {} {} {}", r.title, r.desc, r.key.replace('_', " "), name, extra).to_lowercase();
+                    let text = format!(
+                        "{} {} {} {} {} {}",
+                        r.title,
+                        r.desc,
+                        r.key.replace('_', " "),
+                        name,
+                        extra,
+                        aliases(r.key)
+                    )
+                    .to_lowercase();
                     words.iter().all(|w| text.contains(w))
                 })
                 .collect();
@@ -474,7 +499,7 @@ pub fn find(query: &str) -> Vec<(String, &'static str, usize)> {
     let mut out = Vec::new();
     for (s, name) in SECTIONS.iter().enumerate() {
         for r in searchable(s) {
-            let text = format!("{} {}", r.title, name).to_lowercase();
+            let text = format!("{} {} {}", r.title, name, aliases(r.key)).to_lowercase();
             if words.iter().all(|w| text.contains(w.as_str())) {
                 out.push((r.title.to_string(), *name, s));
             }
@@ -1265,6 +1290,15 @@ fn rows(section: usize) -> Vec<Row> {
                 "Drag Pinned, Recent and Tools to put them in order, or into Left out. Click one to show or hide it.",
                 Board(self::Board::Start),
             ),
+            heading("h_shortcuts", "Your shortcuts"),
+            row(
+                "start_add_shortcut",
+                "Add a shortcut",
+                "An app, file, folder or website, with the name you want. It joins All apps and search, and can be pinned.",
+                Button("Add\u{2026}"),
+            ),
+            row("start_remove_shortcut", "Shortcuts you've added", "", Button("Remove\u{2026}")),
+            heading("h_start_parts", "What Start shows"),
             row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
             row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
             row(
@@ -1383,10 +1417,30 @@ fn rows(section: usize) -> Vec<Row> {
                 Toggle,
             ),
             row(
+                "run_box",
+                "Win+R",
+                "Cascade's Run box: type a program, folder, file or website. Folders open in Files, not File Explorer. Run in the Win+X menu opens it too.",
+                Toggle,
+            ),
+            row("run_open", "Try the Run box", "", Button("Open Run")),
+            row(
                 "shortcuts_note",
                 "Turned off",
                 "The key opens Windows' own menu, as usual. Other Win+key shortcuts are never touched.",
                 Note,
+            ),
+            heading("h_autoplay", "Drives"),
+            row(
+                "autoplay",
+                "AutoPlay",
+                "Plugging in a USB drive, memory card or disc asks what to do: open it in Files, import photos, play, eject. Follows Windows' AutoPlay settings. Only when Cascade is the shell, where Windows can't show its own.",
+                Toggle,
+            ),
+            row(
+                "autoplay_forget",
+                "Forget AutoPlay choices",
+                "Takes back every \"Always do this\" made in Cascade's AutoPlay box. Windows' own AutoPlay settings stay.",
+                Button("Forget"),
             ),
         ],
         6 => vec![
@@ -1720,6 +1774,35 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_net_reset", "Network reset", "Sets every adapter back to Windows' defaults (needs a restart).", Button("Reset now")),
         ],
         page::DEVICES => vec![
+            heading("h_bt", "Bluetooth"),
+            row("win_bt", "Bluetooth", "", Toggle),
+            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
+            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
+            row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
+            heading("h_mouse", "Mouse"),
+            row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
+            row("win_mouse_speed", "Pointer speed", "", slider(1.0, 20.0, 1.0, Unit::Count)),
+            row(
+                "win_mouse_precision",
+                "Mouse acceleration",
+                "Windows calls it Enhance pointer precision: the pointer goes further the faster you move the mouse. Turn it off for games and steady aim.",
+                Toggle,
+            ),
+            row("win_mouse_wheel", "Lines to scroll", "How far one notch of the wheel scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
+            row("win_mouse_sideways", "Characters to scroll sideways", "How far one notch of a sideways wheel (or tilt) scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
+            row("win_mouse_inactive", "Scroll inactive windows", "The wheel scrolls what's under the pointer, not only the window in front.", Toggle),
+            row("win_mouse_dblclick", "Double-click speed", "The longest gap between the two clicks.", slider(200.0, 900.0, 10.0, Unit::Ms)),
+            row("win_mouse_trails", "Pointer trails", "Leaves a short trail behind the pointer, easier to follow.", Toggle),
+            row("win_mouse_sonar", "Find the pointer with Ctrl", "Press Ctrl to ring the pointer, if you've lost it on a big screen.", Toggle),
+            row("win_mouse_vanish", "Hide the pointer while typing", "It comes back when you move the mouse.", Toggle),
+            row("win_mouse_snap", "Snap to the default button", "In dialog boxes the pointer jumps to the button you'd most likely press.", Toggle),
+            row("win_mouse_shadow", "Pointer shadow", "A soft shadow under the pointer.", Toggle),
+            row("win_mouse_pointers", "Pointers", "The pointer scheme and its look (Windows' Mouse properties).", Button("Open")),
+            heading("h_keyboard", "Keyboard"),
+            row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
+            row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
+            row("win_kb_blink", "Cursor blink rate", "The gap between blinks of the text cursor.", slider(100.0, 1200.0, 50.0, Unit::Ms)),
+            row("win_kb_cues", "Underline access keys", "Shows the underlined letter for Alt shortcuts in menus.", Toggle),
             heading("h_quickshare", "Quick Share"),
             row(
                 "quickshare",
@@ -1814,24 +1897,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("tablet_key10", "Button 10", "", Text { secret: false }),
             row("tablet_key11", "Button 11", "", Text { secret: false }),
             row("tablet_key12", "Button 12", "", Text { secret: false }),
-            heading("h_bt", "Bluetooth"),
-            row("win_bt", "Bluetooth", "", Toggle),
-            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
-            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
-            row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
-            heading("h_mouse", "Mouse"),
-            row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
-            row("win_mouse_speed", "Pointer speed", "", slider(1.0, 20.0, 1.0, Unit::Count)),
-            row("win_mouse_precision", "Enhance pointer precision", "Pointer acceleration: off for games and steady aim.", Toggle),
-            row("win_mouse_wheel", "Lines to scroll", "How far one notch of the wheel scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
-            row("win_mouse_inactive", "Scroll inactive windows", "The wheel scrolls what's under the pointer, not only the window in front.", Toggle),
-            row("win_mouse_dblclick", "Double-click speed", "The longest gap between the two clicks.", slider(200.0, 900.0, 10.0, Unit::Ms)),
-            row("win_mouse_pointers", "Pointers", "The pointer scheme and shadow (Windows' Mouse properties).", Button("Open")),
-            heading("h_keyboard", "Keyboard"),
-            row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
-            row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
-            row("win_kb_blink", "Cursor blink rate", "The gap between blinks of the text cursor.", slider(100.0, 1200.0, 50.0, Unit::Ms)),
-            row("win_kb_cues", "Underline access keys", "Shows the underlined letter for Alt shortcuts in menus.", Toggle),
         ],
         // Everything about the look, Cascade's and Windows', on one page: the
         // theme (the title and description show the one picked), its colours, the glass.
@@ -1871,13 +1936,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
             heading("h_wall", "Background"),
             row("win_wallpaper", "Wallpaper", "A picture for the desktop.", Button("Choose\u{2026}")),
-            heading("h_rgb", "Lighting"),
-            row(
-                "lighting_open",
-                "RGB lighting",
-                "Profiles, effects and layout for Corsair, ASUS Aura, RGB Fusion, Razer, Logitech, HyperX and more, without their apps.",
-                Button("Open"),
-            ),
             row("more_look", "More options", "The Start menu's own tint, accent on title bars, transparency and how the wallpaper fits. The lock screen has a page of its own.", More),
             heading("h_glass_more", "Glass, exactly"),
             row(
@@ -1901,14 +1959,14 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "lock_note",
                 "Two lock screens",
-                "Windows' own lock and sign-in screens belong to Windows: only their picture can change. Cascade's lock comes up when you lock from Cascade, just before Windows locks.",
+                "Windows' own lock and sign-in screens belong to Windows: only their picture can change, and they always show Windows' own clock. Cascade's lock, with the clock you pick here, comes up for a moment when you lock from Cascade, just before Windows locks, and lifts away when you're back. Win+L goes straight to Windows'.",
                 Note,
             ),
             heading("h_cascade_lock", "Cascade's lock"),
             row(
                 "lock_animation",
                 "Cascade's lock",
-                "Lock in Start, Win+X and the power menu brings up Cascade's lock first, then Windows locks (straight away, as before). Off: Windows locks with no lead-in.",
+                "Lock in Start, Win+X and the power menu brings up Cascade's lock for about a second, then Windows locks. Off: Windows locks with no lead-in.",
                 Toggle,
             ),
             row("lock_clock_look", "Clock", "The clock on Cascade's lock, over your wallpaper softened.", Tiles(Picker::LockClock)),
@@ -2012,6 +2070,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_sbutton_ac", "Sleep button", "On keyboards that have one.", Pick),
             row("win_lid_ac", "Closing the lid", "Plugged in.", Pick),
             row("win_lid_dc", "Closing the lid on battery", "", Pick),
+            row("win_signin_wake", "Ask for a password after sleep", "When Windows wakes from sleep (or the screen saver) it asks you to sign in again.", Toggle),
             row("win_power_cpl", "More power settings", "Windows' classic Power Options: each plan's advanced settings.", Button("Open")),
         ],
         page::TIME => vec![
@@ -2064,6 +2123,8 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_notify", "Notifications"),
             row("win_dnd", "Do not disturb", "Notification pop-ups stay quiet; they still go in the list.", Toggle),
             row("win_toasts", "Notifications from apps", "Windows' own switch for every app's notifications.", Toggle),
+            row("win_notif_sounds", "Notification sounds", "Let notifications play a sound.", Toggle),
+            row("win_notif_lock", "Notifications on the lock screen", "Show them on the lock screen, before you sign in.", Toggle),
             heading("h_general", "General"),
             row("win_ad_id", "Advertising ID", "Lets apps show ads based on what you do.", Toggle),
             row("win_track_launches", "Track app launches", "Lets Windows sort Start and search by what you use.", Toggle),
@@ -2088,6 +2149,17 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_cap_files", "File system", "Let apps that ask open any file you can.", Toggle),
             row("win_cap_screenshots", "Screenshots", "Let apps take pictures of the screen.", Toggle),
             row("win_cap_radios", "Radios", "Let apps turn Wi-Fi and Bluetooth on and off.", Toggle),
+            row("win_cap_notifications", "Notification access", "Let apps read your notifications.", Toggle),
+            row("win_cap_diagnostics", "App diagnostics", "Let apps see what other apps are doing.", Toggle),
+            row("win_cap_email", "Email", "Let apps read your email.", Toggle),
+            row("win_cap_messaging", "Messaging", "Let apps read and send text messages.", Toggle),
+            row("win_cap_tasks", "Tasks", "Let apps read your to-do lists.", Toggle),
+            row("win_cap_music", "Music library", "Let apps open your Music folder.", Toggle),
+            row("win_cap_downloads", "Downloads folder", "Let apps open your Downloads folder.", Toggle),
+            row("win_cap_motion", "Motion", "Let apps use movement and activity sensors.", Toggle),
+            row("win_cap_bluetooth", "Bluetooth devices", "Let apps talk to Bluetooth devices that aren't paired.", Toggle),
+            row("win_cap_usb", "USB devices", "Let apps use USB devices that aren't claimed by Windows.", Toggle),
+            row("win_cap_borders", "Screenshot borders", "Let apps take screenshots without Windows' yellow border.", Toggle),
         ],
         page::DEBLOAT => vec![
             row("win_db_status", "Debloat", "", Note),
@@ -2147,6 +2219,14 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_files", "Files"),
             row("win_file_ext", "Show file extensions", "\u{201c}photo.jpg\u{201d} rather than \u{201c}photo\u{201d}, on the desktop and in Open boxes.", Toggle),
             row("win_hidden", "Show hidden files", "On the desktop and in Open boxes.", Toggle),
+            row("win_recent_items", "Recent files", "Keeps the files you open, for Jump Lists and Quick access.", Toggle),
+            row("win_full_path", "Full path in the title bar", "File Explorer's title shows the whole address.", Toggle),
+            row("win_compact_view", "Compact view", "Less space between items in File Explorer.", Toggle),
+            heading("h_multitask", "Multitasking"),
+            row("win_snap", "Snap windows", "Drag a window to an edge or corner to fit it there (Win+arrows).", Toggle),
+            row("win_snap_layouts", "Snap layouts", "Pointing at a window's maximise button shows layouts.", Toggle),
+            row("win_snap_suggest", "Snap suggestions", "After snapping a window, Windows offers what to put beside it.", Toggle),
+            row("win_shake", "Shake a window to minimise the rest", "Grab a window's title bar and shake it.", Toggle),
             heading("h_recovery", "Recovery"),
             row("win_restore", "System Restore", "Puts system files and settings back to an earlier point.", Button("Open")),
             row("win_advanced_startup", "Advanced startup", "Restarts into recovery: safe mode, startup settings, UEFI.", Button("Restart now")),
@@ -2207,6 +2287,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (2, "lip_visualizer") => on("live_activity") && (lip || side),
         (2, "hide_windows_flyout") => on("volume_osd") || on("brightness_osd"),
         (2, "usb_unplug" | "edit_devices") => get("usb_popups") != "off",
+        (page::KEYS, "autoplay_forget") => on("autoplay"),
         (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_level" | "ducker_release") => {
             on("ducker")
         }
@@ -2229,6 +2310,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (4, "start_tools_place" | "start_search_tools") => on("start_show_tools"),
         (4, k) if k.starts_with("start_place_") => on("start_show_sidebar"),
         (4, "start_sidebar_compact" | "start_show_profile" | "start_show_cascade") => on("start_show_sidebar"),
+        (page::KEYS, "run_open") => on("run_box"),
         (4, "profile_picture_choose") => on("start_show_sidebar") && on("start_show_profile"),
         (4, "profile_picture_clear") => {
             on("start_show_sidebar") && on("start_show_profile") && !get("profile_picture").trim().is_empty()
@@ -2523,6 +2605,14 @@ pub struct Settings {
     pad: RefCell<Vec<Vec<(f32, f32, f32)>>>,
     pad_down: bool,
     pen_seq: u64,
+    /// The trigger app's level for the Auto ducker's slider: the meter, the
+    /// level shown (dB, quick up and slow down; None: no app chosen), when it
+    /// was last read, and the apps it watches (and when they were last read).
+    duck_meter: crate::ducker::Meter,
+    duck_db: Option<f32>,
+    duck_read: Instant,
+    duck_apps: Vec<String>,
+    duck_apps_at: Option<Instant>,
     /// Rows that just came into view (a setting turned on brought them):
     /// when, so they grow open rather than appear at once.
     appear: RefCell<HashMap<&'static str, Instant>>,
@@ -2567,9 +2657,6 @@ pub struct Settings {
     /// Whether each look is the one in use, worked out once per values read
     /// (comparing every setting of every look on every frame showed up).
     in_use: RefCell<HashMap<(bool, usize), bool>>,
-    /// The Lighting pane (made the first time its page opens), and where it was put.
-    lighting: std::cell::Cell<Option<HWND>>,
-    lighting_at: std::cell::Cell<(i32, i32, i32, i32)>,
     /// Pages whose "More options" fold is open.
     expanded: HashSet<usize>,
     /// The Features page's filter (0 all, then each category, then those on).
@@ -2682,7 +2769,7 @@ impl Settings {
     /// Opens the window (class `CascadeSettings`, registered by the app).
     /// Shows page `section` (see `SECTIONS`).
     pub fn show_section(&mut self, section: usize) {
-        if section < SECTIONS.len() || section == LIGHTING {
+        if section < SECTIONS.len() {
             if self.in_setup() {
                 self.place_search();
             }
@@ -2717,9 +2804,6 @@ impl Settings {
         self.scroll_to = 0.0;
         self.hovered = None;
         self.apply = None;
-        if section == LIGHTING {
-            self.room_for_lighting();
-        }
         // The sidebar scrolls to show the page.
         if let Some(pos) = nav_pos(section) {
             let y = nav_y(pos) - self.nav_scroll;
@@ -2769,10 +2853,7 @@ impl Settings {
 
     /// Where the sidebar's marker is going.
     fn nav_target(&self) -> f32 {
-        match self.section {
-            LIGHTING => nav_pos(page::LOOK).map_or(self.nav_mark, nav_y),
-            s => nav_pos(s).map_or(self.nav_mark, nav_y),
-        }
+        nav_pos(self.section).map_or(self.nav_mark, nav_y)
     }
 
     /// How far on/off state `on` of item `k` of row `key` is drawn (0 to 1):
@@ -2846,6 +2927,7 @@ impl Settings {
         let d = match key {
             "screens_info" => Some(crate::mouseedge::info()),
             "resources" => Some(crate::usage::summary()),
+            "start_remove_shortcut" => Some(crate::startlinks::summary()),
             k if k.starts_with("win_") => crate::winset::desc(k),
             _ => None,
         };
@@ -3061,16 +3143,65 @@ impl Settings {
                 pen_moved = true;
             }
         }
+        // With the Auto ducker's cutoff in view, the trigger app's level is followed.
+        let listening = self.listen_ducker(dt);
         unsafe {
-            if busy || pen_moved {
+            if busy || pen_moved || listening == Some(true) {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
-            if !busy && !watching && toast.is_none() {
+            if !busy && !watching && listening.is_none() && toast.is_none() {
                 let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
                 self.animating.set(false);
             }
         }
-        busy || watching || toast.is_some()
+        busy || watching || listening.is_some() || toast.is_some()
+    }
+
+    /// Reads the trigger app's level while the Auto ducker's "Counts as sound
+    /// above" slider is on screen (about 20 times a second; otherwise nothing
+    /// is read). None: not watching; Some(whether the meter moved).
+    fn listen_ducker(&mut self, dt: f32) -> Option<bool> {
+        const EVERY: f32 = 0.05;
+        const FLOOR: f32 = -90.0;
+        let row = {
+            let fit = self.fit.borrow();
+            if fit.section != Some(self.section) {
+                None
+            } else {
+                fit.rows.iter().position(|r| r.key == "ducker_threshold")
+            }
+        };
+        let on_screen = row.is_some_and(|i| {
+            let h = self.fit.borrow().heights.get(i).copied().unwrap_or(0.0);
+            let y = self.row_y(i);
+            y + h > 0.0 && y < self.view_h()
+        });
+        if !on_screen {
+            self.duck_db = None;
+            self.duck_apps_at = None;
+            return None;
+        }
+        // The apps it listens to are read from the settings now and then (a pick closes with a reload).
+        if self.duck_apps_at.is_none_or(|t| t.elapsed().as_secs_f32() > 1.0) {
+            self.duck_apps = crate::ducker::parse_list(&crate::config::Config::load().get("ducker_trigger"));
+            self.duck_apps_at = Some(Instant::now());
+        }
+        if self.duck_read.elapsed().as_secs_f32() < EVERY {
+            return Some(false);
+        }
+        self.duck_read = Instant::now();
+        let now = self.duck_meter.peak(&self.duck_apps).map(|p| if p > 0.0 { (20.0 * p.log10()).max(FLOOR) } else { FLOOR });
+        let was = self.duck_db;
+        // Up at once, down at about 60 dB a second.
+        self.duck_db = match (was, now) {
+            (_, None) => None,
+            (Some(w), Some(n)) if n < w => Some((w - 60.0 * dt.max(EVERY)).max(n)),
+            (_, n) => n,
+        };
+        Some(match (was, self.duck_db) {
+            (Some(a), Some(b)) => (a - b).abs() > 0.2,
+            (a, b) => a.is_some() != b.is_some(),
+        })
     }
 
     /// The pen's latest reading: it draws on the test pad while it touches inside it.
@@ -3138,6 +3269,11 @@ impl Settings {
                 pad: RefCell::default(),
                 pad_down: false,
                 pen_seq: 0,
+                duck_meter: crate::ducker::Meter::default(),
+                duck_db: None,
+                duck_read: Instant::now(),
+                duck_apps: Vec::new(),
+                duck_apps_at: None,
                 mica: RefCell::new(None),
                 appear: RefCell::default(),
                 edits: Vec::new(),
@@ -3160,8 +3296,6 @@ impl Settings {
                 animating: std::cell::Cell::new(false),
                 moving: Cell::new(false),
                 in_use: RefCell::default(),
-                lighting: std::cell::Cell::new(None),
-                lighting_at: std::cell::Cell::new((0, 0, 0, 0)),
                 expanded: HashSet::new(),
                 filter: 0,
                 apply: None,
@@ -3408,7 +3542,6 @@ impl Settings {
     pub fn moved(&self) {
         if self.mica.borrow().is_some() {
             unsafe {
-                // The Lighting pane too: it sits on the same backdrop.
                 let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             }
         }
@@ -3416,87 +3549,10 @@ impl Settings {
 
     /// The page's title.
     fn title(&self) -> &'static str {
-        if self.section == LIGHTING {
-            return "Lighting";
-        }
         if self.in_setup() {
             return SETUP_TITLES[self.section - SETUP];
         }
         SECTIONS.get(self.section).copied().unwrap_or("Search results")
-    }
-
-    /// Lighting wants a wide window: a narrow one grows to the right (moving
-    /// left only as far as it must to stay on its screen). The window's own
-    /// WM_SIZE can't reach this (it comes while the settings are borrowed),
-    /// so the new size is taken here.
-    fn room_for_lighting(&mut self) {
-        const WANT: f32 = 1320.0;
-        if self.cw >= WANT - 1.0 {
-            return;
-        }
-        unsafe {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let work = mi.rcWork;
-            let extra = ((WANT - self.cw) * self.k).ceil() as i32;
-            let width = (r.right - r.left + extra).min(work.right - work.left);
-            if width <= r.right - r.left {
-                return;
-            }
-            let x = r.left.min(work.right - width).max(work.left);
-            let _ = SetWindowPos(self.hwnd, None, x, r.top, width, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        self.on_size();
-    }
-
-    /// Shows, places or hides the Lighting pane for the page that's open.
-    fn place_lighting(&self) {
-        let open = self.section == LIGHTING;
-        let pane = match self.lighting.get() {
-            Some(h) if unsafe { IsWindow(Some(h)).as_bool() } => Some(h),
-            _ if open => {
-                let h = crate::rgb::app::embed(self.hwnd);
-                self.lighting.set(h);
-                h
-            }
-            _ => None,
-        };
-        let Some(pane) = pane else { return };
-        unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-            let clip = WS_CLIPCHILDREN.0;
-            if open {
-                // The settings window doesn't paint over the pane.
-                if style & clip == 0 {
-                    SetWindowLongW(self.hwnd, GWL_STYLE, (style | clip) as i32);
-                }
-                let k = self.k;
-                let at = (
-                    ((SIDEBAR + 16.0) * k) as i32,
-                    (86.0 * k) as i32,
-                    ((self.cw - SIDEBAR - 32.0) * k) as i32,
-                    ((self.ch - 86.0 - 16.0) * k) as i32,
-                );
-                if at != self.lighting_at.get() || !IsWindowVisible(pane).as_bool() {
-                    self.lighting_at.set(at);
-                    let _ = SetWindowPos(
-                        pane,
-                        None,
-                        at.0,
-                        at.1,
-                        at.2,
-                        at.3,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-            } else if IsWindowVisible(pane).as_bool() {
-                let _ = ShowWindow(pane, SW_HIDE);
-                SetWindowLongW(self.hwnd, GWL_STYLE, (style & !clip) as i32);
-            }
-        }
     }
 
     /// Something changed (a setting, the page): draws again with values
@@ -3625,7 +3681,7 @@ impl Settings {
             }
         } else if r.key == "about" && build > 0 {
             format!("{} Build {build}.", r.desc)
-        } else if r.key == "screens_info" || r.key == "resources" {
+        } else if r.key == "screens_info" || r.key == "resources" || r.key == "start_remove_shortcut" {
             self.slow_desc(r.key).unwrap_or_default()
         } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
             text
@@ -4374,7 +4430,6 @@ impl Settings {
         {
             self.place_edits();
         }
-        self.place_lighting();
         let (cwin, chin) = (self.cw, self.ch);
         let r = (|| {
             theme::set_layers(get("app_layers") == "true");
@@ -4420,7 +4475,7 @@ impl Settings {
                                 continue;
                             }
                         };
-                        let active = i == self.section || (self.section == LIGHTING && i == page::LOOK);
+                        let active = i == self.section;
                         let lit = self.glow(Hit::Nav(i));
                         let a = if active { 0.06 + 0.02 * lit } else { 0.04 * lit };
                         if a > 0.0 {
@@ -4449,7 +4504,7 @@ impl Settings {
                         p.text(SECTIONS[i], &f.body, 56.0, y, SIDEBAR - 68.0, NAV_H, Align::Left, c);
                     }
                     // The marker beside the open page, gliding to it.
-                    if nav_pos(self.section).is_some() || self.section == LIGHTING {
+                    if nav_pos(self.section).is_some() {
                         // It stretches as it travels, as Windows 11's does.
                         let my = self.nav_mark - ns + NAV_H / 2.0;
                         let mh = 16.0 + ((self.nav_target() - self.nav_mark).abs() * 0.4).min(20.0);
@@ -4638,6 +4693,19 @@ impl Settings {
                 let knob = 7.5 + 1.5 * self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
                 p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
                 p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
+                if r.key == "ducker_threshold" {
+                    // The trigger app's level now, on the same scale, under the
+                    // track: it turns the accent colour once it's past the cutoff.
+                    let (my, mh) = (ty + 11.0, 5.0);
+                    p.rrect(cx, my, cwid, mh, 2.5, Color::white(0.07));
+                    if let Some(db) = self.duck_db {
+                        let l = ((db - min) / (max - min)).clamp(0.0, 1.0);
+                        if l > 0.0 {
+                            let col = if db > v { theme::accent() } else { Color::white(0.45) };
+                            p.rrect(cx, my, (cwid * l).max(mh), mh, 2.5, col);
+                        }
+                    }
+                }
                 p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
@@ -6557,6 +6625,15 @@ mod tests {
         // Nothing typed, nothing listed.
         search("   ");
         assert!(rows(SEARCH).is_empty());
+    }
+
+    #[test]
+    fn search_finds_settings_by_their_other_names() {
+        for q in ["mouse acceleration", "acceleration", "pointer precision", "sensitivity"] {
+            search(q);
+            assert!(rows(SEARCH).iter().any(|r| r.key == "win_mouse_precision"), "{q} should find mouse acceleration");
+        }
+        assert!(find("mouse acceleration").iter().any(|(t, _, _)| t == "Mouse acceleration"));
     }
 
     #[test]

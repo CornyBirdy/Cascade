@@ -4,6 +4,22 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-11
+
+**Added**
+**Changed**
+- **More options is organised** (untested on Windows): each command shows once (no more doubled File Locksmith and PowerRename), and they sit under small headings: Pin and library, Archives, Developer, Media, Share and restore, Tools, Other.
+- **Icons load faster** (untested on Windows): in Files, rows scrolled past before their icon or thumbnail was fetched are dropped from the queue rather than still fetched, so after a fast scroll (or moving to another folder) the icons on screen come first and no time is spent on the rest. A file waiting on its thumbnail shows its plain icon meanwhile (and keeps it if there's no thumbnail), as Explorer does, rather than an empty square. Icons for kinds of files and the plain folder are kept for every Files window, so a new window shows them at once. Four threads fetch icons in Files instead of three, and the dock and Start load icons on three threads instead of one, and read much less of each program to size its icon.
+
+**Fixed**
+- **A stuck icon no longer holds the others up** (untested on Windows): Files, the dock and Start asked Windows for each icon and thumbnail with no time limit, so one file that hung (a network drive that's asleep, a USB drive spinning up, a broken thumbnail handler, a cloud file) held up every icon behind it, sometimes for good. Now an icon gets 2.5 seconds (a thumbnail 6, the dock and Start 3) before the plain icon for its kind of file stands in, and the rest carry on. Once one file on a network share or USB drive is stuck, the others on it get plain icons straight away rather than each waiting its turn, and they're all fetched again as soon as the drive answers; the stuck one's real icon still shows up if it comes late.
+- **Folder shortcuts open in Files**: a shortcut (.lnk) to a folder, from Start or anywhere Cascade opens it, now opens the folder in Cascade's Files rather than File Explorer.
+- **Open apps go under their pins in the dock** (untested on Windows): an app pinned from Start (Opera, Discord and the like) showed a second icon of its own once it was open, because the pin is Start's entry while the window is the program it starts (Opera's launcher starts `opera.exe` in a version folder, Discord's `Update.exe` starts `Discord.exe`). Windows now go under the pin with the running line, as on Windows' taskbar: when the window carries the Start entry's app id, when its program is the one the entry starts, or when it's that program's own app in the folder it's started from. Unpinning from the top bar unpins that pin too.
+- **Cascade's lock clock** (untested on Windows): the stacked clock put "AM" in the minutes ("10 / 17 AM"); every lock clock now shows just the time, like Windows' own. Cascade's lock used to flash for a third of a second and go black before Windows' own lock screen: now it fades in with its clock rising into place and stays about a second before Windows locks, and after you unlock it waits for the desktop to be back and lifts away. (Windows' own lock screen, after it, always has Windows' own clock.)
+
+**Removed**
+- **Lighting (RGB) and OpenRGB**: the Lighting page, the app in Start, the lighting engine and the OpenRGB copy Cascade used to fetch are gone, because OpenRGB didn't work well enough with some products. At idle this stops two extra processes (OpenRGB and the lighting engine). On the next start Cascade closes what an older build left running and deletes `OpenRGB` and `lighting.json` from its data folder (about 48 MB). If Administrator rights were turned on in Lighting, the PawnIO driver it installed stays (remove it in Settings > Apps if nothing else uses it).
+
 ## 2026-12-05
 
 **Added**
