@@ -424,7 +424,7 @@ weather_url =
 # Check GitHub for a newer build every few hours (right-click > Update to install).
 update_check = true
 # Which builds to update to: empty for the default branch's releases, or a
-# branch's name for its newest build (Settings > Updates > Update from).
+# branch's name for its newest build (Settings > Cascade > Updates > Update from).
 update_branch =
 # Only needed while the GitHub repo is private: a fine-grained token with
 # read-only \"Contents\" access to CornyBirdy/Cascade.

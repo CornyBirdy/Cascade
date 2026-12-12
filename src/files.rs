@@ -4654,6 +4654,9 @@ fn shortcut_folder(path: &str) -> Option<String> {
 
 static PENDING_RENAME: Mutex<Option<String>> = Mutex::new(None);
 
+/// A file to pick out once its folder has loaded (Start's "Open file location").
+static PENDING_SELECT: Mutex<Option<String>> = Mutex::new(None);
+
 // ------------------------------------------------------- drag and drop --
 //
 // As Explorer does it, the shell does the work at both ends. Files dragged
@@ -5035,10 +5038,41 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let _ = ScreenToClient(hwnd, &mut pt);
             let k = appwin::scale(hwnd);
             let (x, y) = (pt.x as f32 / k, pt.y as f32 / k);
+            // The maximise button says what it is, so the snap layouts show
+            // on it (Windows' own, or Cascade's as the shell). Its mouse
+            // messages then come as non-client ones, below.
+            if appwin::caption_at(x, y, appwin::client(hwnd).0, CAP_H) == Some(1) {
+                return LRESULT(HTMAXBUTTON as isize);
+            }
             if (0.0..TABS_H).contains(&y) && with(|s| s.hit(x, y)).flatten().is_none() {
                 return LRESULT(HTCAPTION as isize);
             }
         }
+        WM_NCMOUSEMOVE if wp.0 as u32 == HTMAXBUTTON => {
+            with(|s| s.set_hover(Some(Hit::Caption(1))));
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut t);
+            return LRESULT(0);
+        }
+        0x02A2 => {
+            // WM_NCMOUSELEAVE: off the maximise button.
+            with(|s| {
+                if s.hovered == Some(Hit::Caption(1)) {
+                    s.set_hover(None);
+                }
+            });
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
+            // Pressed as it goes down, as the other caption buttons are.
+            appwin::caption_press(hwnd, 1);
+            return LRESULT(0);
+        }
+        WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => return LRESULT(0),
         WM_SIZE | WM_DPICHANGED => {
             with(|s| {
                 s.place_boxes();
@@ -5111,6 +5145,14 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             with(|s| {
                 s.loaded();
                 // A folder just made: selected, with its name ready to type.
+                let picked = PENDING_SELECT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(p) = picked {
+                    let pos = s.t().order.iter().position(|&i| s.t().items[i].path.eq_ignore_ascii_case(&p));
+                    if let Some(pos) = pos {
+                        s.select_only(Some(pos));
+                        s.reveal(Some(pos));
+                    }
+                }
                 let pending = PENDING_RENAME.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(p) = pending {
                     let pos = s.t().order.iter().position(|&i| s.t().items[i].path.eq_ignore_ascii_case(&p));
@@ -5287,6 +5329,16 @@ pub fn run(start: Option<String>) {
     appwin::identity(hwnd, "Cascade.Files");
     // Shell menus and their commands report back to this window (see `deskicons::item_menu`).
     msg::set_target(hwnd);
+    // A file as the start: its folder opens, with the file picked out.
+    let start = start.map(|s| s.trim().trim_matches('"').to_string());
+    let start = match start {
+        Some(f) if std::path::Path::new(&f).is_file() => {
+            let dir = std::path::Path::new(&f).parent().map(|d| d.to_string_lossy().into_owned());
+            *PENDING_SELECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+            dir
+        }
+        other => other,
+    };
     let loc = start.as_deref().and_then(Loc::parse).unwrap_or(Loc::Home);
     unsafe {
         let inst = appwin::instance();

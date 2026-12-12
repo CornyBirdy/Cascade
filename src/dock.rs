@@ -645,10 +645,12 @@ pub struct PinLink {
 }
 
 /// Whether program `path` is the app that launcher `target` starts: it's in
-/// the launcher's folder or below, and named after that folder (`opera.exe`
-/// under `Opera\launcher.exe`, `Discord.exe` under `Discord\Update.exe`,
-/// `opera.exe` under `Opera GX\launcher.exe`). Never for programs in Windows'
-/// own folder, where everything shares one. Both lowercased.
+/// the launcher's folder or below, and named after that folder or the folder
+/// after it (`opera.exe` under `Opera\launcher.exe`, `Discord.exe` under
+/// `Discord\Update.exe`, `opera.exe` under `Opera GX\launcher.exe`, Steam's
+/// window `steamwebhelper.exe` under `Steam\steam.exe`). Never for programs
+/// in Windows' own folder, where everything shares one, nor for the games in
+/// a Steam library. Both lowercased.
 fn same_install(target: &str, path: &str) -> bool {
     let (Some((dir, _)), Some((pdir, file))) = (target.rsplit_once('\\'), path.rsplit_once('\\')) else {
         return false;
@@ -660,9 +662,12 @@ fn same_install(target: &str, path: &str) -> bool {
     if dir == windir || dir.strip_prefix(&windir).is_some_and(|rest| rest.starts_with('\\')) {
         return false;
     }
+    if format!("{}\\", &pdir[dir.len()..]).contains("\\steamapps\\") {
+        return false;
+    }
     let Some(stem) = file.strip_suffix(".exe").filter(|s| s.len() >= 3) else { return false };
     let folder: String = dir.rsplit('\\').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
-    folder.starts_with(stem)
+    folder.starts_with(stem) || (folder.len() >= 4 && stem.starts_with(&folder))
 }
 
 /// The class of Windows' copy, move and delete progress window (the one
@@ -1122,7 +1127,10 @@ impl Dock {
                 let mut app = DockApp::new(id.to_string(), true);
                 app.presence.set(1.0);
                 self.request_icon(id);
-                self.apps.push(app);
+                // With the other pins, before the open apps that aren't
+                // pinned (where it'll be after a restart too).
+                let at = self.apps.iter().rposition(|a| a.pinned).map_or(0, |i| i + 1);
+                self.apps.insert(at, app);
                 self.save_pinned();
                 self.dirty = true;
             }
@@ -1547,8 +1555,17 @@ impl Dock {
             } else {
                 own_app_of(h, &path).unwrap_or(path)
             };
-            let found = self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(&id));
-            match found.or_else(|| self.pin_for(h, &id)).map(|i| &mut self.apps[i]) {
+            // Its own pin first, then a pin it belongs under, and only then
+            // an unpinned button of its own: a window that went there once
+            // (it was scanned before its program set its app id, before the
+            // pin's program was known, or before the app was pinned from
+            // Start) moves under the pin rather than staying doubled.
+            let exact = self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(&id));
+            let found = match exact {
+                Some(i) if self.apps[i].pinned => Some(i),
+                _ => self.pin_for(h, &id).or(exact),
+            };
+            match found.map(|i| &mut self.apps[i]) {
                 Some(a) => a.windows.push(h),
                 None => {
                     let mut a = DockApp::new(id.clone(), false);
@@ -3300,6 +3317,12 @@ mod tests {
         assert!(!same_install(discord, r"c:\users\a\appdata\local\discord\app-1.0.9213\crashpad.exe"));
         assert!(!same_install(opera, r"c:\users\a\appdata\local\programs\steam\steam.exe"));
         assert!(!same_install(opera, r"c:\users\a\appdata\local\programs\operabackup\opera.exe"));
+        // Steam's window is its web helper, in a folder below steam.exe.
+        let steam = r"c:\program files (x86)\steam\steam.exe";
+        assert!(same_install(steam, r"c:\program files (x86)\steam\bin\cef\cef.win7x64\steamwebhelper.exe"));
+        // But not a game in its library, whatever it's called.
+        let game = r"c:\program files (x86)\steam\steamapps\common\steamvr\bin\win64\steamtours.exe";
+        assert!(!same_install(steam, game));
         // Nor anything of Windows' own, which all shares one folder.
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
         assert!(!same_install(&format!(r"{windir}\explorer.exe"), &format!(r"{windir}\windows\windows.exe")));

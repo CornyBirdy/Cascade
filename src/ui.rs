@@ -747,7 +747,12 @@ unsafe extern "system" fn own_move_event(
 enum RightClick {
     General,
     App { id: String, name: String, pinned: bool, windows: usize },
-    LauncherApp { target: String, pinned: bool, uninstall: Option<crate::winset::apps::Installed> },
+    LauncherApp {
+        target: String,
+        pinned: bool,
+        uninstall: Option<crate::winset::apps::Installed>,
+        location: Option<String>,
+    },
     Nothing,
 }
 
@@ -778,9 +783,11 @@ fn right_click(hwnd: HWND) {
             let cmd = shell::show_app_menu(hwnd, &name, pinned, windows);
             with_app(|a| a.on_app_cmd(&id, cmd));
         }
-        RightClick::LauncherApp { target, pinned, uninstall } => {
+        RightClick::LauncherApp { target, pinned, uninstall, location } => {
             with_app(|a| a.launcher_menu = true);
-            let cmd = shell::show_pin_menu(hwnd, pinned, uninstall.is_some());
+            let admin = !target.starts_with("cascade");
+            let menu = shell::PinMenu { pinned, admin, uninstall: uninstall.is_some(), file: location.is_some() };
+            let cmd = shell::show_pin_menu(hwnd, &menu);
             // Uninstalling is asked about first (the box needs the app free: not inside `with_app`).
             // The menu stays up behind the question, then goes so the uninstaller is seen.
             let go = match (&cmd, &uninstall) {
@@ -790,6 +797,30 @@ fn right_click(hwnd: HWND) {
             with_app(|a| {
                 a.launcher_menu = false;
                 match cmd {
+                    PinCmd::Open => a.launcher_action(launcher::Action::Launch(target.clone())),
+                    PinCmd::OpenLocation | PinCmd::Properties | PinCmd::CopyPath => {
+                        if let Some(path) = &location {
+                            match cmd {
+                                PinCmd::OpenLocation => {
+                                    a.launcher.hide();
+                                    crate::appwin::launch(&["--files", path]);
+                                }
+                                PinCmd::CopyPath => {
+                                    clipboard::copy(&format!("\"{path}\""));
+                                    a.launcher.hide();
+                                }
+                                _ => unsafe {
+                                    use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
+                                    let _ = SHObjectProperties(
+                                        Some(hwnd),
+                                        SHOP_FILEPATH,
+                                        &windows::core::HSTRING::from(path.as_str()),
+                                        windows::core::PCWSTR::null(),
+                                    );
+                                },
+                            }
+                        }
+                    }
                     PinCmd::TogglePin => a.dock.set_pinned(&target, !pinned),
                     PinCmd::RunAsAdmin => {
                         shell::open_as_admin(&target);
@@ -1711,6 +1742,8 @@ impl App {
         crate::intro::cancel();
         // Windows' own minimise animation back, as it was.
         crate::minanim::release();
+        // Windows' own snapping by moving back, as it was.
+        crate::snapdrag::release();
         crate::winset::stop();
         // Puts any turned-down app's volume back.
         crate::ducker::configure(None);
@@ -4130,7 +4163,8 @@ impl App {
                     let uninstall = t
                         .and_then(|t| self.launcher.app_name(t))
                         .and_then(|name| crate::winset::apps::find_for(&name, &target));
-                    RightClick::LauncherApp { pinned: self.dock.is_pinned(&target), target, uninstall }
+                    let location = t.and_then(|t| self.launcher.file_location(t));
+                    RightClick::LauncherApp { pinned: self.dock.is_pinned(&target), target, uninstall, location }
                 }
                 None => RightClick::Nothing,
             };
@@ -4429,11 +4463,17 @@ impl App {
             launcher::Action::Launch(target) => {
                 self.launcher.hide();
                 // One of Cascade's settings pages (a settings answer in the search).
-                match target.strip_prefix(launcher::SETTINGS_PAGE).and_then(|p| p.parse::<usize>().ok()) {
-                    Some(page) => {
+                // "page#key": the setting's page, and the setting to show on it.
+                let at = target.strip_prefix(launcher::SETTINGS_PAGE).and_then(|p| {
+                    let (page, key) = p.split_once('#').unwrap_or((p, ""));
+                    Some((page.parse::<usize>().ok()?, key.to_string()))
+                });
+                match at {
+                    Some((page, key)) => {
                         self.open_settings();
+                        let cfg = &self.cfg;
                         if let Some(s) = &mut self.settings {
-                            s.show_section(page);
+                            s.show_setting(page, &key, &|k: &str| setting_value(cfg, k));
                         }
                     }
                     None => shell::open(&target),
@@ -4706,6 +4746,20 @@ impl App {
             WM_MOUSEWHEEL => {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
+            }
+            // Back, as in Windows' Settings: the mouse's back button,
+            // Alt+Left, or Backspace (when no text box has the keys).
+            WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
+                s.back(&get);
+                return Some(LRESULT(1));
+            }
+            WM_KEYDOWN if wp.0 == 0x08 => {
+                s.back(&get);
+                return Some(LRESULT(0));
+            }
+            WM_SYSKEYDOWN if wp.0 == 0x25 => {
+                s.back(&get);
+                return Some(LRESULT(0));
             }
             WM_CTLCOLOREDIT => unsafe {
                 let hdc = HDC(wp.0 as *mut _);

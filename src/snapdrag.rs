@@ -32,10 +32,11 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::core::w;
+use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
@@ -45,8 +46,76 @@ static ON: AtomicBool = AtomicBool::new(true);
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
 static PREVIEW: AtomicIsize = AtomicIsize::new(0);
 
+/// Windows' own snapping by moving ("docking") is switched off for the
+/// session while Cascade's runs (see `take_over_docking`).
+static TOOK_DOCKING: AtomicBool = AtomicBool::new(false);
+
 pub fn configure(on: bool) {
     ON.store(on, Ordering::Relaxed);
+    take_over_docking(on && crate::shellmode::active());
+}
+
+/// Puts Windows' own snapping by moving back as it was (Cascade is closing).
+pub fn release() {
+    take_over_docking(false);
+}
+
+/// Windows' own snapping by moving (`SPI_GETDOCKMOVING`): None if it can't
+/// be read.
+fn docking() -> Option<bool> {
+    let mut on = BOOL(0);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDOCKMOVING,
+            0,
+            Some(&mut on as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+    .then_some(on.as_bool())
+}
+
+fn set_docking(on: bool) {
+    unsafe {
+        // The value goes in both places (the documentation and Windows
+        // itself disagree on which it reads), and for the running session
+        // only (no SPIF_UPDATEINIFILE): signing out or restarting brings back
+        // what's saved whatever happens to Cascade.
+        let _ = SystemParametersInfoW(SPI_SETDOCKMOVING, on as u32, Some(on as usize as *mut c_void), SPIF_SENDCHANGE);
+    }
+}
+
+/// Whether the saved setting is on: what to put back, even if a Cascade that
+/// crashed left the session's copy off. Missing means Windows' default (on).
+fn saved_docking() -> bool {
+    crate::winset::reg_text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "DockMoving").is_none_or(|v| v.trim() != "0")
+}
+
+/// While a window is dragged slowly towards an edge another screen sits
+/// against, Windows holds the pointer at that edge so its own snapping can
+/// catch it there: only a quick flick gets through to the next screen.
+/// Cascade snaps windows itself in shell mode (with a wider catch at such
+/// edges), so Windows' snapping by moving is switched off while it does
+/// (`on`), and the pointer runs straight on. Off again: back as saved.
+fn take_over_docking(on: bool) {
+    if on == TOOK_DOCKING.load(Ordering::Relaxed) {
+        return;
+    }
+    if on {
+        if docking().unwrap_or(false) || saved_docking() {
+            set_docking(false);
+            TOOK_DOCKING.store(true, Ordering::Relaxed);
+            config::log(&format!(
+                "snap: Windows' own snapping by moving off while Cascade's runs (now {:?}); it held the pointer at edges between screens",
+                docking()
+            ));
+        }
+    } else {
+        set_docking(saved_docking());
+        TOOK_DOCKING.store(false, Ordering::Relaxed);
+        config::log(&format!("snap: Windows' own snapping by moving back as saved (now {:?})", docking()));
+    }
 }
 
 /// Where a window dropped at the pointer goes.
@@ -62,14 +131,14 @@ enum Zone {
     /// The top or bottom half of a portrait screen.
     TopHalf,
     BottomHalf,
-    /// A part of one of the snap layouts.
-    Layout,
+    /// Part `.1` of snap layout `.0`.
+    Layout(usize, usize),
 }
 
 /// The snap layouts: each a set of parts (x, y, w, h as shares of the screen),
 /// as they are on a wide screen. A portrait screen has them turned on their
 /// side (`part`).
-const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
+pub(crate) const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
     &[(0.0, 0.0, 2.0 / 3.0, 1.0), (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0)],
     &[(0.0, 0.0, 1.0 / 3.0, 1.0), (1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0), (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0)],
@@ -85,17 +154,13 @@ const STRIP_TOP: f32 = 10.0;
 
 /// Part `cell` of layout `l` on a screen that's `tall` or not: on a portrait
 /// screen the layout is turned on its side, so side-by-side parts stack.
-fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
+pub(crate) fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = LAYOUTS[l][cell];
-    if tall {
-        (y, x, h, w)
-    } else {
-        (x, y, w, h)
-    }
+    if tall { (y, x, h, w) } else { (x, y, w, h) }
 }
 
 /// A layout's picture: wide, or tall on a portrait screen.
-fn thumb(tall: bool) -> (f32, f32) {
+pub(crate) fn thumb(tall: bool) -> (f32, f32) {
     if tall {
         (THUMB.1, THUMB.0)
     } else {
@@ -134,7 +199,7 @@ fn cell_at(p: POINT, strip: RECT, k: f32, tall: bool) -> Option<(usize, usize)> 
 }
 
 /// Where part `cell` of layout `l` is on a screen whose free area is `work`.
-fn cell_target(l: usize, cell: usize, work: RECT, tall: bool) -> RECT {
+pub(crate) fn cell_target(l: usize, cell: usize, work: RECT, tall: bool) -> RECT {
     let (x, y, w, h) = part(l, cell, tall);
     let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
     let r = |v: f32| v.round() as i32;
@@ -167,7 +232,7 @@ struct Strip {
 type Drawn = (RECT, f32, Option<(usize, usize)>);
 
 /// Each layout part's place in `Strip::glow`.
-fn cells() -> impl Iterator<Item = (usize, usize)> {
+pub(crate) fn cells() -> impl Iterator<Item = (usize, usize)> {
     LAYOUTS.iter().enumerate().flat_map(|(l, c)| (0..c.len()).map(move |c| (l, c)))
 }
 
@@ -318,7 +383,7 @@ impl Drop for Strip {
 }
 
 /// A screen's scaling.
-fn scale_of(m: RECT) -> f32 {
+pub(crate) fn scale_of(m: RECT) -> f32 {
     let mut dpi = (96u32, 96u32);
     unsafe {
         let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(
@@ -408,7 +473,25 @@ fn target(zone: Zone, work: RECT) -> RECT {
         Zone::BottomRight => RECT { left: mx, top: my, ..work },
         Zone::TopHalf => side(work, true, true),
         Zone::BottomHalf => side(work, false, true),
-        Zone::Layout => work,
+        Zone::Layout(..) => work,
+    }
+}
+
+/// The rest of the screen once a window has gone to `zone` there (whose free
+/// area is `work`): the places Snap Assist offers to fill with other windows.
+/// Nothing for a maximised window.
+fn rest(zone: Zone, work: RECT, tall: bool) -> Vec<RECT> {
+    let corners = [Zone::TopLeft, Zone::TopRight, Zone::BottomLeft, Zone::BottomRight];
+    match zone {
+        Zone::Top => Vec::new(),
+        Zone::Left => vec![target(Zone::Right, work)],
+        Zone::Right => vec![target(Zone::Left, work)],
+        Zone::TopHalf => vec![target(Zone::BottomHalf, work)],
+        Zone::BottomHalf => vec![target(Zone::TopHalf, work)],
+        Zone::Layout(l, c) => {
+            (0..LAYOUTS[l].len()).filter(|&i| i != c).map(|i| cell_target(l, i, work, tall)).collect()
+        }
+        corner => corners.into_iter().filter(|&z| z != corner).map(|z| target(z, work)).collect(),
     }
 }
 
@@ -557,21 +640,98 @@ impl Preview {
     }
 }
 
+/// Windows' "Snap windows" switch (Settings > System > Multitasking): off,
+/// nothing snaps, by dragging or otherwise.
+pub(crate) fn snapping_on() -> bool {
+    crate::winset::system::get("win_snap").is_none_or(|v| v == "true")
+}
+
+/// Windows' "Show snap layouts when I drag a window to the top of my screen".
+fn snap_bar_on() -> bool {
+    advanced_dword("EnableSnapBar").is_none_or(|v| v != 0)
+}
+
+/// A number from Explorer's Advanced settings (where Windows keeps its snap switches).
+pub(crate) fn advanced_dword(value: &str) -> Option<u32> {
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    crate::winset::reg_dword(windows::Win32::System::Registry::HKEY_CURRENT_USER, key, value)
+}
+
+/// The mouse button that drags windows: the left one, unless the buttons
+/// are swapped for the left hand.
+pub(crate) fn drag_button() -> i32 {
+    if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON.0 as i32
+    } else {
+        VK_LBUTTON.0 as i32
+    }
+}
+
+/// `p` as WM_NCHITTEST's LPARAM (screen coordinates, signed 16 bits each).
+pub(crate) fn point_param(p: POINT) -> LPARAM {
+    LPARAM(((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as i32 as isize)
+}
+
+/// What window `w` says is under the pointer at `p` (WM_NCHITTEST), if it
+/// answers within a moment.
+pub(crate) fn hit_test(w: HWND, p: POINT) -> Option<i32> {
+    let mut r = 0usize;
+    let ok =
+        unsafe { SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), point_param(p), SMTO_ABORTIFHUNG, 150, Some(&mut r)) };
+    (ok.0 != 0).then_some(r as i16 as i32)
+}
+
+/// Whether the drag of `w` under way took hold of one of its edges (it's
+/// being resized) rather than its title bar: the edge stays under the pointer
+/// as it's dragged, so the window still says so. None if it doesn't answer.
+fn grabbed_edge(w: HWND) -> Option<bool> {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    // HTSIZE (4) and HTLEFT (10) to HTBOTTOMRIGHT (17).
+    hit_test(w, p).map(|ht| matches!(ht, 4 | 10..=17))
+}
+
 /// A window began to move or be resized (EVENT_SYSTEM_MOVESIZESTART).
+///
+/// A maximised window dragged by its title bar comes out of maximised as it
+/// moves: it's followed from then on, once the pointer has left the top of
+/// the screen (where it started), so it can be snapped too. Whether it's being
+/// moved or resized is asked of the window (what's under the pointer); a
+/// window coming out of maximised or out of a snapped place changes size as
+/// it's moved, so its size alone can't tell.
 pub fn on_start(window: HWND) {
+    // Any window on the move puts away suggestions for the last snap.
+    crate::snapassist::dismiss();
     if !ON.load(Ordering::Relaxed) || !crate::shellmode::active() || FOLLOWING.swap(true, Ordering::AcqRel) {
         return;
     }
     let resizable = unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 };
-    if !resizable || unsafe { IsZoomed(window).as_bool() } {
+    if !resizable || !snapping_on() {
         FOLLOWING.store(false, Ordering::Release);
         return;
     }
-    let start = window_rect(window);
+    let began_zoomed = unsafe { IsZoomed(window).as_bool() };
     let window = window.0 as isize;
     std::thread::spawn(move || {
         let w = HWND(window as *mut c_void);
+        // Asked here, not on the UI thread: a slow window holds up only this.
+        let edge = grabbed_edge(w);
+        if edge == Some(true) {
+            FOLLOWING.store(false, Ordering::Release);
+            return;
+        }
+        let bar = snap_bar_on();
+        let button = drag_button();
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+        // Where it was as it began to move (out of maximised: as it came out).
+        let mut start: Option<RECT> = None;
+        let mut last = window_rect(w);
+        let mut resized = 0;
+        // Zones count once the pointer has been clear of them all (at once
+        // for a window that wasn't maximised).
+        let mut armed = !began_zoomed;
         let mut zone: Option<(Zone, RECT)> = None;
         let mut strip: Option<Strip> = None;
         let mut strip_on = false;
@@ -579,9 +739,26 @@ pub fn on_start(window: HWND) {
         let animate = crate::snapanim::enabled();
         let mut tick = std::time::Instant::now();
         // Until the button is let go (moving or resizing ends with it).
-        while unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0 {
-            // Its size changing means it's being resized, not moved: nothing to snap.
-            if size(window_rect(w)) != size(start) {
+        while unsafe { GetAsyncKeyState(button) } as u16 & 0x8000 != 0 {
+            let pause = std::time::Duration::from_millis(if animate { 8 } else { 16 });
+            // Still maximised: it hasn't been pulled out yet.
+            if unsafe { IsZoomed(w).as_bool() } {
+                std::thread::sleep(pause);
+                tick = std::time::Instant::now();
+                continue;
+            }
+            let from = *start.get_or_insert_with(|| window_rect(w));
+            let was = last;
+            last = window_rect(w);
+            if size(last) != size(was) {
+                resized += 1;
+            }
+            // Its size changing means it's being resized, not moved, and
+            // there's nothing to snap: at once if the window didn't say what
+            // was grabbed, else if it keeps changing (a window that sizes
+            // itself from edges of its own). Coming out of a snapped place,
+            // or onto a screen of another scaling, it changes once.
+            if (edge.is_none() && size(last) != size(from)) || resized >= 3 {
                 break;
             }
             let dt = tick.elapsed().as_secs_f32().min(0.05);
@@ -594,18 +771,19 @@ pub fn on_start(window: HWND) {
                 .and_then(|(m, work)| zone_at(p, m, bands(p, m, scale_of(m))).map(|z| (z, target(z, work))));
             // Near the top, away from the corners: the layouts drop down, and
             // stay while the pointer's over them.
+            let mut near_top = false;
             if let Some((m, work)) = screen_at(p) {
                 let k = scale_of(m);
                 let sr = strip_rect(m, k);
                 let fx = (p.x - m.left) as f32 / (m.right - m.left).max(1) as f32;
-                let near_top = p.y <= m.top + (24.0 * k) as i32 && (0.2..0.8).contains(&fx);
+                near_top = p.y <= m.top + (24.0 * k) as i32 && (0.2..0.8).contains(&fx);
                 let over = p.x >= sr.left - 20 && p.x < sr.right + 20 && p.y < sr.bottom + (24.0 * k) as i32;
-                strip_on = near_top || (strip_on && over);
+                strip_on = bar && armed && (near_top || (strip_on && over));
                 if strip_on {
                     let tall = portrait(m);
                     let lit = cell_at(p, sr, k, tall);
                     if let Some((l, c)) = lit {
-                        now = Some((Zone::Layout, cell_target(l, c, work, tall)));
+                        now = Some((Zone::Layout(l, c), cell_target(l, c, work, tall)));
                     }
                     if strip.is_none() {
                         strip = Strip::new();
@@ -617,17 +795,21 @@ pub fn on_start(window: HWND) {
                     s.show(None, None, dt, animate);
                 }
             }
+            if !armed {
+                armed = now.is_none() && !near_top;
+                now = None;
+            }
             zone = now;
             preview.tick(zone.map(|z| z.1), crate::shellmode::visible_rect(w), dt, animate);
-            std::thread::sleep(std::time::Duration::from_millis(if animate { 8 } else { 16 }));
+            std::thread::sleep(pause);
         }
         drop(strip);
         preview.hide();
-        if let Some((z, to)) = zone {
+        if let (Some((z, to)), Some(from)) = (zone, start) {
             // Give Windows a moment: if it snapped the window itself, leave it so.
             std::thread::sleep(std::time::Duration::from_millis(60));
             let now = window_rect(w);
-            let windows_did = unsafe { IsZoomed(w).as_bool() } || size(now) != size(start);
+            let windows_did = unsafe { IsZoomed(w).as_bool() } || size(now) != size(last);
             if !windows_did {
                 if z == Zone::Top {
                     unsafe {
@@ -636,15 +818,26 @@ pub fn on_start(window: HWND) {
                 } else {
                     let mut list = snapped();
                     list.retain(|e| e.0 != window);
-                    list.push((window, start, to));
+                    list.push((window, from, to));
                     drop(list);
                     crate::snapanim::glide(w, to);
+                    // Snap Assist: other windows for the rest of the screen.
+                    if let Some((m, work)) =
+                        screen_at(POINT { x: (to.left + to.right) / 2, y: (to.top + to.bottom) / 2 })
+                    {
+                        crate::snapassist::offer(w, to, rest(z, work, portrait(m)));
+                    }
                 }
                 config::log(&format!("snap: dragged to {z:?}"));
             }
         }
         FOLLOWING.store(false, Ordering::Release);
     });
+}
+
+/// Whether a window is being dragged right now (by its title bar).
+pub(crate) fn dragging() -> bool {
+    FOLLOWING.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -672,6 +865,19 @@ mod tests {
         let p = POINT { x: strip.left + (x + cw / 2.0) as i32, y: strip.top + (y + ch / 2.0) as i32 };
         assert_eq!(cell_at(p, strip, 1.0, false), Some((5, 3)));
         assert_eq!(cell_at(POINT { x: strip.left + 2, y: strip.top + 2 }, strip, 1.0, false), None);
+    }
+
+    #[test]
+    fn the_rest_of_the_screen() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(rest(Zone::Left, work, false), vec![RECT { left: 960, top: 0, right: 1920, bottom: 1032 }]);
+        assert!(rest(Zone::Top, work, false).is_empty());
+        let q = rest(Zone::TopLeft, work, false);
+        assert_eq!(q.len(), 3);
+        assert!(!q.contains(&target(Zone::TopLeft, work)));
+        // Thirds: the middle one taken, the outer two left.
+        let t = rest(Zone::Layout(2, 1), work, false);
+        assert_eq!(t, vec![cell_target(2, 0, work, false), cell_target(2, 2, work, false)]);
     }
 
     #[test]

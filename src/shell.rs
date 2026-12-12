@@ -844,25 +844,58 @@ pub fn show_app_menu(hwnd: HWND, name: &str, pinned: bool, windows: usize) -> Ap
 #[derive(Clone, Copy, PartialEq)]
 pub enum PinCmd {
     None,
+    Open,
     TogglePin,
     RunAsAdmin,
+    OpenLocation,
+    CopyPath,
+    Properties,
     Uninstall,
 }
 
-/// Right-click menu for an app in the launcher (`uninstall`: it can be uninstalled from here).
-pub fn show_pin_menu(hwnd: HWND, pinned: bool, uninstall: bool) -> PinCmd {
+/// What an app in the launcher can do (the right-click menu shows only these).
+pub struct PinMenu {
+    pub pinned: bool,
+    /// Windows' programs: run as administrator, uninstall.
+    pub admin: bool,
+    pub uninstall: bool,
+    /// The program's file is known: Open file location, Copy path, Properties.
+    pub file: bool,
+}
+
+/// Right-click menu for an app in the launcher.
+pub fn show_pin_menu(hwnd: HWND, m: &PinMenu) -> PinCmd {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return PinCmd::None };
-        let _ = AppendMenuW(menu, MF_STRING, 1, if pinned { w!("Unpin from taskbar") } else { w!("Pin to taskbar") });
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Run as administrator"));
-        if uninstall {
+        let sep = || {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Uninstall"));
+        };
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Open"));
+        if m.admin {
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Run as administrator"));
+        }
+        sep();
+        let _ = AppendMenuW(menu, MF_STRING, 2, if m.pinned { w!("Unpin from taskbar") } else { w!("Pin to taskbar") });
+        if m.file {
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("Open file location"));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Copy path"));
+        }
+        if m.uninstall {
+            sep();
+            let _ = AppendMenuW(menu, MF_STRING, 7, w!("Uninstall"));
+        }
+        if m.file {
+            sep();
+            let _ = AppendMenuW(menu, MF_STRING, 6, w!("Properties"));
         }
         match track(hwnd, menu) {
-            1 => PinCmd::TogglePin,
-            2 => PinCmd::RunAsAdmin,
-            3 => PinCmd::Uninstall,
+            1 => PinCmd::Open,
+            2 => PinCmd::TogglePin,
+            3 => PinCmd::RunAsAdmin,
+            4 => PinCmd::OpenLocation,
+            5 => PinCmd::CopyPath,
+            6 => PinCmd::Properties,
+            7 => PinCmd::Uninstall,
             _ => PinCmd::None,
         }
     }

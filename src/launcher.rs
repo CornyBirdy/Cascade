@@ -193,6 +193,42 @@ unsafe fn scan() -> Result<Vec<AppEntry>> {
     Ok(out)
 }
 
+/// The file behind a Start entry (`target` as `AppEntry` has it): a shortcut's
+/// program, a program's own path, or, for an AppsFolder entry, the Start Menu
+/// shortcut of that name. Only a path that exists comes back.
+pub fn file_location(target: &str, name: &str) -> Option<String> {
+    use std::path::Path;
+    if target.starts_with("cascade") {
+        return None;
+    }
+    let exists = |p: &str| Path::new(p).exists().then(|| p.to_string());
+    let from_link = |lnk: &str| -> Option<String> {
+        unsafe { crate::shellmode::link_target(Path::new(lnk)) }.and_then(|t| exists(&t)).or_else(|| exists(lnk))
+    };
+    if !target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+        return if target.to_ascii_lowercase().ends_with(".lnk") { from_link(target) } else { exists(target) };
+    }
+    let id = &target[17..];
+    // `{known folder GUID}\rest`: a program in Program Files and the like.
+    if let Some((guid, rest)) = id.strip_prefix('{').and_then(|r| r.split_once("}\\")) {
+        if let Ok(g) = windows::core::GUID::try_from(format!("{{{guid}}}").as_str()) {
+            unsafe {
+                if let Ok(dir) = SHGetKnownFolderPath(&g, KF_FLAG_DEFAULT, None) {
+                    let dir = take(dir);
+                    if let Some(p) = exists(&format!("{}\\{rest}", dir.trim_end_matches('\\'))) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = exists(id) {
+        return Some(p);
+    }
+    // The entry's shortcut in the Start Menu folders.
+    start_folder_shortcuts().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).and_then(|(_, lnk)| from_link(&lnk))
+}
+
 /// Every shortcut under the per-user and all-users Start Menu\Programs
 /// folders: (display name, path of the .lnk).
 fn start_folder_shortcuts() -> Vec<(String, String)> {
@@ -937,6 +973,15 @@ impl Launcher {
         }
     }
 
+    /// Where the program behind an Apps entry is: its .exe, or else the
+    /// shortcut itself (None for Cascade's own apps and Store apps, which
+    /// have no file to show).
+    pub fn file_location(&self, t: Target) -> Option<String> {
+        let target = self.app_target(t)?;
+        let name = self.app_name(t).unwrap_or_default();
+        file_location(&target, &name)
+    }
+
     fn icon_id<'a>(&'a self, target: &'a str) -> &'a str {
         // Cascade's own apps each have their own icon (see `appicons`).
         const ICONS: [(&str, &str); 12] = [
@@ -1091,11 +1136,12 @@ impl Launcher {
         let settings: Vec<Answer> = if self.searching() {
             crate::settings::find(&self.query)
                 .into_iter()
-                .map(|(title, page_name, page)| Answer {
+                .map(|(title, trail, page, key)| Answer {
                     kind: smart::Kind::Setting,
                     title,
-                    detail: format!("Settings \u{203a} {page_name}"),
-                    run: smart::Run::Open(format!("{SETTINGS_PAGE}{page}")),
+                    detail: format!("Settings \u{203a} {trail}"),
+                    // The page, and the setting to show on it.
+                    run: smart::Run::Open(format!("{SETTINGS_PAGE}{page}#{key}")),
                 })
                 .collect()
         } else {
