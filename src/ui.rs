@@ -1711,6 +1711,8 @@ impl App {
         crate::intro::cancel();
         // Windows' own minimise animation back, as it was.
         crate::minanim::release();
+        // Windows' own snapping by moving back, as it was.
+        crate::snapdrag::release();
         crate::winset::stop();
         // Puts any turned-down app's volume back.
         crate::ducker::configure(None);

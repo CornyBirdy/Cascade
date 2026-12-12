@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-12
+
+**Fixed**
+- **The pointer stuck at the edge between screens while dragging a window slowly** (shell mode, untested on Windows): Windows holds the pointer at an edge another screen sits against while a window is dragged, so its own snapping can catch it there, and only a quick flick got through to the next screen. Cascade snaps windows itself in shell mode (and already catches the pointer a little further in at such edges), so it now switches Windows' own snapping by moving off for the session while Cascade's snapping is on, and the pointer runs straight on at any speed. Windows' setting is only changed for the running session and is put back as saved when Cascade closes or its snapping is turned off (signing out puts it back too). A maximised window dragged out by its title bar now snaps with Cascade's snapping too, since Windows' no longer does it. `cascade.log` has a "snap: Windows' own snapping by moving" line when it's switched.
+
 ## 2026-12-11
 
 **Added**

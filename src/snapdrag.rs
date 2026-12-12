@@ -32,9 +32,10 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use windows::core::w;
+use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -45,8 +46,76 @@ static ON: AtomicBool = AtomicBool::new(true);
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
 static PREVIEW: AtomicIsize = AtomicIsize::new(0);
 
+/// Windows' own snapping by moving ("docking") is switched off for the
+/// session while Cascade's runs (see `take_over_docking`).
+static TOOK_DOCKING: AtomicBool = AtomicBool::new(false);
+
 pub fn configure(on: bool) {
     ON.store(on, Ordering::Relaxed);
+    take_over_docking(on && crate::shellmode::active());
+}
+
+/// Puts Windows' own snapping by moving back as it was (Cascade is closing).
+pub fn release() {
+    take_over_docking(false);
+}
+
+/// Windows' own snapping by moving (`SPI_GETDOCKMOVING`): None if it can't
+/// be read.
+fn docking() -> Option<bool> {
+    let mut on = BOOL(0);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETDOCKMOVING,
+            0,
+            Some(&mut on as *mut BOOL as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok()
+    .then_some(on.as_bool())
+}
+
+fn set_docking(on: bool) {
+    unsafe {
+        // The value goes in both places (the documentation and Windows
+        // itself disagree on which it reads), and for the running session
+        // only (no SPIF_UPDATEINIFILE): signing out or restarting brings back
+        // what's saved whatever happens to Cascade.
+        let _ = SystemParametersInfoW(SPI_SETDOCKMOVING, on as u32, Some(on as usize as *mut c_void), SPIF_SENDCHANGE);
+    }
+}
+
+/// Whether the saved setting is on: what to put back, even if a Cascade that
+/// crashed left the session's copy off. Missing means Windows' default (on).
+fn saved_docking() -> bool {
+    crate::winset::reg_text(HKEY_CURRENT_USER, "Control Panel\\Desktop", "DockMoving").is_none_or(|v| v.trim() != "0")
+}
+
+/// While a window is dragged slowly towards an edge another screen sits
+/// against, Windows holds the pointer at that edge so its own snapping can
+/// catch it there: only a quick flick gets through to the next screen.
+/// Cascade snaps windows itself in shell mode (with a wider catch at such
+/// edges), so Windows' snapping by moving is switched off while it does
+/// (`on`), and the pointer runs straight on. Off again: back as saved.
+fn take_over_docking(on: bool) {
+    if on == TOOK_DOCKING.load(Ordering::Relaxed) {
+        return;
+    }
+    if on {
+        if docking().unwrap_or(false) || saved_docking() {
+            set_docking(false);
+            TOOK_DOCKING.store(true, Ordering::Relaxed);
+            config::log(&format!(
+                "snap: Windows' own snapping by moving off while Cascade's runs (now {:?}); it held the pointer at edges between screens",
+                docking()
+            ));
+        }
+    } else {
+        set_docking(saved_docking());
+        TOOK_DOCKING.store(false, Ordering::Relaxed);
+        config::log(&format!("snap: Windows' own snapping by moving back as saved (now {:?})", docking()));
+    }
 }
 
 /// Where a window dropped at the pointer goes.
@@ -87,20 +156,12 @@ const STRIP_TOP: f32 = 10.0;
 /// screen the layout is turned on its side, so side-by-side parts stack.
 fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = LAYOUTS[l][cell];
-    if tall {
-        (y, x, h, w)
-    } else {
-        (x, y, w, h)
-    }
+    if tall { (y, x, h, w) } else { (x, y, w, h) }
 }
 
 /// A layout's picture: wide, or tall on a portrait screen.
 fn thumb(tall: bool) -> (f32, f32) {
-    if tall {
-        (THUMB.1, THUMB.0)
-    } else {
-        THUMB
-    }
+    if tall { (THUMB.1, THUMB.0) } else { THUMB }
 }
 
 /// The strip of layouts on a screen `m` at scale `k`: (x, y, w, h) in pixels.
@@ -563,15 +624,20 @@ pub fn on_start(window: HWND) {
         return;
     }
     let resizable = unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 };
-    if !resizable || unsafe { IsZoomed(window).as_bool() } {
+    if !resizable {
         FOLLOWING.store(false, Ordering::Release);
         return;
     }
-    let start = window_rect(window);
+    // A maximised window comes out of it once it's dragged a little way: its
+    // size from then on is the one to keep an eye on. (Windows' own snapping
+    // by moving is off, so nothing else would snap it.)
+    let zoomed = unsafe { IsZoomed(window).as_bool() };
+    let mut start = window_rect(window);
     let window = window.0 as isize;
     std::thread::spawn(move || {
         let w = HWND(window as *mut c_void);
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+        let mut waiting = zoomed;
         let mut zone: Option<(Zone, RECT)> = None;
         let mut strip: Option<Strip> = None;
         let mut strip_on = false;
@@ -580,6 +646,15 @@ pub fn on_start(window: HWND) {
         let mut tick = std::time::Instant::now();
         // Until the button is let go (moving or resizing ends with it).
         while unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0 {
+            if waiting {
+                // Still maximised: not out of it yet (or only clicked).
+                if unsafe { IsZoomed(w).as_bool() } {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    continue;
+                }
+                waiting = false;
+                start = window_rect(w);
+            }
             // Its size changing means it's being resized, not moved: nothing to snap.
             if size(window_rect(w)) != size(start) {
                 break;
