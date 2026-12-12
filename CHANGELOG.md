@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-12
+
+**Fixed**
+- **Open apps really go under their pins now** (untested on Windows): the dock still showed some apps twice. A window that had once got a button of its own (because it opened before its program gave it the app's id, before the pin's program was known, or before you pinned the app from Start) stayed on that button for good, even once it matched the pin. Each window is now checked against the pins every time the dock looks, so it moves under its pin and the extra button goes. Steam is matched too: its window belongs to `steamwebhelper.exe` in a folder below `steam.exe`, and Steam's Start entry names its program only through Windows' made-up id for it, which the dock now reads. Games in a Steam library never go under the Steam pin. Pinning an app from Start puts the pin with the other pins, not after the open apps.
+
 ## 2026-12-11
 
 **Added**
