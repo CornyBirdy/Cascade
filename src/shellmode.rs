@@ -1385,6 +1385,8 @@ pub fn shutdown(main: HWND) {
     }
     crate::wallpaper::release();
     hide_minimized(false);
+    // Explorer's box for other apps' Open with again (the next copy, if any, takes it back).
+    crate::openwithhost::stand_in(false);
     // Every screen gets its whole area back. Here and now (Cascade is about
     // to exit), and quietly: whoever is the shell next sets its own.
     reserved().clear();
