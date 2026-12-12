@@ -5035,10 +5035,41 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let _ = ScreenToClient(hwnd, &mut pt);
             let k = appwin::scale(hwnd);
             let (x, y) = (pt.x as f32 / k, pt.y as f32 / k);
+            // The maximise button says what it is, so the snap layouts show
+            // on it (Windows' own, or Cascade's as the shell). Its mouse
+            // messages then come as non-client ones, below.
+            if appwin::caption_at(x, y, appwin::client(hwnd).0, CAP_H) == Some(1) {
+                return LRESULT(HTMAXBUTTON as isize);
+            }
             if (0.0..TABS_H).contains(&y) && with(|s| s.hit(x, y)).flatten().is_none() {
                 return LRESULT(HTCAPTION as isize);
             }
         }
+        WM_NCMOUSEMOVE if wp.0 as u32 == HTMAXBUTTON => {
+            with(|s| s.set_hover(Some(Hit::Caption(1))));
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut t);
+            return LRESULT(0);
+        }
+        0x02A2 => {
+            // WM_NCMOUSELEAVE: off the maximise button.
+            with(|s| {
+                if s.hovered == Some(Hit::Caption(1)) {
+                    s.set_hover(None);
+                }
+            });
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
+            // Pressed as it goes down, as the other caption buttons are.
+            appwin::caption_press(hwnd, 1);
+            return LRESULT(0);
+        }
+        WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => return LRESULT(0),
         WM_SIZE | WM_DPICHANGED => {
             with(|s| {
                 s.place_boxes();

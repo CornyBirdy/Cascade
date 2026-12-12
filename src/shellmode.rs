@@ -1350,6 +1350,8 @@ pub fn init(instance: HINSTANCE, main: HWND) {
     }
     register_hotkeys(main);
     crate::snapdrag::create(instance);
+    // Explorer's snap layouts on the maximise button: Cascade's own, as the shell.
+    crate::snapflyout::start();
     signal_ready();
     ensure_guard();
     trial();
@@ -2257,7 +2259,7 @@ fn quarter(work: RECT, left: bool, top: bool) -> RECT {
 
 /// Notes where `h` was before its first snap (kept while it moves between
 /// snapped places), and where it's going now.
-fn remember(h: HWND, target: RECT) {
+pub(crate) fn remember(h: HWND, target: RECT) {
     let key = h.0 as isize;
     let mut list = snapped();
     let resnap = list.iter().any(|e| e.0 == key && near(visible_rect(h), e.2));
@@ -2401,8 +2403,19 @@ fn snap_basic(dir: Snap) {
             } else {
                 crate::snapanim::glide(h, target);
             }
+            // Snap Assist: other windows for the other half (as Windows offers after Win+Left or Right).
+            if let Some(on) = screens().into_iter().find(|s| within(target, s.work)) {
+                let tall = portrait(on.all);
+                let other = [true, false].into_iter().map(|f| side(on.work, f, tall)).find(|&r| r != target);
+                crate::snapassist::offer(h, target, other.into_iter().collect());
+            }
         }
     }
+}
+
+/// Whether `r` lies within `work`.
+fn within(r: RECT, work: RECT) -> bool {
+    r.left >= work.left && r.top >= work.top && r.right <= work.right && r.bottom <= work.bottom
 }
 
 /// Win+Shift+Left / Right: the window in front to the next screen that way,

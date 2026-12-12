@@ -4,6 +4,16 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-12
+
+**Added**
+- **Snap layouts on the maximise button, as the shell** (untested on Windows): rest the pointer on a window's maximise button and the snap layouts drop down under it (halves, thirds, two thirds and one, a wide middle, a half and two quarters, quarters); click a part and the window takes it. Windows' own flyout is drawn by Explorer, so with Cascade as the shell it never came; Cascade now shows its own. It works on any window whose maximise button tells Windows what it is (normal windows, browsers and apps that support snap layouts, Cascade's Files); admin windows are left alone. It follows Windows' *Show snap layouts when I hover over a window's maximise button* switch.
+- **Snap suggestions, as the shell** (untested on Windows): after a window snaps into part of the screen (dragged to an edge, corner or one of the layouts at the top, picked on the maximise button, or Win+Left/Right), the rest of the screen shows your other windows with live pictures, icons and titles. Click one and it glides into that place, then the next empty place is offered. Esc, a click anywhere else, or moving the snapped window puts them away. Places another window already fills are skipped. Like the layouts, Windows' Snap Assist is Explorer's and didn't exist with Cascade as the shell. It follows Windows' *When I snap a window, suggest what I can snap next to it* switch.
+
+**Fixed**
+- **The snap layouts at the top of the screen show every time** (untested on Windows): dragging a maximised window out by its title bar never snapped (no layouts, no edges), and neither did a window that changed size as it was dragged (out of a place Windows snapped it to, or onto a screen of another scaling), because Cascade took any change of size for a resize. Cascade now asks the window whether its title bar or an edge was grabbed. A maximised window can be snapped once it's been pulled away from the top of the screen. Snapping also works with the mouse buttons swapped, and follows Windows' *Snap windows* and *Show snap layouts when I drag a window to the top of my screen* switches.
+- **Files' maximise button shows the snap layouts**: it now tells Windows it's a maximise button, so Windows' own snap layouts appear on it when Explorer is the shell, and Cascade's do when Cascade is.
+
 ## 2026-12-11
 
 **Added**
