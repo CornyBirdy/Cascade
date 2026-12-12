@@ -2,7 +2,13 @@
 
 What changed in Cascade, newest first. Every push to the main branch is built and
 published as a release (`build-N`), and its notes are the top section of this file.
-Settings > Updates > What's new opens the list.
+Settings > Cascade > Updates > What's new opens the list.
+
+## 2026-12-12
+
+**Changed**
+- **Settings has sub-menus, as Windows' Settings does** (untested on Windows): the sidebar is down from 22 pages to Home and 7 categories (Personalisation, Desktop, System, Network & devices, Apps & gaming, Privacy & security, Cascade). Each category opens a list of pages, and long pages are split into smaller ones you go into (Taskbar > Other screens, Display > Night light, Sound > Auto ducker, Network & internet > IP and DNS...), instead of "More options" folds. Breadcrumbs over each page show where you are and can be clicked; the back arrow, the mouse's back button, Alt+Left or Backspace go up a level, back to where you were scrolled. Every setting is still there, each on exactly one page.
+- **Search shows where a setting lives**: results are grouped under where they are ("System > Display > Night light"); click a heading to open that page, or click a result's card (not its switch) to go to the setting on its page, scrolled to and lit up for a moment. Settings answers in Start's search open the right page at the setting too, and Windows' own `ms-settings:` links land on the matching page (Mouse, Night light, Proxy, Default apps...).
 
 ## 2026-12-12
 

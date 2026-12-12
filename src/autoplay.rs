@@ -272,7 +272,7 @@ fn parse_choices(text: &str) -> Vec<(String, Action)> {
 }
 
 fn write_choices(list: &[(String, Action)]) -> String {
-    let mut out = String::from("# AutoPlay choices made with \"Always do this\" (Settings > Windows & keys forgets them).\n");
+    let mut out = String::from("# AutoPlay choices made with \"Always do this\" (Settings > Network & devices > AutoPlay forgets them).\n");
     for (k, a) in list {
         out.push_str(&format!("{k} = {}\n", a.key()));
     }

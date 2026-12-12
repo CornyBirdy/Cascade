@@ -251,6 +251,8 @@ pub struct Measure {
     dw: IDWriteFactory,
     pub body: IDWriteTextFormat,
     pub small: IDWriteTextFormat,
+    /// As `Fonts::big` (page titles).
+    pub big: IDWriteTextFormat,
 }
 
 impl Measure {
@@ -259,7 +261,8 @@ impl Measure {
             let dw: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let body = text_format(&dw, 13.0, DWRITE_FONT_WEIGHT_NORMAL)?;
             let small = text_format(&dw, 11.0, DWRITE_FONT_WEIGHT_NORMAL)?;
-            Ok(Self { dw, body, small })
+            let big = text_format(&dw, 32.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+            Ok(Self { dw, body, small, big })
         }
     }
 

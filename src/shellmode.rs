@@ -549,7 +549,7 @@ fn trial() {
         let Some(f) = GetProcAddress(user32, PCSTR(c"MessageBoxTimeoutW".as_ptr() as *const u8)) else { return };
         let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, MessageBoxTimeout>(f);
         let text = w!(
-            "Cascade is running as the Windows shell, in Explorer's place.\n\nKeep it this way?\n\nYes: Cascade stays the shell.\nNo, or no answer within 2 minutes: shell mode is turned off and Explorer comes back.\n\n(You can change this any time in Cascade's Settings > General.)"
+            "Cascade is running as the Windows shell, in Explorer's place.\n\nKeep it this way?\n\nYes: Cascade stays the shell.\nNo, or no answer within 2 minutes: shell mode is turned off and Explorer comes back.\n\n(You can change this any time in Cascade's Settings > Cascade > General.)"
         );
         let style = MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND;
         let answer = f(HWND::default(), text, w!("Cascade shell mode"), style.0, 0, 120_000);

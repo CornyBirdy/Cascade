@@ -1136,11 +1136,12 @@ impl Launcher {
         let settings: Vec<Answer> = if self.searching() {
             crate::settings::find(&self.query)
                 .into_iter()
-                .map(|(title, page_name, page)| Answer {
+                .map(|(title, trail, page, key)| Answer {
                     kind: smart::Kind::Setting,
                     title,
-                    detail: format!("Settings \u{203a} {page_name}"),
-                    run: smart::Run::Open(format!("{SETTINGS_PAGE}{page}")),
+                    detail: format!("Settings \u{203a} {trail}"),
+                    // The page, and the setting to show on it.
+                    run: smart::Run::Open(format!("{SETTINGS_PAGE}{page}#{key}")),
                 })
                 .collect()
         } else {
