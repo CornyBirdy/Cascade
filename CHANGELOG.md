@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Updates > What's new opens the list.
 
+## 2026-12-12
+
+**Added**
+- **More in Start's right-click menu** (untested on Windows): right-click an app in Start for Open, Run as administrator, Pin to taskbar, **Open file location** (the program's folder opens in Files with the program picked out), Copy path, Uninstall and Properties. Each shows only where it applies: Store apps have no file, so they get no file location, path or Properties; Cascade's own apps get just Open and Pin.
+
 ## 2026-12-11
 
 **Added**
