@@ -66,6 +66,7 @@ mod mousehook;
 mod notifications;
 mod nvml;
 mod openwith;
+mod openwithhost;
 mod pomodoro;
 mod preview;
 mod priority;
@@ -246,6 +247,11 @@ fn main() {
     }
     // Cascade's own apps, each in a process of its own (see `appwin`).
     let args: Vec<String> = std::env::args().collect();
+    // Other apps' Open with, started by Windows in shell mode (see `openwithhost`).
+    if args.iter().any(|a| a == openwithhost::FLAG) {
+        openwithhost::serve();
+        return;
+    }
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned());
     // Snip runs in the Cascade that's running: tell it to start one.
     // Sending with Quick Share: the files after the flag.
@@ -387,6 +393,8 @@ fn main() {
     }
     update::cleanup();
     shellmode::detect();
+    // Other apps' Open with is Cascade's while it's the shell, Windows' otherwise.
+    openwithhost::stand_in(shellmode::active());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // For dropping files on the taskbar (see `drop`).
