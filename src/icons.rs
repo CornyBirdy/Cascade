@@ -130,7 +130,10 @@ unsafe fn load(wic: Option<&IWICImagingFactory>, id: &str, own: Option<&str>) ->
     }
     .unwrap_or_default();
     let name = display_name(id, item.as_ref());
-    let link = item.as_ref().map(|i| link_of(i)).unwrap_or_default();
+    let mut link = item.as_ref().map(|i| link_of(i)).unwrap_or_default();
+    if link.target.is_none() {
+        link.target = program_of_app_id(id);
+    }
     IconResult { id: id.to_string(), name, pixels, stand_in: false, link }
 }
 
@@ -145,6 +148,29 @@ unsafe fn link_of(item: &IShellItem) -> crate::dock::PinLink {
         (!s.is_empty()).then(|| s.to_lowercase())
     };
     crate::dock::PinLink { app_id: read(&PKEY_APP_ID), target: read(&PKEY_LINK_TARGET) }
+}
+
+/// The program a Start entry with no app id of its own stands for, from the
+/// id Windows makes up for it out of the program's path: Steam's entry is
+/// `shell:AppsFolder\{7C5A40EF-...}\Steam\Steam.exe`, the GUID being Program
+/// Files (x86). Lowercased, like `link_of`'s.
+fn program_of_app_id(id: &str) -> Option<String> {
+    let rest = id.get(..17).filter(|p| p.eq_ignore_ascii_case("shell:AppsFolder\\")).map(|_| &id[17..])?;
+    if !rest.to_ascii_lowercase().ends_with(".exe") {
+        return None;
+    }
+    if rest.get(1..3) == Some(":\\") {
+        return Some(rest.to_lowercase());
+    }
+    let (guid, path) = rest.strip_prefix('{')?.split_once("}\\")?;
+    let guid = windows::core::GUID::try_from(guid).ok()?;
+    let folder = unsafe {
+        let p = SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s
+    };
+    (!folder.is_empty()).then(|| format!("{folder}\\{path}").to_lowercase())
 }
 
 /// What shows while an app's real icon is stuck: the plain icon for its
