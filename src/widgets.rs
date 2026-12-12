@@ -935,7 +935,7 @@ impl Widgets {
             self.hits.push((Target::Gear, gx - 15.0, gy - 15.0, 30.0, 30.0));
 
             if cards.is_empty() {
-                let hint = "No cards. Add some in Settings > Widgets.";
+                let hint = "No cards. Add some in Settings > Desktop > Widgets.";
                 p.text(hint, &f.small, PAD + 4.0, HEADER, w - 2.0 * PAD, 40.0, Align::Left, Color::white(0.5));
             }
             self.rects = cards.clone();
