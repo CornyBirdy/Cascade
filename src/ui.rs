@@ -4429,11 +4429,17 @@ impl App {
             launcher::Action::Launch(target) => {
                 self.launcher.hide();
                 // One of Cascade's settings pages (a settings answer in the search).
-                match target.strip_prefix(launcher::SETTINGS_PAGE).and_then(|p| p.parse::<usize>().ok()) {
-                    Some(page) => {
+                // "page#key": the setting's page, and the setting to show on it.
+                let at = target.strip_prefix(launcher::SETTINGS_PAGE).and_then(|p| {
+                    let (page, key) = p.split_once('#').unwrap_or((p, ""));
+                    Some((page.parse::<usize>().ok()?, key.to_string()))
+                });
+                match at {
+                    Some((page, key)) => {
                         self.open_settings();
+                        let cfg = &self.cfg;
                         if let Some(s) = &mut self.settings {
-                            s.show_section(page);
+                            s.show_setting(page, &key, &|k: &str| setting_value(cfg, k));
                         }
                     }
                     None => shell::open(&target),
@@ -4706,6 +4712,20 @@ impl App {
             WM_MOUSEWHEEL => {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
+            }
+            // Back, as in Windows' Settings: the mouse's back button,
+            // Alt+Left, or Backspace (when no text box has the keys).
+            WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
+                s.back(&get);
+                return Some(LRESULT(1));
+            }
+            WM_KEYDOWN if wp.0 == 0x08 => {
+                s.back(&get);
+                return Some(LRESULT(0));
+            }
+            WM_SYSKEYDOWN if wp.0 == 0x25 => {
+                s.back(&get);
+                return Some(LRESULT(0));
             }
             WM_CTLCOLOREDIT => unsafe {
                 let hdc = HDC(wp.0 as *mut _);
