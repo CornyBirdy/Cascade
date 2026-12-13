@@ -63,10 +63,14 @@ mod minpaint;
 mod mixer;
 mod mouseedge;
 mod mousehook;
+mod notes;
 mod notifications;
 mod nvml;
 mod openwith;
+mod openwithhost;
+mod panelinfo;
 mod pomodoro;
+mod prevpane;
 mod preview;
 mod priority;
 mod quickmenu;
@@ -102,12 +106,14 @@ mod update;
 mod usage;
 mod vdesk;
 mod viewer;
+mod viewzoom;
 mod wallpaper;
 mod weather;
 mod widgets;
 mod wifi;
 mod winset;
 mod wobble;
+mod worldclock;
 
 /// Messages worker threads post to the main (notch) window.
 pub mod msg {
@@ -212,6 +218,8 @@ pub mod msg {
     pub const EJECT_LEAVE: u32 = WM_APP + 57;
     /// An eject of a drive ended (wParam: its letter; lParam: 1 when it worked): Files reads its drives again.
     pub const EJECT_DONE: u32 = WM_APP + 58;
+    /// The widgets panel's Recycle Bin, recent files, drives and battery (a boxed `panelinfo::Info`).
+    pub const PANEL_INFO: u32 = WM_APP + 59;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -246,6 +254,11 @@ fn main() {
     }
     // Cascade's own apps, each in a process of its own (see `appwin`).
     let args: Vec<String> = std::env::args().collect();
+    // Other apps' Open with, started by Windows in shell mode (see `openwithhost`).
+    if args.iter().any(|a| a == openwithhost::FLAG) {
+        openwithhost::serve();
+        return;
+    }
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned());
     // Snip runs in the Cascade that's running: tell it to start one.
     // Sending with Quick Share: the files after the flag.
@@ -387,6 +400,8 @@ fn main() {
     }
     update::cleanup();
     shellmode::detect();
+    // Other apps' Open with is Cascade's while it's the shell, Windows' otherwise.
+    openwithhost::stand_in(shellmode::active());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // For dropping files on the taskbar (see `drop`).

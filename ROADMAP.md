@@ -22,6 +22,18 @@ Features agreed on but not built yet. Tick them off (and move the notes to `CHAN
 - [ ] **Do Not Disturb:** Cascade's own pop-ups (USB devices, charger, updates) stay quiet while it's on, and Controls gets a button for it.
 - [ ] **Narrator and keyboard access:** Cascade's taskbar, Start menu and panels can be read by screen readers and reached from the keyboard. The largest job here.
 
+## Parked: live-service widgets (for the plugin idea)
+
+Widgets that sign in to an online service are left out of Cascade itself, to keep it debloated. They wait for the plugin / DLC idea, where each customisation option is a separate package you install, so nobody carries code for services they don't use. Not decided yet; noted so they aren't built into the core by mistake:
+
+- AI usage meters (Claude, ChatGPT and the like)
+- Stripe and Shopify sales
+- GitHub (pull requests, checks) and Linear (issues)
+- Social feeds and follower counts
+- Crypto prices and stocks
+
+Everything the widgets panel has today works offline or with a single free, keyless source (the weather from Open-Meteo, your calendar's own iCal link).
+
 ## Not possible as things stand
 
 - **Progress bars, overlay icons and badge counts on app buttons.** Apps hand these to Explorer directly; another program can't read them without running code inside Explorer.

@@ -70,7 +70,12 @@ pub const PARTS: [(&str, &[&str]); 6] = [
         "Notch",
         &["notch", "notch_style", "notch_edge", "live_activity", "visualizer", "lip_visualizer", "notch_fullscreen"],
     ),
-    ("Widgets", &["taskbar_left", "taskbar_right", "gpu_temp"]),
+    // The panel's cards and their sizes too, so a saved look is a widget
+    // layout to switch back to.
+    (
+        "Widgets",
+        &["taskbar_left", "taskbar_right", "gpu_temp", "widgets_panel", "widgets_style", "widgets_columns", "world_clocks"],
+    ),
     (
         "Windows & motion",
         &[
@@ -79,6 +84,7 @@ pub const PARTS: [(&str, &[&str]); 6] = [
             "min_style",
             "restore_style",
             "snap_animation",
+            "task_view_animation",
             "menu_animation",
             "files_animation",
             "wobbly",
@@ -408,22 +414,28 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
                 })
                 .collect();
             out.push(if names.is_empty() { "No widgets".to_string() } else { names.join(", ") });
+            let cards = v("widgets_panel").split(',').filter(|c| !c.trim().is_empty()).count();
+            out.push(match cards {
+                0 => "an empty panel".to_string(),
+                1 => "1 panel card".to_string(),
+                n => format!("{n} panel cards"),
+            });
         }
         _ => {
             if !on("animations") {
                 out.push("No animations".into());
             } else {
-                let off: Vec<&str> =
-                    [
-                        ("min_animation", "minimise"),
-                        ("snap_animation", "snap"),
-                        ("menu_animation", "menus"),
-                        ("files_animation", "Files"),
-                    ]
-                        .iter()
-                        .filter(|(k, _)| !on(k))
-                        .map(|(_, n)| *n)
-                        .collect();
+                let off: Vec<&str> = [
+                    ("min_animation", "minimise"),
+                    ("snap_animation", "snap"),
+                    ("task_view_animation", "Task View"),
+                    ("menu_animation", "menus"),
+                    ("files_animation", "Files"),
+                ]
+                .iter()
+                .filter(|(k, _)| !on(k))
+                .map(|(_, n)| *n)
+                .collect();
                 out.push(if off.is_empty() {
                     "All animations".to_string()
                 } else {
@@ -703,6 +715,8 @@ pub enum Art {
     Login,
     /// Files: a row lighting up under the pointer, and the list scrolling.
     Files,
+    /// Task View: the windows flying into their cards, and back.
+    TaskView,
 }
 
 /// Which shelf a feature sits on.
@@ -916,7 +930,7 @@ pub const FEATURES: [Card; 22] = [
 ];
 
 /// The animations, as cards on the Motion page.
-pub const MOTION: [Card; 6] = [
+pub const MOTION: [Card; 7] = [
     card(
         "min_animation",
         "Minimise",
@@ -934,6 +948,15 @@ pub const MOTION: [Card; 6] = [
         &[],
         page::MOTION,
         Art::Snap,
+    ),
+    card(
+        "task_view_animation",
+        "Task View",
+        "Win+Tab: the windows fly out of their places into Task View, and back when you pick one.",
+        0,
+        &[],
+        page::MOTION,
+        Art::TaskView,
     ),
     card(
         "menu_animation",
@@ -1688,6 +1711,38 @@ pub fn art(
             wallpaper(p, x, y, w, h, wall, tone);
             switcher(p, x, y, w, h, get);
         }
+        Art::TaskView => {
+            wallpaper(p, x, y, w, h, wall, tone);
+            // Into the cards, a moment there, and back out to their places
+            // (still, they're in the cards).
+            let k = if t == 0.0 {
+                1.0
+            } else {
+                smooth(((t * 3.0) - 0.4).clamp(0.0, 1.0)) * (1.0 - smooth(((t * 3.0) - 2.2).clamp(0.0, 1.0)))
+            };
+            // The dim behind, and the panel with its two cards.
+            p.rrect(x, y, w, h, 0.0, Color(0.0, 0.0, 0.0, 0.32 * k));
+            let (px, py, pw, ph) = (x + w * 0.14, y + h * 0.24, w * 0.72, h * 0.5);
+            p.rrect(px, py, pw, ph, 5.0, Color(0.16, 0.17, 0.2, 0.88 * k));
+            p.stroke_rrect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 5.0, Color::white(0.12 * k), 1.0);
+            let cards = [(px + pw * 0.06, py + ph * 0.1), (px + pw * 0.52, py + ph * 0.1)];
+            let (cw, ch) = (pw * 0.42, ph * 0.8);
+            for (i, &(cx, cy)) in cards.iter().enumerate() {
+                p.rrect(cx, cy, cw, ch, 3.0, Color::white(0.07 * k));
+                if i == 0 {
+                    p.stroke_rrect(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 3.0, accent.alpha(k), 1.2);
+                }
+            }
+            // Each window from its place on the screen to its card's picture.
+            let places = [(0.05, 0.07, 0.52, 0.62), (0.4, 0.28, 0.54, 0.6)];
+            let lerp = |a: f32, b: f32| a + (b - a) * k;
+            for i in [1usize, 0] {
+                let (wx, wy, ww, wh) = places[i];
+                let (cx, cy) = cards[i];
+                let (tx, ty, tw, th) = (cx + cw * 0.06, cy + ch * 0.2, cw * 0.88, ch * 0.72);
+                window(p, lerp(x + w * wx, tx), lerp(y + h * wy, ty), lerp(w * ww, tw), lerp(h * wh, th), 1.0);
+            }
+        }
         Art::Login => {
             let style = intromath::Style::parse(&get("login_style"));
             login_scene(p, x, y, w, h, get, wall, tone, style, login_demo_secs(t));
@@ -1879,7 +1934,10 @@ fn smooth(t: f32) -> f32 {
 
 /// Whether a card's picture moves (and is played while the pointer's on it).
 pub fn moves(a: Art) -> bool {
-    matches!(a, Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login | Art::Files)
+    matches!(
+        a,
+        Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login | Art::Files | Art::TaskView
+    )
 }
 
 /// How far into the sign-in animation a picture `t` through its demo is

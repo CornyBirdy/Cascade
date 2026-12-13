@@ -355,6 +355,11 @@ thread_local! {
 /// pointer precision" however the setting itself is named.
 fn aliases(key: &str) -> &'static str {
     match key {
+        "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
+        "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
+        "taskbar_screen_running" => "multi monitor multiple screens displays pinned apps per screen contents running only",
+        "taskbar_screen_search" => "multi monitor multiple screens displays search box per screen contents",
+        "taskbar_screen_clock" => "multi monitor multiple screens displays clock per screen contents",
         "win_mouse_precision" => "mouse acceleration accel pointer precision enhance raw input sensitivity",
         "win_mouse_speed" => "mouse sensitivity dpi cursor speed pointer",
         "win_mouse_wheel" => "mouse scroll wheel speed scrolling lines",
@@ -375,7 +380,9 @@ fn aliases(key: &str) -> &'static str {
         "win_refresh" => "monitor hz fps 144 165 240 smooth",
         "win_hdr" => "hdr10 high dynamic range",
         "win_time_24h" => "military time clock format 12 hour",
-        "win_dnd" | "win_toasts" => "focus assist quiet hours notifications",
+        "win_dnd" | "win_dnd_schedule" | "win_dnd_fullscreen" | "win_toasts" => {
+            "focus assist quiet hours do not disturb dnd schedule sleep notifications"
+        }
         "win_airplane" => "flight mode radios",
         "win_camera" => "webcam privacy",
         "win_mic_access" | "win_mic" | "win_input" => "microphone mic privacy recording",
@@ -591,7 +598,7 @@ fn row_h(r: &Row) -> f32 {
         Ctl::Heading => HEAD_H,
         Ctl::Gallery => BOARD_HEAD + gallery_rows() as f32 * (SWATCH_H + SWATCH_GAP) - SWATCH_GAP + 16.0,
         Ctl::Accents(_) => BOARD_HEAD + accent_rows() as f32 * (DOT + DOT_GAP) - DOT_GAP + 16.0,
-        Ctl::Board(b) => BOARD_HEAD + b.lanes().len() as f32 * (LANE_H + LANE_GAP) - LANE_GAP + 16.0,
+        Ctl::Board(b) => BOARD_HEAD + b.lanes().len() as f32 * (lane_h(b.rows()) + LANE_GAP) - LANE_GAP + 16.0,
         Ctl::Arrange => BOARD_HEAD + ARRANGE_H + 16.0,
         Ctl::PenCurve => BOARD_HEAD + CURVE_H + 16.0,
         Ctl::PenPad => BOARD_HEAD + PAD_H + 16.0,
@@ -769,8 +776,22 @@ impl Board {
                 ("calendar", "Calendar"),
                 ("clipboard", "Clipboard"),
                 ("phone", "Phone"),
+                ("timer", "Timers"),
+                ("clocks", "Clocks"),
+                ("storage", "Storage"),
+                ("recycle", "Recycle"),
+                ("files", "Files"),
+                ("notes", "Notes"),
             ],
             Board::Start => &[("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
+        }
+    }
+
+    /// Rows of tiles in each lane (the panel's cards are many).
+    fn rows(self) -> usize {
+        match self {
+            Board::Panel | Board::Taskbar => 2,
+            Board::Start => 1,
         }
     }
 
@@ -879,22 +900,52 @@ struct TileDrag {
     moved: bool,
 }
 
-/// Lane `j` of a board whose lanes start at `area`.
-fn lane_rect(area: (f32, f32, f32, f32), j: usize) -> (f32, f32, f32, f32) {
-    (area.0, area.1 + j as f32 * (LANE_H + LANE_GAP), area.2, LANE_H)
+/// How tall a lane with `rows` rows of tiles is.
+fn lane_h(rows: usize) -> f32 {
+    LANE_H + rows.saturating_sub(1) as f32 * (TILE_H + TILE_GAP)
 }
 
-/// Tile slot `k` in a lane.
+/// Lane `j` of a board whose lanes (`rows` rows of tiles each) start at `area`.
+fn lane_rect(area: (f32, f32, f32, f32), j: usize, rows: usize) -> (f32, f32, f32, f32) {
+    let h = lane_h(rows);
+    (area.0, area.1 + j as f32 * (h + LANE_GAP), area.2, h)
+}
+
+/// How many rows of tiles a lane holds, and how many tiles fit in a row.
+fn lane_rows(lane: (f32, f32, f32, f32)) -> usize {
+    ((lane.3 - LANE_H) / (TILE_H + TILE_GAP)).round().max(0.0) as usize + 1
+}
+
+fn per_row(lane: (f32, f32, f32, f32)) -> usize {
+    (((lane.2 - LANE_LABEL + TILE_GAP) / (TILE_W + TILE_GAP)).floor().max(1.0)) as usize
+}
+
+/// Tile slot `k` in a lane: rows fill left to right, then the next row down
+/// (a lane of one row, or its last row, carries on to the right).
 fn tile_rect(lane: (f32, f32, f32, f32), k: usize) -> (f32, f32) {
-    (lane.0 + LANE_LABEL + k as f32 * (TILE_W + TILE_GAP), lane.1 + (LANE_H - TILE_H) / 2.0)
+    let (rows, per) = (lane_rows(lane), per_row(lane));
+    let (row, col) = if k / per < rows { (k / per, k % per) } else { (rows - 1, k - (rows - 1) * per) };
+    (
+        lane.0 + LANE_LABEL + col as f32 * (TILE_W + TILE_GAP),
+        lane.1 + (LANE_H - TILE_H) / 2.0 + row as f32 * (TILE_H + TILE_GAP),
+    )
 }
 
 /// The lane and slot a tile dropped at (x, y) goes to, given the lanes
-/// without it.
-fn drop_slot(area: (f32, f32, f32, f32), lanes: &[Vec<&'static str>], x: f32, y: f32) -> (usize, usize) {
-    let j = ((y - area.1) / (LANE_H + LANE_GAP)).floor().clamp(0.0, lanes.len() as f32 - 1.0) as usize;
-    let lane = lane_rect(area, j);
-    let k = (0..lanes[j].len()).filter(|&k| tile_rect(lane, k).0 + TILE_W / 2.0 < x).count();
+/// without it (each `rows` rows of tiles).
+fn drop_slot(area: (f32, f32, f32, f32), lanes: &[Vec<&'static str>], x: f32, y: f32, rows: usize) -> (usize, usize) {
+    let h = lane_h(rows);
+    let j = ((y - area.1) / (h + LANE_GAP)).floor().clamp(0.0, lanes.len() as f32 - 1.0) as usize;
+    let lane = lane_rect(area, j, rows);
+    let first = lane.1 + (LANE_H - TILE_H) / 2.0;
+    let row = ((y - first + TILE_GAP / 2.0) / (TILE_H + TILE_GAP)).floor().clamp(0.0, rows as f32 - 1.0);
+    let k = (0..lanes[j].len())
+        .filter(|&k| {
+            let (tx, ty) = tile_rect(lane, k);
+            let r = ((ty - first) / (TILE_H + TILE_GAP)).round();
+            r < row || (r == row && tx + TILE_W / 2.0 < x)
+        })
+        .count();
     (j, k)
 }
 
@@ -981,6 +1032,48 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             p.line(cx - 6.0, cy - 1.5, cx + 6.0, cy - 1.5, c, 1.3);
             p.line(cx - 3.0, cy - 7.0, cx - 3.0, cy - 4.0, c, 1.3);
             p.line(cx + 3.0, cy - 7.0, cx + 3.0, cy - 4.0, c, 1.3);
+        }
+        "timer" => {
+            // A stopwatch: its button and face.
+            p.stroke_circle(cx, cy + 1.0, 6.5, c, 1.3);
+            p.line(cx, cy - 8.0, cx, cy - 5.5, c, 1.4);
+            p.line(cx, cy + 1.0, cx + 2.5, cy - 2.0, c, 1.3);
+        }
+        "clocks" => {
+            // A globe.
+            p.stroke_circle(cx, cy, 7.0, c, 1.3);
+            p.line(cx - 7.0, cy, cx + 7.0, cy, c, 1.1);
+            p.stroke_rrect(cx - 3.0, cy - 7.0, 6.0, 14.0, 3.0, c, 1.1);
+        }
+        "storage" => {
+            // A drive with its light.
+            p.stroke_rrect(cx - 8.0, cy - 4.0, 16.0, 8.0, 2.0, c, 1.3);
+            p.circle(cx + 4.5, cy, 1.3, c);
+        }
+        "recycle" => {
+            // A bin.
+            p.line(cx - 7.0, cy - 5.0, cx + 7.0, cy - 5.0, c, 1.4);
+            p.line(cx - 2.0, cy - 7.0, cx + 2.0, cy - 7.0, c, 1.3);
+            p.stroke_rrect(cx - 5.0, cy - 4.0, 10.0, 11.0, 1.8, c, 1.3);
+        }
+        "files" => {
+            // A page with its corner turned.
+            p.polygon_edged(
+                &[(cx - 5.0, cy - 7.0), (cx + 2.0, cy - 7.0), (cx + 5.0, cy - 4.0), (cx + 5.0, cy + 7.0), (cx - 5.0, cy + 7.0)],
+                Color::white(0.0),
+                c,
+                1.3,
+            );
+            p.line(cx - 2.5, cy, cx + 2.5, cy, c, 1.1);
+            p.line(cx - 2.5, cy + 3.0, cx + 2.5, cy + 3.0, c, 1.1);
+        }
+        "notes" => {
+            // A ticked box and a line.
+            p.stroke_rrect(cx - 7.0, cy - 6.0, 6.0, 6.0, 1.5, c, 1.2);
+            p.line(cx - 5.8, cy - 3.0, cx - 4.3, cy - 1.6, c, 1.2);
+            p.line(cx - 4.3, cy - 1.6, cx - 2.0, cy - 4.8, c, 1.2);
+            p.line(cx + 1.0, cy - 3.0, cx + 7.0, cy - 3.0, c, 1.3);
+            p.line(cx - 7.0, cy + 4.0, cx + 7.0, cy + 4.0, c, 1.3);
         }
         _ => {}
     }
@@ -1191,6 +1284,12 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("full", "Full width"), ("floating", "Floating")]),
             ),
             row(
+                "taskbar_auto_full",
+                "Full width when a window is maximised",
+                "A floating taskbar becomes one bar across the screen while a window is maximised on that screen, and floats again after.",
+                Toggle,
+            ),
+            row(
                 "taskbar_align",
                 "Alignment",
                 "Where Start and your apps sit (Left is the top on an upright taskbar).",
@@ -1243,6 +1342,13 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("all", "All windows"), ("screen", "That screen's")]),
             ),
             row("taskbar_screen_clock", "Clock on other screens", "The widgets and tray stay on the main screen.", Toggle),
+            row("taskbar_screen_search", "Search box on other screens", "The Search button next to Start on the other screens' taskbars.", Toggle),
+            row(
+                "taskbar_screen_running",
+                "Only running apps on other screens",
+                "Leave the pinned apps to the main screen: the other taskbars show just what's open (on that screen, with the setting above).",
+                Toggle,
+            ),
             row(
                 "taskbar_screen_edge",
                 "Position on other screens",
@@ -1324,6 +1430,13 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("more_start", "More options", "Tools in search, the sidebar's buttons and shortcuts, your picture, and working over admin apps.", More),
             row("start_search_tools", "Tools in search", "Typing a tool's name or job (resize, qr, json) offers it.", Toggle),
+            row(
+                "start_search_files",
+                "Files in search",
+                "Typing 3 letters or more also looks for files and folders by name. Off, search only offers apps, settings and answers. A typed path (C:\\Users, ~\\Downloads) always opens.",
+                Toggle,
+            ),
+            row("start_search_recent", "Recent files in search", "Files you opened lately are offered when their name matches.", Toggle),
             heading("h_side", "Sidebar buttons"),
             row("start_show_profile", "Account button", "Your name at the top of the sidebar.", Toggle),
             row(
@@ -1470,6 +1583,32 @@ fn rows(section: usize) -> Vec<Row> {
                 "Calendar link",
                 "Your calendar's private iCal address (Google: its settings > Secret address in iCal format).",
                 Text { secret: true },
+            ),
+            heading("h_clocks", "World clocks"),
+            row(
+                "world_clocks",
+                "Places",
+                "Up to 6, by city (London, New York, Tokyo), or Name=Windows time zone. For the World clocks card.",
+                Text { secret: false },
+            ),
+            heading("h_links", "Widgets working together"),
+            row(
+                "link_meeting_music",
+                "Meetings pause music",
+                "When an event on your calendar starts, the music pauses.",
+                Toggle,
+            ),
+            row(
+                "link_meeting_focus",
+                "Meetings pause the focus timer",
+                "When an event on your calendar starts, a running focus timer pauses.",
+                Toggle,
+            ),
+            row(
+                "link_focus_music",
+                "Focus plays music",
+                "Starting a focus session plays your music, and its break pauses it.",
+                Toggle,
             ),
             row("more_widgets", "More options", "Panel columns, the desktops widget, graphics cards, how often stats refresh, what clicking the weather opens, and the calendar countdown.", More),
             heading("h_panel_more", "Panel and taskbar"),
@@ -2104,6 +2243,8 @@ fn rows(section: usize) -> Vec<Row> {
         page::PRIVACY => vec![
             heading("h_notify", "Notifications"),
             row("win_dnd", "Do not disturb", "Notification pop-ups stay quiet; they still go in the list.", Toggle),
+            row("win_dnd_schedule", "Quiet hours", "When it comes on by itself.", Pick),
+            row("win_dnd_fullscreen", "Quiet while an app is fullscreen", "Games and films: nothing pops up over them.", Toggle),
             row("win_toasts", "Notifications from apps", "Windows' own switch for every app's notifications.", Toggle),
             row("win_notif_sounds", "Notification sounds", "Let notifications play a sound.", Toggle),
             row("win_notif_lock", "Notifications on the lock screen", "Show them on the lock screen, before you sign in.", Toggle),
@@ -2288,8 +2429,12 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // A bar of its own only while the taskbar is on another edge.
         (3, "top_bar_autohide") => on("top_bar") && get("taskbar_edge") != "top",
         // Only a PC with a battery has a level to show.
+        (3, "taskbar_auto_full") => get("taskbar_style") == "floating",
         (3, "battery_percent") => on("show_status") && on("battery"),
-        (3, "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge") => get("taskbar_screens") == "all",
+        (
+            3,
+            "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge" | "taskbar_screen_search" | "taskbar_screen_running",
+        ) => get("taskbar_screens") == "all",
         // Start menu: the helper also serves Alt+Tab and the shortcuts.
         (4, "launcher" | "admin_helper") => true,
         (4, _) if !on("launcher") => false,
@@ -3955,7 +4100,7 @@ impl Settings {
                 self.x0() + 18.0,
                 y + BOARD_HEAD,
                 self.content_w() - 36.0,
-                b.lanes().len() as f32 * (LANE_H + LANE_GAP) - LANE_GAP,
+                b.lanes().len() as f32 * (lane_h(b.rows()) + LANE_GAP) - LANE_GAP,
             ),
             // The screens, under the title.
             Ctl::Arrange => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, ARRANGE_H),
@@ -4153,7 +4298,7 @@ impl Settings {
                 let area = self.ctl_rect(i, &r.ctl);
                 for (j, lane) in b.read(get).iter().enumerate() {
                     for k in 0..lane.len() {
-                        let (tx, ty) = tile_rect(lane_rect(area, j), k);
+                        let (tx, ty) = tile_rect(lane_rect(area, j, b.rows()), k);
                         if lx >= tx && lx < tx + TILE_W && ly >= ty && ly < ty + TILE_H && ly >= TOP - 8.0 {
                             return Some(Hit::Tile(i, j, k));
                         }
@@ -4325,7 +4470,7 @@ impl Settings {
                 let r = self.rows().into_iter().nth(i)?;
                 let Ctl::Board(b) = r.ctl else { return None };
                 let item = *b.read(get).get(j)?.get(k)?;
-                let (tx, ty) = tile_rect(lane_rect(self.ctl_rect(i, &r.ctl), j), k);
+                let (tx, ty) = tile_rect(lane_rect(self.ctl_rect(i, &r.ctl), j, b.rows()), k);
                 let at = (x as f32 / self.k, y as f32 / self.k);
                 self.tile_drag =
                     Some(TileDrag { row: i, item, lane: j, start: at, at, grab: (at.0 - tx, at.1 - ty), moved: false });
@@ -4515,7 +4660,7 @@ impl Settings {
             }
             let hidden = lanes.len() - 1;
             let (j, k) = if d.moved {
-                drop_slot(self.ctl_rect(d.row, &r.ctl), &lanes, x as f32 / self.k, y as f32 / self.k)
+                drop_slot(self.ctl_rect(d.row, &r.ctl), &lanes, x as f32 / self.k, y as f32 / self.k, b.rows())
             } else if d.lane == hidden {
                 // A click shows a hidden one, at the end of the last lane...
                 (hidden - 1, lanes[hidden - 1].len())
@@ -5012,11 +5157,11 @@ impl Settings {
                     for lane in &mut lanes {
                         lane.retain(|&n| n != d.item);
                     }
-                    drop_slot(area, &lanes, d.at.0, d.at.1)
+                    drop_slot(area, &lanes, d.at.0, d.at.1, b.rows())
                 });
                 let hidden = lanes.len() - 1;
                 for (j, lane) in lanes.iter().enumerate() {
-                    let lr = lane_rect(area, j);
+                    let lr = lane_rect(area, j, b.rows());
                     p.rrect(lr.0, lr.1, lr.2, lr.3, 10.0, Color::white(if j == hidden { 0.02 } else { 0.035 }));
                     p.stroke_rrect(lr.0 + 0.5, lr.1 + 0.5, lr.2 - 1.0, lr.3 - 1.0, 10.0, Color::white(0.06), 1.0);
                     p.text(
@@ -5025,7 +5170,7 @@ impl Settings {
                         lr.0 + 14.0,
                         lr.1,
                         LANE_LABEL - 14.0,
-                        lr.3,
+                        LANE_H,
                         Align::Left,
                         Color::white(0.5),
                     );
@@ -6764,7 +6909,13 @@ mod tests {
             vec![vec!["weather", "ram"], vec!["cpu", "gpu"], vec!["music", "net", "desktops", "lang", "widgets"]]
         );
         let lanes = Board::Panel.read(&|_: &str| "stats,calendar,notifications".to_string());
-        assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone"]]);
+        assert_eq!(
+            lanes,
+            vec![
+                vec!["system", "calendar"],
+                vec!["media", "weather", "clipboard", "phone", "timer", "clocks", "storage", "recycle", "files", "notes"]
+            ]
+        );
     }
 
     #[test]
@@ -7061,12 +7212,34 @@ mod tests {
     fn tiles_drop_between_others() {
         let area = (0.0, 0.0, 600.0, 2.0 * LANE_H + LANE_GAP);
         let lanes = vec![vec!["media", "system"], vec!["weather"]];
-        let (x0, _) = tile_rect(lane_rect(area, 0), 0);
+        let (x0, _) = tile_rect(lane_rect(area, 0, 1), 0);
         // Left of the first tile's middle: first. Past the second: last.
-        assert_eq!(drop_slot(area, &lanes, x0 + 10.0, 10.0), (0, 0));
-        assert_eq!(drop_slot(area, &lanes, x0 + 2.0 * (TILE_W + TILE_GAP), 10.0), (0, 2));
+        assert_eq!(drop_slot(area, &lanes, x0 + 10.0, 10.0, 1), (0, 0));
+        assert_eq!(drop_slot(area, &lanes, x0 + 2.0 * (TILE_W + TILE_GAP), 10.0, 1), (0, 2));
         // Lower down, the hidden lane; below everything, still the last lane.
-        assert_eq!(drop_slot(area, &lanes, 0.0, LANE_H + 10.0).0, 1);
-        assert_eq!(drop_slot(area, &lanes, 0.0, 999.0).0, 1);
+        assert_eq!(drop_slot(area, &lanes, 0.0, LANE_H + 10.0, 1).0, 1);
+        assert_eq!(drop_slot(area, &lanes, 0.0, 999.0, 1).0, 1);
+    }
+
+    #[test]
+    fn tiles_wrap_onto_a_second_row() {
+        // Room for three tiles a row, two rows a lane.
+        let w = LANE_LABEL + 3.0 * (TILE_W + TILE_GAP);
+        let area = (0.0, 0.0, w, 2.0 * lane_h(2) + LANE_GAP);
+        let lane = lane_rect(area, 0, 2);
+        assert_eq!(lane_rows(lane), 2);
+        assert_eq!(per_row(lane), 3);
+        let (x0, y0) = tile_rect(lane, 0);
+        let (x3, y3) = tile_rect(lane, 3);
+        assert_eq!(x3, x0);
+        assert!(y3 > y0);
+        // Past the last row's room, the last row carries on.
+        let (x7, y7) = tile_rect(lane, 7);
+        assert_eq!(y7, y3);
+        assert!(x7 > tile_rect(lane, 5).0);
+        // Dropped on the second row's start: after the first row's three.
+        let lanes = vec![vec!["a", "b", "c", "d"], vec![]];
+        assert_eq!(drop_slot(area, &lanes, x0 + 4.0, y3 + 4.0, 2), (0, 3));
+        assert_eq!(drop_slot(area, &lanes, x0 + 4.0, y0 + 4.0, 2), (0, 0));
     }
 }

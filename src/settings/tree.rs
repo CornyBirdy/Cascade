@@ -138,6 +138,7 @@ pub const PAGES: &[Page] = &[
     ]),
     part("pg_taskbar_layout", "Layout, exactly", "Style, alignment, the Start button, padding and gaps, one at a time", 0xE8A9, "pg_taskbar", &[
         "taskbar_style",
+        "taskbar_auto_full",
         "taskbar_align",
         "taskbar_start",
         "taskbar_tile",
@@ -148,6 +149,8 @@ pub const PAGES: &[Page] = &[
         "taskbar_screens",
         "taskbar_screen_apps",
         "taskbar_screen_clock",
+        "taskbar_screen_search",
+        "taskbar_screen_running",
         "taskbar_screen_edge",
     ]),
     part("pg_start", "Start menu", "Layout, the left column, search and the Win key", 0, "pg_desktop", &[
@@ -169,6 +172,8 @@ pub const PAGES: &[Page] = &[
         "start_show_tools",
         "start_tools_place",
         "start_search_tools",
+        "start_search_files",
+        "start_search_recent",
         "start_columns",
         "start_pinned_rows",
         "start_height",
@@ -225,7 +230,7 @@ pub const PAGES: &[Page] = &[
         "scroll_volume",
         "controls_mixer",
     ]),
-    part("pg_widgets", "Widgets", "Taskbar widgets, the panel, weather, calendar and graphics cards", 0xE8A9, "pg_desktop", &[
+    part("pg_widgets", "Widgets", "Taskbar widgets, the panel and its cards, weather, calendar, clocks and graphics cards", 0xE8A9, "pg_desktop", &[
         "#Taskbar",
         "taskbar_board",
         "desktops_style",
@@ -250,6 +255,14 @@ pub const PAGES: &[Page] = &[
         "#Focus timer",
         "focus_minutes",
         "break_minutes",
+    ]),
+    part("pg_clocks", "World clocks", "The places on the World clocks card", 0xE774, "pg_widgets", &[
+        "world_clocks",
+    ]),
+    part("pg_widget_links", "Widgets working together", "Meetings pausing music or the focus timer, focus playing music", 0xE71B, "pg_widgets", &[
+        "link_meeting_music",
+        "link_meeting_focus",
+        "link_focus_music",
     ]),
     part("pg_gpu", "Graphics cards", "NVIDIA cards on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
         "gpu_cards",
@@ -346,6 +359,8 @@ pub const PAGES: &[Page] = &[
     ]),
     part("pg_notifications", "Notifications", "Do not disturb, app notifications and their sounds", 0xEA8F, "pg_system", &[
         "win_dnd",
+        "win_dnd_schedule",
+        "win_dnd_fullscreen",
         "win_toasts",
         "win_notif_sounds",
         "win_notif_lock",

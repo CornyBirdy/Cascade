@@ -142,6 +142,10 @@ snap_drag = true
 # Snapped windows glide into place, and the snap preview and layouts ease in
 # and out. Off (or Windows' Animation effects off), they jump.
 snap_animation = true
+# Task View (Win+Tab): the windows fly out of their places into their cards
+# as it opens, and back as it closes, over a dim behind it. Off (or
+# Windows' Animation effects off), it just fades in.
+task_view_animation = true
 # Auto ducker: while one app is making sound (Discord, with friends talking),
 # turn the others down, and bring them back a moment after it stops.
 ducker = false
@@ -215,6 +219,9 @@ top_bar_autohide = false
 hide_taskbar = true
 # floating = rounded islands, full = one bar across the screen.
 taskbar_style = full
+# With the floating style: turn into a full-width bar while a window is
+# maximised on that screen, and back to floating islands when none is.
+taskbar_auto_full = false
 # center or left
 taskbar_align = center
 # with_apps = Start sits with the apps (centre or left, as above), left = Start alone on its own island at the far left.
@@ -259,6 +266,10 @@ taskbar_screens = all
 taskbar_screen_apps = all
 # The clock on the other screens' taskbars.
 taskbar_screen_clock = true
+# The search box on the other screens' taskbars.
+taskbar_screen_search = true
+# Other screens' taskbars show only what's running there, not the pinned apps.
+taskbar_screen_running = false
 # The edge the other screens' taskbars sit on: same (as the main one's,
 # taskbar_edge), bottom, top, left or right.
 taskbar_screen_edge = same
@@ -288,7 +299,10 @@ alt_tab_style = cards
 taskbar_left = weather
 taskbar_right = music,cpu,ram,desktops,widgets
 # The panel's cards, in order (remove one to hide it): notifications, media, system, weather, calendar,
-# phone (your Android phone's notifications through Phone Link, and a way into it).
+# phone (your Android phone's notifications through Phone Link, and a way into it), timer (the focus
+# timer and a quick countdown), clocks (world clocks), storage (your drives), recycle (the Recycle
+# Bin), files (the newest in Downloads and Screenshots) and notes (to-dos and a quick note).
+# Cards left out read nothing at all.
 widgets_panel = media,system,weather,calendar
 # Each card's size and corners, set in the panel's edit mode (card:scale:shape).
 widgets_style =
@@ -308,6 +322,15 @@ gpu_value = load
 gpu_label = number
 # Seconds between system stats readings (only taken while one is on screen).
 stats_seconds = 2
+# The World clocks card's places, up to 6: city names (London, New York,
+# Tokyo...) or a name and a Windows time zone (Work=Tokyo Standard Time).
+world_clocks = London,New York,Tokyo
+# Widgets working together (each off unless turned on): a calendar event
+# starting pauses the music, or pauses the focus timer; starting a focus
+# session plays the music and its break pauses it.
+link_meeting_music = false
+link_meeting_focus = false
+link_focus_music = false
 
 # ---- Launcher ----
 # Start button on the dock that opens Cascade's app launcher.
@@ -379,6 +402,9 @@ start_show_all_apps = true
 # developer, PDF, audio, video and PC tools. And tools in Start's search.
 start_show_tools = true
 start_search_tools = true
+# Start's search also finds files and folders (and the files you opened lately).
+start_search_files = true
+start_search_recent = true
 # Where Start's tools sit: button (the Tools button at the top, the full page
 # behind it) or column (a Tools section in the left column, with Pinned and
 # Recent; Tab still opens the full page).
@@ -513,6 +539,7 @@ pub struct Config {
     pub tablet_keys: Vec<String>,
     pub snap_drag: bool,
     pub snap_animation: bool,
+    pub task_view_animation: bool,
     pub ducker: bool,
     pub ducker_trigger: String,
     pub ducker_targets: String,
@@ -548,6 +575,9 @@ pub struct Config {
     pub taskbar_screens: String,
     pub taskbar_screen_apps: String,
     pub taskbar_screen_clock: bool,
+    pub taskbar_screen_search: bool,
+    pub taskbar_screen_running: bool,
+    pub taskbar_auto_full: bool,
     pub taskbar_edge: String,
     pub taskbar_screen_edge: String,
     pub taskbar_style: String,
@@ -616,6 +646,8 @@ pub struct Config {
     pub start_show_all_apps: bool,
     pub start_show_tools: bool,
     pub start_search_tools: bool,
+    pub start_search_files: bool,
+    pub start_search_recent: bool,
     /// "button" or "column" (see the comment in DEFAULT).
     pub start_tools_place: String,
     /// The left column's sections, top to bottom ("pinned,recent,tools").
@@ -626,6 +658,10 @@ pub struct Config {
     pub break_minutes: u32,
     pub calendar_url: String,
     pub calendar_soon: u32,
+    pub world_clocks: String,
+    pub link_meeting_music: bool,
+    pub link_meeting_focus: bool,
+    pub link_focus_music: bool,
     pub weather: bool,
     pub weather_location: String,
     pub weather_click: String,
@@ -693,6 +729,7 @@ impl Default for Config {
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
             snap_drag: true,
             snap_animation: true,
+            task_view_animation: true,
             ducker: false,
             ducker_trigger: "Discord".into(),
             ducker_targets: String::new(),
@@ -728,6 +765,9 @@ impl Default for Config {
             taskbar_screens: "all".into(),
             taskbar_screen_apps: "all".into(),
             taskbar_screen_clock: true,
+            taskbar_screen_search: true,
+            taskbar_screen_running: false,
+            taskbar_auto_full: false,
             taskbar_edge: "bottom".into(),
             taskbar_screen_edge: "same".into(),
             taskbar_style: "full".into(),
@@ -768,6 +808,8 @@ impl Default for Config {
             start_show_all_apps: true,
             start_show_tools: true,
             start_search_tools: true,
+            start_search_files: true,
+            start_search_recent: true,
             start_tools_place: "button".into(),
             start_order: "pinned,recent,tools".into(),
             start_web_search: "google".into(),
@@ -802,6 +844,10 @@ impl Default for Config {
             break_minutes: 5,
             calendar_url: String::new(),
             calendar_soon: 10,
+            world_clocks: "London,New York,Tokyo".into(),
+            link_meeting_music: false,
+            link_meeting_focus: false,
+            link_focus_music: false,
             weather: true,
             weather_location: String::new(),
             weather_click: "panel".into(),
@@ -1061,6 +1107,7 @@ impl Config {
                 }
                 "snap_drag" => set_b(&mut c.snap_drag),
                 "snap_animation" => set_b(&mut c.snap_animation),
+                "task_view_animation" => set_b(&mut c.task_view_animation),
                 "ducker" => set_b(&mut c.ducker),
                 "ducker_trigger" => c.ducker_trigger = v.trim_matches('"').to_string(),
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
@@ -1096,6 +1143,9 @@ impl Config {
                 "taskbar_screens" if matches!(v, "all" | "main") => c.taskbar_screens = v.into(),
                 "taskbar_screen_apps" if matches!(v, "all" | "screen") => c.taskbar_screen_apps = v.into(),
                 "taskbar_screen_clock" => set_b(&mut c.taskbar_screen_clock),
+                "taskbar_screen_search" => set_b(&mut c.taskbar_screen_search),
+                "taskbar_screen_running" => set_b(&mut c.taskbar_screen_running),
+                "taskbar_auto_full" => set_b(&mut c.taskbar_auto_full),
                 "taskbar_edge" if matches!(v, "bottom" | "top" | "left" | "right") => c.taskbar_edge = v.into(),
                 "taskbar_screen_edge" if matches!(v, "same" | "bottom" | "top" | "left" | "right") => {
                     c.taskbar_screen_edge = v.into()
@@ -1134,6 +1184,8 @@ impl Config {
                 "start_show_all_apps" => set_b(&mut c.start_show_all_apps),
                 "start_show_tools" => set_b(&mut c.start_show_tools),
                 "start_search_tools" => set_b(&mut c.start_search_tools),
+                "start_search_files" => set_b(&mut c.start_search_files),
+                "start_search_recent" => set_b(&mut c.start_search_recent),
                 "start_tools_place" if matches!(v, "button" | "column") => c.start_tools_place = v.into(),
                 "start_order" => c.start_order = start_order(v),
                 "start_web_search" if matches!(v, "google" | "bing" | "duckduckgo" | "none") => {
@@ -1180,6 +1232,10 @@ impl Config {
                 "break_minutes" => set_u(&mut c.break_minutes, 1.0, 120.0),
                 "calendar_url" => c.calendar_url = v.trim_matches('"').to_string(),
                 "calendar_soon" => set_u(&mut c.calendar_soon, 0.0, 60.0),
+                "world_clocks" => c.world_clocks = v.trim_matches('"').to_string(),
+                "link_meeting_music" => set_b(&mut c.link_meeting_music),
+                "link_meeting_focus" => set_b(&mut c.link_meeting_focus),
+                "link_focus_music" => set_b(&mut c.link_focus_music),
                 "weather" => set_b(&mut c.weather),
                 "weather_location" => c.weather_location = v.trim_matches('"').to_string(),
                 "weather_click" if matches!(v, "panel" | "google" | "bing" | "custom" | "none") => {
@@ -1281,6 +1337,7 @@ impl Config {
             }
             "snap_drag" => b(self.snap_drag),
             "snap_animation" => b(self.snap_animation),
+            "task_view_animation" => b(self.task_view_animation),
             "ducker" => b(self.ducker),
             "ducker_trigger" => self.ducker_trigger.clone(),
             "ducker_targets" => self.ducker_targets.clone(),
@@ -1316,6 +1373,9 @@ impl Config {
             "taskbar_screens" => self.taskbar_screens.clone(),
             "taskbar_screen_apps" => self.taskbar_screen_apps.clone(),
             "taskbar_screen_clock" => b(self.taskbar_screen_clock),
+            "taskbar_screen_search" => b(self.taskbar_screen_search),
+            "taskbar_screen_running" => b(self.taskbar_screen_running),
+            "taskbar_auto_full" => b(self.taskbar_auto_full),
             "taskbar_edge" => self.taskbar_edge.clone(),
             "taskbar_screen_edge" => self.taskbar_screen_edge.clone(),
             "taskbar_style" => self.taskbar_style.clone(),
@@ -1346,6 +1406,8 @@ impl Config {
             "start_show_all_apps" => b(self.start_show_all_apps),
             "start_show_tools" => b(self.start_show_tools),
             "start_search_tools" => b(self.start_search_tools),
+            "start_search_files" => b(self.start_search_files),
+            "start_search_recent" => b(self.start_search_recent),
             "start_tools_place" => self.start_tools_place.clone(),
             "start_order" => self.start_order.clone(),
             "start_web_search" => self.start_web_search.clone(),
@@ -1391,6 +1453,10 @@ impl Config {
             "break_minutes" => self.break_minutes.to_string(),
             "calendar_url" => self.calendar_url.clone(),
             "calendar_soon" => self.calendar_soon.to_string(),
+            "world_clocks" => self.world_clocks.clone(),
+            "link_meeting_music" => b(self.link_meeting_music),
+            "link_meeting_focus" => b(self.link_meeting_focus),
+            "link_focus_music" => b(self.link_focus_music),
             "weather" => b(self.weather),
             "weather_location" => self.weather_location.clone(),
             "weather_click" => self.weather_click.clone(),
