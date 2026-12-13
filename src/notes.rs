@@ -27,10 +27,10 @@ fn note_path() -> PathBuf {
 pub fn parse_todos(text: &str) -> Vec<Todo> {
     text.lines()
         .filter_map(|line| {
-            let line = line.trim_end();
-            let (done, rest) = if let Some(r) = line.strip_prefix("[x] ").or_else(|| line.strip_prefix("[X] ")) {
+            let line = line.trim();
+            let (done, rest) = if let Some(r) = line.strip_prefix("[x]").or_else(|| line.strip_prefix("[X]")) {
                 (true, r)
-            } else if let Some(r) = line.strip_prefix("[ ] ") {
+            } else if let Some(r) = line.strip_prefix("[ ]") {
                 (false, r)
             } else {
                 (false, line)

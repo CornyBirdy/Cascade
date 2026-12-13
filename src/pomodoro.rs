@@ -140,8 +140,9 @@ impl QuickTimer {
     }
 
     pub fn label(&self) -> String {
+        // Rounded up, so a paused 4:59.9 reads 5:00, not 4:59.
         let r = self.remaining();
-        let s = r.as_secs() + u64::from(self.running() && r.subsec_millis() > 0);
+        let s = r.as_secs() + u64::from(r.subsec_nanos() > 0);
         if s >= 3600 {
             format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
         } else {

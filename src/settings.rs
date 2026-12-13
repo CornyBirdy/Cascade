@@ -6876,7 +6876,13 @@ mod tests {
             vec![vec!["weather", "ram"], vec!["cpu", "gpu"], vec!["music", "net", "desktops", "lang", "widgets"]]
         );
         let lanes = Board::Panel.read(&|_: &str| "stats,calendar,notifications".to_string());
-        assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone"]]);
+        assert_eq!(
+            lanes,
+            vec![
+                vec!["system", "calendar"],
+                vec!["media", "weather", "clipboard", "phone", "timer", "clocks", "storage", "recycle", "files", "notes"]
+            ]
+        );
     }
 
     #[test]
