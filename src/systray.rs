@@ -552,7 +552,7 @@ impl Flyout {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             items: Vec::new(),
             hovered: None,
             tracking: false,

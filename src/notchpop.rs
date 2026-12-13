@@ -302,6 +302,15 @@ impl Pop {
         RECT { left: f.pos.x, top: f.pos.y, right: f.pos.x + f.pw, bottom: f.pos.y + f.ph }
     }
 
+    /// Where its content is once fully out (screen pixels): what something
+    /// on another thread can hit-test against.
+    pub fn content_rect(&self) -> RECT {
+        let f = layout(self.anchor, self.k, self.size.0, self.size.1, self.size, 0.0);
+        let (x, y) = (f.pos.x + (f.ox * self.k).round() as i32, f.pos.y + (f.oy * self.k).round() as i32);
+        let (w, h) = ((self.size.0 * self.k).round() as i32, (self.size.1 * self.k).round() as i32);
+        RECT { left: x, top: y, right: x + w, bottom: y + h }
+    }
+
     /// Draws a frame: the body in the notch's style, then `content` (given
     /// the painter, the fonts and how far it has faded in), laid out from
     /// (0, 0) at its full size and clipped to the body as it grows.

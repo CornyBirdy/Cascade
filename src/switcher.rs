@@ -236,7 +236,7 @@ impl Switcher {
             tracking: false,
             ring_x: Spring::new(0.0, 900.0, 46.0).pixels(),
             ring_y: Spring::new(0.0, 900.0, 46.0).pixels(),
-            open: Spring::new(0.0, 500.0, 40.0),
+            open: Spring::reveal(0.0),
             moving: false,
             was_moving: false,
             thumbs_dirty: false,

@@ -561,24 +561,7 @@ pub fn theme_edit(edit: HWND) {
 
 /// The text boxes' font, for the window's scale `k`.
 pub fn edit_font(k: f32) -> HFONT {
-    unsafe {
-        CreateFontW(
-            -((14.0 * k).round() as i32),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        )
-    }
+    crate::gfx::edit_font((14.0 * k).round() as i32, 400)
 }
 
 pub fn edit_text(edit: HWND) -> String {

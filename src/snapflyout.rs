@@ -35,10 +35,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, V
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::backdrop::Backdrop;
-use crate::gfx::{Color, Edge, Gfx};
+use crate::gfx::{Edge, Gfx};
 use crate::notchpop::{Anchor, Pop};
 use crate::shellmode::{portrait, visible_rect};
-use crate::snapdrag::{cell_target, cells, hit_test, part, scale_of, thumb, LAYOUTS};
+use crate::snapdrag::{cell_target, cells, hit_test, layout_cell_colour, part, scale_of, thumb, LAYOUTS};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Cascade's main window, told when the layouts should come up.
@@ -429,22 +429,12 @@ impl Flyout {
         let glow = &self.glow;
         let pressed = self.pressed;
         self.pop.render(gfx, |p, _, alpha| {
-            let accent = crate::theme::accent();
-            let idle = Color::white(0.16);
-            let mix = |g: f32| {
-                Color(
-                    idle.0 + (accent.0 - idle.0) * g,
-                    idle.1 + (accent.1 - idle.1) * g,
-                    idle.2 + (accent.2 - idle.2) * g,
-                    idle.3 + (accent.3 - idle.3) * g,
-                )
-            };
             for (i, (l, c)) in cells().enumerate() {
                 let (x, y, cw, ch) = cell_box(l, c, tall);
-                let col = mix(glow[i]);
+                let col = layout_cell_colour(glow[i]);
                 // Pressed, it dims a little, as a button does.
                 let col = if pressed == Some((l, c)) { col.alpha(0.75) } else { col };
-                p.rrect(x, y, cw, ch, 3.0, col.alpha(alpha));
+                p.rrect(x, y, cw, ch, 4.0, col.alpha(alpha));
             }
         })
     }

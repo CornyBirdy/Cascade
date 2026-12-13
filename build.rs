@@ -153,6 +153,18 @@ fn main() {
     std::fs::write(&icon, ico(&[16, 20, 24, 32, 40, 48, 64, 256])).unwrap();
     let rc = out.join("cascade.rc");
     let path = icon.display().to_string().replace('\\', "\\\\");
-    std::fs::write(&rc, format!("1 ICON \"{path}\"\n")).unwrap();
+    // A name for the exe ("File description"): what the taskbar, the mixer
+    // and Task Manager call it, rather than "cascade".
+    let ver: Vec<u16> = env!("CARGO_PKG_VERSION").split('.').map(|v| v.parse().unwrap_or(0)).collect();
+    let v = |i: usize| ver.get(i).copied().unwrap_or(0);
+    let (a, b, c) = (v(0), v(1), v(2));
+    let info = format!(
+        "1 VERSIONINFO\nFILEVERSION {a},{b},{c},0\nPRODUCTVERSION {a},{b},{c},0\nFILEOS 0x40004\nFILETYPE 0x1\n\
+         BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n  BLOCK \"040904b0\"\n  BEGIN\n\
+         \x20  VALUE \"FileDescription\", \"Cascade\"\n   VALUE \"ProductName\", \"Cascade\"\n\
+         \x20  VALUE \"FileVersion\", \"{a}.{b}.{c}\"\n   VALUE \"ProductVersion\", \"{a}.{b}.{c}\"\n\
+         \x20 END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n  VALUE \"Translation\", 0x409, 1200\n END\nEND\n"
+    );
+    std::fs::write(&rc, format!("1 ICON \"{path}\"\n{info}")).unwrap();
     embed_resource::compile(&rc, embed_resource::NONE).manifest_optional().unwrap();
 }
