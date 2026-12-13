@@ -355,6 +355,11 @@ thread_local! {
 /// pointer precision" however the setting itself is named.
 fn aliases(key: &str) -> &'static str {
     match key {
+        "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
+        "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
+        "taskbar_screen_running" => "multi monitor multiple screens displays pinned apps per screen contents running only",
+        "taskbar_screen_search" => "multi monitor multiple screens displays search box per screen contents",
+        "taskbar_screen_clock" => "multi monitor multiple screens displays clock per screen contents",
         "win_mouse_precision" => "mouse acceleration accel pointer precision enhance raw input sensitivity",
         "win_mouse_speed" => "mouse sensitivity dpi cursor speed pointer",
         "win_mouse_wheel" => "mouse scroll wheel speed scrolling lines",
@@ -1191,6 +1196,12 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("full", "Full width"), ("floating", "Floating")]),
             ),
             row(
+                "taskbar_auto_full",
+                "Full width when a window is maximised",
+                "A floating taskbar becomes one bar across the screen while a window is maximised on that screen, and floats again after.",
+                Toggle,
+            ),
+            row(
                 "taskbar_align",
                 "Alignment",
                 "Where Start and your apps sit (Left is the top on an upright taskbar).",
@@ -1243,6 +1254,13 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("all", "All windows"), ("screen", "That screen's")]),
             ),
             row("taskbar_screen_clock", "Clock on other screens", "The widgets and tray stay on the main screen.", Toggle),
+            row("taskbar_screen_search", "Search box on other screens", "The Search button next to Start on the other screens' taskbars.", Toggle),
+            row(
+                "taskbar_screen_running",
+                "Only running apps on other screens",
+                "Leave the pinned apps to the main screen: the other taskbars show just what's open (on that screen, with the setting above).",
+                Toggle,
+            ),
             row(
                 "taskbar_screen_edge",
                 "Position on other screens",
@@ -2288,8 +2306,12 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // A bar of its own only while the taskbar is on another edge.
         (3, "top_bar_autohide") => on("top_bar") && get("taskbar_edge") != "top",
         // Only a PC with a battery has a level to show.
+        (3, "taskbar_auto_full") => get("taskbar_style") == "floating",
         (3, "battery_percent") => on("show_status") && on("battery"),
-        (3, "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge") => get("taskbar_screens") == "all",
+        (
+            3,
+            "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge" | "taskbar_screen_search" | "taskbar_screen_running",
+        ) => get("taskbar_screens") == "all",
         // Start menu: the helper also serves Alt+Tab and the shortcuts.
         (4, "launcher" | "admin_helper") => true,
         (4, _) if !on("launcher") => false,

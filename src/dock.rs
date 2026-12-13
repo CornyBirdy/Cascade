@@ -481,6 +481,19 @@ pub struct Dock {
     pub secondary: bool,
     /// Shows only the windows on its own screen (and the pinned apps).
     own_screen: bool,
+    /// Floating style that turns into a full-width bar while a window is
+    /// maximised on this screen (`taskbar_auto_full`).
+    auto_full: bool,
+    /// A window is maximised on this screen right now.
+    maxed: bool,
+    /// What the config says before the auto switch: style, gap, corners.
+    base_full: bool,
+    base_margin: f32,
+    base_radius: f32,
+    base_acrylic: bool,
+    /// Other screens' bars show only what's running there, not the pins
+    /// (`taskbar_screen_pins`).
+    hide_pins: bool,
     /// A fullscreen app is in front on this taskbar's screen (only tracked
     /// for the other screens' taskbars; the main one follows the notch).
     pub fullscreen: bool,
@@ -946,6 +959,13 @@ impl Dock {
             screen: RECT::default(),
             secondary: false,
             own_screen: false,
+            auto_full: false,
+            maxed: false,
+            base_full: true,
+            base_margin: 0.0,
+            base_radius: 0.0,
+            base_acrylic: false,
+            hide_pins: false,
             fullscreen: false,
             pins_changed: false,
             top_bar: false,
@@ -1222,6 +1242,10 @@ impl Dock {
         self.autohide = cfg.dock_autohide;
         self.hide_taskbar = cfg.hide_taskbar;
         self.full = cfg.taskbar_style != "floating";
+        self.base_full = self.full;
+        self.base_acrylic = cfg.acrylic;
+        self.base_radius = cfg.corner_radius();
+        self.auto_full = cfg.taskbar_auto_full && !self.full;
         self.left = cfg.taskbar_align == "left";
         self.start_left = cfg.taskbar_start == "left";
         self.margin = cfg.taskbar_gap;
@@ -1252,12 +1276,14 @@ impl Dock {
         self.desk_numbers = cfg.desktops_style == "numbers";
         self.right_cfg = parse_chips(&cfg.taskbar_right);
         self.own_screen = cfg.taskbar_screens == "all" && cfg.taskbar_screen_apps == "screen";
+        self.hide_pins = self.secondary && cfg.taskbar_screen_running;
         if self.secondary {
             // The widgets, tray and status icons stay on the main screen.
             self.show_status = false;
             self.show_tray = false;
             self.show_weather = false;
             self.show_clock = cfg.taskbar_screen_clock;
+            self.show_search = cfg.show_search && cfg.taskbar_screen_search;
             self.left_cfg.clear();
             self.right_cfg.clear();
         }
@@ -1282,6 +1308,13 @@ impl Dock {
                 self.show_tray = false;
                 self.show_clock = false;
             }
+        }
+        self.base_margin = cfg.taskbar_gap;
+        if !self.top_bar {
+            if !self.auto_full {
+                self.maxed = false;
+            }
+            self.apply_auto_full();
         }
         let edge = match cfg.taskbar_screen_edge.as_str() {
             _ if self.top_bar => Edge::Top,
@@ -1311,6 +1344,65 @@ impl Dock {
         }
         self.refresh_place();
         self.apply_visible(true);
+    }
+
+    /// How much of app `a` shows (0 to 1): its presence, and none for a pin
+    /// with nothing running on a screen set to show only what's running.
+    fn seen(&self, a: &DockApp) -> f32 {
+        if self.hide_pins && a.pinned && a.windows.is_empty() {
+            0.0
+        } else {
+            a.presence.value.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Whether this bar switches by itself (floating, with the option on).
+    pub fn auto_full_on(&self) -> bool {
+        self.auto_full && !self.top_bar
+    }
+
+    /// Sets the style from the config and, with the auto switch, from whether
+    /// a window is maximised here: a flush full-width bar then, the
+    /// configured floating islands otherwise.
+    fn apply_auto_full(&mut self) {
+        let flat = self.auto_full && self.maxed;
+        self.full = flat || self.base_full;
+        self.margin = if flat { 0.0 } else { self.base_margin };
+        self.radius = if self.full && self.margin < 1.0 { 0.0 } else { self.base_radius };
+    }
+
+    /// Looks for a maximised window on this screen and, when that changed,
+    /// swaps the bar's style (called now and then while the option is on).
+    pub fn poll_maxed(&mut self) {
+        if !self.auto_full_on() || !self.enabled {
+            return;
+        }
+        let own = unsafe { GetCurrentProcessId() };
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(collect_windows), LPARAM(&mut all as *mut _ as isize));
+        }
+        let me = self.hmonitor();
+        let maxed = all.into_iter().any(|h| unsafe {
+            IsZoomed(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && is_app_window(h, own)
+                && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == me
+        });
+        if maxed == self.maxed {
+            return;
+        }
+        self.maxed = maxed;
+        self.apply_auto_full();
+        for b in &self.backdrops {
+            theme::style_backdrop(b, self.base_acrylic, self.opacity, self.radius);
+        }
+        if !self.autohide {
+            let px = self.reserve_px(self.k);
+            self.reserve_slot =
+                Some(edges::reserve(self.hwnd, self.monitor, self.edge, px, &mut self.reserved, self.reserve_slot));
+        }
+        self.refresh_place();
     }
 
     /// Standing upright, on the left or right edge.
@@ -1710,7 +1802,7 @@ impl Dock {
         // front: its icon and name.)
         let name_w = self.active_text.as_ref().map_or(0.0, |t| t.1 + ACTIVE_NAME_PAD);
         let slot = if self.top_bar { b + name_w + GAP } else { b + GAP };
-        let slots: Vec<f32> = self.apps.iter().map(|a| slot * a.presence.value.clamp(0.0, 1.0)).collect();
+        let slots: Vec<f32> = self.apps.iter().map(|a| slot * self.seen(a)).collect();
         let search_w = if self.show_search { search_len + GAP } else { 0.0 };
         let lead = if self.start_left || self.top_bar { 0.0 } else { b + GAP };
         let group_w = (lead + search_w + slots.iter().sum::<f32>() - GAP).max(0.0);
@@ -2402,7 +2494,7 @@ impl Dock {
         let app_icons: Vec<Option<ID2D1Bitmap>> = (0..self.apps.len())
             .map(|i| {
                 let a = &self.apps[i];
-                let scale = (1.0 + self.magnify * a.mag.value) * a.presence.value.clamp(0.0, 1.0) * pops[i].scale;
+                let scale = (1.0 + self.magnify * a.mag.value) * self.seen(a) * pops[i].scale;
                 let px = if (scale - 1.0).abs() < 0.01 {
                     icon_px
                 } else {
@@ -2588,7 +2680,7 @@ impl Dock {
                 let Some(a) = self.apps.get(i) else { continue };
                 let Some(s) = g.apps.get(i).copied() else { continue };
                 let pop = pops.get(i).copied().unwrap_or(Pose::REST);
-                let presence = a.presence.value.clamp(0.0, 1.0) * pop.alpha;
+                let presence = self.seen(a) * pop.alpha;
                 if s.w < 2.0 {
                     continue;
                 }

@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Added**
+- **Taskbar goes full width when a window is maximised** (untested on Windows): with the floating style, turn on Settings > Taskbar > Layout, exactly > *Full width when a window is maximised* (`taskbar_auto_full`, off by default). While a window is maximised on a screen, that screen's taskbar becomes one flush bar across the screen, and floats again as islands once none is. Each screen decides for itself. Cascade looks every 0.4 seconds, only while the option is on.
+- **Per-screen taskbar contents** (untested on Windows): Settings > Taskbar > Other screens now has *Search box on other screens* (`taskbar_screen_search`) and *Only running apps on other screens* (`taskbar_screen_running`), both off the old behaviour by default: the second one leaves the pinned apps to the main screen's taskbar, so the others show just what's open. "Show windows only from this screen" was already there as *Apps on each taskbar*; both are found by searching "multi monitor" or "per screen".
+
 ## 2026-12-12
 
 **Added**
