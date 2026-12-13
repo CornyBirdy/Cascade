@@ -192,7 +192,7 @@ unsafe fn drain(shared: &Shared, src: &Source) {
             }
             Kind::Mic(lb) => {
                 let bytes = crate::recorder::to_pcm16(lb, data, frames as usize, silent);
-                let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+                let pcm: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
                 resample(&pcm, lb.rate)
             }
         };
