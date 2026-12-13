@@ -70,6 +70,7 @@ mod openwith;
 mod openwithhost;
 mod panelinfo;
 mod pomodoro;
+mod prevpane;
 mod preview;
 mod priority;
 mod quickmenu;
