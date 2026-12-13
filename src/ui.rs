@@ -1972,6 +1972,9 @@ impl App {
                 }
             }
         }
+        // Minimised windows only go into a button when there's a taskbar
+        // to hear of it: only then is their picture held as they go.
+        crate::minanim::set_docked(hooks_wanted && self.cfg.dock);
         // Windows appearing and going: the shell tells us about top-level
         // windows only.
         if hooks_wanted && !self.shell_hooked {
@@ -3134,6 +3137,11 @@ impl App {
                 let rect = std::iter::once(&self.dock).chain(self.screens.iter()).find_map(|d| d.min_rect(info.hwnd));
                 if let Some(r) = rect {
                     info.rc = r;
+                    // Going in: Windows waits for this answer before it hides
+                    // the window, so its picture can be up before it goes.
+                    if !crate::minanim::windows_animates() {
+                        crate::minanim::hold_now(info.hwnd);
+                    }
                     return Some(LRESULT(1));
                 }
                 return Some(LRESULT(0));
@@ -4317,12 +4325,11 @@ impl App {
         // Its taskbar button takes it in (or lets it out).
         if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
             let into = event == EVENT_SYSTEM_MINIMIZESTART;
-            self.dock.on_minimize(hwnd, into);
-            for d in &mut self.screens {
-                d.on_minimize(hwnd, into);
-            }
             // Into its button where Windows won't show it going; out of it
             // always (Windows doesn't animate a restore for its shell).
+            // Started before the taskbars hear of it, so it isn't kept
+            // waiting while they redraw.
+            let mut played = false;
             if !into || !crate::minanim::windows_animates() {
                 let button = self.button_of(hwnd);
                 // Where it sits when it's out (as the restore begins it may
@@ -4330,7 +4337,16 @@ impl App {
                 let place = crate::minanim::normal_rect(hwnd);
                 if let (Some(button), Some(place)) = (button, place) {
                     crate::minanim::play(hwnd, place, button, into);
+                    played = true;
                 }
+            }
+            if into && !played {
+                // Its picture, held up as it went (see `minanim::hold`), goes.
+                crate::minanim::let_go(hwnd);
+            }
+            self.dock.on_minimize(hwnd, into);
+            for d in &mut self.screens {
+                d.on_minimize(hwnd, into);
             }
         }
         // A window was minimised: Windows may leave a stub of it on the screen;
@@ -7594,7 +7610,6 @@ impl App {
 
     /// Icon, level bar and percentage for volume or brightness.
     fn draw_level_row(&self, p: &Painter, x: f32, cy: f32, w: f32, kind: Option<PeekKind>, alpha: f32) {
-        let fonts = &self.gfx.fonts;
         let white = Color::white(0.95 * alpha);
         let (value, dim, shown) = match kind {
             Some(PeekKind::Brightness) => {
@@ -7624,7 +7639,6 @@ impl App {
     /// The tab bar along the bottom of the open notch: a track with a tab
     /// (icon and name) per mode, and a highlight that slides to the open one.
     fn draw_tabs(&self, p: &Painter) {
-        let fonts = &self.gfx.fonts;
         let alpha = self.tabs_fade.value.clamp(0.0, 1.0);
         if alpha < 0.01 {
             return;
@@ -8105,10 +8119,10 @@ impl App {
                     p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 12.0, Color::white(0.10 * alpha));
                 }
                 let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
-                if !glyph(p, fonts, 0xE76C, cx, cy, c) {
+                fluent(p, fonts, 0xE76C, cx, cy, 16.0, c, || {
                     p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
                     p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
-                }
+                });
             }
         }
         // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb, auto ducker.
@@ -8889,7 +8903,8 @@ fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Col
         bt::Kind::Phone => 0xE8EA,
         bt::Kind::Other => 0xE702,
     };
-    if glyph(p, f, code, cx, cy, c) {
+    if f.icons.is_some() {
+        fluent(p, f, code, cx, cy, 16.0, c, || {});
         return;
     }
     match kind {
