@@ -67,6 +67,7 @@ mod nvml;
 mod openwith;
 mod openwithhost;
 mod pomodoro;
+mod prevpane;
 mod preview;
 mod priority;
 mod quickmenu;

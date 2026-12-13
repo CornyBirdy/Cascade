@@ -12,7 +12,7 @@
 //!
 //! As in Explorer: click, Ctrl+click, Shift+click and drag a box to select;
 //! double-click or Enter to open; F2 renames; Delete recycles (Shift for
-//! good); Ctrl+C, X, V, A; Ctrl+T, W, Tab for tabs; Alt+Left, Right, Up,
+//! good); Ctrl+C, X, V, A; Ctrl+T, W, Tab for tabs (Ctrl+Shift+T brings one back); Alt+P for a preview pane; Alt+Left, Right, Up,
 //! Backspace; Ctrl+L, F4 for the address; Ctrl+F, F3 to search; F5;
 //! Ctrl+Shift+N for a new folder; typing jumps to a name. Right-click an item
 //! for the shell's own menu (Open with, Send to, 7-Zip...) and the
@@ -314,6 +314,8 @@ struct ViewStore {
     /// The navigation pane drops down as a notch-style pop-up instead of docking.
     nav_pop: bool,
     details: bool,
+    /// The right-hand pane previews the file's contents (Alt+P) rather than listing facts (Alt+Shift+P).
+    preview: bool,
     compact: bool,
     exts: u8,
 }
@@ -393,6 +395,8 @@ impl ViewStore {
                 s.nav_pop = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("details=") {
                 s.details = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("preview=") {
+                s.preview = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("compact=") {
                 s.compact = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("exts=") {
@@ -427,6 +431,7 @@ impl ViewStore {
         out.push_str(&format!("nav={}\n", !self.hide_nav as u8));
         out.push_str(&format!("navpop={}\n", self.nav_pop as u8));
         out.push_str(&format!("details={}\n", self.details as u8));
+        out.push_str(&format!("preview={}\n", self.preview as u8));
         out.push_str(&format!("compact={}\n", self.compact as u8));
         out.push_str(&format!("exts={}\n", self.exts));
         if let Some(k) = self.scale {
@@ -482,6 +487,8 @@ const ICON_STEPS: [f32; 5] = [0.65, 0.85, 1.0, 1.4, 1.9];
 /// How long a refresh shows as busy at least, so it can be seen.
 const BUSY_MIN: std::time::Duration = std::time::Duration::from_millis(600);
 const TIMER_BUSY: usize = 7;
+/// A picked file's preview loads once the pick has settled.
+const TIMER_PREVIEW: usize = 21;
 /// Pages the list again while a press on the scrollbar's track is held.
 const TIMER_PAGE: usize = 8;
 /// How far in from the list's right edge the scrollbar can be grabbed.
@@ -820,6 +827,8 @@ struct State {
     /// Taken out while painting (the drawing reads the rest of the state).
     gfx: Option<Gfx>,
     tabs: Vec<Tab>,
+    /// Where the tabs closed lately were, newest last (Ctrl+Shift+T).
+    closed_tabs: Vec<Loc>,
     cur: usize,
     view: View,
     sort: (usize, bool),
@@ -875,6 +884,12 @@ struct State {
     pop_open: bool,
     pop: crate::spring::Spring,
     details: bool,
+    /// The preview pane (Alt+P): what's in the file picked, hosted from its preview handler.
+    preview: bool,
+    pv: crate::prevpane::Pane,
+    /// The file the preview pane is to show, and the one it has loaded.
+    pv_want: Option<String>,
+    pv_have: Option<String>,
     compact: bool,
     /// File name extensions: 0 as Windows has them, 1 shown, 2 hidden.
     exts: u8,
@@ -1131,9 +1146,89 @@ impl State {
         }
     }
 
+    /// The right-hand pane (details or preview) is showing.
+    fn pane_on(&self) -> bool {
+        self.details || self.preview
+    }
+
+    /// Shows the details pane or the preview pane (one at a time, as in Explorer), or neither.
+    fn set_pane(&mut self, details: bool, preview: bool) {
+        self.details = details;
+        self.preview = preview;
+        if !preview {
+            self.pv_release();
+        }
+    }
+
+    /// Lets go of the file being previewed (a preview can hold its file open, which would stop a rename or delete).
+    fn pv_release(&mut self) {
+        self.pv.unload();
+        self.pv_have = None;
+        self.pv_want = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW);
+        }
+    }
+
+    /// Keeps the preview pane on the file picked: a moment after the pick
+    /// settles it's loaded, and the handler's window follows the pane.
+    fn sync_preview(&mut self, w: f32, h: f32) {
+        let want = match self.t().selected()[..] {
+            [i] if self.preview => {
+                let item = &self.t().items[i];
+                (!item.folder && !item.path.starts_with("::") && std::path::Path::new(&item.path).is_file())
+                    .then(|| item.path.clone())
+            }
+            _ => None,
+        };
+        if want != self.pv_want {
+            self.pv.unload();
+            self.pv_have = None;
+            unsafe {
+                if want.is_some() {
+                    SetTimer(Some(self.hwnd), TIMER_PREVIEW, 150, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW);
+                }
+            }
+            self.pv_want = want;
+        }
+        let k = appwin::scale(self.hwnd);
+        let y0 = TABS_H + BAR_H + CMD_H;
+        self.pv.place(RECT {
+            left: ((w - PANE_W + 1.0) * k) as i32,
+            top: (y0 * k) as i32,
+            right: (w * k) as i32,
+            bottom: ((h - STATUS_H) * k) as i32,
+        });
+    }
+
+    /// The pick has settled: loads its preview.
+    fn preview_tick(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW);
+        }
+        let Some(path) = self.pv_want.clone() else { return };
+        if self.pv_have.as_ref() == Some(&path) {
+            return;
+        }
+        let (w, h) = appwin::client(self.hwnd);
+        let k = appwin::scale(self.hwnd);
+        let y0 = TABS_H + BAR_H + CMD_H;
+        let rect = RECT {
+            left: ((w - PANE_W + 1.0) * k) as i32,
+            top: (y0 * k) as i32,
+            right: (w * k) as i32,
+            bottom: ((h - STATUS_H) * k) as i32,
+        };
+        self.pv.load(&path, rect);
+        self.pv_have = Some(path);
+        appwin::redraw(self.hwnd);
+    }
+
     /// The details pane's width (none when it's hidden).
     fn pane_w(&self) -> f32 {
-        if self.details {
+        if self.pane_on() {
             PANE_W
         } else {
             0.0
@@ -1438,6 +1533,7 @@ impl State {
         self.store.hide_nav = !self.nav;
         self.store.nav_pop = self.nav_pop;
         self.store.details = self.details;
+        self.store.preview = self.preview;
         self.store.compact = self.compact;
         self.store.exts = self.exts;
         self.store.save();
@@ -2350,6 +2446,7 @@ impl State {
     }
 
     fn delete(&mut self, for_good: bool) {
+        self.pv_release();
         // Real files only (a drive, or This PC's entries, can't be recycled).
         let paths: Vec<String> =
             self.t().selected_paths().into_iter().filter(|p| std::path::Path::new(p).exists() && p.len() > 3).collect();
@@ -2405,6 +2502,7 @@ impl State {
 
     /// Shift+F2: Bulk rename on what's selected (all that's shown if nothing is).
     fn bulk_rename(&mut self) {
+        self.pv_release();
         if self.t().loc.dir().is_none() && !matches!(self.t().loc, Loc::Search(..)) {
             return;
         }
@@ -2426,6 +2524,7 @@ impl State {
 
     /// F2: a text box over the item's name; Enter renames it, Esc leaves it.
     fn start_rename(&mut self) {
+        self.pv_release();
         let Some(&i) = self.t().selected().first() else { return };
         let item = self.t().items[i].clone();
         if self.t().loc.dir().is_none() && !matches!(self.t().loc, Loc::Search(..)) {
@@ -2566,6 +2665,7 @@ impl State {
                     check(21, "Navigation pane", self.nav),
                     check(24, "Navigation pane as pop-up", self.nav_pop),
                     check(22, "Details pane", self.details),
+                    check(25, "Preview pane", self.preview),
                     Entry::Separator,
                     check(23, "File name extensions", self.shows_extensions()),
                     check(3, "Hidden items", self.show_hidden),
@@ -2600,7 +2700,8 @@ impl State {
                 self.nav = true;
                 self.set_pop(self.nav_pop);
             }
-            22 => self.details = !self.details,
+            22 => self.set_pane(!self.details, false),
+            25 => self.set_pane(false, !self.preview),
             23 => {
                 self.exts = if self.shows_extensions() { 2 } else { 1 };
                 filesio::set_ext_mode(self.exts);
@@ -2853,7 +2954,8 @@ impl State {
             8 => self.view_menu(),
             9 => self.more_menu(),
             10 => {
-                self.details = !self.details;
+                let off = self.pane_on();
+                self.set_pane(!off, false);
                 self.remember();
                 appwin::redraw(self.hwnd);
             }
@@ -2886,7 +2988,11 @@ impl State {
             }
             return;
         }
-        self.tabs.remove(i);
+        let gone = self.tabs.remove(i);
+        // Ctrl+Shift+T brings the last few back.
+        self.closed_tabs.push(gone.loc);
+        let extra = self.closed_tabs.len().saturating_sub(10);
+        self.closed_tabs.drain(..extra);
         if self.cur >= self.tabs.len() || self.cur > i {
             self.cur = self.cur.saturating_sub(1).min(self.tabs.len() - 1);
         }
@@ -2990,7 +3096,7 @@ impl State {
                 .find(|&k| (status_view_x(w, k)..status_view_x(w, k) + 24.0).contains(&x))
                 .map(Hit::ViewButton);
         }
-        if self.details && x >= w - PANE_W {
+        if self.pane_on() && x >= w - PANE_W {
             return Some(Hit::Pane);
         }
         if self.nav && !self.nav_pop && x < SIDE_W {
@@ -3342,10 +3448,12 @@ impl State {
         };
         // The details pane's big picture of the one thing selected.
         let one = match self.t().selected()[..] {
-            [i] if self.details => Some(i),
+            [i] if self.pane_on() => Some(i),
             _ => None,
         };
         let pane = one.and_then(|i| self.icon_for(i, pane_pic(&self.t().items[i]), true));
+        let (cw, ch) = appwin::client(self.hwnd);
+        self.sync_preview(cw, ch);
         let pics = Pics { items, side, tabs, root, pane };
         // What's still missing here goes first in the icon queue.
         self.icon_tx.want(std::mem::take(&mut self.want));
@@ -3524,7 +3632,7 @@ impl State {
                 p.line(x - 6.5, cy + 12.0, x - 6.5, cy + 36.0, pal.sep, 1.0);
             }
             let enabled = self.cmd_enabled(i);
-            let on = i == 10 && self.details;
+            let on = i == 10 && self.pane_on();
             if on {
                 p.rrect(x, cy + 8.0, bw, BTN_H, 4.0, pal.hover);
             }
@@ -3832,7 +3940,7 @@ impl State {
                 p.rrect(l, bar_y, r - l, 3.0, 1.5, accent);
             }
         }
-        if self.details {
+        if self.pane_on() {
             self.draw_pane(p, w, h, &pics.pane);
         }
         if self.pop_shown() {
@@ -3863,6 +3971,24 @@ impl State {
         let foot = h - STATUS_H;
         p.rrect(x, y0, PANE_W, foot - y0, 0.0, pal.pane);
         p.line(x + 0.5, y0, x + 0.5, foot, pal.sep, 1.0);
+        if self.preview {
+            match &self.pv.shown {
+                // The handler's own window covers the pane.
+                crate::prevpane::Shown::Handler => return,
+                crate::prevpane::Shown::Text(lines) => {
+                    let mut ty_ = y0 + 12.0;
+                    for l in lines {
+                        if ty_ + 16.0 > foot {
+                            break;
+                        }
+                        p.text(l, &ty.t12, x + 14.0, ty_, PANE_W - 24.0, 16.0, Align::Left, pal.text);
+                        ty_ += 16.0;
+                    }
+                    return;
+                }
+                crate::prevpane::Shown::None => {}
+            }
+        }
         let sel = t.selected();
         let line = |label: &str, value: &str, y: &mut f32| {
             if value.is_empty() {
@@ -4389,7 +4515,11 @@ impl State {
             VK_F2 if shift => self.bulk_rename(),
             VK_F2 => self.start_rename(),
             VK_P if alt && shift => {
-                self.details = !self.details;
+                self.set_pane(!self.details, false);
+                self.remember();
+            }
+            VK_P if alt => {
+                self.set_pane(false, !self.preview);
                 self.remember();
             }
             VK_F5 => self.refresh(),
@@ -4456,6 +4586,11 @@ impl State {
                 b'C' => self.copy(false),
                 b'X' => self.copy(true),
                 b'V' => self.paste(),
+                b'T' if shift => {
+                    if let Some(loc) = self.closed_tabs.pop() {
+                        self.new_tab(loc);
+                    }
+                }
                 b'T' => self.new_tab(Loc::Home),
                 b'W' => self.close_tab(self.cur),
                 b'L' => self.focus_addr(),
@@ -5284,6 +5419,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER if wp.0 == TIMER_BUSY => {
             with(|s| s.tick());
         }
+        WM_TIMER if wp.0 == TIMER_PREVIEW => {
+            with(|s| s.preview_tick());
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == TIMER_PAGE => {
             with(|s| s.page_tick());
             return LRESULT(0);
@@ -5303,6 +5442,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_DESTROY => {
+            with(|s| s.pv_release());
             let _ = RevokeDragDrop(hwnd);
             PostQuitMessage(0);
             return LRESULT(0);
@@ -5396,6 +5536,7 @@ pub fn run(start: Option<String>) {
                 gfx_generation: gfx.generation,
                 gfx: Some(gfx),
                 tabs: vec![Tab::new(loc)],
+                closed_tabs: Vec::new(),
                 cur: 0,
                 view: View::Details,
                 sort: (0, true),
@@ -5430,7 +5571,11 @@ pub fn run(start: Option<String>) {
                 nav_pop: store.nav_pop,
                 pop_open: false,
                 pop: crate::spring::Spring::new(0.0, 380.0, 26.0),
-                details: store.details,
+                details: store.details && !store.preview,
+                preview: store.preview,
+                pv: crate::prevpane::Pane::new(hwnd),
+                pv_want: None,
+                pv_have: None,
                 compact: store.compact,
                 exts: store.exts,
                 undo: Vec::new(),
