@@ -380,7 +380,9 @@ fn aliases(key: &str) -> &'static str {
         "win_refresh" => "monitor hz fps 144 165 240 smooth",
         "win_hdr" => "hdr10 high dynamic range",
         "win_time_24h" => "military time clock format 12 hour",
-        "win_dnd" | "win_toasts" => "focus assist quiet hours notifications",
+        "win_dnd" | "win_dnd_schedule" | "win_dnd_fullscreen" | "win_toasts" => {
+            "focus assist quiet hours do not disturb dnd schedule sleep notifications"
+        }
         "win_airplane" => "flight mode radios",
         "win_camera" => "webcam privacy",
         "win_mic_access" | "win_mic" | "win_input" => "microphone mic privacy recording",
@@ -2241,6 +2243,8 @@ fn rows(section: usize) -> Vec<Row> {
         page::PRIVACY => vec![
             heading("h_notify", "Notifications"),
             row("win_dnd", "Do not disturb", "Notification pop-ups stay quiet; they still go in the list.", Toggle),
+            row("win_dnd_schedule", "Quiet hours", "When it comes on by itself.", Pick),
+            row("win_dnd_fullscreen", "Quiet while an app is fullscreen", "Games and films: nothing pops up over them.", Toggle),
             row("win_toasts", "Notifications from apps", "Windows' own switch for every app's notifications.", Toggle),
             row("win_notif_sounds", "Notification sounds", "Let notifications play a sound.", Toggle),
             row("win_notif_lock", "Notifications on the lock screen", "Show them on the lock screen, before you sign in.", Toggle),

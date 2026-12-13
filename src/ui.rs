@@ -133,6 +133,8 @@ const TIMER_QUICK: usize = 31;
 /// Looks for a maximised window on each screen, for the taskbar that turns
 /// full width then (`taskbar_auto_full`). Only runs with that on.
 const TIMER_MAXED: usize = 32;
+/// Every few seconds: looks whether Quiet hours have ended (see `check_quiet`).
+const TIMER_QUIET: usize = 33;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -314,6 +316,8 @@ enum Hot {
     Battery,
     /// Controls' quick toggles (see `QUICK`).
     Quick(usize),
+    /// The second row (see `winset::quick::ROW`): each opens a small menu.
+    Quick2(usize),
 }
 
 /// Controls' row of quick toggles: (label, the Windows setting it flips; see `winset`).
@@ -331,10 +335,11 @@ const TILE_Y: f32 = 12.0;
 const TILE_H: f32 = 50.0;
 const QUICK_Y: f32 = 68.0;
 const QUICK_BTN_H: f32 = 44.0;
-const VOL_CY: f32 = 130.0;
-const BRI_CY: f32 = 160.0;
+const QUICK2_Y: f32 = QUICK_Y + QUICK_BTN_H + 8.0;
+const VOL_CY: f32 = 182.0;
+const BRI_CY: f32 = 212.0;
 /// Height of Controls without the mixer (and tab bar).
-const CONTROLS_H: f32 = 182.0;
+const CONTROLS_H: f32 = 234.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -427,6 +432,10 @@ struct App {
     /// Shell mode: the notifications in the list at the last reading (None
     /// before the first), to tell which are new (see `announce_notifs`).
     notif_ids: Option<Vec<u32>>,
+    /// Quiet hours: pop-ups held back until they end (`hold_toast`), the notch's alerts as
+    /// lines (`hold_line`), (`check_quiet` lets them out).
+    held_toasts: Vec<notifications::Notif>,
+    held_lines: Vec<String>,
     /// Shell mode: counts `TIMER_SHELLPOLL`'s ticks.
     shell_ticks: u32,
     volume: Option<Volume>,
@@ -1583,6 +1592,8 @@ impl App {
             notif_tx: notifications::spawn(),
             notifs: notifications::Snapshot::default(),
             notif_ids: None,
+            held_toasts: Vec::new(),
+            held_lines: Vec::new(),
             shell_ticks: 0,
             volume,
             vol,
@@ -1703,6 +1714,9 @@ impl App {
         }
         shell::ensure_shortcuts();
         crate::winset::start();
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_QUIET, 5000, None);
+        }
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -2107,10 +2121,52 @@ impl App {
         let ids: Vec<u32> = n.items.iter().map(|i| i.id).collect();
         if let Some(known) = self.notif_ids.replace(ids) {
             if let Some(new) = n.items.iter().find(|i| !known.contains(&i.id)) {
-                if !crate::winset::dnd() {
+                if self.quiet() {
+                    self.held_toasts.push(new.clone());
+                    self.held_toasts.truncate(50);
+                } else {
                     self.show_banner(new.clone());
                 }
             }
+        }
+    }
+
+    /// Quiet hours or Do not disturb is on: alerts are held (see `winset::quiet`).
+    fn quiet(&self) -> bool {
+        crate::winset::quiet::active(self.fullscreen)
+    }
+
+    /// Holds an alert the notch would have shown, to say once Quiet hours end.
+    fn hold_line(&mut self, text: String) {
+        if self.held_lines.len() < 20 {
+            self.held_lines.push(text);
+        }
+    }
+
+    /// Lets out what Quiet hours held when they end: the newest pop-up, and one line
+    /// in the notch saying how much came.
+    fn check_quiet(&mut self) {
+        if self.quiet() {
+            return;
+        }
+        let toasts = std::mem::take(&mut self.held_toasts);
+        let lines = std::mem::take(&mut self.held_lines);
+        let (n, m) = (toasts.len(), lines.len());
+        if n + m == 0 {
+            return;
+        }
+        if let Some(last) = toasts.last() {
+            self.show_banner(last.clone());
+        }
+        let mut parts = Vec::new();
+        if n > 0 {
+            parts.push(format!("{n} notification{}", if n == 1 { "" } else { "s" }));
+        }
+        if let Some(first) = lines.first() {
+            parts.push(if m == 1 { first.clone() } else { format!("{m} alerts, the latest: {}", lines[m - 1]) });
+        }
+        if n + m > 1 || m > 0 {
+            self.notify(format!("Held while quiet: {}", parts.join(", ")), theme::accent(), false);
         }
     }
 
@@ -3160,7 +3216,7 @@ impl App {
         self.dirty = true;
         self.dock.dirty = true;
         if let (Some((_, was)), Some((_, plugged))) = (before, now) {
-            if was != plugged && self.cfg.charge_osd {
+            if was != plugged && self.cfg.charge_osd && !self.quiet() {
                 self.show_peek(PeekKind::Power);
             }
             // Battery saver comes on when the charger goes out, and off when it goes in.
@@ -3227,6 +3283,14 @@ impl App {
 
     /// A USB device or serial port came or went (see `devices`).
     fn on_device(&mut self, change: devices::Change) {
+        if self.quiet() {
+            if let devices::Change::Arrived(path) = &change {
+                if let Some(d) = devices::describe(path, self.cfg.usb_popups == "all") {
+                    self.hold_line(format!("{} plugged in", d.name));
+                }
+            }
+            return;
+        }
         let all = match self.cfg.usb_popups.as_str() {
             "off" => return,
             mode => mode == "all",
@@ -3326,7 +3390,11 @@ impl App {
             }
             // Only today's are worth remembering.
             self.cal_said.retain(|(t, _)| now - t < DAY);
-            self.notify(text, theme::accent(), false);
+            if self.quiet() {
+                    self.hold_line(text);
+            } else {
+                self.notify(text, theme::accent(), false);
+            }
         }
     }
 
@@ -3775,6 +3843,10 @@ impl App {
                 }
                 self.dirty = true;
             }
+            Hot::Quick2(i) => {
+                let (_, key) = crate::winset::quick::ROW[i];
+                crate::winset::quick::pick(key, self.hwnd);
+            }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
         }
         self.retarget();
@@ -3799,7 +3871,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -3827,6 +3899,7 @@ impl App {
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
             TIMER_FULLSCREEN => self.check_fullscreen(),
             TIMER_MAXED => self.poll_maxed(),
+            TIMER_QUIET => self.check_quiet(),
             TIMER_EMOJI => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_EMOJI);
@@ -6962,6 +7035,11 @@ impl App {
                 for i in 0..QUICK.len() {
                     out.push((Hot::Quick(i), 18.0 + i as f32 * (qw + 8.0), QUICK_Y, qw, QUICK_BTN_H));
                 }
+                let q2w = (tw - 36.0 - (crate::winset::quick::ROW.len() - 1) as f32 * 8.0)
+                    / crate::winset::quick::ROW.len() as f32;
+                for i in 0..crate::winset::quick::ROW.len() {
+                    out.push((Hot::Quick2(i), 18.0 + i as f32 * (q2w + 8.0), QUICK2_Y, q2w, QUICK_BTN_H));
+                }
                 out.push((Hot::VolumeBar, 44.0, VOL_CY - 12.0, tw - 98.0, 24.0));
                 out.push((Hot::BrightnessBar, 44.0, BRI_CY - 12.0, tw - 98.0, 24.0));
                 for (hot, y, h) in self.mixer_rows() {
@@ -7719,6 +7797,16 @@ impl App {
             quick_icon(p, key, x + qw / 2.0, QUICK_Y + 15.0, white);
             p.text(label, &fonts.small, x + 2.0, QUICK_Y + 25.0, qw - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
+        // The second row: VPN, Project, Accessibility (each opens a menu).
+        let q2 = crate::winset::quick::ROW;
+        let q2w = (tw - 36.0 - (q2.len() - 1) as f32 * 8.0) / q2.len() as f32;
+        for (i, (label, key)) in q2.iter().enumerate() {
+            let x = ox + 18.0 + i as f32 * (q2w + 8.0);
+            let hovered = self.hovered == Some(Hot::Quick2(i));
+            p.rrect(x, QUICK2_Y, q2w, QUICK_BTN_H, 12.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
+            quick2_icon(p, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
+            p.text(label, &fonts.small, x + 2.0, QUICK2_Y + 25.0, q2w - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
+        }
         // Sliders.
         let rows = [
             (Hot::VolumeBar, VOL_CY, self.vol.0, self.vol.1),
@@ -8023,7 +8111,7 @@ struct WifiLayout {
     total: f32,
 }
 
-const MIX_TOP: f32 = 176.0;
+const MIX_TOP: f32 = 228.0;
 const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
@@ -8260,6 +8348,34 @@ fn airplane(p: &Painter, cx: f32, cy: f32, c: Color) {
     p.line(cx, cy - 1.0, cx + 8.5, cy + 4.0, c, 2.0);
     p.line(cx, cy + 6.5, cx - 4.0, cy + 9.0, c, 1.6);
     p.line(cx, cy + 6.5, cx + 4.0, cy + 9.0, c, 1.6);
+}
+
+/// The picture on one of the second row's buttons (see `winset::quick::ROW`).
+fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+    match key {
+        "vpn" => {
+            // A shield.
+            p.line(cx - 6.0, cy - 6.0, cx, cy - 8.0, c, 1.7);
+            p.line(cx, cy - 8.0, cx + 6.0, cy - 6.0, c, 1.7);
+            p.line(cx - 6.0, cy - 6.0, cx - 5.0, cy + 2.0, c, 1.7);
+            p.line(cx + 6.0, cy - 6.0, cx + 5.0, cy + 2.0, c, 1.7);
+            p.line(cx - 5.0, cy + 2.0, cx, cy + 8.0, c, 1.7);
+            p.line(cx + 5.0, cy + 2.0, cx, cy + 8.0, c, 1.7);
+        }
+        "project" => {
+            // Two screens, one in front of the other.
+            p.stroke_rrect(cx - 8.0, cy - 7.0, 11.0, 8.0, 1.5, c, 1.5);
+            p.stroke_rrect(cx - 3.0, cy - 2.0, 11.0, 8.0, 1.5, c, 1.5);
+        }
+        _ => {
+            // A person with their arms out.
+            p.circle(cx, cy - 6.0, 2.2, c);
+            p.line(cx - 7.0, cy - 2.0, cx + 7.0, cy - 2.0, c, 1.8);
+            p.line(cx, cy - 2.0, cx, cy + 3.0, c, 1.8);
+            p.line(cx, cy + 3.0, cx - 4.0, cy + 9.0, c, 1.8);
+            p.line(cx, cy + 3.0, cx + 4.0, cy + 9.0, c, 1.8);
+        }
+    }
 }
 
 /// The picture on one of Controls' quick toggles (see `QUICK`).
