@@ -233,6 +233,7 @@ fn read_text(path: &str) -> Option<Vec<String>> {
         return None;
     }
     let text = if buf.starts_with(&[0xFF, 0xFE]) {
+        #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
         let units: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
     } else {
