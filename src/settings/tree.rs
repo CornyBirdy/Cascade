@@ -607,7 +607,7 @@ pub const PAGES: &[Page] = &[
         "win_gpu_vrr",
         "win_gpu_autohdr",
     ]),
-    part("pg_clips", "Game clips", "Save the last moments of a game with a key or the notch", 0xE714, "pg_apps", &[
+    part("pg_clips", "Game clips", "Save the last moments of a game with a hotkey", 0xE714, "pg_apps", &[
         "clips",
         "clips_key",
         "clips_seconds",
