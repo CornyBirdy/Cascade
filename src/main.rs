@@ -62,6 +62,7 @@ mod minpaint;
 mod mixer;
 mod mouseedge;
 mod mousehook;
+mod notchpop;
 mod notifications;
 mod nvml;
 mod openwith;

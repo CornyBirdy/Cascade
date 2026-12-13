@@ -1351,7 +1351,7 @@ pub fn init(instance: HINSTANCE, main: HWND) {
     register_hotkeys(main);
     crate::snapdrag::create(instance);
     // Explorer's snap layouts on the maximise button: Cascade's own, as the shell.
-    crate::snapflyout::start();
+    crate::snapflyout::start(main);
     signal_ready();
     ensure_guard();
     trial();

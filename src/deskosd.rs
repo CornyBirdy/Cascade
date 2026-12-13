@@ -1,7 +1,8 @@
 //! The desktop switcher pop-up: switch virtual desktops (Ctrl+Win+Left or
 //! Right, the taskbar's desktops widget, Task View) and a strip of your
-//! desktops shows in the middle of the screen for a moment, the one you're
-//! on now lit and named, the way GNOME and KDE show a workspace change.
+//! desktops pops out of the notch for a moment, the one you're on now lit
+//! and named. It's drawn as the notch's own pop-ups are (see `notchpop`):
+//! on a screen without the notch it comes down from the top middle.
 //!
 //! It never takes the mouse or the keyboard, and fades out by itself.
 
@@ -11,7 +12,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::backdrop::Backdrop;
 use crate::desktops::Desktops;
-use crate::gfx::{Align, Color, Gfx, Layer};
+use crate::gfx::{Align, Color, Gfx};
+use crate::notchpop::{Anchor, Pop};
 use crate::spring::Spring;
 use crate::theme;
 
@@ -27,19 +29,10 @@ pub const TIMER_HIDE: usize = 1;
 
 pub struct DeskOsd {
     pub hwnd: HWND,
-    layer: Layer,
-    backdrop: Backdrop,
-    reveal: Spring,
-    visible: bool,
-    shown: bool,
+    pop: Pop,
     desks: Desktops,
     /// Where the lit tile is, sliding from the desktop left to the one arrived at.
     lit: Spring,
-    monitor: RECT,
-    k: f32,
-    acrylic: bool,
-    opacity: f32,
-    radius: f32,
     pub dirty: bool,
 }
 
@@ -52,51 +45,32 @@ impl DeskOsd {
         }
         Self {
             hwnd,
-            layer: Layer::default(),
-            backdrop,
-            reveal: Spring::new(0.0, 520.0, 42.0),
-            visible: false,
-            shown: false,
+            pop: Pop::new(hwnd, backdrop),
             desks: Desktops::default(),
             lit: Spring::new(0.0, 500.0, 40.0),
-            monitor: RECT::default(),
-            k: 1.0,
-            acrylic: true,
-            opacity: 0.55,
-            radius: 8.0,
             dirty: false,
         }
     }
 
-    pub fn configure(&mut self, acrylic: bool, opacity: f32, radius: f32) {
-        self.acrylic = theme::style_backdrop(&self.backdrop, acrylic, opacity, radius);
-        self.opacity = opacity.clamp(0.0, 1.0);
-        self.radius = radius;
+    /// Takes up the notch's look (see `notchpop::set_style`).
+    pub fn configure(&mut self) {
+        self.pop.configure();
         self.dirty = true;
     }
 
-    /// The desktops changed from `from` to `to`: show the strip on `monitor`
-    /// (a switch, not just a rename or a new desktop).
-    pub fn switched(&mut self, from: &Desktops, to: &Desktops, monitor: RECT, k: f32) {
+    /// The desktops changed from `from` to `to`: show the strip out of
+    /// `anchor`, growing from `from_w` wide, at scaling `k` (a switch, not
+    /// just a rename or a new desktop).
+    pub fn switched(&mut self, from: &Desktops, to: &Desktops, anchor: Anchor, k: f32, from_w: f32) {
         if to.names.len() < 2 {
             return;
         }
-        if !self.shown || self.desks.names.len() != to.names.len() {
+        if !self.pop.is_open() || self.desks.names.len() != to.names.len() {
             // Starts lit where you were, and slides to where you are.
             self.lit.snap(from.current.min(to.names.len() - 1) as f32);
         }
         self.desks = to.clone();
-        self.monitor = monitor;
-        self.k = k;
-        self.shown = true;
-        if !self.visible {
-            self.visible = true;
-            self.reveal.snap(0.0);
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            }
-        }
-        self.reveal.set(1.0);
+        self.pop.open(anchor, k, self.size(), from_w);
         self.lit.set(to.current as f32);
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_HIDE, SHOW_MS, None);
@@ -104,34 +78,21 @@ impl DeskOsd {
         self.dirty = true;
     }
 
-    /// Time's up: fade out.
+    /// Time's up: back into the notch.
     pub fn on_timer(&mut self) {
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
         }
-        self.shown = false;
-        self.reveal.set(0.0);
+        self.pop.close();
         self.dirty = true;
     }
 
-    pub fn hide_now(&mut self) {
-        self.shown = false;
-        self.visible = false;
-        self.reveal.snap(0.0);
-        self.backdrop.hide();
-        self.layer.release();
-        unsafe {
-            let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-    }
-
     pub fn wants_frame(&self) -> bool {
-        self.visible && (self.dirty || !self.reveal.settled() || !self.lit.settled())
+        self.pop.visible() && (self.dirty || self.pop.wants_frame() || !self.lit.settled())
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        let a = self.reveal.step(dt);
+        let a = self.pop.step(dt);
         self.lit.step(dt) || a
     }
 
@@ -142,40 +103,24 @@ impl DeskOsd {
 
     pub fn render(&mut self, gfx: &mut Gfx) -> Result<()> {
         self.dirty = false;
-        if !self.visible {
-            return Ok(());
-        }
-        if !self.shown && self.reveal.value < 0.01 {
-            self.hide_now();
-            return Ok(());
-        }
-        let k = self.k;
-        let (w, h) = self.size();
-        let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
-        let m = self.monitor;
-        let reveal = self.reveal.value.clamp(0.0, 1.0);
-        // A little below the middle, as GNOME's; it rises as it appears.
-        let x = m.left + (m.right - m.left - pw) / 2;
-        let y = m.top + (m.bottom - m.top) * 3 / 5 - ph / 2 + ((1.0 - reveal) * 12.0 * k) as i32;
-        let glass = self.acrylic && reveal > theme::GLASS_FROM;
-        gfx.begin(&mut self.layer, pw, ph, k)?;
-        {
-            let p = gfx.painter();
-            let f = &gfx.fonts;
-            theme::panel(&p, 0.0, 0.0, w, h, self.radius, glass, self.opacity, 0.97, 1.0);
-            let r = self.radius.max(6.0);
-            for i in 0..self.desks.names.len() {
+        let (w, _) = self.size();
+        let desks = &self.desks;
+        let lit_at = self.lit.value;
+        self.pop.render(gfx, |p, f, alpha| {
+            let r = 10.0;
+            for i in 0..desks.names.len() {
                 let tx = PAD + i as f32 * (TILE_W + GAP);
                 // How lit this tile is, as the light slides along.
-                let lit = (1.0 - (self.lit.value - i as f32).abs()).clamp(0.0, 1.0);
-                p.rrect(tx, PAD, TILE_W, TILE_H, r, Color::white(0.06 + 0.08 * lit));
+                let lit = (1.0 - (lit_at - i as f32).abs()).clamp(0.0, 1.0);
+                p.rrect(tx, PAD, TILE_W, TILE_H, r, Color::white((0.08 + 0.08 * lit) * alpha));
                 if lit > 0.0 {
-                    p.stroke_rrect(tx + 1.0, PAD + 1.0, TILE_W - 2.0, TILE_H - 2.0, r, theme::accent().alpha(lit), 2.0);
+                    let ring = theme::accent().alpha(lit * alpha);
+                    p.stroke_rrect(tx + 1.0, PAD + 1.0, TILE_W - 2.0, TILE_H - 2.0, r, ring, 2.0);
                 }
-                let c = Color::white(0.55 + 0.4 * lit);
+                let c = Color::white((0.55 + 0.4 * lit) * alpha);
                 p.text(&(i + 1).to_string(), &f.big, tx, PAD, TILE_W, TILE_H, Align::Center, c);
             }
-            let name = self.desks.names.get(self.desks.current).map(String::as_str).unwrap_or("");
+            let name = desks.names.get(desks.current).map(String::as_str).unwrap_or("");
             p.text(
                 name,
                 &f.body,
@@ -184,17 +129,8 @@ impl DeskOsd {
                 w - 2.0 * PAD,
                 NAME_H - 4.0,
                 Align::Center,
-                Color::white(0.92),
+                Color::white(0.92 * alpha),
             );
-        }
-        let alpha = (reveal * 255.0) as u8;
-        let shown = gfx.present(&self.layer, self.hwnd, POINT { x, y }, pw, ph, alpha);
-        let screen = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
-        if !glass {
-            self.backdrop.hold(screen);
-        } else if self.backdrop.track(screen, None, self.hwnd) {
-            self.dirty = true;
-        }
-        shown
+        })
     }
 }
