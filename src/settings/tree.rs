@@ -225,7 +225,7 @@ pub const PAGES: &[Page] = &[
         "scroll_volume",
         "controls_mixer",
     ]),
-    part("pg_widgets", "Widgets", "Taskbar widgets, the panel, weather, calendar and graphics cards", 0xE8A9, "pg_desktop", &[
+    part("pg_widgets", "Widgets", "Taskbar widgets, the panel and its cards, weather, calendar, clocks and graphics cards", 0xE8A9, "pg_desktop", &[
         "#Taskbar",
         "taskbar_board",
         "desktops_style",
@@ -250,6 +250,14 @@ pub const PAGES: &[Page] = &[
         "#Focus timer",
         "focus_minutes",
         "break_minutes",
+    ]),
+    part("pg_clocks", "World clocks", "The places on the World clocks card", 0xE774, "pg_widgets", &[
+        "world_clocks",
+    ]),
+    part("pg_widget_links", "Widgets working together", "Meetings pausing music or the focus timer, focus playing music", 0xE71B, "pg_widgets", &[
+        "link_meeting_music",
+        "link_meeting_focus",
+        "link_focus_music",
     ]),
     part("pg_gpu", "Graphics cards", "NVIDIA cards on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
         "gpu_cards",

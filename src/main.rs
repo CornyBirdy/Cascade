@@ -63,10 +63,12 @@ mod minpaint;
 mod mixer;
 mod mouseedge;
 mod mousehook;
+mod notes;
 mod notifications;
 mod nvml;
 mod openwith;
 mod openwithhost;
+mod panelinfo;
 mod pomodoro;
 mod preview;
 mod priority;
@@ -109,6 +111,7 @@ mod widgets;
 mod wifi;
 mod winset;
 mod wobble;
+mod worldclock;
 
 /// Messages worker threads post to the main (notch) window.
 pub mod msg {
@@ -213,6 +216,8 @@ pub mod msg {
     pub const EJECT_LEAVE: u32 = WM_APP + 57;
     /// An eject of a drive ended (wParam: its letter; lParam: 1 when it worked): Files reads its drives again.
     pub const EJECT_DONE: u32 = WM_APP + 58;
+    /// The widgets panel's Recycle Bin, recent files, drives and battery (a boxed `panelinfo::Info`).
+    pub const PANEL_INFO: u32 = WM_APP + 59;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 

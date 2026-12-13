@@ -1,6 +1,12 @@
 //! The widgets panel: cards for Windows' notifications, what's playing,
-//! system stats with graphs, the weather and a calendar, in the order set in Settings. It opens above
-//! the taskbar's right side and closes when you click away.
+//! system stats with graphs, the weather and a calendar, timers, world
+//! clocks, storage, the Recycle Bin, recent files and notes (see `more`), in
+//! the order set in Settings. It opens above the taskbar's right side and
+//! closes when you click away.
+
+mod more;
+
+pub use more::CLOCKS_MAX;
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -18,7 +24,10 @@ use crate::clipboard::{self, Clips};
 use crate::gfx::{Align, Color, Fonts, Gfx, Layer, Painter};
 use crate::ics::{self, Event, DAY};
 use crate::media::MediaInfo;
+use crate::notes::Todo;
 use crate::notifications::{Access, Snapshot};
+use crate::panelinfo::Info;
+use crate::pomodoro::{Pomodoro, QuickTimer};
 use crate::spring::Spring;
 use crate::sysmon::{self, Readings, HISTORY};
 use crate::theme;
@@ -49,6 +58,18 @@ enum Card {
     /// Your Android phone through Phone Link: what it's notified you of, and
     /// a way into Phone Link.
     Phone,
+    /// The focus timer and a quick countdown.
+    Timer,
+    /// The time in other places.
+    Clocks,
+    /// The drives and their free space.
+    Storage,
+    /// The Recycle Bin's fill, Open and Empty.
+    Recycle,
+    /// The newest files in Downloads and Screenshots.
+    Files,
+    /// To-dos and a quick note.
+    Notes,
 }
 
 /// The name a card has in the `widgets_panel` setting.
@@ -66,6 +87,12 @@ fn card_name(card: Card) -> &'static str {
         Card::Calendar => "calendar",
         Card::Clipboard => "clipboard",
         Card::Phone => "phone",
+        Card::Timer => "timer",
+        Card::Clocks => "clocks",
+        Card::Storage => "storage",
+        Card::Recycle => "recycle",
+        Card::Files => "files",
+        Card::Notes => "notes",
     }
 }
 
@@ -154,6 +181,12 @@ fn parse_cards(list: &str) -> Vec<Card> {
             "calendar" => Card::Calendar,
             "clipboard" => Card::Clipboard,
             "phone" => Card::Phone,
+            "timer" | "timers" | "pomodoro" => Card::Timer,
+            "clocks" | "clock" | "world_clocks" => Card::Clocks,
+            "storage" | "drives" => Card::Storage,
+            "recycle" | "recycle_bin" | "bin" => Card::Recycle,
+            "files" | "recent" | "downloads" => Card::Files,
+            "notes" | "todos" | "todo" => Card::Notes,
             _ => continue,
         };
         if !out.contains(&card) {
@@ -190,6 +223,32 @@ enum Target {
     CalMonth(i32),
     CalToday,
     CalDay(i64),
+    /// The Timers card: the focus timer's buttons, a quick timer's length
+    /// (minutes), the running one's pause, +1 and cancel, and Open Clock.
+    PomoToggle,
+    PomoReset,
+    PomoSkip,
+    Quick(u32),
+    QuickToggle,
+    QuickMore,
+    QuickCancel,
+    OpenClock,
+    /// Something to open in Files or its app: a recent file (its place in
+    /// the list), its folder (1000), or a drive (2000 and its place).
+    Open(usize),
+    /// The Recycle Bin card's Open and Empty.
+    BinOpen,
+    BinEmpty,
+    /// The Recent files card's tabs (0 Downloads, 1 Screenshots).
+    FilesTab(u8),
+    /// The Notes card: its tabs (0 to-dos, 1 note), a to-do (by its place in
+    /// the list) and its ×, Clear done, the new to-do box and the note.
+    NotesTab(u8),
+    TodoToggle(usize),
+    TodoRemove(usize),
+    TodoClearDone,
+    TodoInput,
+    NoteArea,
 }
 
 pub enum Action {
@@ -209,6 +268,19 @@ pub enum Action {
     /// A clipboard item was clicked: copy it again (by its place in the list).
     CopyClip(usize),
     ClearClips,
+    PomoToggle,
+    PomoReset,
+    PomoSkip,
+    /// Start a quick timer of this many minutes.
+    QuickStart(u32),
+    QuickToggle,
+    QuickMore,
+    QuickCancel,
+    OpenClock,
+    /// Open a recent file, its folder or a drive (see `Widgets::open_target`).
+    Open(usize),
+    OpenRecycleBin,
+    EmptyRecycleBin,
 }
 
 /// What the cards show.
@@ -224,6 +296,11 @@ pub struct Ctx<'a> {
     pub events: &'a [Event],
     /// The clipboard history (see `clipboard`).
     pub clips: &'a Clips,
+    /// The focus timer (the notch's own) and the quick timer, if one is set.
+    pub pomo: &'a Pomodoro,
+    pub quick: Option<&'a QuickTimer>,
+    /// The Recycle Bin, recent files, drives and battery (see `panelinfo`).
+    pub info: &'a Info,
 }
 
 pub struct Widgets {
@@ -287,6 +364,19 @@ pub struct Widgets {
     clip_top: Spring,
     notif_count: usize,
     clip_count: usize,
+    /// The World clocks card's places (from `world_clocks`).
+    clocks: Vec<crate::worldclock::Clock>,
+    /// The tab picked on the Recent files and Notes cards.
+    files_tab: u8,
+    notes_tab: u8,
+    /// The Notes card's to-dos and note, what's being typed and where,
+    /// and the to-do being written.
+    todos: Vec<Todo>,
+    note: String,
+    typing: Option<more::Typing>,
+    draft: String,
+    /// When the Recycle Bin's Empty was clicked once (a second click empties).
+    bin_armed: Option<Instant>,
 }
 
 /// How long after opening the cards' data is still arriving.
@@ -358,7 +448,7 @@ fn scrollbar(p: &Painter, x: f32, y: f32, h: f32, top: f32, shown: usize, count:
     p.rrect(x - 1.5, at, 3.0, thumb, 1.5, Color::white(0.28));
 }
 
-fn card_height(card: Card, ctx: &Ctx, cal_rows: usize) -> f32 {
+fn card_height(card: Card, ctx: &Ctx, cal_rows: usize, clocks: usize) -> f32 {
     match card {
         Card::Notifications => {
             // Cascade's own notifications list even where Windows' can't be read.
@@ -376,7 +466,7 @@ fn card_height(card: Card, ctx: &Ctx, cal_rows: usize) -> f32 {
                 0 => s.gpu.is_some() as usize,
                 n => n,
             };
-            let rows = 3 + gpus + s.disk.is_some() as usize;
+            let rows = 3 + gpus + s.disk.is_some() as usize + ctx.info.battery.is_some() as usize;
             34.0 + rows as f32 * 44.0 + 6.0
         }
         Card::Clipboard => {
@@ -392,6 +482,15 @@ fn card_height(card: Card, ctx: &Ctx, cal_rows: usize) -> f32 {
             let rows = phone_items(ctx).count().clamp(1, PHONE_MAX);
             34.0 + rows as f32 * NOTIF_ROW + 40.0
         }
+        Card::Timer => more::TIMER_H,
+        Card::Clocks => 34.0 + clocks.max(1) as f32 * more::CLOCK_ROW + 6.0,
+        Card::Storage => 34.0 + ctx.info.drives.len().max(1) as f32 * more::DRIVE_ROW + 6.0,
+        Card::Recycle => more::RECYCLE_H,
+        Card::Files => {
+            let rows = ctx.info.downloads.len().max(ctx.info.screenshots.len()).clamp(1, crate::panelinfo::RECENT_MAX);
+            36.0 + rows as f32 * more::FILE_ROW + 40.0
+        }
+        Card::Notes => more::NOTES_H,
     }
 }
 
@@ -449,6 +548,14 @@ impl Widgets {
             clip_top: Spring::new(0.0, 420.0, 40.0),
             notif_count: 0,
             clip_count: 0,
+            clocks: Vec::new(),
+            files_tab: 0,
+            notes_tab: 0,
+            todos: Vec::new(),
+            note: String::new(),
+            typing: None,
+            draft: String::new(),
+            bin_armed: None,
         }
     }
 
@@ -471,6 +578,7 @@ impl Widgets {
         &mut self,
         cards: &str,
         styles: &str,
+        clocks: &str,
         notifications: bool,
         columns: u32,
         anchor: crate::edges::Anchor,
@@ -479,6 +587,11 @@ impl Widgets {
     ) {
         self.cards = parse_cards(cards);
         self.styles = parse_styles(styles);
+        self.clocks = if self.cards.contains(&Card::Clocks) {
+            crate::worldclock::clocks(clocks, CLOCKS_MAX)
+        } else {
+            Vec::new()
+        };
         self.notif_top.snap(0.0);
         self.clip_top.snap(0.0);
         // Notifications go wherever they were put (first, if never moved).
@@ -499,6 +612,8 @@ impl Widgets {
         self.slots.clear();
         if !self.visible {
             self.editing = false;
+            self.bin_armed = None;
+            self.load_notes();
             // Opened afresh: back to today on the calendar.
             self.cal_month = 0;
             self.cal_day = None;
@@ -517,6 +632,9 @@ impl Widgets {
 
     pub fn hide(&mut self) {
         crate::mousehook::set_rect(2, None);
+        if self.typing.is_some() {
+            self.stop_typing();
+        }
         if self.open {
             self.open = false;
             self.reveal.set(0.0);
@@ -701,6 +819,14 @@ impl Widgets {
             _ if self.editing => return None,
             _ => {}
         }
+        // The newer cards' own clicks (see `more`).
+        let t = self.hit(x, y);
+        if let Some(done) = t.and_then(|t| self.click_more(t)) {
+            return done;
+        }
+        if t.is_none() && self.typing.is_some() {
+            self.stop_typing();
+        }
         // The calendar card works by itself.
         match self.hit(x, y)? {
             Target::CalMonth(d) => {
@@ -742,12 +868,7 @@ impl Widgets {
             Target::ClipItem(i) => Action::CopyClip(i),
             Target::ClipClear => Action::ClearClips,
             Target::System => Action::TaskManager,
-            Target::CalMonth(_)
-            | Target::CalToday
-            | Target::CalDay(_)
-            | Target::Edit
-            | Target::Handle(_)
-            | Target::Shape(_) => return None,
+            _ => return None,
         })
     }
 
@@ -850,7 +971,7 @@ impl Widgets {
             let c = (0..cols).min_by(|&a, &b| col_y[a].total_cmp(&col_y[b])).unwrap_or(0);
             let rows = if card == Card::Calendar { self.cal_rows(ctx) } else { 0 };
             let s = self.style(card).scale;
-            let (cw, h) = (CARD_W * s, card_height(card, ctx, rows) * s);
+            let (cw, h) = (CARD_W * s, card_height(card, ctx, rows, self.clocks.len()) * s);
             placed.push((card, c, col_y[c], cw, h));
             col_y[c] += h + GAP;
             col_w[c] = col_w[c].max(cw);
@@ -1083,6 +1204,12 @@ impl Widgets {
             Card::Calendar => self.calendar_card(p, f, ctx, cx, cy),
             Card::Clipboard => self.clipboard_card(p, f, ctx, cx, cy),
             Card::Phone => self.phone_card(p, f, ctx, cx, cy, ch),
+            Card::Timer => self.timer_card(p, f, ctx, cx, cy),
+            Card::Clocks => self.clocks_card(p, f, cx, cy),
+            Card::Storage => self.storage_card(p, f, ctx, cx, cy),
+            Card::Recycle => self.recycle_card(p, f, ctx, cx, cy),
+            Card::Files => self.files_card(p, f, ctx, cx, cy, ch),
+            Card::Notes => self.notes_card(p, f, cx, cy, ch),
         }
     }
 
@@ -1383,6 +1510,7 @@ fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
     ));
     let w = CARD_W - 28.0;
     let row_y = |i: usize| y + 34.0 + i as f32 * 44.0;
+    let rows_n = rows.len();
     for (i, (label, value, hist, max, color)) in rows.into_iter().enumerate() {
         // The cards' rows go in after CPU and memory.
         let i = if i >= gpu_at { i + gpus.len() } else { i };
@@ -1399,6 +1527,17 @@ fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
         p.text(&right, &f.label, x + 14.0, ry, w, 16.0, Align::Right, Color::white(0.95));
         let hist = ctx.sampler.hist.gpus.get(i).unwrap_or(&empty);
         spark(p, hist, x + 14.0, ry + 20.0, w, 20.0, 100.0, GREEN);
+    }
+    // Laptops: the battery, last.
+    if let Some(b) = ctx.info.battery {
+        let ry = row_y(rows_n + gpus.len());
+        let state = if b.plugged { "   plugged in" } else { "" };
+        p.text("Battery", &f.small, x + 14.0, ry, 120.0, 16.0, Align::Left, Color::white(0.6));
+        let value = format!("{}%{state}", b.percent);
+        p.text(&value, &f.label, x + 14.0, ry, w, 16.0, Align::Right, Color::white(0.95));
+        let c = if b.percent <= 20 && !b.plugged { ORANGE } else { GREEN };
+        p.rrect(x + 14.0, ry + 26.0, w, 6.0, 3.0, Color::white(0.12));
+        p.rrect(x + 14.0, ry + 26.0, (w * b.percent as f32 / 100.0).max(6.0), 6.0, 3.0, c);
     }
 }
 
