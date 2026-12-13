@@ -285,25 +285,8 @@ impl Bulk {
     }
 
     fn set_font(&mut self) {
-        unsafe {
-            let k = crate::appwin::scale(self.hwnd);
-            self.font = CreateFontW(
-                -((15.0 * k) as i32),
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI Variable Text"),
-            );
-        }
+        let k = crate::appwin::scale(self.hwnd);
+        self.font = crate::gfx::edit_font((15.0 * k) as i32, 400);
     }
 
     fn focused(&mut self) -> u8 {

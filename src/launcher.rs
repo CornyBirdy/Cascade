@@ -985,7 +985,7 @@ impl Launcher {
             radius: 8.0,
             open: false,
             window_visible: false,
-            reveal: Spring::new(0.0, 520.0, 40.0),
+            reveal: Spring::reveal(0.0),
             apps: Vec::new(),
             rows: Vec::new(),
             scanned: None,

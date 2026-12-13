@@ -200,6 +200,58 @@ fn icon_format(dw: &IDWriteFactory, size: f32) -> Option<IDWriteTextFormat> {
     }
 }
 
+/// A text box's font (GDI) `px` tall: the family everything else Cascade
+/// draws uses (Segoe UI Variable Text, on Windows 11), or Segoe UI where
+/// that isn't installed, so typed text matches the text around it.
+pub fn edit_font(px: i32, weight: i32) -> HFONT {
+    static VARIABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let variable = *VARIABLE.get_or_init(|| unsafe {
+        unsafe extern "system" fn found(
+            _: *const LOGFONTW,
+            _: *const TEXTMETRICW,
+            _: u32,
+            seen: windows::Win32::Foundation::LPARAM,
+        ) -> i32 {
+            *(seen.0 as *mut bool) = true;
+            0
+        }
+        let mut lf = LOGFONTW { lfCharSet: DEFAULT_CHARSET, ..Default::default() };
+        for (d, c) in lf.lfFaceName.iter_mut().zip("Segoe UI Variable Text".encode_utf16()) {
+            *d = c;
+        }
+        let mut seen = false;
+        let dc = GetDC(None);
+        EnumFontFamiliesExW(
+            dc,
+            &lf,
+            Some(found),
+            windows::Win32::Foundation::LPARAM(&mut seen as *mut bool as isize),
+            0,
+        );
+        ReleaseDC(None, dc);
+        seen
+    });
+    let face = if variable { w!("Segoe UI Variable Text") } else { w!("Segoe UI") };
+    unsafe {
+        CreateFontW(
+            -px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            face,
+        )
+    }
+}
+
 fn text_format(dw: &IDWriteFactory, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
     unsafe {
         let f = dw.CreateTextFormat(

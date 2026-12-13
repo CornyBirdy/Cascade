@@ -43,7 +43,7 @@ use crate::deskosd::{self, DeskOsd};
 use crate::desktops::{self, Desktops};
 use crate::devices::{self, Device};
 use crate::dock::{self, Dock, Hot as DockHot};
-use crate::gfx::{Align, Color, Edge, Gfx, Layer, Painter};
+use crate::gfx::{Align, Color, Edge, Fonts, Gfx, Layer, Painter};
 use crate::helper;
 use crate::icons::{self, IconResult};
 use crate::ics::{self, DAY};
@@ -508,6 +508,9 @@ struct App {
     autoplay: Option<crate::autoplay::Prompt>,
     /// Snap layouts under a maximise button (see `snapflyout`), made when first wanted.
     snapfly: Option<crate::snapflyout::Flyout>,
+    /// Snap layouts at the top of the screen while a window is dragged there
+    /// (see `snapdrag`), made when first wanted.
+    snapstrip: Option<crate::snapdrag::Strip>,
     /// Shell mode: the emoji panel (made the first time it's opened), the
     /// window it types into, and what it's about to type.
     emoji: Option<crate::emoji::EmojiPanel>,
@@ -1643,6 +1646,7 @@ impl App {
             banner: None,
             autoplay: None,
             snapfly: None,
+            snapstrip: None,
             emoji: None,
             deskicons: None,
             emoji_target: HWND::default(),
@@ -1975,12 +1979,15 @@ impl App {
         if let Some(f) = &mut self.snapfly {
             f.pop.configure();
         }
+        if let Some(s) = &mut self.snapstrip {
+            s.pop.configure();
+        }
         self.deskosd.configure();
         if let Some(b) = &mut self.banner {
             b.configure();
         }
         if let Some(p) = &mut self.autoplay {
-            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+            p.configure();
         }
         if let Some(e) = &mut self.emoji {
             e.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
@@ -2408,14 +2415,13 @@ impl App {
             else {
                 return;
             };
-            let mut p = crate::autoplay::Prompt::new(hwnd, backdrop);
-            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-            self.autoplay = Some(p);
+            self.autoplay = Some(crate::autoplay::Prompt::new(hwnd, backdrop));
         }
         let work = shell::work_area_of(self.dock.monitor());
         let k = self.dock.k();
+        let (anchor, from) = self.pop_anchor(work);
         if let Some(p) = &mut self.autoplay {
-            p.show(info, work, k);
+            p.show(info, anchor, k, from / k.max(0.1));
         }
     }
 
@@ -2452,6 +2458,46 @@ impl App {
         }
         if let Some(f) = &mut self.snapfly {
             f.show(w, button);
+        }
+    }
+
+    /// The snap layouts a window dragged to the top of a screen asks for (see
+    /// `snapdrag`): out of the notch when it's on that screen, else out of
+    /// the middle of the screen's top.
+    fn sync_snap_strip(&mut self) {
+        let want = crate::snapdrag::wanted();
+        if want.is_none() && self.snapstrip.is_none() {
+            return;
+        }
+        if self.snapstrip.is_none() {
+            // Click-through: the window being dragged keeps the mouse.
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            self.snapstrip = Some(crate::snapdrag::Strip::new(hwnd, backdrop));
+        }
+        let (anchor, from_w) = match want {
+            Some(w) => {
+                let (a, from) = self.pop_anchor(w.work);
+                if a.edge == Edge::Top {
+                    (a, from)
+                } else {
+                    // A notch at the bottom: the layouts still drop from the top.
+                    let centre = (w.work.left + w.work.right) / 2;
+                    let flush =
+                        unsafe { MonitorFromPoint(POINT { x: centre, y: w.work.top - 1 }, MONITOR_DEFAULTTONULL) }
+                            .is_invalid();
+                    let span = (w.work.left, w.work.right);
+                    (crate::notchpop::Anchor { edge: Edge::Top, centre, line: w.work.top, span, flush }, 0.0)
+                }
+            }
+            None => (crate::notchpop::Anchor { edge: Edge::Top, centre: 0, line: 0, span: (0, 0), flush: false }, 0.0),
+        };
+        if let Some(s) = &mut self.snapstrip {
+            s.show(want, anchor, from_w / want.map_or(1.0, |w| w.k).max(0.1));
         }
     }
 
@@ -3249,6 +3295,7 @@ impl App {
                     self.show_snap_flyout(w, button);
                 }
             }
+            m if m == crate::snapdrag::strip_msg() => self.sync_snap_strip(),
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -5079,6 +5126,9 @@ impl App {
                 WM_LBUTTONDOWN => {
                     let (x, y) = lparam_xy(lp);
                     self.dock_mut(di).on_down(x, y);
+                    // A press puts the previews away until the pointer moves
+                    // on (see `Dock::quiet`): none still on its way may come.
+                    let _ = KillTimer(Some(dock), TIMER_PREVIEW_SHOW);
                 }
                 WM_LBUTTONUP => {
                     let (x, y) = lparam_xy(lp);
@@ -6476,7 +6526,7 @@ impl App {
     fn schedule_preview(&mut self, di: usize) {
         let d = self.dock_ref(di);
         let dock = d.hwnd;
-        let has_windows = d.hovered_app().is_some_and(|i| !d.apps[i].windows.is_empty());
+        let has_windows = d.hovered_app().is_some_and(|i| !d.apps[i].windows.is_empty()) && !d.hushed();
         unsafe {
             if has_windows {
                 if self.preview_dock != di {
@@ -6496,7 +6546,7 @@ impl App {
 
     fn show_preview(&mut self) {
         let d = self.dock_ref(self.preview_dock);
-        let Some(i) = d.hovered_app() else { return };
+        let Some(i) = d.hovered_app().filter(|_| !d.hushed()) else { return };
         let app = &d.apps[i];
         if app.windows.is_empty() {
             return;
@@ -6606,6 +6656,7 @@ impl App {
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
             || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
             || self.snapfly.as_ref().is_some_and(|f| f.wants_frame())
+            || self.snapstrip.as_ref().is_some_and(|s| s.wants_frame())
             || self.emoji.as_ref().is_some_and(|e| e.wants_frame())
             || self.deskicons.as_ref().is_some_and(|d| d.dirty)
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
@@ -6772,6 +6823,10 @@ impl App {
         if let Some(f) = self.snapfly.as_mut().filter(|f| f.wants_frame()) {
             fast |= f.step(dt);
             let _ = f.render(&mut self.gfx);
+        }
+        if let Some(s) = self.snapstrip.as_mut().filter(|s| s.wants_frame()) {
+            fast |= s.step(dt);
+            let _ = s.render(&mut self.gfx);
         }
         if let Some(e) = self.emoji.as_mut().filter(|e| e.wants_frame()) {
             fast |= e.step(dt);
@@ -7379,11 +7434,13 @@ impl App {
         let white = Color::white(0.95 * alpha);
         let (value, dim, shown) = match kind {
             Some(PeekKind::Brightness) => {
-                sun(p, x + 9.0, cy, 18.0, white);
+                fluent(p, &self.gfx.fonts, glyphs::BRIGHTNESS, x + 9.0, cy, 16.0, white, || {
+                    sun(p, x + 9.0, cy, 18.0, white)
+                });
                 (self.brightness as f32 / 100.0, !self.brightness_ok, self.brightness as f32 / 100.0)
             }
             _ => {
-                speaker(p, x + 9.0, cy, 18.0, self.vol.0, self.vol.1, white);
+                volume_glyph(p, &self.gfx.fonts, x + 9.0, cy, 16.0, self.vol.0, self.vol.1, white);
                 (self.vol.0, self.vol.1, self.vol.0)
             }
         };
@@ -7439,7 +7496,7 @@ impl App {
             let lw = self.gfx.measure(label, font);
             let start = sx + (seg - (14.0 + 6.0 + lw)) / 2.0;
             let cy = ty + TAB_H / 2.0;
-            tab_icon(p, m, self.media.is_some(), start + 7.0, cy, c);
+            tab_icon(p, &self.gfx.fonts, m, self.media.is_some(), start + 7.0, cy, c);
             p.text(label, font, start + 20.0, ty, lw + 4.0, TAB_H, Align::Left, c);
         }
     }
@@ -7846,9 +7903,11 @@ impl App {
             p.circle(icx, icy, 16.0, if on { tint.alpha(alpha) } else { Color::white(0.14 * alpha) });
             let white = Color::white(0.95 * alpha);
             match hot {
-                Hot::Wifi => net_icon(p, icx, icy, net, white, Color::white(0.32 * alpha)),
-                Hot::Bluetooth => bluetooth(p, icx, icy, white),
-                _ => bell(p, icx, icy, white),
+                Hot::Wifi => net_glyph(p, fonts, icx, icy, net, white, Color::white(0.32 * alpha)),
+                Hot::Bluetooth => {
+                    fluent(p, fonts, glyphs::BLUETOOTH, icx, icy, 16.0, white, || bluetooth(p, icx, icy, white))
+                }
+                _ => fluent(p, fonts, glyphs::RINGER, icx, icy, 16.0, white, || bell(p, icx, icy, white)),
             }
             // The Wi-Fi tile names the network you're on (or says what's
             // wrong), and has a chevron that opens the list of them.
@@ -7898,7 +7957,7 @@ impl App {
             };
             p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 12.0, fill);
             let white = Color::white(0.95 * alpha);
-            quick_icon(p, key, x + qw / 2.0, QUICK_Y + 15.0, white);
+            quick_icon(p, fonts, key, x + qw / 2.0, QUICK_Y + 15.0, white);
             p.text(label, &fonts.small, x + 2.0, QUICK_Y + 25.0, qw - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // The second row: VPN, Project, Accessibility (each opens a menu).
@@ -7908,7 +7967,7 @@ impl App {
             let x = ox + 18.0 + i as f32 * (q2w + 8.0);
             let hovered = self.hovered == Some(Hot::Quick2(i));
             p.rrect(x, QUICK2_Y, q2w, QUICK_BTN_H, 12.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
-            quick2_icon(p, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
+            quick2_icon(p, fonts, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
             p.text(label, &fonts.small, x + 2.0, QUICK2_Y + 25.0, q2w - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // Sliders.
@@ -7919,9 +7978,9 @@ impl App {
         for (hot, cy, value, dim) in rows {
             let white = Color::white(if dim { 0.4 } else { 0.95 } * alpha);
             if hot == Hot::VolumeBar {
-                speaker(p, ox + 27.0, cy, 18.0, value, self.vol.1, white);
+                volume_glyph(p, fonts, ox + 27.0, cy, 16.0, value, self.vol.1, white);
             } else {
-                sun(p, ox + 27.0, cy, 18.0, white);
+                fluent(p, fonts, glyphs::BRIGHTNESS, ox + 27.0, cy, 16.0, white, || sun(p, ox + 27.0, cy, 18.0, white));
             }
             let (x0, x1) = (ox + 50.0, ox + tw - 60.0);
             let track_h = if self.hovered == Some(hot) || self.dragging == Some(hot) { 10.0 } else { 8.0 };
@@ -7990,7 +8049,9 @@ impl App {
                     if hovered && self.mixer.outputs.len() > 1 {
                         p.rrect(ox + 14.0, y + 1.0, tw - 28.0, h - 2.0, 7.0, Color::white(0.07 * alpha));
                     }
-                    speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim);
+                    fluent(p, fonts, glyphs::VOLUME[3], ox + 27.0, cy, 14.0, dim, || {
+                        speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim)
+                    });
                     let name = self.mixer.outputs.get(self.mixer.current).map_or("Output", |o| o.name.as_str());
                     p.text(name, &fonts.label, ox + 46.0, y, tw - 46.0 - 44.0, h, Align::Left, white);
                     if self.mixer.outputs.len() > 1 {
@@ -8016,7 +8077,7 @@ impl App {
                         p.rrect(ox + 14.0, y + 2.0, MIX_SLIDER_X - 22.0, h - 4.0, 6.0, Color::white(0.07 * alpha));
                     }
                     let c = if a.muted { dim } else { white };
-                    speaker(p, ox + 27.0, cy, 13.0, a.level, a.muted, c);
+                    volume_glyph(p, fonts, ox + 27.0, cy, 12.0, a.level, a.muted, c);
                     p.text(&a.name, &fonts.small, ox + 42.0, y, MIX_SLIDER_X - 54.0, h, Align::Left, c);
                 }
                 Hot::AppBar(i) => {
@@ -8234,7 +8295,18 @@ fn tab_bar(tw: f32, th: f32) -> (f32, f32, f32) {
 }
 
 /// The little picture on a tab.
-fn tab_icon(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+fn tab_icon(p: &Painter, f: &Fonts, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+    let code = match mode {
+        Mode::Media if media => glyphs::MUSIC,
+        Mode::Media => glyphs::RECENT,
+        Mode::Controls => glyphs::SLIDERS,
+        Mode::Calendar => glyphs::CALENDAR,
+    };
+    fluent(p, f, code, cx, cy, 14.0, c, || tab_drawn(p, mode, media, cx, cy, c));
+}
+
+/// `tab_icon` without the icon font.
+fn tab_drawn(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
     match mode {
         Mode::Media if media => {
             // A quaver.
@@ -8454,8 +8526,92 @@ fn airplane(p: &Painter, cx: f32, cy: f32, c: Color) {
     p.line(cx, cy + 6.5, cx + 4.0, cy + 9.0, c, 1.6);
 }
 
+/// Glyphs of Windows' icon font (Segoe Fluent Icons), as Windows' own quick
+/// settings draw them.
+mod glyphs {
+    pub const WIFI: u32 = 0xE701;
+    pub const WIFI1: u32 = 0xE872;
+    pub const WIFI2: u32 = 0xE873;
+    pub const ETHERNET: u32 = 0xE839;
+    pub const GLOBE: u32 = 0xE774;
+    pub const AIRPLANE: u32 = 0xE709;
+    pub const BLUETOOTH: u32 = 0xE702;
+    pub const RINGER: u32 = 0xEA8F;
+    pub const RINGER_SILENT: u32 = 0xE7ED;
+    pub const MOON: u32 = 0xE708;
+    pub const HOTSPOT: u32 = 0xE88A;
+    pub const VPN: u32 = 0xE705;
+    pub const PROJECT: u32 = 0xF117;
+    pub const ACCESS: u32 = 0xE776;
+    pub const VOLUME: [u32; 4] = [0xE74F, 0xE992, 0xE993, 0xE995];
+    pub const BRIGHTNESS: u32 = 0xE706;
+    pub const MUSIC: u32 = 0xE8D6;
+    pub const RECENT: u32 = 0xE823;
+    pub const SLIDERS: u32 = 0xE9E9;
+    pub const CALENDAR: u32 = 0xE787;
+}
+
+/// Glyph `code` of Windows' icon font centred on (cx, cy), `size` px; where
+/// the font isn't there (an old Windows), `fallback` draws it instead.
+fn fluent(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, size: f32, c: Color, fallback: impl FnOnce()) {
+    match (&f.icons, char::from_u32(code)) {
+        (Some(font), Some(ch)) => {
+            let k = size / 16.0;
+            let (cx, cy) = (p.snap(cx), p.snap(cy));
+            let draw = || p.text(&ch.to_string(), font, cx - 16.0, cy - 16.0, 32.0, 32.0, Align::Center, c);
+            if (k - 1.0).abs() < 0.01 {
+                draw();
+            } else {
+                p.scaled(k, cx, cy, draw);
+            }
+        }
+        _ => fallback(),
+    }
+}
+
+/// The speaker at a volume (see `speaker_tier`), in Windows' icon font.
+fn volume_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, size: f32, level: f32, muted: bool, c: Color) {
+    let code = glyphs::VOLUME[speaker_tier(level, muted) as usize];
+    fluent(p, f, code, cx, cy, size, c, || speaker(p, cx, cy, size * 1.1, level, muted, c));
+}
+
+/// The network's picture on Controls' Wi-Fi tile, in Windows' icon font
+/// where it has one (the states it hasn't are drawn, see `net_icon`).
+fn net_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, icon: crate::netstate::Icon, c: Color, dim: Color) {
+    use crate::netstate::Icon;
+    let fallback = || net_icon(p, cx, cy, icon, c, dim);
+    match icon {
+        Icon::Wifi { lit } => {
+            // The unlit arcs dim, under the lit ones.
+            if lit < 3 {
+                fluent(p, f, glyphs::WIFI, cx, cy, 16.0, dim, || {});
+            }
+            let code = match lit {
+                0 | 1 => glyphs::WIFI1,
+                2 => glyphs::WIFI2,
+                _ => glyphs::WIFI,
+            };
+            fluent(p, f, code, cx, cy, 16.0, c, fallback);
+        }
+        Icon::Ethernet => fluent(p, f, glyphs::ETHERNET, cx, cy, 16.0, c, fallback),
+        Icon::Globe => fluent(p, f, glyphs::GLOBE, cx, cy, 16.0, c, fallback),
+        Icon::Airplane => fluent(p, f, glyphs::AIRPLANE, cx, cy, 16.0, c, fallback),
+        _ => fallback(),
+    }
+}
+
 /// The picture on one of the second row's buttons (see `winset::quick::ROW`).
-fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick2_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    let code = match key {
+        "vpn" => glyphs::VPN,
+        "project" => glyphs::PROJECT,
+        _ => glyphs::ACCESS,
+    };
+    fluent(p, f, code, cx, cy, 16.0, c, || quick2_drawn(p, key, cx, cy, c));
+}
+
+/// `quick2_icon` without the icon font.
+fn quick2_drawn(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
     match key {
         "vpn" => {
             // A shield.
@@ -8483,7 +8639,19 @@ fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
 }
 
 /// The picture on one of Controls' quick toggles (see `QUICK`).
-fn quick_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    let code = match key {
+        "win_airplane" => glyphs::AIRPLANE,
+        "win_night" => glyphs::MOON,
+        "win_hotspot" => glyphs::HOTSPOT,
+        "win_dnd" => glyphs::RINGER_SILENT,
+        _ => glyphs::VOLUME[2],
+    };
+    fluent(p, f, code, cx, cy, 16.0, c, || quick_drawn(p, key, cx, cy, c));
+}
+
+/// `quick_icon` without the icon font.
+fn quick_drawn(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
     match key {
         "win_airplane" => airplane(p, cx, cy, c),
         "win_night" => {

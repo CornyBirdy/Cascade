@@ -599,7 +599,7 @@ impl ClipMenu {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             clips: Clips { state: State::Loading, items: Vec::new() },
             sel: None,
             top: 0,
