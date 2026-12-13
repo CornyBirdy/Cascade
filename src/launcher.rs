@@ -3313,7 +3313,7 @@ fn draw_glyph(p: &Painter, g: Glyph, cx: f32, cy: f32, c: Color) {
 
 #[cfg(test)]
 mod tests {
-    use super::{letter_of, parse_order, score, Part};
+    use super::{expand_path, letter_of, parse_order, path_like, score, Part};
 
     #[test]
     fn left_column_order_reads_every_part_once() {
