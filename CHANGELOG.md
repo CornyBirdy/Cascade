@@ -2,7 +2,7 @@
 
 What changed in Cascade, newest first. Every push to the main branch is built and
 published as a release (`build-N`), and its notes are the top section of this file.
-Settings > Cascade > Updates > What's new opens the list.
+Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-13
 
