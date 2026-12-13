@@ -148,7 +148,7 @@ pub fn start() {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::named("night light", || {
         while RUNNING.load(Ordering::Acquire) {
             if TINTED.load(Ordering::Acquire) || wanted(&settings()) {
                 // A display change resets ramps: set them again every time.

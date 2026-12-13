@@ -1714,9 +1714,6 @@ impl App {
         }
         shell::ensure_shortcuts();
         crate::winset::start();
-        unsafe {
-            SetTimer(Some(self.hwnd), TIMER_QUIET, 5000, None);
-        }
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -2125,6 +2122,7 @@ impl App {
                 if self.quiet() {
                     self.held_toasts.push(new.clone());
                     self.held_toasts.truncate(50);
+                    self.arm_quiet();
                 } else {
                     self.show_banner(new.clone());
                 }
@@ -2141,6 +2139,14 @@ impl App {
     fn hold_line(&mut self, text: String) {
         if self.held_lines.len() < 20 {
             self.held_lines.push(text);
+            self.arm_quiet();
+        }
+    }
+
+    /// Watches for Quiet hours ending, only while something is held for then.
+    fn arm_quiet(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_QUIET, 5000, None);
         }
     }
 
@@ -2149,6 +2155,9 @@ impl App {
     fn check_quiet(&mut self) {
         if self.quiet() {
             return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_QUIET);
         }
         let toasts = std::mem::take(&mut self.held_toasts);
         let lines = std::mem::take(&mut self.held_lines);

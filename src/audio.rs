@@ -194,7 +194,7 @@ impl Visualizer {
             let stop = Arc::new(AtomicBool::new(false));
             self.stop = Some(stop.clone());
             let source = self.source.clone();
-            std::thread::spawn(move || unsafe {
+            crate::named("visualizer", move || unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let pid = source_process(&source);
                 let _ = capture(&stop, pid);

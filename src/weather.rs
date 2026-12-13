@@ -83,7 +83,7 @@ pub fn stop() {
 pub fn spawn(location: String, fahrenheit: bool) {
     let gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     set_lookup(&location, Lookup::Checking);
-    std::thread::spawn(move || loop {
+    crate::named("weather", move || loop {
         if GENERATION.load(Ordering::SeqCst) != gen {
             return;
         }
