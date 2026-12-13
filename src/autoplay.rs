@@ -23,8 +23,9 @@
 //!    shows the prompt. Open folder and Take no action chosen here with
 //!    "Always do this" are written back to Windows' setting, so both agree.
 //!
-//! The prompt is a themed pop-up at the bottom right of the main screen (see
-//! `Prompt`, the same kind of window as `banner`'s). Nothing in a drive's
+//! The prompt comes out of the notch (or the top middle of the main screen)
+//! as the notch's pop-ups do (see `Prompt` and `notchpop`), like a
+//! notification (`banner`). Nothing in a drive's
 //! `autorun.inf` is ever run.
 
 use std::sync::{Mutex, OnceLock};
@@ -38,8 +39,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TR
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::backdrop::Backdrop;
-use crate::gfx::{Align, Color, Gfx, Layer};
-use crate::spring::Spring;
+use crate::gfx::{Align, Color, Gfx};
+use crate::notchpop::{Anchor, Pop};
 use crate::{config, theme};
 
 const DBT_DEVICEARRIVAL: usize = 0x8000;
@@ -593,7 +594,6 @@ pub fn import_name(label: &str, (y, m, d): (u16, u16, u16)) -> String {
 
 const W: f32 = 364.0;
 const PAD: f32 = 14.0;
-const MARGIN: f32 = 12.0;
 const CLOSE: f32 = 26.0;
 const TOP: f32 = 76.0;
 const ROW: f32 = 34.0;
@@ -616,23 +616,16 @@ pub struct Picked {
     pub action: Action,
 }
 
-/// Cascade's AutoPlay box: what the drive is, and what to do about it.
+/// Cascade's AutoPlay box: what the drive is, and what to do about it. It
+/// comes out of the notch as the notch's own pop-ups do (see `notchpop`).
 pub struct Prompt {
     pub hwnd: HWND,
-    layer: Layer,
-    backdrop: Backdrop,
-    reveal: Spring,
-    visible: bool,
+    pop: Pop,
     shown: bool,
     info: Option<Info>,
     always: bool,
     hot: Option<Hit>,
     tracking: bool,
-    work: RECT,
-    k: f32,
-    acrylic: bool,
-    opacity: f32,
-    radius: f32,
     pub dirty: bool,
 }
 
@@ -640,28 +633,19 @@ impl Prompt {
     pub fn new(hwnd: HWND, backdrop: Backdrop) -> Self {
         Self {
             hwnd,
-            layer: Layer::default(),
-            backdrop,
-            reveal: Spring::new(0.0, 480.0, 40.0),
-            visible: false,
+            pop: Pop::new(hwnd, backdrop),
             shown: false,
             info: None,
             always: false,
             hot: None,
             tracking: false,
-            work: RECT::default(),
-            k: 1.0,
-            acrylic: true,
-            opacity: 0.55,
-            radius: 8.0,
             dirty: false,
         }
     }
 
-    pub fn configure(&mut self, acrylic: bool, opacity: f32, radius: f32) {
-        self.acrylic = theme::style_backdrop(&self.backdrop, acrylic, opacity, radius);
-        self.opacity = opacity.clamp(0.0, 1.0);
-        self.radius = radius;
+    /// Takes up the notch's look (see `notchpop::set_style`).
+    pub fn configure(&mut self) {
+        self.pop.configure();
         self.dirty = true;
     }
 
@@ -670,24 +654,14 @@ impl Prompt {
         TOP + rows as f32 * ROW + FOOT
     }
 
-    /// Asks what to do about `info`, above the taskbar of the screen whose free area is `work`.
-    pub fn show(&mut self, info: Info, work: RECT, k: f32) {
+    /// Asks what to do about `info`, out of `anchor` (the notch's spot),
+    /// growing from `from_w` wide (the notch's width), at scaling `k`.
+    pub fn show(&mut self, info: Info, anchor: Anchor, k: f32, from_w: f32) {
         self.info = Some(info);
         self.always = false;
         self.hot = None;
-        self.work = work;
-        self.k = k;
         self.shown = true;
-        if !self.visible {
-            self.visible = true;
-            self.reveal.snap(0.0);
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                let _ =
-                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
-        self.reveal.set(1.0);
+        self.pop.open(anchor, k, (W, self.height()), from_w);
         self.arm();
         self.dirty = true;
     }
@@ -703,7 +677,7 @@ impl Prompt {
             let _ = KillTimer(Some(self.hwnd), TIMER_HIDE);
         }
         self.shown = false;
-        self.reveal.set(0.0);
+        self.pop.close();
         self.dirty = true;
     }
 
@@ -724,7 +698,7 @@ impl Prompt {
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
+        let (lx, ly) = self.pop.client_to_content(x, y)?;
         let rows = self.info.as_ref()?.actions().len();
         if lx >= W - CLOSE - 6.0 && ly <= CLOSE + 6.0 {
             return Some(Hit::Close);
@@ -770,6 +744,9 @@ impl Prompt {
     /// A click: the action picked, if it picked one (and the choice is kept
     /// when "Always do this" was ticked).
     pub fn on_click(&mut self, x: i32, y: i32) -> Option<Picked> {
+        if !self.shown {
+            return None;
+        }
         match self.hit(x, y)? {
             Hit::Close => self.hide(),
             Hit::Always => {
@@ -790,86 +767,55 @@ impl Prompt {
     }
 
     pub fn wants_frame(&self) -> bool {
-        self.visible && (self.dirty || !self.reveal.settled())
+        self.dirty || self.pop.wants_frame()
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
-        self.reveal.step(dt)
+        self.pop.step(dt)
     }
 
     pub fn render(&mut self, gfx: &mut Gfx) -> Result<()> {
         self.dirty = false;
-        if !self.visible {
-            return Ok(());
-        }
-        if !self.shown && self.reveal.value < 0.01 {
-            self.visible = false;
-            self.backdrop.hide();
-            self.layer.release();
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
-            return Ok(());
-        }
         let Some(info) = self.info.clone() else { return Ok(()) };
-        let actions = info.actions();
-        let h = self.height();
-        let k = self.k;
-        let (pw, ph) = ((W * k).ceil() as i32, (h * k).ceil() as i32);
-        let reveal = self.reveal.value.clamp(0.0, 1.0);
-        let margin = (MARGIN * k) as i32;
-        let x = self.work.right - pw - margin;
-        let y = self.work.bottom - ph - margin + ((1.0 - reveal) * 18.0 * k) as i32;
-        let glass = self.acrylic && reveal > theme::GLASS_FROM;
-        gfx.begin(&mut self.layer, pw, ph, k)?;
-        {
-            let p = gfx.painter();
-            let f = &gfx.fonts;
-            theme::panel(&p, 0.0, 0.0, W, h, self.radius, glass, self.opacity, 0.97, 1.0);
-            p.text("AutoPlay", &f.small, PAD, 10.0, W - PAD * 2.0 - CLOSE, 18.0, Align::Left, Color::white(0.6));
-            p.text(&info.title(), &f.body, PAD, 30.0, W - PAD * 2.0 - CLOSE, 22.0, Align::Left, Color::white(0.95));
-            p.text(info.kind.what(), &f.small, PAD, 52.0, W - PAD * 2.0, 18.0, Align::Left, Color::white(0.65));
-            // The ×, which only puts the prompt away.
-            let (cx, cy) = (W - CLOSE / 2.0 - 8.0, CLOSE / 2.0 + 6.0);
-            if self.hot == Some(Hit::Close) {
-                p.rrect(cx - CLOSE / 2.0, cy - CLOSE / 2.0, CLOSE, CLOSE, 6.0, Color::white(0.1));
+        let (hot, always) = (self.hot, self.always);
+        self.pop.render(gfx, |p, f, alpha| {
+            let white = |a: f32| Color::white(a * alpha);
+            let actions = info.actions();
+            p.text("AutoPlay", &f.small, PAD, 10.0, W - PAD * 2.0 - CLOSE, 18.0, Align::Left, white(0.6));
+            p.text(&info.title(), &f.body, PAD, 30.0, W - PAD * 2.0 - CLOSE, 22.0, Align::Left, white(0.95));
+            p.text(info.kind.what(), &f.small, PAD, 52.0, W - PAD * 2.0, 18.0, Align::Left, white(0.65));
+            // The ×, which only puts the prompt away (as on a notification).
+            let (cx, cy) = (W - CLOSE / 2.0 - 10.0, CLOSE / 2.0 + 6.0);
+            if hot == Some(Hit::Close) {
+                p.rrect(cx - CLOSE / 2.0, cy - CLOSE / 2.0, CLOSE, CLOSE, 6.0, white(0.1));
             }
-            let a = if self.hot == Some(Hit::Close) { 0.8 } else { 0.4 };
-            p.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, Color::white(a), 1.3);
-            p.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, Color::white(a), 1.3);
+            let a = if hot == Some(Hit::Close) { 0.8 } else { 0.4 };
+            p.line(cx - 4.5, cy - 4.5, cx + 4.5, cy + 4.5, white(a), 1.3);
+            p.line(cx + 4.5, cy - 4.5, cx - 4.5, cy + 4.5, white(a), 1.3);
             for (i, a) in actions.iter().enumerate() {
                 let ry = TOP + i as f32 * ROW;
-                if self.hot == Some(Hit::Row(i)) {
-                    p.rrect(6.0, ry + 1.0, W - 12.0, ROW - 2.0, 6.0, Color::white(0.09));
+                if hot == Some(Hit::Row(i)) {
+                    p.rrect(6.0, ry + 1.0, W - 12.0, ROW - 2.0, 6.0, white(0.09));
                 }
-                p.text(a.label(), &f.body, PAD + 6.0, ry + 6.0, W - PAD * 2.0 - 6.0, 22.0, Align::Left, Color::white(0.92));
+                p.text(a.label(), &f.body, PAD + 6.0, ry + 6.0, W - PAD * 2.0 - 6.0, 22.0, Align::Left, white(0.92));
             }
             // "Always do this for ..."
             let fy = TOP + actions.len() as f32 * ROW;
-            p.line(PAD, fy + 1.0, W - PAD, fy + 1.0, Color::white(0.1), 1.0);
-            if self.hot == Some(Hit::Always) {
-                p.rrect(6.0, fy + 4.0, W - 12.0, FOOT - 8.0, 6.0, Color::white(0.06));
+            p.line(PAD, fy + 1.0, W - PAD, fy + 1.0, white(0.1), 1.0);
+            if hot == Some(Hit::Always) {
+                p.rrect(6.0, fy + 4.0, W - 12.0, FOOT - 8.0, 6.0, white(0.06));
             }
             let (bx, by) = (PAD + 6.0, fy + (FOOT - 16.0) / 2.0 + 1.0);
-            if self.always {
-                p.rrect(bx, by, 16.0, 16.0, 4.0, theme::accent());
-                p.line(bx + 4.0, by + 8.5, bx + 7.0, by + 11.5, Color::white(1.0), 1.6);
-                p.line(bx + 7.0, by + 11.5, bx + 12.5, by + 4.5, Color::white(1.0), 1.6);
+            if always {
+                p.rrect(bx, by, 16.0, 16.0, 4.0, theme::accent().alpha(alpha));
+                p.line(bx + 4.0, by + 8.5, bx + 7.0, by + 11.5, white(1.0), 1.6);
+                p.line(bx + 7.0, by + 11.5, bx + 12.5, by + 4.5, white(1.0), 1.6);
             } else {
-                p.stroke_rrect(bx + 0.5, by + 0.5, 15.0, 15.0, 4.0, Color::white(0.55), 1.0);
+                p.stroke_rrect(bx + 0.5, by + 0.5, 15.0, 15.0, 4.0, white(0.55), 1.0);
             }
             let text = format!("Always do this for {}", info.kind.plural());
-            p.text(&text, &f.small, bx + 26.0, by - 1.0, W - bx - 26.0 - PAD, 18.0, Align::Left, Color::white(0.78));
-        }
-        let alpha = (reveal * 255.0) as u8;
-        let shown = gfx.present(&self.layer, self.hwnd, POINT { x, y }, pw, ph, alpha);
-        let screen = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
-        if !glass {
-            self.backdrop.hold(screen);
-        } else if self.backdrop.track(screen, None, self.hwnd) {
-            self.dirty = true;
-        }
-        shown
+            p.text(&text, &f.small, bx + 26.0, by - 1.0, W - bx - 26.0 - PAD, 18.0, Align::Left, white(0.78));
+        })
     }
 }
 

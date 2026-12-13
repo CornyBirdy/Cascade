@@ -451,6 +451,10 @@ pub struct Dock {
     /// Where the pointer is along the bar.
     hover_at: Option<f32>,
     pub hovered: Option<Hot>,
+    /// What was last pressed, while the pointer stays on it: its name and its
+    /// previews stay away until the pointer moves to something else (as on
+    /// Windows' taskbar), so they don't pop back up over a window coming out.
+    pub quiet: Option<Hot>,
     /// What was pressed, and where along the bar (window pixels).
     pressed: Option<(Hot, i32)>,
     /// The app being dragged to a new place.
@@ -944,6 +948,7 @@ impl Dock {
             geo: Geo::default(),
             hover_at: None,
             hovered: None,
+            quiet: None,
             pressed: None,
             dragging: None,
             drag_chip: None,
@@ -2075,9 +2080,15 @@ impl Dock {
         let changed = hovered != self.hovered;
         self.hovered = hovered;
         if changed {
+            self.quiet = None;
             self.dirty = true;
         }
         changed
+    }
+
+    /// Whether the hovered thing was just pressed (see `quiet`).
+    pub fn hushed(&self) -> bool {
+        self.quiet.is_some() && self.quiet == self.hovered
     }
 
     /// Moves widget `c`, being dragged, to where the pointer is (`lx`): onto
@@ -2208,6 +2219,7 @@ impl Dock {
 
     pub fn on_leave(&mut self) {
         self.tracking = false;
+        self.quiet = None;
         if self.pressed.is_none() {
             self.hover_at = None;
             self.hovered = None;
@@ -2230,6 +2242,7 @@ impl Dock {
         self.tracking = false;
         self.hover_at = None;
         self.hovered = None;
+        self.quiet = None;
         self.dirty = true;
     }
 
@@ -2254,6 +2267,7 @@ impl Dock {
         }
         if let Some(h) = self.hovered {
             self.pressed = Some((h, along));
+            self.quiet = Some(h);
             unsafe {
                 SetCapture(self.hwnd);
             }
@@ -2758,7 +2772,7 @@ impl Dock {
                         dash(x + long + gap, short, c.alpha(presence * 0.75));
                     }
                 }
-                if self.hovered == Some(Hot::App(i)) && self.dragging.is_none() && presence > 0.9 {
+                if self.hovered == Some(Hot::App(i)) && self.dragging.is_none() && presence > 0.9 && !self.hushed() {
                     tip = Some((cx, self.name(i)));
                 }
             }
@@ -2792,7 +2806,7 @@ impl Dock {
                     None => p.rrect(tx - 7.0, ty - 7.0, 14.0, 14.0, 3.0, Color::white(0.15)),
                 }
                 if self.hovered == Some(Hot::TrayIcon(i)) {
-                    if let Some(icon) = tray.icons.get(i) {
+                    if let Some(icon) = tray.icons.get(i).filter(|_| !self.hushed()) {
                         let first = icon.tip.lines().next().unwrap_or("").trim().to_string();
                         if !first.is_empty() {
                             tip = Some((t.centre(), first));

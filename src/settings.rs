@@ -3684,22 +3684,7 @@ impl Settings {
             if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());
             }
-            self.font = CreateFontW(
-                -(14.0 * self.k) as i32,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
+            self.font = crate::gfx::edit_font((14.0 * self.k) as i32, FW_NORMAL.0 as i32);
         }
         self.place_search();
         self.on_size();
