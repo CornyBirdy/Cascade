@@ -44,6 +44,9 @@ const COLS: usize = 3;
 const SHRINK: f32 = 0.8;
 const PAD: f32 = 10.0;
 const TIMER: usize = 1;
+/// How often Windows' switch for the flyout is read again (and, while it's
+/// off, how long the watcher sleeps between looks).
+const RECHECK: Duration = Duration::from_secs(3);
 
 /// Windows' "Show snap layouts when I hover over a window's maximise button".
 fn flyout_on() -> bool {
@@ -55,7 +58,7 @@ pub fn start() {
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(watch);
+    crate::named("snap flyout", watch);
 }
 
 fn down(vk: i32) -> bool {
@@ -71,7 +74,22 @@ fn watch() {
     let mut since = Instant::now();
     let mut asked = false;
     let mut over: Option<HWND> = None;
+    // Windows' switch, read again every few seconds (a registry read each
+    // time would be wasted on a pointer that only moves).
+    let mut enabled = flyout_on();
+    let mut checked = Instant::now();
     loop {
+        if checked.elapsed() >= RECHECK {
+            enabled = flyout_on();
+            checked = Instant::now();
+        }
+        if !enabled || !crate::shellmode::active() {
+            // Switched off: don't watch the pointer or ask other apps' windows
+            // anything, only look again now and then whether it came back on.
+            (last, asked, over) = (POINT { x: i32::MIN, y: i32::MIN }, false, None);
+            std::thread::sleep(RECHECK);
+            continue;
+        }
         // Ten times a second while the pointer moves; four once it has rested a while.
         let idle = since.elapsed() > Duration::from_secs(5);
         std::thread::sleep(Duration::from_millis(if idle { 250 } else { 100 }));
@@ -94,7 +112,7 @@ fn watch() {
         }
         if let Some(w) = over.filter(|_| since.elapsed() >= HOVER) {
             over = None;
-            if flyout_on() && crate::shellmode::active() {
+            if flyout_on() {
                 show(w, p);
                 // Not again until the pointer has moved off and come back.
                 let _ = unsafe { GetCursorPos(&mut last) };

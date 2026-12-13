@@ -96,7 +96,7 @@ const ART_RADIUS: f32 = 0.2;
 pub fn spawn() -> Sender<MediaCmd> {
     let (tx, rx) = channel();
     let events = tx.clone();
-    std::thread::spawn(move || unsafe {
+    crate::named("media", move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = run(rx, events);
     });

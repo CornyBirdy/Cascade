@@ -48,11 +48,18 @@ struct Volume {
     letter: char,
     entries: Vec<Entry>,
     names: Vec<u8>,
+    /// Bytes of `names` nothing uses any more: names replaced by a rename, or
+    /// of files since deleted. The journal brings a new name for every file
+    /// made (a browser's cache, a game's temp files), and the store only ever
+    /// grows, so it's packed again once enough of it is waste (`pack`).
+    dead: usize,
     /// Folder totals for the disk map (worked out when asked, after changes).
     totals: Option<Totals>,
 }
 
 const ROOT: u32 = 5;
+/// Waste in a drive's name store that makes it worth packing (see `Volume::pack`).
+const PACK_AT: usize = 8 << 20;
 
 impl Volume {
     fn name(&self, e: &Entry) -> &str {
@@ -67,6 +74,7 @@ impl Volume {
         }
         let e = &mut self.entries[n];
         if self.names.get(e.name as usize..e.name as usize + e.name_len as usize) != Some(name.as_bytes()) {
+            self.dead += e.name_len as usize;
             e.name = self.names.len() as u32;
             e.name_len = name.len().min(u16::MAX as usize) as u16;
             self.names.extend_from_slice(&name.as_bytes()[..e.name_len as usize]);
@@ -80,6 +88,47 @@ impl Volume {
             e.modified = (modified / 10_000_000 / 16) as u32;
         }
         self.totals = None;
+    }
+
+    /// Record `n` is gone (deleted): its name's bytes are waste now.
+    fn forget(&mut self, n: usize) {
+        if let Some(e) = self.entries.get_mut(n) {
+            e.flags = 0;
+            self.dead += e.name_len as usize;
+            e.name_len = 0;
+        }
+        self.totals = None;
+    }
+
+    /// Packs the name store again, without the waste, once there's a lot of
+    /// it (a few MB, and a third of the store). A pass over every record:
+    /// rare, and quick next to how long the waste took to build up.
+    fn pack(&mut self) {
+        if self.dead < PACK_AT || self.dead * 3 < self.names.len() {
+            return;
+        }
+        let mut names = Vec::with_capacity(self.names.len().saturating_sub(self.dead));
+        for e in &mut self.entries {
+            if e.flags & IN_USE == 0 {
+                e.name_len = 0;
+            }
+            if e.name_len == 0 {
+                continue;
+            }
+            let (a, b) = (e.name as usize, e.name as usize + e.name_len as usize);
+            let at = names.len() as u32;
+            names.extend_from_slice(self.names.get(a..b).unwrap_or(&[]));
+            e.name = at;
+        }
+        let freed = self.names.len().saturating_sub(names.len());
+        self.names = names;
+        self.dead = 0;
+        config::log(&format!(
+            "index: packed {}:'s names ({} MB freed, {} MB kept)",
+            self.letter,
+            freed >> 20,
+            self.names.len() >> 20
+        ));
     }
 
     /// The full path of record `n` ("C:\Users\you\file.txt"), or None if
@@ -313,7 +362,7 @@ unsafe fn read_volume(h: HANDLE, letter: char) -> Option<Volume> {
     let runs = mft::data_runs(r0);
     let total = (vd.MftValidDataLength as u64 / rec as u64) as usize;
     let mut v =
-        Volume { letter, entries: vec![Entry::default(); total], names: Vec::with_capacity(total * 16), totals: None };
+        Volume { letter, entries: vec![Entry::default(); total], names: Vec::with_capacity(total * 16), dead: 0, totals: None };
     // Read a megabyte or so at a time (a whole number of clusters and records).
     let chunk = ((1 << 20) / cluster.max(rec as u64) * cluster.max(rec as u64)) as usize;
     let mut buf = Aligned::new(chunk);
@@ -341,6 +390,8 @@ unsafe fn read_volume(h: HANDLE, letter: char) -> Option<Volume> {
         }
     }
     v.totals = None;
+    // The store was sized by a guess and may have doubled past it: give back the rest.
+    v.names.shrink_to_fit();
     Some(v)
 }
 
@@ -386,10 +437,7 @@ unsafe fn reread(h: HANDLE, v: &mut Volume, number: u64) {
     // FSCTL_GET_NTFS_FILE_RECORD hands records back with their fixups already applied.
     if let Some(p) = mft::parse(&out.buf[..len], number) {
         if !p.in_use {
-            if let Some(e) = v.entries.get_mut(number as usize) {
-                e.flags = 0;
-            }
-            v.totals = None;
+            v.forget(number as usize);
         } else {
             apply_record(v, &p);
         }
@@ -463,10 +511,7 @@ unsafe fn follow(h: HANDLE, vol: Shared, journal: u64, mut next: i64) {
             const CLOSE: u32 = 0x8000_0000;
             const DATA: u32 = 0x1 | 0x2 | 0x4;
             if reason & DELETE != 0 {
-                if let Some(e) = v.entries.get_mut(frn as usize) {
-                    e.flags = 0;
-                }
-                v.totals = None;
+                v.forget(frn as usize);
                 continue;
             }
             let mut flags = IN_USE;
@@ -485,6 +530,7 @@ unsafe fn follow(h: HANDLE, vol: Shared, journal: u64, mut next: i64) {
                 reread(h, &mut v, frn);
             }
         }
+        v.pack();
     }
 }
 
@@ -510,7 +556,7 @@ fn ntfs_drives() -> Vec<char> {
 /// its own. Needs administrator rights (to open the drives).
 pub fn start_indexing() {
     for letter in ntfs_drives() {
-        std::thread::spawn(move || unsafe {
+        crate::named("index journal", move || unsafe {
             let Some(h) = open_volume(letter) else {
                 config::log(&format!("index: couldn't open {letter}: (needs administrator rights)"));
                 return;
@@ -760,7 +806,7 @@ pub fn run_indexer() {
     config::log("index: indexer started");
     start_indexing();
     // Quit once Cascade has been gone a while (it starts this again when it comes back).
-    std::thread::spawn(|| {
+    crate::named("indexer watchdog", || {
         let mut missing = 0;
         loop {
             std::thread::sleep(Duration::from_secs(30));
@@ -1006,5 +1052,28 @@ mod tests {
         assert_eq!(k, vec![7, 8]);
         assert!(t.kids(11).is_empty() && t.kids(99).is_empty());
         assert_eq!(t.size[12], 0);
+    }
+
+    #[test]
+    fn packs_away_old_names() {
+        let mut v = Volume { letter: 'C', entries: Vec::new(), names: Vec::new(), dead: 0, totals: None };
+        v.set(5, 5, "root", IN_USE | DIR, None, 0);
+        v.set(6, 5, "keep.txt", IN_USE, None, 0);
+        // A temp file made and deleted over and over, and one renamed often.
+        let long = "x".repeat(200);
+        for i in 0..60_000 {
+            v.set(7, 5, &format!("{long}{i}"), IN_USE, None, 0);
+            v.forget(7);
+            v.set(8, 5, &format!("{long}{i}"), IN_USE, None, 0);
+        }
+        // The same name again adds nothing.
+        v.set(6, 5, "keep.txt", IN_USE, None, 0);
+        let before = v.names.len();
+        v.pack();
+        assert!(v.names.len() < before / 100, "{} -> {}", before, v.names.len());
+        assert_eq!(v.dead, 0);
+        assert_eq!(v.path(6).as_deref(), Some("C:\\keep.txt"));
+        assert_eq!(v.path(8).as_deref(), Some(format!("C:\\{long}59999").as_str()));
+        assert_eq!(v.path(7), None);
     }
 }
