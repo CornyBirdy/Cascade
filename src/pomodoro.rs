@@ -91,6 +91,65 @@ impl Pomodoro {
     }
 }
 
+/// A plain countdown (the Timers card's quick timer): runs, can be paused,
+/// and says when it's done.
+pub struct QuickTimer {
+    pub total: Duration,
+    left: Duration,
+    started: Option<Instant>,
+}
+
+impl QuickTimer {
+    /// A timer of `minutes`, running.
+    pub fn start(minutes: u32) -> Self {
+        let total = Duration::from_secs(minutes as u64 * 60);
+        Self { total, left: total, started: Some(Instant::now()) }
+    }
+
+    pub fn running(&self) -> bool {
+        self.started.is_some()
+    }
+
+    pub fn remaining(&self) -> Duration {
+        match self.started {
+            Some(t) => self.left.saturating_sub(t.elapsed()),
+            None => self.left,
+        }
+    }
+
+    /// 0 at the start, 1 when it's done.
+    pub fn progress(&self) -> f32 {
+        1.0 - self.remaining().as_secs_f32() / self.total.as_secs_f32().max(1.0)
+    }
+
+    pub fn toggle(&mut self) {
+        match self.started.take() {
+            Some(t) => self.left = self.left.saturating_sub(t.elapsed()),
+            None => self.started = Some(Instant::now()),
+        }
+    }
+
+    /// A minute more (to the time left and the whole).
+    pub fn add_minute(&mut self) {
+        self.left += Duration::from_secs(60);
+        self.total += Duration::from_secs(60);
+    }
+
+    pub fn done(&self) -> bool {
+        self.running() && self.remaining().is_zero()
+    }
+
+    pub fn label(&self) -> String {
+        let r = self.remaining();
+        let s = r.as_secs() + u64::from(self.running() && r.subsec_millis() > 0);
+        if s >= 3600 {
+            format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+        } else {
+            format!("{}:{:02}", s / 60, s % 60)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +167,17 @@ mod tests {
         assert!(!p.focus);
         assert_eq!(p.label(), "5:00");
         assert!(!p.tick());
+    }
+
+    #[test]
+    fn quick_timer_counts_down() {
+        let mut q = QuickTimer::start(5);
+        assert!(q.running());
+        assert_eq!(q.label(), "5:00");
+        q.toggle();
+        assert!(!q.running());
+        q.add_minute();
+        assert_eq!(q.label(), "6:00");
+        assert!(!q.done());
     }
 }

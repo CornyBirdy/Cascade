@@ -4,6 +4,23 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Added**
+- **Six new cards for the widgets panel** (untested on Windows), each one shown or hidden on Settings > Desktop > Widgets > Panel cards. They're all off until you add them, and a card that's hidden reads nothing at all:
+  - **Timers**: the focus timer (the same one as the notch's, with play / pause, reset and skip) and a quick countdown of 1, 5, 10, 15 or 30 minutes, with pause, +1 minute and cancel. When the countdown ends Cascade beeps and says so in the notch. **Open Clock** opens Cascade's Clock for the stopwatch, alarms and more timers.
+  - **World clocks**: the time in up to six places (London, New York and Tokyo to start with), with how far ahead or behind each is and whether it's already tomorrow there. It uses Windows' own time zones, so summer time is right. Set the places in Settings > Desktop > Widgets > World clocks, by city or as `Name=Windows time zone`.
+  - **Storage**: each of the PC's drives with its free space and a bar that turns orange past 90% full. Click a drive to open it in Files.
+  - **Recycle Bin**: how many items are in it, their size, and how full it is against its size limit. **Open** shows it in Files. **Empty** empties it for good on a second click within a few seconds, so a stray click can't throw everything away.
+  - **Recent files**: the five newest files in Downloads or Screenshots (a tab for each), with how long ago and how big. Click one to open it, or **Open folder** to show the folder in Files. Downloads still on their way are left out.
+  - **Notes**: to-dos (click to tick one, × to remove it, type in the box and press Enter to add one, Clear done) and a quick note you click and type in. They're kept in `todos.txt` and `note.txt` in Cascade's data folder, and never leave the PC.
+- **Battery on the System card**: laptops get a Battery row with the charge and whether it's plugged in (orange at 20% or less on battery).
+- **Widgets working together** (Settings > Desktop > Widgets > Widgets working together, each off unless turned on): a calendar event starting pauses the music, or pauses a running focus timer; starting a focus session plays the music and its break pauses it.
+
+**Changed**
+- **Saved looks keep the widgets panel's layout**: the Widgets part of a look now holds the panel's cards, their order, sizes and columns, and the world clocks' places, so a look you save is also a widget layout you can switch back to (and Apply can take or leave it).
+- **The Panel cards and Taskbar widgets boards in Settings wrap onto a second row**, so every card fits.
+
 ## 2026-12-12
 
 **Added**

@@ -70,7 +70,12 @@ pub const PARTS: [(&str, &[&str]); 6] = [
         "Notch",
         &["notch", "notch_style", "notch_edge", "live_activity", "visualizer", "lip_visualizer", "notch_fullscreen"],
     ),
-    ("Widgets", &["taskbar_left", "taskbar_right", "gpu_temp"]),
+    // The panel's cards and their sizes too, so a saved look is a widget
+    // layout to switch back to.
+    (
+        "Widgets",
+        &["taskbar_left", "taskbar_right", "gpu_temp", "widgets_panel", "widgets_style", "widgets_columns", "world_clocks"],
+    ),
     (
         "Windows & motion",
         &[
@@ -408,6 +413,12 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
                 })
                 .collect();
             out.push(if names.is_empty() { "No widgets".to_string() } else { names.join(", ") });
+            let cards = v("widgets_panel").split(',').filter(|c| !c.trim().is_empty()).count();
+            out.push(match cards {
+                0 => "an empty panel".to_string(),
+                1 => "1 panel card".to_string(),
+                n => format!("{n} panel cards"),
+            });
         }
         _ => {
             if !on("animations") {

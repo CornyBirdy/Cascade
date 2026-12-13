@@ -288,7 +288,10 @@ alt_tab_style = cards
 taskbar_left = weather
 taskbar_right = music,cpu,ram,desktops,widgets
 # The panel's cards, in order (remove one to hide it): notifications, media, system, weather, calendar,
-# phone (your Android phone's notifications through Phone Link, and a way into it).
+# phone (your Android phone's notifications through Phone Link, and a way into it), timer (the focus
+# timer and a quick countdown), clocks (world clocks), storage (your drives), recycle (the Recycle
+# Bin), files (the newest in Downloads and Screenshots) and notes (to-dos and a quick note).
+# Cards left out read nothing at all.
 widgets_panel = media,system,weather,calendar
 # Each card's size and corners, set in the panel's edit mode (card:scale:shape).
 widgets_style =
@@ -308,6 +311,15 @@ gpu_value = load
 gpu_label = number
 # Seconds between system stats readings (only taken while one is on screen).
 stats_seconds = 2
+# The World clocks card's places, up to 6: city names (London, New York,
+# Tokyo...) or a name and a Windows time zone (Work=Tokyo Standard Time).
+world_clocks = London,New York,Tokyo
+# Widgets working together (each off unless turned on): a calendar event
+# starting pauses the music, or pauses the focus timer; starting a focus
+# session plays the music and its break pauses it.
+link_meeting_music = false
+link_meeting_focus = false
+link_focus_music = false
 
 # ---- Launcher ----
 # Start button on the dock that opens Cascade's app launcher.
@@ -626,6 +638,10 @@ pub struct Config {
     pub break_minutes: u32,
     pub calendar_url: String,
     pub calendar_soon: u32,
+    pub world_clocks: String,
+    pub link_meeting_music: bool,
+    pub link_meeting_focus: bool,
+    pub link_focus_music: bool,
     pub weather: bool,
     pub weather_location: String,
     pub weather_click: String,
@@ -802,6 +818,10 @@ impl Default for Config {
             break_minutes: 5,
             calendar_url: String::new(),
             calendar_soon: 10,
+            world_clocks: "London,New York,Tokyo".into(),
+            link_meeting_music: false,
+            link_meeting_focus: false,
+            link_focus_music: false,
             weather: true,
             weather_location: String::new(),
             weather_click: "panel".into(),
@@ -1180,6 +1200,10 @@ impl Config {
                 "break_minutes" => set_u(&mut c.break_minutes, 1.0, 120.0),
                 "calendar_url" => c.calendar_url = v.trim_matches('"').to_string(),
                 "calendar_soon" => set_u(&mut c.calendar_soon, 0.0, 60.0),
+                "world_clocks" => c.world_clocks = v.trim_matches('"').to_string(),
+                "link_meeting_music" => set_b(&mut c.link_meeting_music),
+                "link_meeting_focus" => set_b(&mut c.link_meeting_focus),
+                "link_focus_music" => set_b(&mut c.link_focus_music),
                 "weather" => set_b(&mut c.weather),
                 "weather_location" => c.weather_location = v.trim_matches('"').to_string(),
                 "weather_click" if matches!(v, "panel" | "google" | "bing" | "custom" | "none") => {
@@ -1391,6 +1415,10 @@ impl Config {
             "break_minutes" => self.break_minutes.to_string(),
             "calendar_url" => self.calendar_url.clone(),
             "calendar_soon" => self.calendar_soon.to_string(),
+            "world_clocks" => self.world_clocks.clone(),
+            "link_meeting_music" => b(self.link_meeting_music),
+            "link_meeting_focus" => b(self.link_meeting_focus),
+            "link_focus_music" => b(self.link_focus_music),
             "weather" => b(self.weather),
             "weather_location" => self.weather_location.clone(),
             "weather_click" => self.weather_click.clone(),

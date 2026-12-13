@@ -54,7 +54,7 @@ use crate::mixer::Mixer;
 use crate::mouseedge;
 use crate::msg;
 use crate::notifications::{self, NotifCmd};
-use crate::pomodoro::Pomodoro;
+use crate::pomodoro::{Pomodoro, QuickTimer};
 use crate::preview::{self, Preview};
 use crate::quickmenu::{self, QuickMenu};
 use crate::radios::{self, Kind, RadioCmd, Radios};
@@ -125,6 +125,11 @@ const TIMER_SHELLPOLL: usize = 27;
 const TIMER_PARK: usize = 28;
 /// Types the emoji picked, once the app it's for is back in front.
 const TIMER_EMOJI: usize = 29;
+/// While the widgets panel is open with its Timers or World clocks card: a
+/// redraw each second (nothing while it's closed).
+const TIMER_WIDGETS: usize = 30;
+/// While the Timers card's quick timer runs: checks each second whether it's done.
+const TIMER_QUICK: usize = 31;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -439,6 +444,11 @@ struct App {
     bt: bt::Report,
     bt_open: bool,
     pomo: Pomodoro,
+    /// The widgets panel's quick timer, while one is set.
+    quick_timer: Option<QuickTimer>,
+    /// The widgets panel's Recycle Bin, recent files, drives and battery,
+    /// read when it opens (see `panelinfo`).
+    panel_info: crate::panelinfo::Info,
     weather: Option<Weather>,
     visualizer: Visualizer,
     flyout_hidden: bool,
@@ -1129,6 +1139,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(move |a| a.switcher.set_desk_windows(*windows));
             return LRESULT(0);
         }
+        msg::PANEL_INFO => {
+            let info = Box::from_raw(lp.0 as *mut crate::panelinfo::Info);
+            with_app(move |a| {
+                a.panel_info.merge(*info);
+                if a.widgets.open {
+                    a.widgets.dirty();
+                }
+            });
+            return LRESULT(0);
+        }
         msg::CALENDAR => {
             let events = Box::from_raw(lp.0 as *mut Vec<ics::Event>);
             with_app(move |a| a.on_events(*events));
@@ -1576,6 +1596,8 @@ impl App {
             bt: bt::Report::default(),
             bt_open: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
+            quick_timer: None,
+            panel_info: crate::panelinfo::Info::default(),
             weather: None,
             visualizer: Visualizer::default(),
             flyout_hidden: false,
@@ -3296,6 +3318,9 @@ impl App {
         }
         if let Some((key, text)) = say {
             self.cal_said.push(key);
+            if key.1 == 1 {
+                self.on_meeting_start();
+            }
             // Only today's are worth remembering.
             self.cal_said.retain(|(t, _)| now - t < DAY);
             self.notify(text, theme::accent(), false);
@@ -3668,28 +3693,9 @@ impl App {
                     self.expanded = false;
                 }
             }
-            Hot::PomoToggle => {
-                self.pomo.toggle();
-                unsafe {
-                    if self.pomo.running() {
-                        SetTimer(Some(self.hwnd), TIMER_POMODORO, 1000, None);
-                    } else {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
-                    }
-                }
-            }
-            Hot::PomoReset => {
-                self.pomo.reset();
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
-                }
-            }
-            Hot::PomoSkip => {
-                self.pomo.skip();
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
-                }
-            }
+            Hot::PomoToggle => self.pomo_toggle(),
+            Hot::PomoReset => self.pomo_reset(),
+            Hot::PomoSkip => self.pomo_skip(),
             Hot::Output => self.outputs_open = !self.outputs_open && self.mixer.outputs.len() > 1,
             Hot::OutputItem(i) => {
                 if i != self.mixer.current && self.mixer.set_output(i) {
@@ -3790,7 +3796,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -3846,6 +3852,33 @@ impl App {
                 }
             }
             TIMER_PASTE => shell::paste(),
+            TIMER_WIDGETS => {
+                if self.widgets.ticks() {
+                    self.widgets.dirty = true;
+                } else {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_WIDGETS);
+                    }
+                }
+            }
+            TIMER_QUICK => {
+                if self.quick_timer.as_ref().is_some_and(|q| q.done()) {
+                    self.quick_timer = None;
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
+                        let _ = MessageBeep(MB_ICONASTERISK);
+                    }
+                    self.notify("Timer done".to_string(), theme::accent(), true);
+                }
+                if self.quick_timer.is_none() {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
+                    }
+                }
+                if self.widgets.open {
+                    self.widgets.dirty = true;
+                }
+            }
             TIMER_CAL => {
                 self.announce_events();
                 self.retarget();
@@ -3904,6 +3937,13 @@ impl App {
                         let _ = MessageBeep(MB_ICONASTERISK);
                     }
                     self.show_peek(PeekKind::Timer);
+                    // A focus session ended: the break pauses the music, if asked to.
+                    if self.cfg.link_focus_music && !self.pomo.focus && self.playing() {
+                        self.toggle_play();
+                    }
+                }
+                if self.widgets.open {
+                    self.widgets.dirty = true;
                 }
                 if self.view == View::Live || (self.view == View::Expanded && self.mode == Mode::Calendar) {
                     self.dirty = true;
@@ -5582,6 +5622,66 @@ impl App {
         self.widgets.dirty = true;
     }
 
+    /// The focus timer's play / pause (the notch's and the Timers card's).
+    fn pomo_toggle(&mut self) {
+        self.pomo.toggle();
+        unsafe {
+            if self.pomo.running() {
+                SetTimer(Some(self.hwnd), TIMER_POMODORO, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
+            }
+        }
+        // Starting a focus session starts the music, if asked to.
+        if self.cfg.link_focus_music && self.pomo.running() && self.pomo.focus && !self.playing() && self.media.is_some()
+        {
+            self.toggle_play();
+        }
+        self.dirty = true;
+        self.widgets.dirty = true;
+    }
+
+    fn pomo_reset(&mut self) {
+        self.pomo.reset();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
+        }
+        self.dirty = true;
+        self.widgets.dirty = true;
+    }
+
+    fn pomo_skip(&mut self) {
+        self.pomo.skip();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
+        }
+        self.dirty = true;
+        self.widgets.dirty = true;
+    }
+
+    /// The quick timer's check runs only while it's running.
+    fn arm_quick(&mut self) {
+        unsafe {
+            if self.quick_timer.as_ref().is_some_and(|q| q.running()) {
+                SetTimer(Some(self.hwnd), TIMER_QUICK, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
+            }
+        }
+        self.widgets.dirty = true;
+    }
+
+    /// A calendar event just started: what the cross-widget links in
+    /// Settings ask for (each off unless turned on).
+    fn on_meeting_start(&mut self) {
+        if self.cfg.link_meeting_music && self.playing() {
+            self.toggle_play();
+        }
+        if self.cfg.link_meeting_focus && self.pomo.running() {
+            self.pomo_toggle();
+        }
+    }
+
     fn toggle_widgets(&mut self) {
         if self.just_closed() {
             return;
@@ -5607,7 +5707,15 @@ impl App {
         };
         let notifications = self.cfg.widgets_notifications;
         let (panel, columns) = (&self.cfg.widgets_panel, self.cfg.widgets_columns);
-        self.widgets.show(panel, &self.cfg.widgets_style, notifications, columns, anchor, max_h, k);
+        let clocks = &self.cfg.world_clocks;
+        self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, anchor, max_h, k);
+        // Only what the cards shown need, once, on a thread of its own.
+        crate::panelinfo::read(self.widgets.needs());
+        if self.widgets.ticks() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_WIDGETS, 1000, None);
+            }
+        }
         // The Clipboard card: read the history once the panel is in front
         // (Windows only hands it to the app in front).
         if self.widgets.shows_clipboard() {
@@ -5626,6 +5734,18 @@ impl App {
 
     fn handle_widgets(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp.0 as u32) {
+                    self.widgets.on_char(c);
+                }
+            }
+            WM_KEYDOWN => {
+                let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
+                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B {
+                    // Escape with nothing being typed closes the panel.
+                    self.widgets.hide();
+                }
+            }
             WM_ACTIVATE => {
                 if wp.0 & 0xFFFF == 0 {
                     self.widgets.hide();
@@ -5764,6 +5884,43 @@ impl App {
                         self.widgets.hide();
                         shell::open("taskmgr.exe");
                     }
+                    Some(widgets::Action::PomoToggle) => self.pomo_toggle(),
+                    Some(widgets::Action::PomoReset) => self.pomo_reset(),
+                    Some(widgets::Action::PomoSkip) => self.pomo_skip(),
+                    Some(widgets::Action::QuickStart(minutes)) => {
+                        self.quick_timer = Some(QuickTimer::start(minutes));
+                        self.arm_quick();
+                    }
+                    Some(widgets::Action::QuickToggle) => {
+                        if let Some(q) = &mut self.quick_timer {
+                            q.toggle();
+                        }
+                        self.arm_quick();
+                    }
+                    Some(widgets::Action::QuickMore) => {
+                        if let Some(q) = &mut self.quick_timer {
+                            q.add_minute();
+                        }
+                    }
+                    Some(widgets::Action::QuickCancel) => {
+                        self.quick_timer = None;
+                        self.arm_quick();
+                    }
+                    Some(widgets::Action::OpenClock) => {
+                        self.widgets.hide();
+                        crate::appwin::launch(&["--clock"]);
+                    }
+                    Some(widgets::Action::Open(i)) => {
+                        if let Some(target) = self.widgets.open_target(i, &self.panel_info) {
+                            self.widgets.hide();
+                            shell::open(&target);
+                        }
+                    }
+                    Some(widgets::Action::OpenRecycleBin) => {
+                        self.widgets.hide();
+                        shell::open("shell:RecycleBinFolder");
+                    }
+                    Some(widgets::Action::EmptyRecycleBin) => crate::panelinfo::empty_bin(),
                     None => {}
                 }
             }
@@ -6447,6 +6604,9 @@ impl App {
                 notifs: &self.notifs,
                 events: &self.events,
                 clips: &self.widget_clips,
+                pomo: &self.pomo,
+                quick: self.quick_timer.as_ref(),
+                info: &self.panel_info,
             };
             let t = self.perf.start();
             let _ = self.widgets.render(&mut self.gfx, &ctx);
