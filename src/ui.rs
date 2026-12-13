@@ -192,6 +192,8 @@ enum PeekKind {
     Device,
     /// The charger was plugged in or out (`App::power`).
     Power,
+    /// Game clips: recording started, a clip saved, or a problem (`App::cap_note`).
+    Capture,
 }
 
 /// The surfaces `perf_log` times.
@@ -261,6 +263,24 @@ impl Perf {
 }
 
 /// A USB device being announced in the notch.
+/// What a game clips pop-up says.
+#[derive(Clone, Copy, PartialEq)]
+enum CapKind {
+    Recording,
+    Saved,
+    Problem,
+}
+
+struct CapNote {
+    kind: CapKind,
+    text: String,
+    /// The clip, for Play.
+    path: Option<std::path::PathBuf>,
+    /// The pointer is on the pop-up.
+    hot: bool,
+    ms: u32,
+}
+
 struct DeviceNote {
     device: Device,
     /// The serial port it got, once Windows says.
@@ -570,6 +590,11 @@ struct App {
     lens_on: bool,
     /// The USB device the notch is announcing.
     device: Option<DeviceNote>,
+    /// Game clips (see `capture`): the watcher, what its pop-up says, and
+    /// whether that pop-up may show over a fullscreen game (or with the notch off).
+    capture: crate::capture::Watch,
+    cap_note: Option<CapNote>,
+    cap_peek: bool,
     /// Files being dragged over a taskbar app: (taskbar, app, since when,
     /// whether its window was brought up).
     drag: Option<(usize, usize, Instant, bool)>,
@@ -1064,6 +1089,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     d.rename_selected();
                 }
             });
+            return LRESULT(0);
+        }
+        msg::CAPTURE => {
+            let b = Box::from_raw(lp.0 as *mut (crate::capture::Event, String));
+            let (e, game) = *b;
+            with_app(move |a| a.on_capture(e, game));
             return LRESULT(0);
         }
         msg::NOTE => {
@@ -1671,6 +1702,9 @@ impl App {
             message: String::new(),
             message_color: theme::accent(),
             device: None,
+            capture: crate::capture::Watch::new(hwnd),
+            cap_note: None,
+            cap_peek: false,
             drag: None,
             desks: desktops::read(),
             events: Vec::new(),
@@ -1718,6 +1752,7 @@ impl App {
         }
         shell::ensure_shortcuts();
         crate::winset::start();
+        self.capture.configure(&self.cfg.clips);
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -2592,6 +2627,10 @@ impl App {
     /// A shortcut Cascade answers as the shell (see `shellmode::on_hotkey`).
     fn on_hotkey(&mut self, id: i32) {
         use shellmode::Hotkey;
+        if id == crate::capture::HOTKEY_ID {
+            self.capture.clip();
+            return;
+        }
         match shellmode::on_hotkey(id) {
             Some(Hotkey::Search | Hotkey::Start) if self.cfg.launcher => self.toggle_launcher(),
             Some(Hotkey::Snip) => crate::snip::start(self.instance, false),
@@ -2748,7 +2787,9 @@ impl App {
             View::Peek if matches!(self.peek, Some(PeekKind::Message | PeekKind::Power)) => {
                 (iw + 190.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
-            View::Peek if self.peek == Some(PeekKind::Device) => (iw + 250.0, ih + 12.0, (ih + 12.0) * 0.4),
+            View::Peek if matches!(self.peek, Some(PeekKind::Device | PeekKind::Capture)) => {
+                (iw + 250.0, ih + 12.0, (ih + 12.0) * 0.4)
+            }
             View::Peek => (iw + 110.0, ih + 12.0, (ih + 12.0) * 0.4),
             // Every tab is as wide, so the tab bar under them holds still.
             View::Expanded => match self.mode {
@@ -2775,8 +2816,9 @@ impl App {
             self.wifi_open = false;
             self.bt_open = false;
         }
-        let visible = (self.cfg.notch || self.summoned)
-            && !(self.cfg.hide_in_fullscreen && self.fullscreen && !self.cfg.notch_fullscreen);
+        // A game clips pop-up shows even over a fullscreen game, or with the notch off.
+        let visible = (self.cfg.notch || self.summoned || self.cap_peek)
+            && (self.cap_peek || !(self.cfg.hide_in_fullscreen && self.fullscreen && !self.cfg.notch_fullscreen));
         if visible != self.shown {
             self.shown = visible;
             unsafe {
@@ -2894,7 +2936,7 @@ impl App {
         let value = match kind {
             PeekKind::Volume => self.vol.0,
             PeekKind::Brightness => self.brightness as f32 / 100.0,
-            PeekKind::Timer | PeekKind::Message | PeekKind::Device | PeekKind::Power => 0.0,
+            PeekKind::Timer | PeekKind::Message | PeekKind::Device | PeekKind::Power | PeekKind::Capture => 0.0,
         };
         let again = self.peek == Some(kind) && self.view == View::Peek;
         if self.peek != Some(kind) {
@@ -2906,6 +2948,7 @@ impl App {
             let ms = match kind {
                 PeekKind::Timer | PeekKind::Message | PeekKind::Power => 4000,
                 PeekKind::Device => 6000,
+                PeekKind::Capture => self.cap_note.as_ref().map_or(4000, |n| n.ms),
                 _ => PEEK_MS,
             };
             SetTimer(Some(self.hwnd), TIMER_PEEK, ms, None);
@@ -3539,6 +3582,54 @@ impl App {
         self.device.as_ref().is_some_and(|d| d.removed)
     }
 
+    /// Game clips' helper said something: the notch says it (see `capture`).
+    fn on_capture(&mut self, e: crate::capture::Event, game: String) {
+        use crate::capture::Event;
+        self.capture.on_event(&e);
+        let popups = self.cfg.clips.popups.clone();
+        if popups == "none" {
+            return;
+        }
+        let note = match e {
+            Event::Started { .. } if popups == "all" => {
+                let text = format!("Recording {game} \u{2014} {} s ready to save", self.cfg.clips.seconds);
+                // Not something just asked for: it waits for Quiet hours to end.
+                if self.quiet() {
+                    self.hold_line(format!("Recording {game}"));
+                    return;
+                }
+                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+            }
+            Event::Saved { secs, path } => {
+                CapNote { kind: CapKind::Saved, text: format!("Clip saved \u{2014} {secs} s"), path: Some(path), hot: false, ms: 4000 }
+            }
+            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 6000 },
+            _ => return,
+        };
+        self.cap_note = Some(note);
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
+    /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
+    fn open_capture_note(&mut self, n: &CapNote) {
+        match (n.kind, &n.path) {
+            (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--player", &path.to_string_lossy()]),
+            _ => {
+                if let Some(page) = crate::settings::tree::by_key("pg_clips") {
+                    msg::post(msg::OPEN_SETTINGS_AT, page + 1, 0);
+                }
+            }
+        }
+    }
+
     /// Cascade started late with Windows (see `shell::hint_late_autostart`).
     fn on_late_autostart(&mut self) {
         let text = "Cascade can start sooner \u{2014} right-click the taskbar";
@@ -3643,6 +3734,17 @@ impl App {
                 self.tracking = TrackMouseEvent(&mut t).is_ok();
             }
             let _ = KillTimer(Some(self.hwnd), TIMER_COLLAPSE);
+            if self.peek == Some(PeekKind::Capture) && !self.expanded {
+                // A clip pop-up stays while pointed at, to be clicked.
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+                if let Some(n) = &mut self.cap_note {
+                    if !n.hot {
+                        n.hot = true;
+                        self.dirty = true;
+                    }
+                }
+                return;
+            }
             if self.peek == Some(PeekKind::Device) && !self.expanded {
                 // A device pop-up stays while pointed at, to be clicked.
                 let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
@@ -3673,6 +3775,16 @@ impl App {
     fn on_mouse_leave(&mut self) {
         self.tracking = false;
         if self.dragging.is_some() {
+            return;
+        }
+        if self.peek == Some(PeekKind::Capture) && !self.expanded {
+            if let Some(n) = &mut self.cap_note {
+                n.hot = false;
+            }
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_PEEK, 2500, None);
+            }
+            self.dirty = true;
             return;
         }
         if self.peek == Some(PeekKind::Device) && !self.expanded {
@@ -3791,6 +3903,15 @@ impl App {
             unsafe {
                 let _ = ReleaseCapture();
             }
+            return;
+        }
+        if self.peek == Some(PeekKind::Capture) && !self.expanded {
+            if let Some(n) = self.cap_note.take() {
+                self.open_capture_note(&n);
+            }
+            self.cap_peek = false;
+            self.peek = None;
+            self.retarget();
             return;
         }
         if self.peek == Some(PeekKind::Device) && !self.expanded {
@@ -3982,6 +4103,8 @@ impl App {
                 if self.peek == Some(PeekKind::Device) {
                     self.device = None;
                 }
+                self.cap_note = None;
+                self.cap_peek = false;
                 self.peek = None;
                 self.retarget();
             }
@@ -4133,6 +4256,7 @@ impl App {
         }
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
+            self.capture.on_foreground(hwnd);
         }
         // A window began moving: in shell mode, it can be snapped by dragging it to an edge.
         if event == EVENT_SYSTEM_MOVESIZESTART {
@@ -4487,6 +4611,7 @@ impl App {
             crate::priority::boost_ui_thread(&self.cfg.priority);
         }
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
+        self.capture.configure(&self.cfg.clips);
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
         theme::set_accent(&self.cfg.accent, self.cfg.accent_glass);
@@ -7048,6 +7173,7 @@ impl App {
                         self.draw_timer_peek(&p, alpha)
                     }
                     View::Peek if self.peek == Some(PeekKind::Device) => self.draw_device_peek(&p, alpha),
+                    View::Peek if self.peek == Some(PeekKind::Capture) => self.draw_capture_peek(&p, alpha),
                     View::Peek if self.peek == Some(PeekKind::Power) => self.draw_power_peek(&p, alpha),
                     View::Peek => {
                         self.draw_level_row(&p, self.origin + 16.0, th / 2.0, tw - 32.0, self.peek, alpha);
@@ -7341,6 +7467,43 @@ impl App {
 
     /// A USB device plugged in: a plug, its name (and serial port), and what
     /// clicking opens; or that it was unplugged.
+    /// Game clips: a red dot while recording, a tick for a saved clip, a
+    /// warning for a problem; the line; and Play or Settings to click.
+    fn draw_capture_peek(&self, p: &Painter, alpha: f32) {
+        let Some(n) = &self.cap_note else { return };
+        let (tw, th, _) = self.size_of(View::Peek);
+        let ox = self.origin;
+        let cy = th / 2.0;
+        let x = ox + 22.0;
+        match n.kind {
+            CapKind::Recording => p.circle(x, cy, 6.0, Color(1.0, 0.27, 0.23, alpha)),
+            CapKind::Saved => {
+                let c = GREEN.alpha(alpha);
+                p.line(x - 6.0, cy, x - 2.0, cy + 4.5, c, 2.2);
+                p.line(x - 2.0, cy + 4.5, x + 6.0, cy - 5.0, c, 2.2);
+            }
+            CapKind::Problem => {
+                p.circle(x, cy, 7.0, Color(1.0, 0.7, 0.2, alpha));
+                p.text("!", &self.gfx.fonts.small, x - 7.0, cy - 7.0, 14.0, 14.0, Align::Center, Color(0.1, 0.1, 0.1, alpha));
+            }
+        }
+        let fonts = &self.gfx.fonts;
+        let action = match n.kind {
+            CapKind::Saved if n.path.is_some() => Some("Play"),
+            CapKind::Problem => Some("Settings"),
+            _ => None,
+        };
+        let chip_w = action.map_or(0.0, |a| self.gfx.measure(a, &fonts.small) + 22.0);
+        let text_w = tw - 34.0 - 14.0 - if chip_w > 0.0 { chip_w + 8.0 } else { 0.0 };
+        p.text(&n.text, &fonts.label, ox + 36.0, 0.0, text_w, th, Align::Left, Color::white(0.95 * alpha));
+        if let Some(a) = action {
+            let (cx, ch) = (ox + tw - 14.0 - chip_w, 24.0);
+            let bg = if n.hot { theme::accent_hover() } else { theme::accent() };
+            p.rrect(cx, cy - ch / 2.0, chip_w, ch, ch / 2.0, bg.alpha(alpha));
+            p.text(a, &fonts.small, cx, cy - ch / 2.0, chip_w, ch, Align::Center, Color::white(alpha));
+        }
+    }
+
     fn draw_device_peek(&self, p: &Painter, alpha: f32) {
         let Some(d) = &self.device else { return };
         let (tw, th, _) = self.size_of(View::Peek);
