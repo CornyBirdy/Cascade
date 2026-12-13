@@ -130,6 +130,9 @@ const TIMER_EMOJI: usize = 29;
 const TIMER_WIDGETS: usize = 30;
 /// While the Timers card's quick timer runs: checks each second whether it's done.
 const TIMER_QUICK: usize = 31;
+/// Looks for a maximised window on each screen, for the taskbar that turns
+/// full width then (`taskbar_auto_full`). Only runs with that on.
+const TIMER_MAXED: usize = 32;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -3823,6 +3826,7 @@ impl App {
             TIMER_TICK => self.dirty = true,
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
             TIMER_FULLSCREEN => self.check_fullscreen(),
+            TIMER_MAXED => self.poll_maxed(),
             TIMER_EMOJI => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_EMOJI);
@@ -5131,6 +5135,7 @@ impl App {
         for (d, &(monitor, dpi)) in self.screens.iter_mut().zip(&want) {
             d.configure(&self.cfg, monitor, dpi);
         }
+        self.sync_auto_full();
         if self.screens.len() != before {
             self.pop = 0;
             self.preview_dock = 0;
@@ -5138,6 +5143,26 @@ impl App {
             if self.screens.len() > before {
                 self.scan_docks();
             }
+        }
+    }
+
+    /// Runs the maximised-window look-out while any taskbar switches by itself.
+    fn sync_auto_full(&mut self) {
+        let on = std::iter::once(&self.dock).chain(self.screens.iter()).any(|d| d.auto_full_on());
+        unsafe {
+            if on {
+                SetTimer(Some(self.hwnd), TIMER_MAXED, 400, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MAXED);
+            }
+        }
+        self.poll_maxed();
+    }
+
+    fn poll_maxed(&mut self) {
+        self.dock.poll_maxed();
+        for d in &mut self.screens {
+            d.poll_maxed();
         }
     }
 

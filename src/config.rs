@@ -215,6 +215,9 @@ top_bar_autohide = false
 hide_taskbar = true
 # floating = rounded islands, full = one bar across the screen.
 taskbar_style = full
+# With the floating style: turn into a full-width bar while a window is
+# maximised on that screen, and back to floating islands when none is.
+taskbar_auto_full = false
 # center or left
 taskbar_align = center
 # with_apps = Start sits with the apps (centre or left, as above), left = Start alone on its own island at the far left.
@@ -259,6 +262,10 @@ taskbar_screens = all
 taskbar_screen_apps = all
 # The clock on the other screens' taskbars.
 taskbar_screen_clock = true
+# The search box on the other screens' taskbars.
+taskbar_screen_search = true
+# Other screens' taskbars show only what's running there, not the pinned apps.
+taskbar_screen_running = false
 # The edge the other screens' taskbars sit on: same (as the main one's,
 # taskbar_edge), bottom, top, left or right.
 taskbar_screen_edge = same
@@ -560,6 +567,9 @@ pub struct Config {
     pub taskbar_screens: String,
     pub taskbar_screen_apps: String,
     pub taskbar_screen_clock: bool,
+    pub taskbar_screen_search: bool,
+    pub taskbar_screen_running: bool,
+    pub taskbar_auto_full: bool,
     pub taskbar_edge: String,
     pub taskbar_screen_edge: String,
     pub taskbar_style: String,
@@ -744,6 +754,9 @@ impl Default for Config {
             taskbar_screens: "all".into(),
             taskbar_screen_apps: "all".into(),
             taskbar_screen_clock: true,
+            taskbar_screen_search: true,
+            taskbar_screen_running: false,
+            taskbar_auto_full: false,
             taskbar_edge: "bottom".into(),
             taskbar_screen_edge: "same".into(),
             taskbar_style: "full".into(),
@@ -1116,6 +1129,9 @@ impl Config {
                 "taskbar_screens" if matches!(v, "all" | "main") => c.taskbar_screens = v.into(),
                 "taskbar_screen_apps" if matches!(v, "all" | "screen") => c.taskbar_screen_apps = v.into(),
                 "taskbar_screen_clock" => set_b(&mut c.taskbar_screen_clock),
+                "taskbar_screen_search" => set_b(&mut c.taskbar_screen_search),
+                "taskbar_screen_running" => set_b(&mut c.taskbar_screen_running),
+                "taskbar_auto_full" => set_b(&mut c.taskbar_auto_full),
                 "taskbar_edge" if matches!(v, "bottom" | "top" | "left" | "right") => c.taskbar_edge = v.into(),
                 "taskbar_screen_edge" if matches!(v, "same" | "bottom" | "top" | "left" | "right") => {
                     c.taskbar_screen_edge = v.into()
@@ -1340,6 +1356,9 @@ impl Config {
             "taskbar_screens" => self.taskbar_screens.clone(),
             "taskbar_screen_apps" => self.taskbar_screen_apps.clone(),
             "taskbar_screen_clock" => b(self.taskbar_screen_clock),
+            "taskbar_screen_search" => b(self.taskbar_screen_search),
+            "taskbar_screen_running" => b(self.taskbar_screen_running),
+            "taskbar_auto_full" => b(self.taskbar_auto_full),
             "taskbar_edge" => self.taskbar_edge.clone(),
             "taskbar_screen_edge" => self.taskbar_screen_edge.clone(),
             "taskbar_style" => self.taskbar_style.clone(),

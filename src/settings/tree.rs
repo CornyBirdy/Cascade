@@ -138,6 +138,7 @@ pub const PAGES: &[Page] = &[
     ]),
     part("pg_taskbar_layout", "Layout, exactly", "Style, alignment, the Start button, padding and gaps, one at a time", 0xE8A9, "pg_taskbar", &[
         "taskbar_style",
+        "taskbar_auto_full",
         "taskbar_align",
         "taskbar_start",
         "taskbar_tile",
@@ -148,6 +149,8 @@ pub const PAGES: &[Page] = &[
         "taskbar_screens",
         "taskbar_screen_apps",
         "taskbar_screen_clock",
+        "taskbar_screen_search",
+        "taskbar_screen_running",
         "taskbar_screen_edge",
     ]),
     part("pg_start", "Start menu", "Layout, the left column, search and the Win key", 0, "pg_desktop", &[
