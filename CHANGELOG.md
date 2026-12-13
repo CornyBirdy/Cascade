@@ -6,6 +6,9 @@ Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-13
 
+**Changed**
+- **Real Windows icons instead of hand-drawn ones** (untested on Windows): Controls' quick toggles now use Windows' own Segoe Fluent Icons glyphs, each one distinct: Airplane, a moon for Night light, Hotspot, a silenced bell for Do Not Disturb, mixing volumes for the Auto ducker, and VPN, Project and Ease of Access (the same pictures Windows' quick settings use). The same goes for the Bluetooth and notification tiles, the tile chevrons, the volume and brightness rows (the speaker's waves follow the level), the notch's tabs, Bluetooth device kinds, the clipboard pin, and the little pictures on the notch board's tiles in Settings. They share one size and weight, so they line up. Where the font isn't installed, Cascade draws the old pictures as before. The weather, CPU / RAM / GPU and Wi-Fi strength pictures stay drawn, as Windows has no glyph for them.
+
 **Added**
 - **What's new page in Settings** (untested on Windows): Settings > Cascade > What's new lists the latest changes from this changelog, newest first, each with its name and the start of what it says, under its date and Added / Fixed headings. It's read when Cascade is built, so it works offline and a beta build shows its own entries. A button on it opens the full release notes on GitHub (it used to be a row on Updates). Searching *changelog*, *what's new* or *release notes* finds it.
 - **Six new cards for the widgets panel** (untested on Windows), each one shown or hidden on Settings > Desktop > Widgets > Panel cards. They're all off until you add them, and a card that's hidden reads nothing at all:

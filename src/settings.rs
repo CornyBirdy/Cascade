@@ -1083,10 +1083,39 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
     }
 }
 
+/// A board tile's picture in Windows' icon font, where it has one (the
+/// rest, like the weather's, are drawn: see `tile_icon`).
+fn tile_glyph(item: &str) -> Option<char> {
+    let code = match item {
+        "lang" => 0xE765,
+        "desktops" => 0xE7C4,
+        "music" | "media" => 0xE8D6,
+        "net" => 0xE968,
+        "widgets" => 0xE8A9,
+        "pinned" => 0xE718,
+        "recent" => 0xE823,
+        "tools" => 0xE90F,
+        "phone" => 0xE8EA,
+        "calendar" => 0xE787,
+        "timer" => 0xE916,
+        "clocks" => 0xE774,
+        "storage" => 0xEDA2,
+        "recycle" => 0xE74D,
+        "files" => 0xE8A5,
+        "notes" => 0xE70B,
+        _ => return None,
+    };
+    char::from_u32(code)
+}
+
 /// A board tile: its picture over its name.
 fn draw_tile(p: &Painter, f: &Fonts, item: &str, label: &str, x: f32, y: f32, bg: f32, a: f32) {
     p.rrect(x, y, TILE_W, TILE_H, 9.0, Color::white(bg));
-    tile_icon(p, item, x + TILE_W / 2.0, y + 15.0, Color::white(0.92 * a));
+    let (cx, cy, c) = (x + TILE_W / 2.0, y + 15.0, Color::white(0.92 * a));
+    match (tile_glyph(item), &f.icons) {
+        (Some(ch), Some(font)) => p.text(&ch.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, Align::Center, c),
+        _ => tile_icon(p, item, cx, cy, c),
+    }
     p.text(label, &f.small, x, y + 24.0, TILE_W, 16.0, Align::Center, Color::white(0.8 * a));
 }
 

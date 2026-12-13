@@ -43,7 +43,7 @@ use crate::deskosd::{self, DeskOsd};
 use crate::desktops::{self, Desktops};
 use crate::devices::{self, Device};
 use crate::dock::{self, Dock, Hot as DockHot};
-use crate::gfx::{Align, Color, Edge, Gfx, Layer, Painter};
+use crate::gfx::{Align, Color, Edge, Fonts, Gfx, Layer, Painter};
 use crate::helper;
 use crate::icons::{self, IconResult};
 use crate::ics::{self, DAY};
@@ -7376,14 +7376,17 @@ impl App {
 
     /// Icon, level bar and percentage for volume or brightness.
     fn draw_level_row(&self, p: &Painter, x: f32, cy: f32, w: f32, kind: Option<PeekKind>, alpha: f32) {
+        let fonts = &self.gfx.fonts;
         let white = Color::white(0.95 * alpha);
         let (value, dim, shown) = match kind {
             Some(PeekKind::Brightness) => {
-                sun(p, x + 9.0, cy, 18.0, white);
+                if !glyph(p, fonts, 0xE706, x + 9.0, cy, white) {
+                    sun(p, x + 9.0, cy, 18.0, white);
+                }
                 (self.brightness as f32 / 100.0, !self.brightness_ok, self.brightness as f32 / 100.0)
             }
             _ => {
-                speaker(p, x + 9.0, cy, 18.0, self.vol.0, self.vol.1, white);
+                volume_icon(p, fonts, x + 9.0, cy, 18.0, self.vol.0, self.vol.1, white);
                 (self.vol.0, self.vol.1, self.vol.0)
             }
         };
@@ -7403,6 +7406,7 @@ impl App {
     /// The tab bar along the bottom of the open notch: a track with a tab
     /// (icon and name) per mode, and a highlight that slides to the open one.
     fn draw_tabs(&self, p: &Painter) {
+        let fonts = &self.gfx.fonts;
         let alpha = self.tabs_fade.value.clamp(0.0, 1.0);
         if alpha < 0.01 {
             return;
@@ -7439,7 +7443,7 @@ impl App {
             let lw = self.gfx.measure(label, font);
             let start = sx + (seg - (14.0 + 6.0 + lw)) / 2.0;
             let cy = ty + TAB_H / 2.0;
-            tab_icon(p, m, self.media.is_some(), start + 7.0, cy, c);
+            tab_icon(p, fonts, m, self.media.is_some(), start + 7.0, cy, c);
             p.text(label, font, start + 20.0, ty, lw + 4.0, TAB_H, Align::Left, c);
         }
     }
@@ -7774,7 +7778,7 @@ impl App {
             }
             let cy = y + WIFI_ROW / 2.0;
             let c = if d.connected { theme::accent().alpha(alpha) } else { white };
-            device_glyph(p, ox + 32.0, cy, d.kind, c);
+            device_glyph(p, fonts, ox + 32.0, cy, d.kind, c);
             p.text(&d.name, &fonts.label, ox + 52.0, y, tw - 170.0, WIFI_ROW, Align::Left, white);
             let hovered = self.hovered == Some(Hot::BtDev(i));
             let status = match (d.connected, d.audio && hovered && on) {
@@ -7847,8 +7851,10 @@ impl App {
             let white = Color::white(0.95 * alpha);
             match hot {
                 Hot::Wifi => net_icon(p, icx, icy, net, white, Color::white(0.32 * alpha)),
-                Hot::Bluetooth => bluetooth(p, icx, icy, white),
-                _ => bell(p, icx, icy, white),
+                Hot::Bluetooth if !glyph(p, fonts, 0xE702, icx, icy, white) => bluetooth(p, icx, icy, white),
+                Hot::Bluetooth => {}
+                _ if !glyph(p, fonts, 0xEA8F, icx, icy, white) => bell(p, icx, icy, white),
+                _ => {}
             }
             // The Wi-Fi tile names the network you're on (or says what's
             // wrong), and has a chevron that opens the list of them.
@@ -7881,8 +7887,10 @@ impl App {
                     p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 12.0, Color::white(0.10 * alpha));
                 }
                 let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
-                p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
-                p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
+                if !glyph(p, fonts, 0xE76C, cx, cy, c) {
+                    p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
+                    p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
+                }
             }
         }
         // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb, auto ducker.
@@ -7898,7 +7906,7 @@ impl App {
             };
             p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 12.0, fill);
             let white = Color::white(0.95 * alpha);
-            quick_icon(p, key, x + qw / 2.0, QUICK_Y + 15.0, white);
+            quick_icon(p, fonts, key, x + qw / 2.0, QUICK_Y + 15.0, white);
             p.text(label, &fonts.small, x + 2.0, QUICK_Y + 25.0, qw - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // The second row: VPN, Project, Accessibility (each opens a menu).
@@ -7908,7 +7916,7 @@ impl App {
             let x = ox + 18.0 + i as f32 * (q2w + 8.0);
             let hovered = self.hovered == Some(Hot::Quick2(i));
             p.rrect(x, QUICK2_Y, q2w, QUICK_BTN_H, 12.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
-            quick2_icon(p, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
+            quick2_icon(p, fonts, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
             p.text(label, &fonts.small, x + 2.0, QUICK2_Y + 25.0, q2w - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // Sliders.
@@ -7919,9 +7927,11 @@ impl App {
         for (hot, cy, value, dim) in rows {
             let white = Color::white(if dim { 0.4 } else { 0.95 } * alpha);
             if hot == Hot::VolumeBar {
-                speaker(p, ox + 27.0, cy, 18.0, value, self.vol.1, white);
+                volume_icon(p, fonts, ox + 27.0, cy, 18.0, value, self.vol.1, white);
             } else {
-                sun(p, ox + 27.0, cy, 18.0, white);
+                if !glyph(p, fonts, 0xE706, ox + 27.0, cy, white) {
+                    sun(p, ox + 27.0, cy, 18.0, white);
+                }
             }
             let (x0, x1) = (ox + 50.0, ox + tw - 60.0);
             let track_h = if self.hovered == Some(hot) || self.dragging == Some(hot) { 10.0 } else { 8.0 };
@@ -7990,7 +8000,7 @@ impl App {
                     if hovered && self.mixer.outputs.len() > 1 {
                         p.rrect(ox + 14.0, y + 1.0, tw - 28.0, h - 2.0, 7.0, Color::white(0.07 * alpha));
                     }
-                    speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim);
+                    volume_icon(p, fonts, ox + 27.0, cy, 15.0, 1.0, false, dim);
                     let name = self.mixer.outputs.get(self.mixer.current).map_or("Output", |o| o.name.as_str());
                     p.text(name, &fonts.label, ox + 46.0, y, tw - 46.0 - 44.0, h, Align::Left, white);
                     if self.mixer.outputs.len() > 1 {
@@ -8016,7 +8026,7 @@ impl App {
                         p.rrect(ox + 14.0, y + 2.0, MIX_SLIDER_X - 22.0, h - 4.0, 6.0, Color::white(0.07 * alpha));
                     }
                     let c = if a.muted { dim } else { white };
-                    speaker(p, ox + 27.0, cy, 13.0, a.level, a.muted, c);
+                    volume_icon(p, fonts, ox + 27.0, cy, 13.0, a.level, a.muted, c);
                     p.text(&a.name, &fonts.small, ox + 42.0, y, MIX_SLIDER_X - 54.0, h, Align::Left, c);
                 }
                 Hot::AppBar(i) => {
@@ -8234,7 +8244,17 @@ fn tab_bar(tw: f32, th: f32) -> (f32, f32, f32) {
 }
 
 /// The little picture on a tab.
-fn tab_icon(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+fn tab_icon(p: &Painter, f: &Fonts, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+    // Music note, clock, settings, calendar: Windows' own pictures.
+    let code = match mode {
+        Mode::Media if media => 0xE8D6,
+        Mode::Media => 0xE823,
+        Mode::Controls => 0xE713,
+        Mode::Calendar => 0xE787,
+    };
+    if glyph(p, f, code, cx, cy, c) {
+        return;
+    }
     match mode {
         Mode::Media if media => {
             // A quaver.
@@ -8454,8 +8474,43 @@ fn airplane(p: &Painter, cx: f32, cy: f32, c: Color) {
     p.line(cx, cy + 6.5, cx + 4.0, cy + 9.0, c, 1.6);
 }
 
+/// One glyph of Windows' icon font (Segoe Fluent Icons, or Segoe MDL2 Assets on
+/// Windows 10) centred on (cx, cy): false if the font isn't installed, so the
+/// caller draws its own.
+fn glyph(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, c: Color) -> bool {
+    let (Some(font), Some(ch)) = (&f.icons, char::from_u32(code)) else { return false };
+    p.text(&ch.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, Align::Center, c);
+    true
+}
+
+/// The speaker for `level` (0 to 1) in Windows' own picture: waves for how loud,
+/// a cross when muted; drawn if the icon font isn't there.
+fn volume_icon(p: &Painter, f: &Fonts, cx: f32, cy: f32, s: f32, level: f32, muted: bool, c: Color) {
+    let code = if muted {
+        0xE74F
+    } else {
+        match speaker_tier(level, false) {
+            1 => 0xE992,
+            2 => 0xE994,
+            _ => 0xE995,
+        }
+    };
+    if !glyph(p, f, code, cx, cy, c) {
+        speaker(p, cx, cy, s, level, muted, c);
+    }
+}
+
 /// The picture on one of the second row's buttons (see `winset::quick::ROW`).
-fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick2_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    // VPN, Project and Ease of Access, as Windows draws them.
+    let code = match key {
+        "vpn" => 0xE705,
+        "project" => 0xEBC6,
+        _ => 0xE776,
+    };
+    if glyph(p, f, code, cx, cy, c) {
+        return;
+    }
     match key {
         "vpn" => {
             // A shield.
@@ -8483,7 +8538,18 @@ fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
 }
 
 /// The picture on one of Controls' quick toggles (see `QUICK`).
-fn quick_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    // Airplane, moon (night light), hotspot, silenced bell (DND), mixing volumes (ducker).
+    let code = match key {
+        "win_airplane" => 0xE709,
+        "win_night" => 0xE708,
+        "win_hotspot" => 0xE88A,
+        "win_dnd" => 0xE7ED,
+        _ => 0xF4C3,
+    };
+    if glyph(p, f, code, cx, cy, c) {
+        return;
+    }
     match key {
         "win_airplane" => airplane(p, cx, cy, c),
         "win_night" => {
@@ -8547,7 +8613,16 @@ fn bluetooth(p: &Painter, cx: f32, cy: f32, c: Color) {
 
 /// A small picture of a Bluetooth device's kind: headphones, a mouse, a phone,
 /// or the Bluetooth mark.
-fn device_glyph(p: &Painter, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+    let code = match kind {
+        bt::Kind::Audio => 0xE7F6,
+        bt::Kind::Input => 0xE962,
+        bt::Kind::Phone => 0xE8EA,
+        bt::Kind::Other => 0xE702,
+    };
+    if glyph(p, f, code, cx, cy, c) {
+        return;
+    }
     match kind {
         bt::Kind::Audio => {
             // A headband over two ear cups.
