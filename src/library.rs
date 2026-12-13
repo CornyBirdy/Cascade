@@ -84,6 +84,7 @@ pub const PARTS: [(&str, &[&str]); 6] = [
             "min_style",
             "restore_style",
             "snap_animation",
+            "popup_animation",
             "task_view_animation",
             "menu_animation",
             "files_animation",
@@ -428,6 +429,7 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
                 let off: Vec<&str> = [
                     ("min_animation", "minimise"),
                     ("snap_animation", "snap"),
+                    ("popup_animation", "pop-ups"),
                     ("task_view_animation", "Task View"),
                     ("menu_animation", "menus"),
                     ("files_animation", "Files"),
@@ -791,7 +793,7 @@ pub const FEATURES: [Card; 22] = [
     card(
         "desktop_osd",
         "Desktop switch pop-up",
-        "Your desktops in the middle of the screen as you switch between them.",
+        "Your desktops pop out of the notch as you switch between them.",
         0,
         &[],
         page::MOTION,
@@ -930,7 +932,7 @@ pub const FEATURES: [Card; 22] = [
 ];
 
 /// The animations, as cards on the Motion page.
-pub const MOTION: [Card; 7] = [
+pub const MOTION: [Card; 8] = [
     card(
         "min_animation",
         "Minimise",
@@ -948,6 +950,15 @@ pub const MOTION: [Card; 7] = [
         &[],
         page::MOTION,
         Art::Snap,
+    ),
+    card(
+        "popup_animation",
+        "Pop-ups",
+        "Snap layouts, notifications and the desktop switch grow out like the notch's pop-ups.",
+        0,
+        &[],
+        page::MOTION,
+        Art::Notch,
     ),
     card(
         "task_view_animation",

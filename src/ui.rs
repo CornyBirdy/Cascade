@@ -72,7 +72,7 @@ use crate::widgets::{self, Widgets};
 use crate::wifi;
 
 /// Width of the concave flares joining the notch to the screen edge.
-const EAR: f32 = 9.0;
+const EAR: f32 = crate::notchpop::EAR;
 const PEEK_MS: u32 = 1600;
 /// How long the notch stays open from the status icons if the pointer never
 /// moves onto it.
@@ -161,7 +161,7 @@ const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
-const BLACK: Color = Color(0.0, 0.0, 0.0, 1.0);
+const BLACK: Color = crate::notchpop::BLACK;
 const GREEN: Color = Color(0.40, 0.85, 0.50, 1.0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -506,6 +506,8 @@ struct App {
     banner: Option<crate::banner::Banner>,
     /// Cascade's AutoPlay box (see `autoplay`), made when a drive first needs asking about.
     autoplay: Option<crate::autoplay::Prompt>,
+    /// Snap layouts under a maximise button (see `snapflyout`), made when first wanted.
+    snapfly: Option<crate::snapflyout::Flyout>,
     /// Shell mode: the emoji panel (made the first time it's opened), the
     /// window it types into, and what it's about to type.
     emoji: Option<crate::emoji::EmojiPanel>,
@@ -1535,8 +1537,9 @@ impl App {
         }
         shell::register_appbar(hwnd);
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        // Sizes and the corner are in pixels (see `Spring::pixels`).
-        let size = Spring::new(0.0, 420.0, 32.0).pixels();
+        // Sizes and the corner are in pixels (see `Spring::pixels`). Every
+        // notch-style pop-up moves on the same springs (see `notchpop`).
+        let size = crate::notchpop::size_spring(0.0);
         let mut start_w = size;
         start_w.value = cfg.idle_width * 0.4;
         Ok(Self {
@@ -1555,8 +1558,8 @@ impl App {
             // Start small and flat so the notch grows in on launch.
             w: start_w,
             h: size,
-            r: Spring::new(0.0, 420.0, 34.0).pixels(),
-            fade: Spring::new(0.0, 260.0, 30.0),
+            r: crate::notchpop::radius_spring(0.0),
+            fade: crate::notchpop::fade_spring(0.0),
             cal_in: Spring::new(1.0, 110.0, 21.0),
             tab: Spring::new(0.0, 520.0, 42.0),
             tabs_fade: Spring::new(0.0, 260.0, 30.0),
@@ -1639,6 +1642,7 @@ impl App {
             deskosd: DeskOsd::new(osd_hwnd, osd_backdrop),
             banner: None,
             autoplay: None,
+            snapfly: None,
             emoji: None,
             deskicons: None,
             emoji_target: HWND::default(),
@@ -1960,9 +1964,20 @@ impl App {
         self.launcher.configure(&self.cfg);
         self.flyout.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         self.quick.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-        self.deskosd.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+        // Pop-ups that look like the notch's take up its look first.
+        crate::notchpop::set_style(crate::notchpop::Style {
+            lip: self.cfg.lip(),
+            acrylic: self.cfg.acrylic,
+            opacity: self.cfg.taskbar_opacity,
+            radius: self.cfg.corner_radius(),
+            animate: self.cfg.popup_animation && self.cfg.animations,
+        });
+        if let Some(f) = &mut self.snapfly {
+            f.pop.configure();
+        }
+        self.deskosd.configure();
         if let Some(b) = &mut self.banner {
-            b.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+            b.configure();
         }
         if let Some(p) = &mut self.autoplay {
             p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
@@ -2424,6 +2439,39 @@ impl App {
         Some(LRESULT(0))
     }
 
+    /// Snap layouts under window `w`'s maximise button `button` (see `snapflyout`).
+    fn show_snap_flyout(&mut self, w: HWND, button: RECT) {
+        if self.snapfly.is_none() {
+            let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            self.snapfly = Some(crate::snapflyout::Flyout::new(hwnd, backdrop));
+        }
+        if let Some(f) = &mut self.snapfly {
+            f.show(w, button);
+        }
+    }
+
+    fn handle_snap_flyout(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let f = self.snapfly.as_mut()?;
+        match m {
+            WM_TIMER if wp.0 == crate::snapflyout::TIMER_POLL => f.on_poll(),
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                f.on_down(x, y);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                f.on_up(x, y);
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
     /// Shows a notification pop-up (see `banner`).
     fn show_banner(&mut self, n: notifications::Notif) {
         if self.banner.is_none() {
@@ -2433,15 +2481,39 @@ impl App {
             else {
                 return;
             };
-            let mut b = crate::banner::Banner::new(hwnd, backdrop);
-            b.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-            self.banner = Some(b);
+            self.banner = Some(crate::banner::Banner::new(hwnd, backdrop));
         }
         let work = shell::work_area_of(self.dock.monitor());
         let k = self.dock.k();
+        let (anchor, from) = self.pop_anchor(work);
         if let Some(b) = &mut self.banner {
-            b.show(n, work, k);
+            b.show(n, anchor, k, from / k.max(0.1));
         }
+    }
+
+    /// Where a pop-up about something that happened comes out (see
+    /// `notchpop`): the notch itself, when it's along the top or bottom of
+    /// the screen whose free area is `work`, so it looks as though the notch
+    /// grew into it; otherwise the top middle of that screen. With it, the
+    /// width (screen pixels) it grows from: the notch's, or nothing.
+    fn pop_anchor(&self, work: RECT) -> (crate::notchpop::Anchor, f32) {
+        use crate::notchpop::Anchor;
+        let edge = self.notch_edge();
+        let area = self.area;
+        let overlaps =
+            work.left < area.right && work.right > area.left && work.top < area.bottom && work.bottom > area.top;
+        if self.shown && !edge.side() && overlaps {
+            let centre = (area.left as f32 + self.cfg.notch_position * (area.right - area.left) as f32).round() as i32;
+            // The same line the notch hangs from (see `render`).
+            let line = if edge == Edge::Top { self.notch_row.map_or(area.top, |(l, _)| l) } else { area.bottom };
+            let anchor = Anchor { edge, centre, line, span: (area.left, area.right), flush: true };
+            return (anchor, self.w.value * self.k);
+        }
+        let centre = (work.left + work.right) / 2;
+        // Against the screen's edge, the classic notch's ears flare into it.
+        let flush =
+            unsafe { MonitorFromPoint(POINT { x: centre, y: work.top - 1 }, MONITOR_DEFAULTTONULL) }.is_invalid();
+        (Anchor { edge: Edge::Top, centre, line: work.top, span: (work.left, work.right), flush }, 0.0)
     }
 
     fn handle_banner(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -2882,6 +2954,9 @@ impl App {
         if self.autoplay.as_ref().is_some_and(|p| p.hwnd == hwnd) {
             return self.handle_autoplay(m, wp, lp);
         }
+        if self.snapfly.as_ref().is_some_and(|f| f.hwnd() == hwnd) {
+            return self.handle_snap_flyout(m, wp, lp);
+        }
         if hwnd == self.deskosd.hwnd {
             if m == WM_TIMER && wp.0 == deskosd::TIMER_HIDE {
                 self.deskosd.on_timer();
@@ -3169,6 +3244,11 @@ impl App {
                 return Some(LRESULT(1));
             }
             m if m == crate::autoplay::ready_msg() => self.on_autoplay(),
+            m if m == crate::snapflyout::show_msg() => {
+                if let Some((w, button)) = crate::snapflyout::take() {
+                    self.show_snap_flyout(w, button);
+                }
+            }
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -5702,7 +5782,8 @@ impl App {
                 let d = self.dock_ref(self.dock_under_cursor());
                 let (k, monitor) = (d.k(), d.monitor());
                 let (k, monitor) = if monitor.right > monitor.left { (k, monitor) } else { (self.dpi, self.monitor) };
-                self.deskosd.switched(&self.desks, &desks, monitor, k);
+                let (anchor, from) = self.pop_anchor(shell::work_area_of(monitor));
+                self.deskosd.switched(&self.desks, &desks, anchor, k, from / k.max(0.1));
             }
             self.desks = desks;
             self.dock.dirty = true;
@@ -6524,6 +6605,7 @@ impl App {
             || self.deskosd.wants_frame()
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
             || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
+            || self.snapfly.as_ref().is_some_and(|f| f.wants_frame())
             || self.emoji.as_ref().is_some_and(|e| e.wants_frame())
             || self.deskicons.as_ref().is_some_and(|d| d.dirty)
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
@@ -6686,6 +6768,10 @@ impl App {
         if let Some(p) = self.autoplay.as_mut().filter(|p| p.wants_frame()) {
             fast |= p.step(dt);
             let _ = p.render(&mut self.gfx);
+        }
+        if let Some(f) = self.snapfly.as_mut().filter(|f| f.wants_frame()) {
+            fast |= f.step(dt);
+            let _ = f.render(&mut self.gfx);
         }
         if let Some(e) = self.emoji.as_mut().filter(|e| e.wants_frame()) {
             fast |= e.step(dt);
