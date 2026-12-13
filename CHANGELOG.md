@@ -7,6 +7,7 @@ Settings > Cascade > Updates > What's new opens the list.
 ## 2026-12-13
 
 **Added**
+- **What's new page in Settings** (untested on Windows): Settings > Cascade > What's new lists the latest changes from this changelog, newest first, each with its name and the start of what it says, under its date and Added / Fixed headings. It's read when Cascade is built, so it works offline and a beta build shows its own entries. A button on it opens the full release notes on GitHub (it used to be a row on Updates). Searching *changelog*, *what's new* or *release notes* finds it.
 - **Six new cards for the widgets panel** (untested on Windows), each one shown or hidden on Settings > Desktop > Widgets > Panel cards. They're all off until you add them, and a card that's hidden reads nothing at all:
   - **Timers**: the focus timer (the same one as the notch's, with play / pause, reset and skip) and a quick countdown of 1, 5, 10, 15 or 30 minutes, with pause, +1 minute and cancel. When the countdown ends Cascade beeps and says so in the notch. **Open Clock** opens Cascade's Clock for the stopwatch, alarms and more timers.
   - **World clocks**: the time in up to six places (London, New York and Tokyo to start with), with how far ahead or behind each is and whether it's already tomorrow there. It uses Windows' own time zones, so summer time is right. Set the places in Settings > Desktop > Widgets > World clocks, by city or as `Name=Windows time zone`.
