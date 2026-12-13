@@ -34,7 +34,8 @@
 //!
 //! All of it stays on the GPU: nothing is read back, and with nothing moving
 //! behind the panes nothing is redrawn. It's all on the UI thread (a small
-//! thread only wakes it once a frame; see `keep_ticking`); any
+//! thread only wakes it once a frame, and with nothing changing it rests
+//! until the screen does; see `keep_ticking` and `IDLING`); any
 //! failure (no Direct3D 11, no duplication, an old Windows) makes `Pane::new`
 //! or `Pane::show` say so, and the panel falls back to DWM's blur and the
 //! CPU ring (see `lens`).
@@ -415,6 +416,12 @@ struct State {
     stats: Stats,
     /// When the stats were last written (None: not yet).
     stats_at: Option<Instant>,
+    /// Since when nothing behind the glass has changed (None: it just did).
+    quiet_since: Option<Instant>,
+    /// Woken: no resting again before this.
+    hold_until: Option<Instant>,
+    /// Resting since (None: awake); see `IDLING`.
+    idle_at: Option<Instant>,
 }
 
 thread_local! {
@@ -468,6 +475,32 @@ const WM_GLASS_TICK: u32 = WM_APP + 1;
 /// this often, in case the compositor's frames can't be waited for here.
 const PACE: Duration = Duration::from_millis(8);
 
+/// The glass is resting: nothing behind it has changed for a while (`QUIET`),
+/// so there's nothing for a tick to find, and ticking at the screen's rate
+/// only spends power. While it rests, the pump checks for a composed frame
+/// only every `IDLE_WAIT` instead of every 2 ms, and ticks only when one was
+/// composed (something on screen changed, so the glass wakes at once), plus a
+/// tick every `IDLE_PACE` in case a frame slipped past it. Set and counted on
+/// the UI thread (`tick`); woken by the pump on a composed frame, and by the
+/// UI thread when a pane is placed or its panel draws (`wake`).
+static IDLING: AtomicBool = AtomicBool::new(false);
+/// How long nothing behind the glass must change before it rests.
+const QUIET: Duration = Duration::from_millis(500);
+/// Once woken, how long it stays awake even if that tick found nothing (the
+/// screen copy can come a frame after the compositor's).
+const HOLD: Duration = Duration::from_millis(100);
+/// While resting, how often the pump looks whether a frame is being composed.
+const IDLE_WAIT: Duration = Duration::from_millis(16);
+/// While resting, a tick this often anyway (a frame the pump missed, a screen
+/// copy to try again, a screen with no glass left to let go of).
+const IDLE_PACE: Duration = Duration::from_millis(100);
+/// While resting, how often the fallback timer ticks (ms).
+const IDLE_TICK_MS: u32 = 100;
+/// The fallback timer is ticking at the resting rate.
+static TICKER_SLOW: AtomicBool = AtomicBool::new(false);
+/// The pump can wait for composed frames (`DwmFlush` works), so it can rest.
+static PUMP_FLUSHES: AtomicBool = AtomicBool::new(false);
+
 /// Starts keeping the glass live (the pump, or the fallback timer), if it
 /// isn't already.
 fn keep_ticking() {
@@ -486,7 +519,31 @@ fn keep_ticking() {
         PUMP_ON.store(false, Ordering::Release);
     }
     let id = unsafe { SetTimer(None, 0, TICK_MS, Some(on_tick)) };
+    TICKER_SLOW.store(false, Ordering::Relaxed);
     TICKER.store(id, Ordering::Relaxed);
+}
+
+/// Sets the fallback timer (if it's the one keeping the glass live) to the
+/// resting rate or back to its own.
+fn pace_timer(slow: bool) {
+    let id = TICKER.load(Ordering::Relaxed);
+    if id == 0 || TICKER_SLOW.swap(slow, Ordering::Relaxed) == slow {
+        return;
+    }
+    // The same id: Windows sets the running timer's rate.
+    let ms = if slow { IDLE_TICK_MS } else { TICK_MS };
+    let new = unsafe { SetTimer(None, id, ms, Some(on_tick)) };
+    if new != 0 {
+        TICKER.store(new, Ordering::Relaxed);
+    }
+}
+
+/// Something changed that the glass must follow at once (a pane placed or
+/// moved, a panel drew): it stops resting, and stays awake for `QUIET`.
+fn wake(s: &mut State) {
+    IDLING.store(false, Ordering::Release);
+    s.quiet_since = None;
+    pace_timer(false);
 }
 
 /// The glass needs keeping live no more (nothing on screen, no screen copied).
@@ -522,10 +579,19 @@ fn pump(gen: usize, hwnd: isize) {
             // Back once the compositor has put its next frame on screen (and
             // so the screen copy has it). With nothing to compose it comes
             // back at once: then the pump paces itself.
-            let composed = DwmFlush().is_ok() && t.elapsed() >= Duration::from_micros(500);
+            let flushed = DwmFlush().is_ok();
+            PUMP_FLUSHES.store(flushed, Ordering::Relaxed);
+            let composed = flushed && t.elapsed() >= Duration::from_micros(500);
+            // Resting only works where composed frames can be waited for:
+            // without DwmFlush, the paced ticks are all there is.
+            let idle = flushed && IDLING.load(Ordering::Acquire);
+            if composed && idle {
+                // Something on screen changed: wake now, not at the next paced tick.
+                IDLING.store(false, Ordering::Release);
+            }
             if !composed {
-                wait(Duration::from_millis(2));
-                if sent.elapsed() < PACE {
+                wait(if idle { IDLE_WAIT } else { Duration::from_millis(2) });
+                if sent.elapsed() < if idle { IDLE_PACE } else { PACE } {
                     continue;
                 }
             }
@@ -618,6 +684,9 @@ struct Stats {
     under: u32,
     renders: u32,
     busy: u32,
+    /// Time spent resting (see `IDLING`), and how often it woke from it.
+    idle: Duration,
+    wakes: u32,
 }
 
 /// When the stats are written: soon after the glass comes on, then now and then.
@@ -1370,6 +1439,9 @@ fn show(
     }
     refresh_active(s, content);
     keep_ticking();
+    if moved || old_content != content {
+        wake(s);
+    }
     // Start duplicating its screen, and draw now if there's something to draw from.
     s.outputs[oi].idle_since = None;
     if !was {
@@ -1512,6 +1584,7 @@ pub fn presented(
             c.uploaded = true;
             c.remerge = true;
             c.asks = 0;
+            wake(s);
         }
     });
 }
@@ -2069,11 +2142,13 @@ fn lost(s: &mut State) {
 /// what's behind the panels where it changed, redraws the panes that read
 /// from there, and stops duplicating screens with no glass on them for a
 /// while. The glass calls it itself about every frame while a pane is on
-/// screen or a screen is still duplicated (see `keep_ticking`), and returns
+/// screen or a screen is still duplicated (see `keep_ticking`), less often
+/// while nothing behind the panes changes (see `IDLING`), and returns
 /// whether that's still so.
 fn tick(s: &mut State) -> bool {
     let now = Instant::now();
     s.stats.ticks += 1;
+    let renders = s.stats.renders;
     // Panels that just kept still long enough (what they covered while
     // moving), and panels drawn anew a while ago (the pixels that changed
     // were left alone the first time): what's behind them is worked out
@@ -2102,10 +2177,18 @@ fn tick(s: &mut State) -> bool {
             }
         }
     }
+    // Something left to follow up soon: a panel moving or drawn anew (what's
+    // behind it is worked out again once it has kept still).
+    let mut busy = s.contents.iter().any(|c| c.active && c.uploaded && (!c.settled || c.remerge));
     for oi in 0..s.outputs.len() {
         if has_panes(s, oi) {
             s.outputs[oi].idle_since = None;
             poll(s, oi);
+            // The screen changed, or a pane came on over it. (A copy still
+            // to be made, or waiting for its first picture, isn't a reason
+            // to stay awake: the resting ticks try it again in time, and a
+            // picture comes with a composed frame, which wakes the glass.)
+            busy |= !s.outputs[oi].pending.is_empty();
             merge(s, oi);
         } else if s.outputs[oi].dup.is_some() {
             let o = &mut s.outputs[oi];
@@ -2128,8 +2211,43 @@ fn tick(s: &mut State) -> bool {
             render(s, pi);
         }
     }
+    busy |= s.stats.renders != renders;
+    let live = s.panes.iter().any(|p| p.visible) || s.outputs.iter().any(|o| o.dup.is_some());
+    rest(s, now, busy, live);
     write_stats(s, now);
-    s.panes.iter().any(|p| p.visible) || s.outputs.iter().any(|o| o.dup.is_some())
+    live
+}
+
+/// Whether the glass rests after this tick (see `IDLING`): it wakes when the
+/// tick found something to do, and rests once it has found nothing for `QUIET`.
+fn rest(s: &mut State, now: Instant, busy: bool, live: bool) {
+    if busy || !live {
+        IDLING.store(false, Ordering::Release);
+        s.quiet_since = None;
+    }
+    // Woken (by this tick, the pump or `wake`): count the time it rested.
+    if let Some(at) = s.idle_at {
+        if !IDLING.load(Ordering::Acquire) {
+            s.stats.idle += now.duration_since(at);
+            s.stats.wakes += 1;
+            s.idle_at = None;
+            s.hold_until = Some(now + HOLD);
+            pace_timer(false);
+        }
+    }
+    if !live {
+        return;
+    }
+    // Only what keeps the glass live can rest: the fallback timer, or a pump
+    // that wakes on composed frames (one that can't keeps ticking as it does).
+    let can = TICKER.load(Ordering::Relaxed) != 0 || PUMP_FLUSHES.load(Ordering::Relaxed);
+    let quiet = *s.quiet_since.get_or_insert(now);
+    if can && s.idle_at.is_none() && now.duration_since(quiet) >= QUIET && s.hold_until.is_none_or(|t| now >= t) {
+        IDLING.store(true, Ordering::Release);
+        s.idle_at = Some(now);
+        pace_timer(true);
+        s.log("resting while nothing behind it changes (looked at again as soon as the screen changes)");
+    }
 }
 
 /// Writes what the glass did since last time to the log, soon after it came
@@ -2148,6 +2266,14 @@ fn write_stats(s: &mut State, now: Instant) {
     }
     let st = std::mem::take(&mut s.stats);
     let secs = now.duration_since(since).as_secs_f32().max(0.001);
+    // Resting right now: the stretch so far counts in this line, the rest in the next.
+    let mut idle = st.idle;
+    if let Some(at) = s.idle_at {
+        idle += now.duration_since(at);
+        s.idle_at = Some(now);
+    }
+    let resting =
+        format!("resting {:.0}% of the time (woke {} times)", (idle.as_secs_f32() / secs * 100.0).min(100.0), st.wakes);
     let (framed, paced) = (PUMP_FRAMES.swap(0, Ordering::Relaxed), PUMP_PACED.swap(0, Ordering::Relaxed));
     let driver = if TICKER.load(Ordering::Relaxed) != 0 {
         "15 ms timer (no pump)".to_string()
@@ -2184,7 +2310,7 @@ fn write_stats(s: &mut State, now: Instant) {
         })
         .collect();
     crate::config::log(&format!(
-        "liquid glass: over {secs:.0}s: {:.0} ticks/s, {} new screen pictures ({} pointer only, {} polls with nothing new, {} lost), \
+        "liquid glass: over {secs:.0}s: {:.0} ticks/s, {resting}, {} new screen pictures ({} pointer only, {} polls with nothing new, {} lost), \
          {} parts worked out again ({} under panels), {} pane redraws ({} busy); {driver}; panes: {}; panels: {}",
         st.ticks as f32 / secs,
         st.frames,

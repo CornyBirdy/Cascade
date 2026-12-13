@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Changed**
+- **Liquid Glass rests when nothing behind it changes** (untested on Windows): the glass used to look at the screen behind it about every frame, all the time, even with nothing moving: up to 125 times a second on the UI thread, with its helper thread waking 500 times a second. Now, once nothing behind the dock, top bar, notch or a menu has changed for half a second, it rests: it checks about 60 times a second whether Windows drew anything new and looks at the screen only 10 times a second. The moment something on screen changes (a window moves or redraws behind the glass, a video plays, a panel moves or draws), it wakes on that same frame and follows at the screen's own rate again, so nothing behind the glass lags or freezes. This saves power on a still desktop, mostly on laptops. The "liquid glass: over Ns" line in `cascade.log` now says how much of the time the glass rested and how often it woke.
+
 ## 2026-12-12
 
 **Added**
