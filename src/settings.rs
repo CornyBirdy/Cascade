@@ -1428,6 +1428,13 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("more_start", "More options", "Tools in search, the sidebar's buttons and shortcuts, your picture, and working over admin apps.", More),
             row("start_search_tools", "Tools in search", "Typing a tool's name or job (resize, qr, json) offers it.", Toggle),
+            row(
+                "start_search_files",
+                "Files in search",
+                "Typing 3 letters or more also looks for files and folders by name. Off, search only offers apps, settings and answers. A typed path (C:\\Users, ~\\Downloads) always opens.",
+                Toggle,
+            ),
+            row("start_search_recent", "Recent files in search", "Files you opened lately are offered when their name matches.", Toggle),
             heading("h_side", "Sidebar buttons"),
             row("start_show_profile", "Account button", "Your name at the top of the sidebar.", Toggle),
             row(

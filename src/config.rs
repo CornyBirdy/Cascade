@@ -398,6 +398,9 @@ start_show_all_apps = true
 # developer, PDF, audio, video and PC tools. And tools in Start's search.
 start_show_tools = true
 start_search_tools = true
+# Start's search also finds files and folders (and the files you opened lately).
+start_search_files = true
+start_search_recent = true
 # Where Start's tools sit: button (the Tools button at the top, the full page
 # behind it) or column (a Tools section in the left column, with Pinned and
 # Recent; Tab still opens the full page).
@@ -638,6 +641,8 @@ pub struct Config {
     pub start_show_all_apps: bool,
     pub start_show_tools: bool,
     pub start_search_tools: bool,
+    pub start_search_files: bool,
+    pub start_search_recent: bool,
     /// "button" or "column" (see the comment in DEFAULT).
     pub start_tools_place: String,
     /// The left column's sections, top to bottom ("pinned,recent,tools").
@@ -797,6 +802,8 @@ impl Default for Config {
             start_show_all_apps: true,
             start_show_tools: true,
             start_search_tools: true,
+            start_search_files: true,
+            start_search_recent: true,
             start_tools_place: "button".into(),
             start_order: "pinned,recent,tools".into(),
             start_web_search: "google".into(),
@@ -1170,6 +1177,8 @@ impl Config {
                 "start_show_all_apps" => set_b(&mut c.start_show_all_apps),
                 "start_show_tools" => set_b(&mut c.start_show_tools),
                 "start_search_tools" => set_b(&mut c.start_search_tools),
+                "start_search_files" => set_b(&mut c.start_search_files),
+                "start_search_recent" => set_b(&mut c.start_search_recent),
                 "start_tools_place" if matches!(v, "button" | "column") => c.start_tools_place = v.into(),
                 "start_order" => c.start_order = start_order(v),
                 "start_web_search" if matches!(v, "google" | "bing" | "duckduckgo" | "none") => {
@@ -1389,6 +1398,8 @@ impl Config {
             "start_show_all_apps" => b(self.start_show_all_apps),
             "start_show_tools" => b(self.start_show_tools),
             "start_search_tools" => b(self.start_search_tools),
+            "start_search_files" => b(self.start_search_files),
+            "start_search_recent" => b(self.start_search_recent),
             "start_tools_place" => self.start_tools_place.clone(),
             "start_order" => self.start_order.clone(),
             "start_web_search" => self.start_web_search.clone(),
