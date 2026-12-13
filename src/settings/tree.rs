@@ -648,12 +648,12 @@ pub const PAGES: &[Page] = &[
         "update_check_now",
         "update_now",
         "update_check",
-        "changelog",
         "#More",
         "update_branch",
         "github_token",
         "win_update",
     ]),
+    whole("pg_changelog", "What's new", "What changed in the latest builds of Cascade", 0xE81C, "pg_cascade", page::CHANGELOG),
     part("pg_cascade_files", "Files and data", "The config file, the data folder and Windows Security", 0xE8B7, "pg_cascade", &[
         "open_config",
         "open_folder",
@@ -730,6 +730,7 @@ pub const CASCADE: usize = id("pg_cascade");
 pub const GENERAL: usize = id("pg_general");
 pub const FEATURES: usize = id("pg_features");
 pub const UPDATES: usize = id("pg_updates");
+pub const CHANGELOG: usize = id("pg_changelog");
 pub const ABOUT: usize = id("pg_about");
 
 /// The sidebar: the pages with no parent.
@@ -912,6 +913,7 @@ pub fn page_for(section: usize) -> usize {
         page::MOTION => MOTION,
         page::FEATURES => FEATURES,
         page::LOCK => LOCK,
+        page::CHANGELOG => CHANGELOG,
         _ => HOME,
     }
 }

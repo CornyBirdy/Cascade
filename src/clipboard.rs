@@ -94,7 +94,7 @@ pub enum ClipCmd {
 /// Starts the (sleeping) reader. Lists arrive as a boxed `Clips` in `msg::CLIPS`.
 pub fn spawn() -> Sender<ClipCmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || unsafe {
+    crate::named("clipboard", move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         run(rx);
     });

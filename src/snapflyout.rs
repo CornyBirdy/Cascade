@@ -16,24 +16,39 @@
 //! flyout needs it to. Programs that draw their own title bar say so too if
 //! they support snap layouts (browsers, Cascade's Files), so it works on
 //! those as well. Admin windows can't be asked, and are left alone.
+//!
+//! The layouts pop up as the notch's pop-ups do (see `notchpop`): out of the
+//! bottom of the button, in the notch's black or the lip's glass, growing on
+//! the notch's springs from the button's width, and shrinking back into it
+//! as they go. The watching thread only tells the main window; the flyout is
+//! drawn there, where the glass lives.
 
-use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::w;
+use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gfx::{Color, Gfx, Layer};
+use crate::backdrop::Backdrop;
+use crate::gfx::{Color, Edge, Gfx};
+use crate::notchpop::{Anchor, Pop};
 use crate::shellmode::{portrait, visible_rect};
 use crate::snapdrag::{cell_target, cells, hit_test, part, scale_of, thumb, LAYOUTS};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Cascade's main window, told when the layouts should come up.
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+/// The window whose layouts are up (0 for none).
+static OPEN_FOR: AtomicIsize = AtomicIsize::new(0);
+/// What the watching thread found for the main window to show: the window,
+/// and its maximise button (screen pixels). Asking a window where its button
+/// ends takes a few round trips to it, so that's done on the watching thread.
+static PENDING: Mutex<Option<(isize, RECT)>> = Mutex::new(None);
 
 /// What a maximise button says it is (WM_NCHITTEST).
 const HTMAXBUTTON: i32 = 9;
@@ -43,19 +58,31 @@ const HOVER: Duration = Duration::from_millis(350);
 const COLS: usize = 3;
 const SHRINK: f32 = 0.8;
 const PAD: f32 = 10.0;
-const TIMER: usize = 1;
+/// While it's up: looks at the pointer, the keys and the window.
+pub const TIMER_POLL: usize = 1;
+/// How often Windows' switch for the flyout is read again (and, while it's
+/// off, how long the watcher sleeps between looks).
+const RECHECK: Duration = Duration::from_secs(3);
 
 /// Windows' "Show snap layouts when I hover over a window's maximise button".
 fn flyout_on() -> bool {
     crate::snapdrag::snapping_on() && crate::snapdrag::advanced_dword("EnableSnapAssistFlyout").is_none_or(|v| v != 0)
 }
 
-/// Starts watching for the pointer resting on a maximise button (once, in shell mode).
-pub fn start() {
+/// Told to the main window when the layouts should come up (see `take`).
+pub fn show_msg() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Cascade.SnapFlyout")) })
+}
+
+/// Starts watching for the pointer resting on a maximise button (once, in
+/// shell mode), telling `main` when it does.
+pub fn start(main: HWND) {
+    MAIN.store(main.0 as isize, Ordering::Release);
     if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
-    std::thread::spawn(watch);
+    crate::named("snap flyout", watch);
 }
 
 fn down(vk: i32) -> bool {
@@ -71,7 +98,22 @@ fn watch() {
     let mut since = Instant::now();
     let mut asked = false;
     let mut over: Option<HWND> = None;
+    // Windows' switch, read again every few seconds (a registry read each
+    // time would be wasted on a pointer that only moves).
+    let mut enabled = flyout_on();
+    let mut checked = Instant::now();
     loop {
+        if checked.elapsed() >= RECHECK {
+            enabled = flyout_on();
+            checked = Instant::now();
+        }
+        if !enabled || !crate::shellmode::active() {
+            // Switched off: don't watch the pointer or ask other apps' windows
+            // anything, only look again now and then whether it came back on.
+            (last, asked, over) = (POINT { x: i32::MIN, y: i32::MIN }, false, None);
+            std::thread::sleep(RECHECK);
+            continue;
+        }
         // Ten times a second while the pointer moves; four once it has rested a while.
         let idle = since.elapsed() > Duration::from_secs(5);
         std::thread::sleep(Duration::from_millis(if idle { 250 } else { 100 }));
@@ -94,14 +136,35 @@ fn watch() {
         }
         if let Some(w) = over.filter(|_| since.elapsed() >= HOVER) {
             over = None;
-            if flyout_on() && crate::shellmode::active() {
-                show(w, p);
+            let main = MAIN.load(Ordering::Acquire);
+            let up = OPEN_FOR.load(Ordering::Acquire) == w.0 as isize;
+            if flyout_on() && crate::shellmode::active() && main != 0 && !up {
+                let button = button_rect(w, p, scale_of(monitor_of(w)));
+                if let Ok(mut g) = PENDING.lock() {
+                    *g = Some((w.0 as isize, button));
+                }
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(main as *mut _)), show_msg(), WPARAM(0), LPARAM(0));
+                }
                 // Not again until the pointer has moved off and come back.
                 let _ = unsafe { GetCursorPos(&mut last) };
                 since = Instant::now();
             }
         }
     }
+}
+
+/// The window and its maximise button to show the layouts under, once
+/// `show_msg` has come.
+pub fn take() -> Option<(HWND, RECT)> {
+    PENDING.lock().ok()?.take().map(|(w, r)| (HWND(w as *mut _), r))
+}
+
+/// The screen window `w` is on.
+fn monitor_of(w: HWND) -> RECT {
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) };
+    mi.rcMonitor
 }
 
 /// The window whose maximise button is at `p`, if it's one that can be snapped.
@@ -124,33 +187,6 @@ fn max_button_at(p: POINT) -> Option<HWND> {
         let says = |h: HWND| hit_test(h, p) == Some(HTMAXBUTTON);
         (says(under) || (under != root && says(root))).then_some(root)
     }
-}
-
-/// The flyout while it's up.
-struct Flyout {
-    hwnd: HWND,
-    gfx: Gfx,
-    layer: Layer,
-    /// Where it is (screen pixels), its scaling and whether the screen's tall.
-    rect: RECT,
-    k: f32,
-    tall: bool,
-    lit: Option<(usize, usize)>,
-    pressed: Option<(usize, usize)>,
-    picked: Option<(usize, usize)>,
-    glow: Vec<f32>,
-    /// How far it has faded in (0 to 1), and whether it's going.
-    vis: f32,
-    closing: bool,
-    done: bool,
-}
-
-thread_local! {
-    static FLYOUT: RefCell<Option<Flyout>> = const { RefCell::new(None) };
-}
-
-fn with<R>(f: impl FnOnce(&mut Flyout) -> R) -> Option<R> {
-    FLYOUT.with(|s| s.try_borrow_mut().ok().and_then(|mut s| s.as_mut().map(f)))
 }
 
 /// The size of a layout's picture in the flyout (layout units).
@@ -183,26 +219,200 @@ fn cell_at(x: f32, y: f32, tall: bool) -> Option<(usize, usize)> {
     })
 }
 
+/// How far window `w`'s maximise button (the pointer's at `p` on it) goes
+/// each way, asking the window: (left, top, right, bottom), screen pixels,
+/// each the first pixel off it.
+fn button_rect(w: HWND, p: POINT, k: f32) -> RECT {
+    let step = (2.0 * k).round().max(1.0) as i32;
+    let reach = |dx: i32, dy: i32| {
+        let mut q = p;
+        for _ in 0..40 {
+            q = POINT { x: q.x + dx * step, y: q.y + dy * step };
+            if hit_test(w, q) != Some(HTMAXBUTTON) {
+                break;
+            }
+        }
+        q
+    };
+    RECT { left: reach(-1, 0).x, top: reach(0, -1).y, right: reach(1, 0).x, bottom: reach(0, 1).y }
+}
+
+/// The snap layouts flyout, on the main window's thread.
+pub struct Flyout {
+    pub pop: Pop,
+    /// The window whose button it's under, where that window was, and its
+    /// screen's free area.
+    target: HWND,
+    was: RECT,
+    work: RECT,
+    tall: bool,
+    /// The maximise button: the pointer may cross from it to the flyout.
+    button: RECT,
+    k: f32,
+    lit: Option<(usize, usize)>,
+    pressed: Option<(usize, usize)>,
+    glow: Vec<f32>,
+    away: Option<Instant>,
+    was_down: bool,
+}
+
 impl Flyout {
-    /// The part under screen point `p`.
-    fn at(&self, p: POINT) -> Option<(usize, usize)> {
-        let (x, y) = ((p.x - self.rect.left) as f32 / self.k, (p.y - self.rect.top) as f32 / self.k);
-        cell_at(x, y, self.tall)
+    pub fn new(hwnd: HWND, backdrop: Backdrop) -> Self {
+        Self {
+            pop: Pop::new(hwnd, backdrop),
+            target: HWND::default(),
+            was: RECT::default(),
+            work: RECT::default(),
+            tall: false,
+            button: RECT::default(),
+            k: 1.0,
+            lit: None,
+            pressed: None,
+            glow: vec![0.0; cells().count()],
+            away: None,
+            was_down: false,
+        }
     }
 
-    /// A step on (`dt` seconds): fading, the lit part's glow, and a frame.
-    fn step(&mut self, dt: f32, animate: bool) {
-        self.vis = match (self.closing, animate) {
-            (false, true) => (self.vis + dt / 0.12).min(1.0),
-            (true, true) => (self.vis - dt / 0.10).max(0.0),
-            (false, false) => 1.0,
-            (true, false) => 0.0,
-        };
-        if self.closing && self.vis <= 0.0 {
-            self.done = true;
+    pub fn hwnd(&self) -> HWND {
+        self.pop.hwnd
+    }
+
+    /// Shows the layouts under window `w`'s maximise button, `button`.
+    pub fn show(&mut self, w: HWND, button: RECT) {
+        if !flyout_on() || !crate::shellmode::active() || unsafe { !IsWindow(Some(w)).as_bool() } {
             return;
         }
-        let follow = if animate { 1.0 - (-dt * 28.0).exp() } else { 1.0 };
+        if self.pop.is_open() && self.target == w {
+            return;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !unsafe { GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
+            return;
+        }
+        let m = mi.rcMonitor;
+        let k = scale_of(m);
+        let tall = portrait(m);
+        let size = panel(tall);
+        let ph = (size.1 * k).round() as i32;
+        let gap = (4.0 * k) as i32;
+        // Out of the bottom of the button, centred on it; out of its top if
+        // there's no room below.
+        let centre = (button.left + button.right) / 2;
+        let span = (m.left + gap, m.right - gap);
+        let anchor = if button.bottom + ph <= m.bottom - gap {
+            Anchor { edge: Edge::Top, centre, line: button.bottom, span, flush: false }
+        } else {
+            Anchor { edge: Edge::Bottom, centre, line: button.top.max(m.top + ph), span, flush: false }
+        };
+        let from_w = (button.right - button.left) as f32 / k;
+        self.target = w;
+        self.was = visible_rect(w);
+        self.work = mi.rcWork;
+        self.tall = tall;
+        self.button = button;
+        self.k = k;
+        self.lit = None;
+        self.pressed = None;
+        self.glow.iter_mut().for_each(|g| *g = 0.0);
+        self.away = None;
+        self.was_down = down(crate::snapdrag::drag_button());
+        self.pop.open(anchor, k, size, from_w);
+        OPEN_FOR.store(w.0 as isize, Ordering::Release);
+        unsafe {
+            SetTimer(Some(self.pop.hwnd), TIMER_POLL, 30, None);
+        }
+    }
+
+    fn close(&mut self) {
+        OPEN_FOR.store(0, Ordering::Release);
+        self.pressed = None;
+        self.pop.close();
+        unsafe {
+            let _ = KillTimer(Some(self.pop.hwnd), TIMER_POLL);
+        }
+    }
+
+    fn part_at(&self, p: POINT) -> Option<(usize, usize)> {
+        self.pop.to_content(p).and_then(|(x, y)| cell_at(x, y, self.tall))
+    }
+
+    /// While it's up: lights the part under the pointer, and puts it away
+    /// once the pointer has left it and the button for a moment, on Esc, on
+    /// a click elsewhere, or if the window went or moved.
+    pub fn on_poll(&mut self) {
+        if !self.pop.is_open() {
+            unsafe {
+                let _ = KillTimer(Some(self.pop.hwnd), TIMER_POLL);
+            }
+            return;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+        }
+        let k = self.k;
+        let inside =
+            |r: RECT, by: i32| p.x >= r.left - by && p.x < r.right + by && p.y >= r.top - by && p.y < r.bottom + by;
+        let full = self.pop.full_rect();
+        // Between the button and the flyout counts as near too.
+        let bridge = RECT {
+            left: self.button.left.min(full.left),
+            top: self.button.top.min(full.top),
+            right: self.button.right.max(full.right),
+            bottom: self.button.bottom.max(full.bottom),
+        };
+        let near = inside(full, (8.0 * k) as i32) || inside(self.button, (6.0 * k) as i32) || inside(bridge, 0);
+        self.away = if near { None } else { self.away.or(Some(Instant::now())) };
+        let mut close = self.away.is_some_and(|t| t.elapsed() > Duration::from_millis(150)) || down(VK_ESCAPE.0 as i32);
+        let now_down = down(crate::snapdrag::drag_button());
+        close |= now_down && !self.was_down && !inside(full, 0);
+        self.was_down = now_down;
+        let w = self.target;
+        unsafe {
+            close |= !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() || visible_rect(w) != self.was;
+        }
+        if close {
+            self.close();
+            return;
+        }
+        let lit = self.part_at(p);
+        if lit != self.lit {
+            self.lit = lit;
+            self.pop.dirty = true;
+        }
+    }
+
+    pub fn on_down(&mut self, x: i32, y: i32) {
+        self.pressed = self.pop.client_to_content(x, y).and_then(|(x, y)| cell_at(x, y, self.tall));
+    }
+
+    /// A click let go: on the part it was pressed on, the window goes there.
+    pub fn on_up(&mut self, x: i32, y: i32) {
+        let at = self.pop.client_to_content(x, y).and_then(|(x, y)| cell_at(x, y, self.tall));
+        let picked = at.filter(|&c| self.pressed == Some(c) && self.pop.is_open());
+        self.pressed = None;
+        if let Some((l, c)) = picked {
+            let (w, work, tall) = (self.target.0 as isize, self.work, self.tall);
+            self.close();
+            // The glide and Snap Assist after it wait on their own thread, as
+            // they did when the flyout ran there.
+            std::thread::spawn(move || snap_into(HWND(w as *mut _), l, c, work, tall));
+        }
+    }
+
+    fn glowing(&self) -> bool {
+        cells().enumerate().any(|(i, cell)| (self.glow[i] - if self.lit == Some(cell) { 1.0 } else { 0.0 }).abs() > 0.0)
+    }
+
+    pub fn wants_frame(&self) -> bool {
+        self.pop.wants_frame() || (self.pop.visible() && self.glowing())
+    }
+
+    /// A step on (`dt` seconds): the pop-up, and the lit part's glow.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let moving = self.pop.step(dt);
+        let follow = if crate::notchpop::animates() { 1.0 - (-dt * 28.0).exp() } else { 1.0 };
         for (i, cell) in cells().enumerate() {
             let want = if self.lit == Some(cell) { 1.0 } else { 0.0 };
             let g = &mut self.glow[i];
@@ -211,219 +421,32 @@ impl Flyout {
                 *g = want;
             }
         }
-        self.draw();
+        moving || self.glowing()
     }
 
-    fn draw(&mut self) {
-        let (pw, ph) = (self.rect.right - self.rect.left, self.rect.bottom - self.rect.top);
-        let (w, h) = (pw as f32 / self.k, ph as f32 / self.k);
-        let e = crate::snapanim::ease(self.vis);
-        let accent = crate::theme::accent();
-        let idle = Color::white(0.16);
-        let mix = |g: f32| {
-            Color(
-                idle.0 + (accent.0 - idle.0) * g,
-                idle.1 + (accent.1 - idle.1) * g,
-                idle.2 + (accent.2 - idle.2) * g,
-                idle.3 + (accent.3 - idle.3) * g,
-            )
-        };
-        if self.gfx.begin(&mut self.layer, pw, ph, self.k).is_ok() {
-            {
-                let p = self.gfx.painter();
-                p.rrect(0.0, 0.0, w, h, 10.0, Color(0.13, 0.13, 0.14, 0.96));
-                p.stroke_rrect(0.5, 0.5, w - 1.0, h - 1.0, 10.0, Color::white(0.10), 1.0);
-                for (i, (l, c)) in cells().enumerate() {
-                    let (x, y, cw, ch) = cell_box(l, c, self.tall);
-                    p.rrect(x, y, cw, ch, 3.0, mix(self.glow[i]));
-                }
+    pub fn render(&mut self, gfx: &mut Gfx) -> Result<()> {
+        let tall = self.tall;
+        let glow = &self.glow;
+        let pressed = self.pressed;
+        self.pop.render(gfx, |p, _, alpha| {
+            let accent = crate::theme::accent();
+            let idle = Color::white(0.16);
+            let mix = |g: f32| {
+                Color(
+                    idle.0 + (accent.0 - idle.0) * g,
+                    idle.1 + (accent.1 - idle.1) * g,
+                    idle.2 + (accent.2 - idle.2) * g,
+                    idle.3 + (accent.3 - idle.3) * g,
+                )
+            };
+            for (i, (l, c)) in cells().enumerate() {
+                let (x, y, cw, ch) = cell_box(l, c, tall);
+                let col = mix(glow[i]);
+                // Pressed, it dims a little, as a button does.
+                let col = if pressed == Some((l, c)) { col.alpha(0.75) } else { col };
+                p.rrect(x, y, cw, ch, 3.0, col.alpha(alpha));
             }
-            // It drops a little as it fades in.
-            let drop = (-(1.0 - e) * 6.0 * self.k).round() as i32;
-            let at = POINT { x: self.rect.left, y: self.rect.top + drop };
-            let _ = self.gfx.present(&self.layer, self.hwnd, at, pw, ph, (255.0 * e) as u8);
-        }
-    }
-}
-
-unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let at = || {
-        let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
-        let _ = ClientToScreen(hwnd, &mut p);
-        p
-    };
-    match m {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => {
-            let p = at();
-            with(|f| f.pressed = f.at(p));
-            return LRESULT(0);
-        }
-        WM_LBUTTONUP => {
-            let p = at();
-            with(|f| {
-                if let Some(c) = f.at(p).filter(|&c| f.pressed == Some(c)) {
-                    f.picked = Some(c);
-                    f.done = true;
-                }
-                f.pressed = None;
-            });
-            return LRESULT(0);
-        }
-        _ => {}
-    }
-    DefWindowProcW(hwnd, m, wp, lp)
-}
-
-/// How far down from `p` window `w`'s maximise button goes (screen y of the
-/// first pixel below it), asking the window: the flyout goes under it,
-/// never over the pointer.
-fn button_bottom(w: HWND, p: POINT, k: f32) -> i32 {
-    let step = (3.0 * k).round().max(1.0) as i32;
-    let mut y = p.y;
-    for _ in 0..30 {
-        y += step;
-        if hit_test(w, POINT { x: p.x, y }) != Some(HTMAXBUTTON) {
-            break;
-        }
-    }
-    y
-}
-
-/// Shows the layouts under window `w`'s maximise button (the pointer's at
-/// `p`) until one's picked or the pointer leaves, then snaps it.
-fn show(w: HWND, p: POINT) {
-    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if !unsafe { GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mut mi) }.as_bool() {
-        return;
-    }
-    let (m, work) = (mi.rcMonitor, mi.rcWork);
-    let k = scale_of(m);
-    let tall = portrait(m);
-    let (lw, lh) = panel(tall);
-    let (pw, ph) = ((lw * k).round() as i32, (lh * k).round() as i32);
-    // Under the button, centred on the pointer, kept on the screen (over it
-    // if there's no room below).
-    let bottom = button_bottom(w, p, k);
-    let gap = (4.0 * k) as i32;
-    let x = (p.x - pw / 2).clamp(m.left + gap, (m.right - pw - gap).max(m.left));
-    let mut y = bottom + gap;
-    if y + ph > m.bottom - gap {
-        y = (p.y - (16.0 * k) as i32 - gap - ph).max(m.top);
-    }
-    let rect = RECT { left: x, top: y, right: x + pw, bottom: y + ph };
-    // The pointer may cross from the button to the flyout through here.
-    let bridge = RECT {
-        left: p.x - (30.0 * k) as i32,
-        top: p.y.min(rect.bottom) - (20.0 * k) as i32,
-        right: p.x + (30.0 * k) as i32,
-        bottom: p.y.max(rect.top) + (20.0 * k) as i32,
-    };
-    let Some(hwnd) = (unsafe {
-        let instance: HINSTANCE = GetModuleHandleW(None).map(Into::into).unwrap_or_default();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("CascadeSnapFlyout"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        CreateWindowExW(ex, w!("CascadeSnapFlyout"), w!(""), WS_POPUP, x, y, pw, ph, None, None, Some(instance), None)
-            .ok()
-    }) else {
-        return;
-    };
-    let Ok(gfx) = Gfx::new() else {
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
-        return;
-    };
-    let animate = crate::snapanim::enabled();
-    let mut f = Flyout {
-        hwnd,
-        gfx,
-        layer: Default::default(),
-        rect,
-        k,
-        tall,
-        lit: None,
-        pressed: None,
-        picked: None,
-        glow: vec![0.0; cells().count()],
-        vis: 0.0,
-        closing: false,
-        done: false,
-    };
-    f.step(0.0, animate);
-    FLYOUT.with(|s| *s.borrow_mut() = Some(f));
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-        SetTimer(Some(hwnd), TIMER, if animate { 12 } else { 30 }, None);
-    }
-    let was = visible_rect(w);
-    let button = crate::snapdrag::drag_button();
-    let mut was_down = down(button);
-    let mut away: Option<Instant> = None;
-    let mut tick = Instant::now();
-    let mut msg = MSG::default();
-    loop {
-        if with(|f| f.done) != Some(false) {
-            break;
-        }
-        if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
-            break;
-        }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        if msg.message != WM_TIMER {
-            continue;
-        }
-        let dt = tick.elapsed().as_secs_f32().min(0.05);
-        tick = Instant::now();
-        let mut p = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut p);
-        }
-        let inside =
-            |r: RECT, by: i32| p.x >= r.left - by && p.x < r.right + by && p.y >= r.top - by && p.y < r.bottom + by;
-        let near = inside(rect, (8.0 * k) as i32) || inside(bridge, 0);
-        // Gone after a moment away from the button and the flyout.
-        away = if near { None } else { away.or(Some(Instant::now())) };
-        let mut close = away.is_some_and(|t| t.elapsed() > Duration::from_millis(150)) || down(VK_ESCAPE.0 as i32);
-        let now_down = down(button);
-        close |= now_down && !was_down && !inside(rect, 0);
-        was_down = now_down;
-        // The window went away, or moved (dragged by its title bar, say).
-        unsafe {
-            close |= !IsWindow(Some(w)).as_bool() || IsIconic(w).as_bool() || visible_rect(w) != was;
-        }
-        with(|f| {
-            f.closing |= close;
-            f.lit = if f.closing { f.lit } else { f.at(p) };
-            f.step(dt, animate);
-        });
-    }
-    let f = FLYOUT.with(|s| s.borrow_mut().take());
-    unsafe {
-        let _ = KillTimer(Some(hwnd), TIMER);
-        let _ = DestroyWindow(hwnd);
-    }
-    if let Some((l, c)) = f.and_then(|f| f.picked) {
-        snap_into(w, l, c, work, tall);
+        })
     }
 }
 

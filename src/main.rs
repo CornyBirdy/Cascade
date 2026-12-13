@@ -63,6 +63,7 @@ mod minpaint;
 mod mixer;
 mod mouseedge;
 mod mousehook;
+mod notchpop;
 mod notes;
 mod notifications;
 mod nvml;
@@ -238,6 +239,18 @@ pub mod msg {
         if !post(NOTE, 0, ptr as isize) {
             drop(unsafe { Box::from_raw(ptr) });
         }
+    }
+}
+
+/// Starts a thread with a name, so a performance check (Process Explorer,
+/// `GetThreadDescription`) can tell which feature a busy thread belongs to.
+pub(crate) fn named<F, T>(name: &str, f: F)
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        config::log(&format!("couldn't start the {name} thread: {e}"));
     }
 }
 

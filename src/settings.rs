@@ -31,6 +31,7 @@ use crate::theme;
 use crate::weather::Lookup;
 
 pub mod tree;
+mod changelog;
 
 /// The window's size when it opens (less on a small screen), and the least it goes to.
 const DEF_W: f32 = 1120.0;
@@ -135,7 +136,7 @@ const LINE_H: f32 = 15.0;
 /// Most lines a description wraps to.
 const MAX_LINES: usize = 3;
 
-pub const SECTIONS: [&str; 28] = [
+pub const SECTIONS: [&str; 29] = [
     "General",
     "Appearance",
     "Notch",
@@ -166,6 +167,7 @@ pub const SECTIONS: [&str; 28] = [
     "Motion",
     "Features",
     "Lock screen",
+    "What's new",
 ];
 
 /// The pages for Windows' own settings, by number (see `winset::page_for`).
@@ -189,6 +191,7 @@ pub mod page {
     pub const MOTION: usize = 25;
     pub const FEATURES: usize = 26;
     pub const LOCK: usize = 27;
+    pub const CHANGELOG: usize = 28;
 }
 
 /// A line of the sidebar: a page, or a group's name over the pages after it.
@@ -355,6 +358,7 @@ thread_local! {
 /// pointer precision" however the setting itself is named.
 fn aliases(key: &str) -> &'static str {
     match key {
+        "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
         "taskbar_screen_running" => "multi monitor multiple screens displays pinned apps per screen contents running only",
@@ -1129,7 +1133,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("update_check_now", "Updates", "Look for a newer build of Cascade.", Button("Check for updates")),
             row("update_now", "Update Cascade", "Download and install the newest build.", Button("Update now")),
             row("update_check", "Check automatically", "Look for a new build every few hours.", Toggle),
-            row("changelog", "What's new", "What changed in each build.", Button("Open changelog")),
             row("more_general", "More options", "Priority, where updates come from, the GitHub token and Windows Update.", More),
             heading("h_perf", "Performance"),
             row(
@@ -1726,7 +1729,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "desktop_osd",
                 "Desktop switch pop-up",
-                "Your desktops in the middle of the screen for a moment as you switch between them.",
+                "Your desktops pop out of the notch for a moment as you switch between them.",
                 Toggle,
             ),
             row(
@@ -2076,6 +2079,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_transparency", "Transparency effects", "Windows' and apps' see-through surfaces.", Toggle),
             row("win_wallpaper_fit", "Fit", "How the picture fills each screen.", Pick),
         ],
+        page::CHANGELOG => changelog::rows(),
         page::LOCK => vec![
             row(
                 "lock_note",
