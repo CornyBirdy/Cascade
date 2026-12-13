@@ -12,6 +12,10 @@
 //! of your virtual desktops to switch to, or make a new one. Drag a window's
 //! card onto a desktop in the strip to send that window there.
 //!
+//! With `task_view_animation` on, the windows fly out of their places on
+//! the screen into their cards as Task View opens, and back as it closes,
+//! over a dim behind the panel (see `viewzoom`).
+//!
 //! Alt+Tab comes in four looks (`alt_tab_style`): cards with live previews,
 //! large previews (KDE's thumbnail grid), big app icons with the picked
 //! window's title under them (GNOME's app switcher) and a compact list of
@@ -33,6 +37,7 @@ use crate::dock::{self, Dock};
 use crate::gfx::{Align, Color, Gfx, Layer};
 use crate::spring::Spring;
 use crate::theme;
+use crate::viewzoom::{Scrim, Zoom};
 
 const PAD: f32 = 20.0;
 /// How far a card rises while it appears, in layout units.
@@ -194,6 +199,11 @@ pub struct Switcher {
     style: Style,
     /// Fading out after a pick (or Esc): still drawn until `open` reaches 0.
     closing: bool,
+    /// Task View's zoom is on (`task_view_animation`), the windows' pictures
+    /// flying between their windows and the cards, and the dim behind.
+    zoom_on: bool,
+    zoom: Option<Zoom>,
+    scrim: Option<Scrim>,
 }
 
 /// A window of `size` fitted into the box, keeping its shape, centred in it.
@@ -245,7 +255,15 @@ impl Switcher {
             drag: None,
             style: Style::Cards,
             closing: false,
+            zoom_on: true,
+            zoom: None,
+            scrim: None,
         }
+    }
+
+    /// Task View's zoom (`task_view_animation`, and the master switch).
+    pub fn set_zoom(&mut self, on: bool) {
+        self.zoom_on = on;
     }
 
     pub fn set_style(&mut self, style: Style) {
@@ -310,8 +328,94 @@ impl Switcher {
             let ex = GetWindowLongW(self.overlay, GWL_EXSTYLE) as u32;
             SetWindowLongW(self.overlay, GWL_EXSTYLE, (ex & !WS_EX_NOACTIVATE.0) as i32);
         }
+        let zoom = self.zoom_on && crate::snapanim::windows_animates();
+        // The dim goes up first, so the panel comes up over it.
+        self.scrim = if zoom { Scrim::new(monitor) } else { None };
         self.show_now();
         crate::launcher::force_foreground(self.overlay);
+        if zoom {
+            // The front window last, so its picture flies over the others'.
+            let fly = self.flying_windows(None);
+            for &(i, _) in &fly {
+                // Its card comes in with the panel; the picture brings the motion.
+                self.items[i].appear.snap(1.0);
+                self.items[i].delay = 0.0;
+            }
+            self.zoom = Zoom::new(&fly, true);
+            self.place_zoom();
+            for i in 0..self.items.len() {
+                self.place_thumb(i);
+            }
+        }
+    }
+
+    /// The windows whose pictures can fly (shown, not minimised), back to
+    /// front, `top` last.
+    fn flying_windows(&self, top: Option<HWND>) -> Vec<(usize, HWND)> {
+        let can = |it: &Item| unsafe {
+            it.thumb != 0 && IsWindow(Some(it.window)).as_bool() && !IsIconic(it.window).as_bool()
+        };
+        let mut fly: Vec<(usize, HWND)> = self
+            .items
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, it)| can(it) && Some(it.window) != top)
+            .map(|(i, it)| (i, it.window))
+            .collect();
+        if let Some((i, it)) = self.items.iter().enumerate().find(|(_, it)| Some(it.window) == top) {
+            if can(it) {
+                fly.push((i, it.window));
+            }
+        }
+        fly
+    }
+
+    /// Where the panel's top-left corner is on the screen this frame (it
+    /// rises into place as it fades in, and sinks as it fades out).
+    fn panel_origin(&self) -> (i32, i32) {
+        let (_, _, w, h) = self.layout();
+        let (pw, ph) = ((w * self.k).ceil() as i32, (h * self.k).ceil() as i32);
+        let (x, y) = self.screen_pos(pw, ph);
+        let open = self.open.value.clamp(0.0, 1.0);
+        (x, y + ((1.0 - open) * SLIDE * self.k).round() as i32)
+    }
+
+    /// Card `i`'s picture's place on the screen, with the panel at `origin`.
+    fn card_on_screen(&self, i: usize, (x, y): (i32, i32)) -> Option<RECT> {
+        let (fx, fy, fw, fh) = self.items.get(i)?.fit;
+        let k = self.k;
+        Some(RECT {
+            left: x + (fx * k) as i32,
+            top: y + (fy * k) as i32,
+            right: x + ((fx + fw) * k) as i32,
+            bottom: y + ((fy + fh) * k) as i32,
+        })
+    }
+
+    /// Puts the flying pictures where they are this frame.
+    fn place_zoom(&self) {
+        if let Some(z) = &self.zoom {
+            let origin = self.panel_origin();
+            z.place(|i| self.card_on_screen(i, origin));
+        }
+    }
+
+    /// Leaves Task View with the windows flying back to their places (the
+    /// zoom on): `top`, the window picked, on top. A minimised pick comes up
+    /// out of its taskbar button instead, so nothing flies then.
+    pub fn hide_zoom(&mut self, top: Option<HWND>) {
+        let minimised = top.is_some_and(|h| unsafe { IsIconic(h).as_bool() });
+        if self.view && self.shown && !self.closing && self.scrim.is_some() && !minimised {
+            self.zoom = None;
+            let fly = self.flying_windows(top);
+            self.zoom = Zoom::new(&fly, false);
+            self.place_zoom();
+            for i in 0..self.items.len() {
+                self.place_thumb(i);
+            }
+        }
+        self.hide();
     }
 
     /// The wallpaper at the size of a desktop's picture, made again only
@@ -485,6 +589,8 @@ impl Switcher {
 
     /// Takes it off the screen at once.
     pub fn hide_now(&mut self) {
+        self.zoom = None;
+        self.scrim = None;
         self.release_keys();
         self.view = false;
         self.closing = false;
@@ -649,6 +755,10 @@ impl Switcher {
             moving |= it.hov.step(dt);
         }
         moving |= appearing;
+        if let Some(z) = &mut self.zoom {
+            z.step(dt);
+            moving = true;
+        }
         // The thumbnails live in another window: move them along with the
         // cards while those appear and the panel fades (and once more when
         // they land).
@@ -665,7 +775,10 @@ impl Switcher {
         if it.thumb == 0 {
             return;
         }
+        // Hidden while its window's picture is flying to or from it.
+        let flying = self.zoom.as_ref().is_some_and(|z| z.has(i));
         let a = it.appear.value.clamp(0.0, 1.0) * self.open.value.clamp(0.0, 1.0) * self.carried(i);
+        let a = if flying { 0.0 } else { a };
         let oy = (1.0 - it.appear.value) * RISE;
         let (fx, fy, fw, fh) = it.fit;
         let k = self.k;
@@ -824,6 +937,8 @@ impl Switcher {
     /// close up.
     pub fn window_moved(&mut self, window: HWND) {
         let Some(i) = self.items.iter().position(|it| it.window == window) else { return };
+        // The flight goes by the cards' places in the list, about to change.
+        self.zoom = None;
         let gone = self.items.remove(i);
         if gone.thumb != 0 {
             unsafe {
@@ -912,7 +1027,8 @@ impl Switcher {
         if !self.shown {
             return Ok(());
         }
-        if self.closing && self.open.value < 0.02 {
+        // Gone once it has faded out and the windows have landed.
+        if self.closing && self.open.value < 0.02 && self.zoom.is_none() {
             self.hide_now();
             return Ok(());
         }
@@ -954,6 +1070,21 @@ impl Switcher {
             Vec::new()
         };
 
+        if let Some(s) = &mut self.scrim {
+            s.set(open);
+        }
+        if self.zoom.as_ref().is_some_and(Zoom::done) {
+            // Landed: the cards' own pictures come up as the flying ones go.
+            let landed: Vec<usize> = self.zoom.as_ref().map(|z| z.items().collect()).unwrap_or_default();
+            let zoom = self.zoom.take();
+            for i in landed {
+                self.place_thumb(i);
+            }
+            drop(zoom);
+            self.dirty = true;
+        } else {
+            self.place_zoom();
+        }
         if self.thumbs_dirty {
             for i in 0..self.items.len() {
                 self.place_thumb(i);
