@@ -142,6 +142,10 @@ snap_drag = true
 # Snapped windows glide into place, and the snap preview and layouts ease in
 # and out. Off (or Windows' Animation effects off), they jump.
 snap_animation = true
+# Task View (Win+Tab): the windows fly out of their places into their cards
+# as it opens, and back as it closes, over a dim behind it. Off (or
+# Windows' Animation effects off), it just fades in.
+task_view_animation = true
 # Auto ducker: while one app is making sound (Discord, with friends talking),
 # turn the others down, and bring them back a moment after it stops.
 ducker = false
@@ -513,6 +517,7 @@ pub struct Config {
     pub tablet_keys: Vec<String>,
     pub snap_drag: bool,
     pub snap_animation: bool,
+    pub task_view_animation: bool,
     pub ducker: bool,
     pub ducker_trigger: String,
     pub ducker_targets: String,
@@ -693,6 +698,7 @@ impl Default for Config {
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
             snap_drag: true,
             snap_animation: true,
+            task_view_animation: true,
             ducker: false,
             ducker_trigger: "Discord".into(),
             ducker_targets: String::new(),
@@ -1061,6 +1067,7 @@ impl Config {
                 }
                 "snap_drag" => set_b(&mut c.snap_drag),
                 "snap_animation" => set_b(&mut c.snap_animation),
+                "task_view_animation" => set_b(&mut c.task_view_animation),
                 "ducker" => set_b(&mut c.ducker),
                 "ducker_trigger" => c.ducker_trigger = v.trim_matches('"').to_string(),
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
@@ -1281,6 +1288,7 @@ impl Config {
             }
             "snap_drag" => b(self.snap_drag),
             "snap_animation" => b(self.snap_animation),
+            "task_view_animation" => b(self.task_view_animation),
             "ducker" => b(self.ducker),
             "ducker_trigger" => self.ducker_trigger.clone(),
             "ducker_targets" => self.ducker_targets.clone(),

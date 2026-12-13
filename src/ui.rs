@@ -1697,6 +1697,7 @@ impl App {
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
         crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
+        self.switcher.set_zoom(self.cfg.task_view_animation && self.cfg.animations);
         crate::intro::configure(&self.cfg);
         // Before the taskbar and notch first draw, so they come in rather than pop up.
         crate::intro::play_login();
@@ -4313,6 +4314,7 @@ impl App {
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
         crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
+        self.switcher.set_zoom(self.cfg.task_view_animation && self.cfg.animations);
         crate::intro::configure(&self.cfg);
         if self.cfg.lock_picture != old.lock_picture {
             crate::lockscreen::configure(&self.cfg.lock_picture);
@@ -5485,7 +5487,7 @@ impl App {
     /// Win+Tab: Task View on the screen the pointer is on.
     fn toggle_task_view(&mut self) {
         if self.switcher.view {
-            self.switcher.hide();
+            self.switcher.hide_zoom(None);
             return;
         }
         let d = self.dock_ref(self.dock_under_cursor());
@@ -5520,8 +5522,12 @@ impl App {
     fn run_view(&mut self, action: crate::switcher::ViewAction) {
         use crate::switcher::ViewAction;
         // Making or closing a desktop leaves Task View up, to show it.
-        if !matches!(action, ViewAction::NewDesktop | ViewAction::CloseDesktop(_)) {
-            self.switcher.hide();
+        // Picking a window or leaving flies the windows back (the zoom).
+        match action {
+            ViewAction::Focus(h) => self.switcher.hide_zoom(Some(h)),
+            ViewAction::Close => self.switcher.hide_zoom(None),
+            ViewAction::NewDesktop | ViewAction::CloseDesktop(_) => {}
+            _ => self.switcher.hide(),
         }
         match action {
             ViewAction::MoveWindow(..) => {}
@@ -5958,6 +5964,9 @@ impl App {
             }
             Action::Delete(id) => {
                 let _ = self.clip_tx.send(ClipCmd::Delete(id));
+            }
+            Action::Pin(id) => {
+                let _ = self.clip_tx.send(ClipCmd::Pin(id));
             }
             Action::Clear => {
                 let _ = self.clip_tx.send(ClipCmd::Clear);

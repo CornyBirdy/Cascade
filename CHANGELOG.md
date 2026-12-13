@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Added**
+- **Task View zooms** (untested on Windows): press Win+Tab and each window's live picture flies out of where the window is on the screen into its card, while the screen behind Task View dims. Pick a window (or leave with Esc or Win+Tab) and they all fly back to their places, the one you picked landing on top. Windows on other screens fly across too. A minimised window you pick still comes up out of its taskbar button. Switch it off under Settings > Motion > Task View; it's also off with every animation off, or with Windows' Animation effects off, and Task View then just fades in as before.
+- **Pin things in the clipboard history** (Win+V, untested on Windows): point at a piece of text (or highlight it and press P) and click the pin by it. Pinned items stay at the top, through Clear all and restarts, and they're in the widgets panel's Clipboard card too. Click the pin again, or the ×, to unpin. Windows doesn't let other apps pin in its own history, so Cascade keeps its pins itself (text only, in `clip-pins.txt` next to its settings).
+
 ## 2026-12-12
 
 **Added**
