@@ -51,7 +51,7 @@ pub enum Cmd {
 
 pub fn spawn() -> Sender<Cmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
+    crate::named("wifi", move || {
         // ShellExecute (Windows' network list, for a password) wants COM.
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(

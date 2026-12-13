@@ -203,7 +203,7 @@ pub enum StatsCmd {
 /// in `msg::STATS`.
 pub fn spawn() -> Sender<StatsCmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || run(rx));
+    crate::named("stats", move || run(rx));
     tx
 }
 

@@ -61,7 +61,7 @@ pub enum Cmd {
 
 pub fn spawn() -> Sender<Cmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
+    crate::named("bluetooth", move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

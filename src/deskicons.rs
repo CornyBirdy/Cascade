@@ -289,7 +289,7 @@ unsafe fn load() -> Vec<Item> {
 pub fn watch() {
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
-    std::thread::spawn(|| unsafe {
+    crate::named("desktop watcher", || unsafe {
         // Names, and what sorting and hiding go by: attributes, size, date.
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
