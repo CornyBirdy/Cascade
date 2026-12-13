@@ -10,6 +10,11 @@
 //! copied while it was running (text and pictures), kept in memory only.
 //! Windows says when the clipboard changes (`record`); nothing is polled,
 //! and copies an app marks as private (password managers) are skipped.
+//!
+//! Text can be pinned (the pin by an item, or P): pinned items stay at the
+//! top, through Clear all and restarts. Windows has no way for another app
+//! to pin in its own history, so Cascade keeps its pins itself, in
+//! `clip-pins.txt` next to its settings.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -52,6 +57,8 @@ pub struct Clip {
     /// The text, on one line (or what it is, for anything else).
     pub text: String,
     pub kind: Kind,
+    /// One of Cascade's pins (see `pins`).
+    pub pinned: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -79,6 +86,8 @@ pub enum ClipCmd {
     /// Put the item back on the clipboard; posts `msg::CLIP_PASTE` when it's there.
     Paste(String),
     Delete(String),
+    /// Pin the item, or unpin it if it's a pin.
+    Pin(String),
     Clear,
 }
 
@@ -110,6 +119,14 @@ fn run(rx: Receiver<ClipCmd>) {
                 record();
                 continue;
             }
+            ClipCmd::Paste(id) if pin_id(&id).is_some() => {
+                let text = pin_id(&id).and_then(|i| pins().get(i).cloned());
+                if let Some(t) = &text {
+                    copy(t);
+                }
+                msg::post(msg::CLIP_PASTE, text.is_some() as usize, 0);
+                continue;
+            }
             ClipCmd::Paste(id) if own_id(&id).is_some() => {
                 let ok = own_id(&id).is_some_and(paste_own);
                 msg::post(msg::CLIP_PASTE, ok as usize, 0);
@@ -121,6 +138,31 @@ fn run(rx: Receiver<ClipCmd>) {
                 });
                 msg::post(msg::CLIP_PASTE, ok as usize, 0);
                 continue;
+            }
+            ClipCmd::Pin(id) | ClipCmd::Delete(id) if pin_id(&id).is_some() => {
+                if let Some(i) = pin_id(&id) {
+                    let mut list = pins();
+                    if i < list.len() {
+                        list.remove(i);
+                        save_pins(&list);
+                    }
+                }
+            }
+            ClipCmd::Pin(id) => {
+                let text = match own_id(&id) {
+                    Some(n) => own().iter().find(|c| c.n == n).and_then(|c| match &c.data {
+                        OwnData::Text(t) => Some(t.clone()),
+                        OwnData::Picture(_) => None,
+                    }),
+                    None => find(&id).and_then(|item| full_text(&item)),
+                };
+                if let Some(t) = text.filter(|t| !t.trim().is_empty()) {
+                    let mut list = pins();
+                    list.retain(|p| *p != t);
+                    list.insert(0, t);
+                    list.truncate(MAX);
+                    save_pins(&list);
+                }
             }
             ClipCmd::Delete(id) => {
                 if let Some(n) = own_id(&id) {
@@ -152,7 +194,7 @@ fn run(rx: Receiver<ClipCmd>) {
             _ => (own_clips(), Vec::new()),
         };
         items = list;
-        send(clips);
+        send(with_pins(clips));
     }
 }
 
@@ -175,10 +217,107 @@ fn read() -> Result<(Clips, Vec<(String, ClipboardHistoryItem)>)> {
         let Ok(item) = list.GetAt(i) else { continue };
         let Ok(id) = item.Id() else { continue };
         let (kind, text) = item.Content().map(|c| describe(&c)).unwrap_or((Kind::Other, String::new()));
-        clips.push(Clip { id: id.to_string(), text, kind });
+        clips.push(Clip { id: id.to_string(), text, kind, pinned: false });
         items.push((id.to_string(), item));
     }
     Ok((Clips { state: State::Ready, items: clips }, items))
+}
+
+// ------------------------------------------------------------- Pins --
+
+/// Pinned text, most recently pinned first (read from the file once).
+static PINS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+fn pins_path() -> std::path::PathBuf {
+    crate::config::dir().join("clip-pins.txt")
+}
+
+/// The pins (a copy).
+fn pins() -> Vec<String> {
+    let mut g = PINS.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| std::fs::read_to_string(pins_path()).map(|s| parse_pins(&s)).unwrap_or_default()).clone()
+}
+
+fn save_pins(list: &[String]) {
+    *PINS.lock().unwrap_or_else(|e| e.into_inner()) = Some(list.to_vec());
+    let _ = std::fs::write(pins_path(), write_pins(list));
+}
+
+/// One pin a line, its line breaks and backslashes escaped.
+fn write_pins(list: &[String]) -> String {
+    let mut out = String::new();
+    for t in list {
+        for c in t.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                c => out.push(c),
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_pins(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in s.lines().filter(|l| !l.is_empty()) {
+        let (mut t, mut esc) = (String::new(), false);
+        for c in line.chars() {
+            if esc {
+                t.push(match c {
+                    'n' => '\n',
+                    'r' => '\r',
+                    c => c,
+                });
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else {
+                t.push(c);
+            }
+        }
+        out.push(t);
+    }
+    out.truncate(MAX);
+    out
+}
+
+fn pin_id(id: &str) -> Option<usize> {
+    id.strip_prefix("pin:")?.parse().ok()
+}
+
+/// The pins on top of a list from the history (which then leaves out the
+/// text that's pinned).
+fn with_pins(mut clips: Clips) -> Clips {
+    if clips.state != State::Ready {
+        return clips;
+    }
+    let pins = pins();
+    if pins.is_empty() {
+        return clips;
+    }
+    let lines: Vec<String> = pins.iter().map(|t| one_line(t)).collect();
+    clips.items.retain(|c| !(c.kind == Kind::Text && lines.contains(&c.text)));
+    let mut items: Vec<Clip> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Clip { id: format!("pin:{i}"), text, kind: Kind::Text, pinned: true })
+        .collect();
+    items.append(&mut clips.items);
+    items.truncate(MAX + pins.len().min(MAX));
+    clips.items = items;
+    clips
+}
+
+/// A history item's text in full (for pinning).
+fn full_text(item: &ClipboardHistoryItem) -> Option<String> {
+    let c = item.Content().ok()?;
+    if !c.Contains(&StandardDataFormats::Text().ok()?).unwrap_or(false) {
+        return None;
+    }
+    Some(c.GetTextAsync().ok()?.get().ok()?.to_string())
 }
 
 // ------------------------------------------------- Cascade's own history --
@@ -212,8 +351,10 @@ fn own_id(id: &str) -> Option<u64> {
 }
 
 fn own_clips() -> Clips {
-    let items =
-        own().iter().map(|c| Clip { id: format!("cascade:{}", c.n), text: c.text.clone(), kind: c.kind }).collect();
+    let items = own()
+        .iter()
+        .map(|c| Clip { id: format!("cascade:{}", c.n), text: c.text.clone(), kind: c.kind, pinned: false })
+        .collect();
     Clips { state: State::Ready, items }
 }
 
@@ -402,6 +543,8 @@ fn one_line(text: &str) -> String {
 pub enum Action {
     Paste(String),
     Delete(String),
+    /// Pin it, or unpin it.
+    Pin(String),
     Clear,
     /// Open Windows' clipboard settings (to turn history on).
     Settings,
@@ -414,6 +557,7 @@ pub enum Action {
 enum Hit {
     Item(usize),
     Delete(usize),
+    Pin(usize),
     Clear,
     Button,
 }
@@ -544,7 +688,18 @@ impl ClipMenu {
         if row >= VISIBLE || i >= self.clips.items.len() {
             return None;
         }
-        Some(if lx > W - PAD - 36.0 { Hit::Delete(i) } else { Hit::Item(i) })
+        Some(if lx > W - PAD - 36.0 {
+            Hit::Delete(i)
+        } else if lx > W - PAD - 64.0 && self.can_pin(i) {
+            Hit::Pin(i)
+        } else {
+            Hit::Item(i)
+        })
+    }
+
+    /// Whether item `i` has a pin (text does; pins have one to unpin).
+    fn can_pin(&self, i: usize) -> bool {
+        self.clips.items.get(i).is_some_and(|c| c.pinned || c.kind == Kind::Text)
     }
 
     pub fn on_move(&mut self, x: i32, y: i32) {
@@ -560,7 +715,7 @@ impl ClipMenu {
             }
         }
         let hit = self.hit(x, y);
-        if let Some(Hit::Item(i) | Hit::Delete(i)) = hit {
+        if let Some(Hit::Item(i) | Hit::Delete(i) | Hit::Pin(i)) = hit {
             self.sel = Some(i);
         }
         if hit != self.hovered {
@@ -583,6 +738,7 @@ impl ClipMenu {
         match self.hit(x, y)? {
             Hit::Item(i) => self.id_at(i).map(Action::Paste),
             Hit::Delete(i) => self.id_at(i).map(Action::Delete),
+            Hit::Pin(i) => self.id_at(i).map(Action::Pin),
             Hit::Clear => Some(Action::Clear),
             Hit::Button if self.clips.state == State::Off => Some(Action::Settings),
             Hit::Button => Some(Action::Windows),
@@ -617,6 +773,8 @@ impl ClipMenu {
                 }
             }
             VK_DELETE => return self.sel.and_then(|i| self.id_at(i)).map(Action::Delete),
+            // P pins (or unpins) the highlighted item.
+            VK_P => return self.sel.filter(|&i| self.can_pin(i)).and_then(|i| self.id_at(i)).map(Action::Pin),
             _ if n == 0 => {}
             VK_UP => self.select(self.sel.map_or(n - 1, |i| (i + n - 1) % n)),
             VK_DOWN | VK_TAB => self.select(self.sel.map_or(0, |i| (i + 1) % n)),
@@ -723,7 +881,16 @@ impl ClipMenu {
                 }
                 let dim = if clip.kind == Kind::Text { 0.92 } else { 0.6 };
                 let tx = PAD + 26.0;
-                p.text_wrap(&clip.text, &f.small, tx, ry + 7.0, W - tx - PAD - 40.0, ROW - 12.0, Color::white(dim));
+                p.text_wrap(&clip.text, &f.small, tx, ry + 7.0, W - tx - PAD - 68.0, ROW - 12.0, Color::white(dim));
+                // The pin: always there on a pinned item, on the highlighted one otherwise.
+                if clip.pinned || (self.sel == Some(i) && clip.kind == Kind::Text) {
+                    let (cx, cy) = (W - PAD - 48.0, ry + ROW / 2.0);
+                    if self.hovered == Some(Hit::Pin(i)) {
+                        p.circle(cx, cy, 12.0, Color::white(0.12));
+                    }
+                    let c = if clip.pinned { theme::accent() } else { Color::white(0.75) };
+                    pin_icon(&p, cx, cy, clip.pinned, c);
+                }
                 if self.sel == Some(i) {
                     // The x that takes it out of the history.
                     let (cx, cy) = (W - PAD - 18.0, ry + ROW / 2.0);
@@ -752,6 +919,18 @@ impl ClipMenu {
         }
         shown
     }
+}
+
+/// A push pin centred on (cx, cy), filled when `on`: a round head on a
+/// short body, its needle pointing down and to the left.
+fn pin_icon(p: &crate::gfx::Painter, cx: f32, cy: f32, on: bool, c: Color) {
+    let (hx, hy) = (cx + 1.5, cy - 1.5);
+    if on {
+        p.circle(hx, hy, 3.6, c);
+    } else {
+        p.stroke_circle(hx, hy, 3.6, c, 1.3);
+    }
+    p.line(hx - 2.6, hy + 2.6, cx - 4.5, cy + 4.5, c, 1.4);
 }
 
 /// Puts `text` on the clipboard (a search answer picked in Start).
@@ -791,5 +970,11 @@ mod tests {
     fn previews_fit_on_a_line() {
         assert_eq!(one_line("  hello\r\n\tworld  again "), "hello world again");
         assert!(one_line(&"word ".repeat(200)).len() <= 310);
+    }
+
+    #[test]
+    fn pins_survive_the_file() {
+        let list = vec!["two\nlines".to_string(), "back\\slash \\n".to_string(), "plain".to_string()];
+        assert_eq!(parse_pins(&write_pins(&list)), list);
     }
 }

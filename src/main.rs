@@ -106,6 +106,7 @@ mod update;
 mod usage;
 mod vdesk;
 mod viewer;
+mod viewzoom;
 mod wallpaper;
 mod weather;
 mod widgets;
