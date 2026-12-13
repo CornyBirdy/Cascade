@@ -12,15 +12,16 @@ Features agreed on but not built yet. Tick them off (and move the notes to `CHAN
 
 - [ ] **Pin syncing:** follow Windows' own pinned-taskbar folder (`%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar`), so *Pin to taskbar* anywhere in Windows pins to Cascade. Bring the existing pins in on first run.
 - [ ] **Jump lists:** right-click an app for its recent and frequent files and its own tasks (*New incognito window* and the like).
-- [ ] **More on the right-click menu:** Run as administrator, Open file location, Properties.
-- [ ] **File search in Start:** find documents through Windows' search index, not only apps, sums, commands and the web.
 - [ ] **Start from the Windows setup on first run:** alignment, auto-hide, seconds on the clock and pins as they were on Windows' taskbar.
 
 ## Following Windows' settings
 
 - [ ] **Animation and transparency switches:** when animations or transparency effects are turned off in Windows, Cascade's go off too. Text size follows Windows' text-size setting.
-- [ ] **Do Not Disturb:** Cascade's own pop-ups (USB devices, charger, updates) stay quiet while it's on, and Controls gets a button for it.
 - [ ] **Narrator and keyboard access:** Cascade's taskbar, Start menu and panels can be read by screen readers and reached from the keyboard. The largest job here.
+
+## Planned: game features (a separate package)
+
+Game capture and clipping, in the spirit of Segra: instant replay and clips with a hotkey, a small clip library with trimming, and a light overlay. Like other heavy extras it is meant to be its own package, so Cascade stays debloated, and lives inside Cascade until then. Not built yet; Win+Alt+R screen recording already exists.
 
 ## Parked: live-service widgets (for the plugin idea)
 
