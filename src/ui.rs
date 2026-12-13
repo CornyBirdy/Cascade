@@ -3871,7 +3871,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
