@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Added**
+- **Start search finds more** (untested on Windows): besides apps, tools, settings and answers, typing a name now also offers the **files you opened lately** whose names match (from Windows' Recent list, up to three, under the settings), on top of the files and folders it already finds by name. **Typed paths open in Files:** `C:\Users\you\Documents`, `D:/games`, `\\nas\share`, `~\Downloads` or `%APPDATA%` shows the folder (or file) at the top of the list, and Enter opens it in Files. End a folder with a slash to list what's inside it, or stop part way through a name to see the folders and files that start that way. File lookups wait for a short pause in typing and are dropped when you type on, so a search never piles up behind the next key, and a folder of a million files can't hold it up (only the first few thousand entries are looked at). Two new switches in Settings > Start menu > What Start shows: **Files in search** (turn off to stop name searches for files and folders; typed paths still open) and **Recent files in search**.
+
 ## 2026-12-12
 
 **Added**
