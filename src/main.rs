@@ -16,6 +16,7 @@ mod banner;
 mod brightness;
 mod bulkrename;
 mod bt;
+mod capture;
 mod calendar;
 mod clipboard;
 mod config;
@@ -221,6 +222,8 @@ pub mod msg {
     pub const EJECT_DONE: u32 = WM_APP + 58;
     /// The widgets panel's Recycle Bin, recent files, drives and battery (a boxed `panelinfo::Info`).
     pub const PANEL_INFO: u32 = WM_APP + 59;
+    /// Game clips' helper said something (a boxed `(capture::Event, String)`: the event and the game).
+    pub const CAPTURE: u32 = WM_APP + 60;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -329,6 +332,11 @@ fn main() {
     }
     if let Some(file) = after("--notepad") {
         apps::notepad::run(file);
+        return;
+    }
+    // Game clips' capture helper, for one game (see `capture::helper`).
+    if let Some(i) = args.iter().position(|a| a == "--capture") {
+        capture::helper::run(&args[i + 1..]);
         return;
     }
     if let Some(file) = after("--player") {

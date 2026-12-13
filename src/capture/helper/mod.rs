@@ -1,0 +1,247 @@
+//! The capture helper: `cascade.exe --capture <pid> <window> <name>`, a
+//! process of its own that Cascade starts when a game comes to the front and
+//! that ends when the game does (or when Cascade closes its input). It keeps
+//! the last `clips_seconds` of the game in memory, the picture already
+//! encoded on the graphics card and every app's sound as plain samples, and
+//! writes them to an MP4 when told `clip`.
+//!
+//! It talks to Cascade over its standard input and output, one line each way:
+//! in, `clip` and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`
+//! and `error <text>`.
+
+mod audio;
+mod clip;
+mod encode;
+mod video;
+
+use std::collections::VecDeque;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{CloseHandle, HWND, WAIT_OBJECT_0};
+use windows::Win32::Media::MediaFoundation::{MFShutdown, MFStartup, MFSTARTUP_FULL, MF_VERSION};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+use super::settings::Settings;
+use crate::config;
+
+/// 100 ns units a second (Media Foundation's clock).
+pub(crate) const SECOND: i64 = 10_000_000;
+/// Sound is kept as 48 kHz 16-bit stereo.
+pub(crate) const RATE: u32 = 48_000;
+
+/// Says a line to Cascade.
+pub(crate) fn say(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+/// The clock everything is timed on: QPC, in 100 ns units.
+pub(crate) fn now() -> i64 {
+    crate::recorder::hns(crate::recorder::qpc())
+}
+
+/// An encoded piece of the picture.
+#[derive(Clone)]
+pub(crate) struct Packet {
+    pub time: i64,
+    pub dur: i64,
+    pub key: bool,
+    pub data: Arc<[u8]>,
+}
+
+/// What the picture is, for writing it to a file.
+#[derive(Clone, Default)]
+pub(crate) struct Format {
+    /// "h264", "hevc" or "av1".
+    pub codec: String,
+    pub w: u32,
+    pub h: u32,
+    pub fps: u32,
+    pub bitrate: u32,
+    /// The codec's parameter sets (MF_MT_MPEG_SEQUENCE_HEADER).
+    pub header: Vec<u8>,
+}
+
+/// A few milliseconds of one source's sound.
+#[derive(Clone)]
+pub(crate) struct Chunk {
+    pub time: i64,
+    /// Interleaved stereo samples at `RATE`.
+    pub pcm: Arc<[i16]>,
+}
+
+pub(crate) struct Track {
+    /// "Game", "Microphone", or the app's name.
+    pub name: String,
+    pub chunks: VecDeque<Chunk>,
+    pub bytes: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct VideoRing {
+    pub format: Option<Format>,
+    pub packets: VecDeque<Packet>,
+    pub bytes: usize,
+}
+
+pub(crate) struct Shared {
+    pub video: Mutex<VideoRing>,
+    pub tracks: Mutex<Vec<Track>>,
+    pub stop: AtomicBool,
+    pub settings: Settings,
+    /// How long the ring keeps, with a little over for the keyframe before it.
+    pub keep: i64,
+    pub cap: usize,
+    pub game_pid: u32,
+    pub game_name: String,
+}
+
+impl Shared {
+    /// Adds a packet and lets the oldest go: past `keep`, or over the memory limit.
+    pub fn push_video(&self, p: Packet) {
+        let audio = self.tracks.lock().map(|t| t.iter().map(|t| t.bytes).sum::<usize>()).unwrap_or(0);
+        let mut v = self.video.lock().unwrap_or_else(|e| e.into_inner());
+        v.bytes += p.data.len();
+        let newest = p.time;
+        v.packets.push_back(p);
+        loop {
+            let too_old = v.packets.front().is_some_and(|f| newest - f.time > self.keep);
+            let too_big = v.bytes + audio > self.cap && v.packets.len() > 1;
+            if !(too_old || too_big) {
+                break;
+            }
+            // Drop up to the next keyframe, so the ring always starts on one.
+            let Some(first) = v.packets.pop_front() else { break };
+            v.bytes -= first.data.len();
+            while v.packets.front().is_some_and(|f| !f.key) {
+                let f = v.packets.pop_front().unwrap();
+                v.bytes -= f.data.len();
+            }
+        }
+    }
+
+    /// Adds sound to track `i`, letting what's older than the ring go.
+    pub fn push_sound(&self, i: usize, c: Chunk) {
+        let mut t = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(track) = t.get_mut(i) else { return };
+        let newest = c.time;
+        track.bytes += c.pcm.len() * 2;
+        track.chunks.push_back(c);
+        while track.chunks.front().is_some_and(|f| newest - f.time > self.keep + SECOND) {
+            let f = track.chunks.pop_front().unwrap();
+            track.bytes -= f.pcm.len() * 2;
+        }
+    }
+
+    /// Adds a track, returning its place (or the "Other apps" one when full).
+    pub fn add_track(&self, name: &str) -> usize {
+        const MOST: usize = 9; // Game, Microphone and up to 7 apps, or 8 apps.
+        let mut t = self.tracks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = t.iter().position(|t| t.name == name) {
+            return i;
+        }
+        let name = if t.len() + 1 >= MOST { "Other apps" } else { name };
+        if let Some(i) = t.iter().position(|t| t.name == name) {
+            return i;
+        }
+        t.push(Track { name: name.to_string(), chunks: VecDeque::new(), bytes: 0 });
+        t.len() - 1
+    }
+}
+
+/// `--capture <pid> <window> <name>`.
+pub fn run(args: &[String]) {
+    let pid = args.first().and_then(|a| a.parse::<u32>().ok()).unwrap_or(0);
+    let hwnd = HWND(args.get(1).and_then(|a| a.parse::<isize>().ok()).unwrap_or(0) as *mut _);
+    let name = args.get(2).cloned().unwrap_or_else(|| "Game".into());
+    if pid == 0 || hwnd.0.is_null() {
+        say("error Nothing to record");
+        return;
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+            say("error Windows' video encoder couldn't start");
+            return;
+        }
+    }
+    let settings = config::Config::load().clips;
+    let shared = Arc::new(Shared {
+        video: Mutex::new(VideoRing::default()),
+        tracks: Mutex::new(Vec::new()),
+        stop: AtomicBool::new(false),
+        keep: (settings.seconds as i64 + 3) * SECOND,
+        cap: settings.ram_mb as usize * 1024 * 1024,
+        settings,
+        game_pid: pid,
+        game_name: name,
+    });
+    config::log(&format!("capture: recording {} (process {pid})", shared.game_name));
+
+    let v = shared.clone();
+    let window = hwnd.0 as isize;
+    let video = std::thread::spawn(move || video::run(&v, HWND(window as *mut _)));
+    let a = shared.clone();
+    let audio = std::thread::spawn(move || audio::run(&a));
+
+    // Cascade's lines, read on a thread so the game can be watched here too.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line.trim().to_string()).is_err() {
+                return;
+            }
+        }
+        let _ = tx.send("quit".into());
+    });
+
+    let game = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() };
+    let mut gone: Option<Instant> = None;
+    let mut writing: Option<std::thread::JoinHandle<()>> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(cmd) if cmd == "quit" => break,
+            Ok(cmd) if cmd == "clip" => {
+                if writing.as_ref().is_some_and(|w| !w.is_finished()) {
+                    continue; // one at a time
+                }
+                let s = shared.clone();
+                writing = Some(std::thread::spawn(move || clip::save(&s)));
+            }
+            Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        // The game closed: stay a little, so a clip of how it ended can still be saved.
+        let exited = game.is_some_and(|h| unsafe { WaitForSingleObject(h, 0) } == WAIT_OBJECT_0);
+        if exited && gone.is_none() {
+            gone = Some(Instant::now());
+        }
+        if gone.is_some_and(|t| t.elapsed() > Duration::from_secs(15)) {
+            break;
+        }
+    }
+    if let Some(w) = writing {
+        let _ = w.join();
+    }
+    shared.stop.store(true, Ordering::Release);
+    let _ = video.join();
+    let _ = audio.join();
+    if let Some(h) = game {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+    unsafe {
+        let _ = MFShutdown();
+    }
+    config::log("capture: stopped");
+}

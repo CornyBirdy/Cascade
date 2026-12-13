@@ -719,10 +719,13 @@ pub enum Art {
     Files,
     /// Task View: the windows flying into their cards, and back.
     TaskView,
+    /// Game clips: a game's picture with a clip being saved off it.
+    Clips,
 }
 
 /// Which shelf a feature sits on.
-pub const CATEGORIES: [&str; 5] = ["Windows & desktop", "Taskbar & Start", "Notch", "Productivity", "Sound & devices"];
+pub const CATEGORIES: [&str; 6] =
+    ["Windows & desktop", "Taskbar & Start", "Notch", "Productivity", "Sound & devices", "Gaming"];
 
 pub struct Card {
     /// The setting it switches (or, with `on` empty, the button it presses).
@@ -752,7 +755,7 @@ const fn card(
 
 use crate::settings::page;
 
-pub const FEATURES: [Card; 22] = [
+pub const FEATURES: [Card; 23] = [
     card(
         "super_drag",
         "Super drag",
@@ -919,6 +922,15 @@ pub const FEATURES: [Card; 22] = [
         &["Lives under Bluetooth & devices"],
         page::DEVICES,
         Art::Pen,
+    ),
+    card(
+        "clips",
+        "Game clips",
+        "Keeps the last minute of a game; a key or the notch saves it as a clip, every app's sound on its own track.",
+        5,
+        &["Uses the graphics card's encoder", "Idle until a game starts"],
+        page::GAMING,
+        Art::Clips,
     ),
     card(
         "mouse_match",
@@ -1922,6 +1934,21 @@ pub fn art(
             }
             for i in 0..4 {
                 p.rrect(x + w * 0.76, y + h * (0.3 + 0.1 * i as f32), w * 0.05, h * 0.06, 1.0, Color::white(0.25));
+            }
+        }
+        Art::Clips => {
+            wallpaper(p, x, y, w, h, wall, tone);
+            // The game, and the notch saying a clip was saved.
+            p.rrect(x + w * 0.12, y + h * 0.2, w * 0.76, h * 0.62, 4.0, Color(0.1, 0.12, 0.16, 1.0));
+            p.polygon(
+                &[(x + w * 0.12, y + h * 0.82), (x + w * 0.38, y + h * 0.5), (x + w * 0.56, y + h * 0.66), (x + w * 0.88, y + h * 0.42), (x + w * 0.88, y + h * 0.82)],
+                Color::white(0.12),
+            );
+            p.rrect(x + w * 0.34, y + h * 0.06, w * 0.32, h * 0.12, h * 0.06, Color(0.02, 0.02, 0.03, 1.0));
+            p.circle(x + w * 0.39, y + h * 0.12, h * 0.025, Color(1.0, 0.27, 0.23, 1.0));
+            p.rrect(x + w * 0.43, y + h * 0.105, w * 0.18, h * 0.03, 1.0, Color::white(0.6));
+            for i in 0..4 {
+                p.rrect(x + w * (0.2 + 0.16 * i as f32), y + h * 0.86, w * 0.12, h * 0.06, 2.0, if i == 3 { accent } else { Color::white(0.25) });
             }
         }
         Art::Screens => {

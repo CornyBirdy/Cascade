@@ -12,7 +12,7 @@ pub fn take_first_run() -> bool {
     FIRST_RUN.swap(false, std::sync::atomic::Ordering::Relaxed)
 }
 
-const DEFAULT: &str = "\
+pub(crate) const DEFAULT: &str = "\
 # Cascade config. Edit, save, then right-click the notch or tray icon > Reload config.
 
 # ---- Look ----
@@ -451,6 +451,41 @@ weather_click = panel
 # Used when weather_click = custom. {q} becomes e.g. \"weather Sydney\".
 weather_url =
 
+# ---- Game clips ----
+# Keeps the last moments of a game in memory while you play, and saves them
+# as a clip when you press clips_key (or click the notch). Off: nothing of it
+# runs. Uses the graphics card's own video encoder.
+clips = false
+clips_key = Alt+F10
+# Seconds the replay keeps (15 to 300), and the most memory it may use (MB).
+clips_seconds = 60
+clips_ram_mb = 1024
+# small, balanced or high.
+clips_quality = balanced
+# hevc, h264 or av1 (the next one down if the graphics card can't).
+clips_codec = hevc
+# 30, 60 or 120.
+clips_fps = 60
+# game (the game's own size), 1440, 1080 or 720.
+clips_resolution = game
+# all: every app that plays sound is a track of its own (you pick later which
+# to keep); game_mic: only the game and the microphone; picked: only the apps
+# in clips_audio_include. clips_audio_exclude is never recorded.
+clips_audio = all
+clips_audio_include =
+clips_audio_exclude =
+clips_mic = false
+# Games installed by Steam, Epic, GOG, EA, Ubisoft and Battle.net count as games.
+clips_launchers = true
+# More programs to treat as games, and programs never to record (exe names).
+clips_games =
+clips_blocked =
+# Where clips go. Empty: Videos\\Cascade Clips.
+clips_folder =
+# Notch pop-ups: all, clips (clips and problems only) or none.
+clips_popups = all
+clips_cursor = false
+
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).
 update_check = true
@@ -679,6 +714,8 @@ pub struct Config {
     pub max_fps: u32,
     pub perf_log: bool,
     pub priority: String,
+    /// Game clips (`clips`, `clips_*`; see `capture::settings`).
+    pub clips: crate::capture::settings::Settings,
 }
 
 impl Default for Config {
@@ -866,6 +903,7 @@ impl Default for Config {
             max_fps: 144,
             perf_log: false,
             priority: "high".into(),
+            clips: Default::default(),
         }
     }
 }
@@ -1257,6 +1295,7 @@ impl Config {
                 "max_fps" => set_u(&mut c.max_fps, 15.0, 500.0),
                 "perf_log" => set_b(&mut c.perf_log),
                 "priority" if matches!(v, "high" | "above_normal" | "normal") => c.priority = v.into(),
+                k if k == "clips" || k.starts_with("clips_") => c.clips.set(k, v),
                 _ => {}
             }
         }
@@ -1477,6 +1516,7 @@ impl Config {
             "max_fps" => self.max_fps.to_string(),
             "perf_log" => b(self.perf_log),
             "priority" => self.priority.clone(),
+            k if k == "clips" || k.starts_with("clips_") => self.clips.get(k),
             _ => String::new(),
         }
     }

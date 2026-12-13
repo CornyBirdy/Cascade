@@ -358,6 +358,7 @@ thread_local! {
 /// pointer precision" however the setting itself is named.
 fn aliases(key: &str) -> &'static str {
     match key {
+        "pg_clips" | "clips" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -511,6 +512,7 @@ enum Unit {
     Count,
     Seconds,
     Db,
+    Mb,
 }
 
 #[derive(Clone)]
@@ -2197,6 +2199,52 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_gpu_windowed", "Optimisations for windowed games", "Lower latency for games in a window or borderless.", Toggle),
             row("win_gpu_vrr", "Variable refresh rate", "G-Sync / FreeSync for games that don't turn it on themselves.", Toggle),
             row("win_gpu_autohdr", "Auto HDR", "Brighter colour for older games on an HDR screen.", Toggle),
+            // Cascade's game clips (see `capture`), on a page of their own in the tree.
+            heading("h_clips", "Game clips"),
+            row(
+                "clips",
+                "Game clips",
+                "Keeps the last moments of a game in memory while you play; a key or the notch saves them as a clip. Off, nothing of it runs.",
+                Toggle,
+            ),
+            row("clips_key", "Save a clip", "The shortcut, while a game is recording (Alt+F10, Ctrl+Shift+S, F8...).", Text { secret: false }),
+            row("clips_seconds", "Clip length", "How much of the game is kept, ready to save.", slider(15.0, 300.0, 15.0, Unit::Seconds)),
+            row("clips_quality", "Quality", "Higher looks better and makes bigger files.", Choice(&[("small", "Small"), ("balanced", "Balanced"), ("high", "High")])),
+            row(
+                "clips_codec",
+                "Video format",
+                "HEVC makes smaller files than H.264; AV1 smaller still (newer graphics cards). Falls back if the card can't.",
+                Choice(&[("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1")]),
+            ),
+            row("clips_fps", "Frame rate", "", Choice(&[("30", "30"), ("60", "60"), ("120", "120")])),
+            row(
+                "clips_resolution",
+                "Resolution",
+                "The game's own, or smaller (kept in proportion).",
+                Choice(&[("game", "Game's"), ("1440", "1440p"), ("1080", "1080p"), ("720", "720p")]),
+            ),
+            row("clips_ram_mb", "Memory limit", "The most the kept moments may take (60 s is about 300 MB).", slider(256.0, 4096.0, 256.0, Unit::Mb)),
+            row("clips_cursor", "Show the pointer", "Draw the mouse pointer into clips.", Toggle),
+            row(
+                "clips_audio",
+                "Record sound from",
+                "Every app gets a track of its own (keep or mute each one later), or only the game and your microphone, or only apps you pick.",
+                Choice(&[("all", "Every app"), ("game_mic", "Game and mic"), ("picked", "Picked apps")]),
+            ),
+            row("clips_mic", "Microphone", "Your default microphone, as a track of its own.", Toggle),
+            row("clips_audio_include", "Apps to record", "App or program names, separated by commas (Discord, Spotify).", Text { secret: false }),
+            row("clips_audio_exclude", "Never record", "App or program names, separated by commas.", Text { secret: false }),
+            row("clips_launchers", "Find games by themselves", "Games installed by Steam, Epic, GOG, EA, Ubisoft and the Xbox app, and games Windows knows.", Toggle),
+            row("clips_games", "More games", "Programs to treat as games (exe names, separated by commas).", Text { secret: false }),
+            row("clips_blocked", "Never record these", "Programs never to record, even if they look like games.", Text { secret: false }),
+            row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips (a folder per game).", Text { secret: false }),
+            row("clips_open", "Clips folder", "", Button("Open")),
+            row(
+                "clips_popups",
+                "Notch pop-ups",
+                "Recording started, clip saved and problems; or only clips and problems.",
+                Choice(&[("all", "All"), ("clips", "Clips only"), ("none", "None")]),
+            ),
         ],
         page::POWER => vec![
             row("win_battery", "Battery", "This PC's battery.", Note),
@@ -2423,6 +2471,9 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     }
     match (section, key) {
         (page::MOTION, "motion_cards") => on("animations"),
+        (page::GAMING, "clips_audio_include") => on("clips") && get("clips_audio") == "picked",
+        (page::GAMING, "clips_audio_exclude") => on("clips") && get("clips_audio") != "game_mic",
+        (page::GAMING, k) if k.starts_with("clips_") => on("clips"),
         (page::MOTION, "login_look" | "login_unlock" | "login_try") => on("animations") && on("login_animation"),
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
@@ -2618,6 +2669,7 @@ fn fmt(v: f32, unit: Unit) -> String {
         Unit::Count => format!("{v:.0}"),
         Unit::Seconds => format!("{v:.0} s"),
         Unit::Db => format!("{v:.0} dB"),
+        Unit::Mb => format!("{v:.0} MB"),
     }
 }
 
@@ -6236,6 +6288,11 @@ impl Settings {
             }
             "login_try" => {
                 crate::intro::play_now(&get("login_style"));
+                Some(None)
+            }
+            "clips_open" => {
+                let s = crate::capture::settings::Settings { folder: get("clips_folder"), ..Default::default() };
+                crate::shell::open(&s.folder().to_string_lossy());
                 Some(None)
             }
             "lock_try" => {

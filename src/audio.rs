@@ -261,7 +261,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Activated_Impl {
 }
 
 /// Closes an event handle when it goes.
-struct Event(HANDLE);
+pub(crate) struct Event(HANDLE);
 
 impl Drop for Event {
     fn drop(&mut self) {
@@ -273,7 +273,7 @@ impl Drop for Event {
 
 /// What process `pid` and the ones it started play, whatever the output
 /// (Windows 10 2004 and later). Asked for as 48 kHz stereo floats.
-unsafe fn app_client(pid: u32) -> Result<(IAudioClient, Format, Event)> {
+pub(crate) unsafe fn app_client(pid: u32) -> Result<(IAudioClient, Format, Event)> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
@@ -376,7 +376,7 @@ fn source_process(aumid: &str) -> Option<u32> {
 }
 
 /// Every process: (id, parent, exe name in lower case).
-fn processes() -> Vec<(u32, u32, String)> {
+pub(crate) fn processes() -> Vec<(u32, u32, String)> {
     let mut out = Vec::new();
     unsafe {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
