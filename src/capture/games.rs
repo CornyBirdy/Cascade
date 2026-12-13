@@ -80,7 +80,7 @@ impl Games {
             return false;
         }
         let lower = path.to_ascii_lowercase();
-        self.known.iter().any(|k| *k == lower) || self.roots.iter().any(|r| lower.starts_with(r.as_str()))
+        self.known.contains(&lower) || self.roots.iter().any(|r| lower.starts_with(r.as_str()))
     }
 
     /// How many places were found (for the log).
