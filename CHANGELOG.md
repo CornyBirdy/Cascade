@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Added**
+- **Quiet hours** (untested on Windows): Do not disturb now holds everything Cascade would pop up, not only toasts: notification pop-ups, USB plug-in alerts in the notch, calendar reminders and the charger note. Notifications still go in the widgets panel's list. When it ends, the newest held pop-up shows and the notch says how much was held ("Held while quiet: 3 notifications, ..."). New in Settings > System > Notifications: **Quiet hours** (a schedule: 20:00 to 7:00, 22:00 to 6:00, work hours 9 to 17 and others, or only when you turn it on) and **Quiet while an app is fullscreen** (off by default). Turning Do not disturb off during a scheduled period ends that period only; the schedule comes back with the next one. Search finds it by "quiet hours", "focus assist" or "dnd".
+- **A second row of quick toggles in the notch's Controls** (untested on Windows), for what Windows' quick settings have that Cascade's lacked: **VPN** (lists your Windows VPN connections, click one to connect or disconnect; Add a VPN opens the connection wizard), **Project** (PC screen only, Duplicate, Extend, Second screen only: Win+P's menu is Explorer's, so it was missing as the shell) and **Access** (Magnifier, Narrator, On-screen keyboard). Bluetooth, Wi-Fi, Airplane, Hotspot, Night light and Do not disturb were already there. Cast and Nearby sharing aren't done: Cast is Explorer's flyout with no switch to call, and Cascade has its own Quick Share.
+
 ## 2026-12-12
 
 **Added**

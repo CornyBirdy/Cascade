@@ -346,6 +346,8 @@ pub const PAGES: &[Page] = &[
     ]),
     part("pg_notifications", "Notifications", "Do not disturb, app notifications and their sounds", 0xEA8F, "pg_system", &[
         "win_dnd",
+        "win_dnd_schedule",
+        "win_dnd_fullscreen",
         "win_toasts",
         "win_notif_sounds",
         "win_notif_lock",
