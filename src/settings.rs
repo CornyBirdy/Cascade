@@ -1726,7 +1726,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "desktop_osd",
                 "Desktop switch pop-up",
-                "Your desktops in the middle of the screen for a moment as you switch between them.",
+                "Your desktops pop out of the notch for a moment as you switch between them.",
                 Toggle,
             ),
             row(

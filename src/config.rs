@@ -142,6 +142,11 @@ snap_drag = true
 # Snapped windows glide into place, and the snap preview and layouts ease in
 # and out. Off (or Windows' Animation effects off), they jump.
 snap_animation = true
+# Pop-ups that look like the notch's (the snap layouts under a maximise
+# button, notifications, the desktop switch) grow out of their edge as the
+# notch does, and shrink back into it. Off (or Windows' Animation effects
+# off), they're simply there.
+popup_animation = true
 # Task View (Win+Tab): the windows fly out of their places into their cards
 # as it opens, and back as it closes, over a dim behind it. Off (or
 # Windows' Animation effects off), it just fades in.
@@ -353,7 +358,7 @@ shortcut_win_v = true
 shortcut_win_tab = true
 # Win+R: Cascade's own Run box in place of Windows' (folders open in Files).
 run_box = true
-# Show your desktops in the middle of the screen for a moment as you switch
+# Your desktops pop out of the notch for a moment as you switch
 # between them (Ctrl+Win+Left/Right), the one you're on lit.
 desktop_osd = true
 # Where the Start menu opens: auto (follows the taskbar), center or left.
@@ -539,6 +544,7 @@ pub struct Config {
     pub tablet_keys: Vec<String>,
     pub snap_drag: bool,
     pub snap_animation: bool,
+    pub popup_animation: bool,
     pub task_view_animation: bool,
     pub ducker: bool,
     pub ducker_trigger: String,
@@ -729,6 +735,7 @@ impl Default for Config {
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
             snap_drag: true,
             snap_animation: true,
+            popup_animation: true,
             task_view_animation: true,
             ducker: false,
             ducker_trigger: "Discord".into(),
@@ -1107,6 +1114,7 @@ impl Config {
                 }
                 "snap_drag" => set_b(&mut c.snap_drag),
                 "snap_animation" => set_b(&mut c.snap_animation),
+                "popup_animation" => set_b(&mut c.popup_animation),
                 "task_view_animation" => set_b(&mut c.task_view_animation),
                 "ducker" => set_b(&mut c.ducker),
                 "ducker_trigger" => c.ducker_trigger = v.trim_matches('"').to_string(),
@@ -1337,6 +1345,7 @@ impl Config {
             }
             "snap_drag" => b(self.snap_drag),
             "snap_animation" => b(self.snap_animation),
+            "popup_animation" => b(self.popup_animation),
             "task_view_animation" => b(self.task_view_animation),
             "ducker" => b(self.ducker),
             "ducker_trigger" => self.ducker_trigger.clone(),
