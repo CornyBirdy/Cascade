@@ -11,8 +11,11 @@
 //!
 //! An edge another screen sits against (a portrait screen beside a wide one,
 //! say) catches the pointer a little further in, since the pointer runs on
-//! to the next screen instead of stopping there. Cascade's own windows
-//! (Settings, Files, the apps) snap the same way as everyone else's.
+//! to the next screen instead of stopping there, and only once the pointer
+//! has stayed there a moment: one dragged slowly across to the next screen
+//! goes straight through (Windows would hold it at that edge; `Unsnag` lets
+//! it on). Cascade's own windows (Settings, Files, the apps) snap the same
+//! way as everyone else's.
 //!
 //! Dragged up to the top of the screen, Windows 11's snap layouts drop down
 //! from there: halves, thirds, two thirds and one, a wide middle, a half and
@@ -30,12 +33,15 @@
 //! (and stops the moment the button is let go); nothing runs otherwise.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -97,7 +103,9 @@ fn saved_docking() -> bool {
 /// catch it there: only a quick flick gets through to the next screen.
 /// Cascade snaps windows itself in shell mode (with a wider catch at such
 /// edges), so Windows' snapping by moving is switched off while it does
-/// (`on`), and the pointer runs straight on. Off again: back as saved.
+/// (`on`). That alone didn't free the pointer (`Unsnag` does, during each
+/// drag), but Windows' snapping mustn't fight Cascade's. Off again: back as
+/// saved.
 fn take_over_docking(on: bool) {
     if on == TOOK_DOCKING.load(Ordering::Relaxed) {
         return;
@@ -117,6 +125,99 @@ fn take_over_docking(on: bool) {
         config::log(&format!("snap: Windows' own snapping by moving back as saved (now {:?})", docking()));
     }
 }
+
+/// Pointer moves let through to the next screen during this drag (`Unsnag`).
+static LET_THROUGH: AtomicU32 = AtomicU32::new(0);
+
+/// While a window is dragged slowly over an edge another screen sits
+/// against, Windows still holds the pointer there (its snapping by moving
+/// being off isn't enough: the hold belongs to its window arranging, which
+/// also pulls maximised windows out when they're dragged), and only a quick
+/// flick gets through. For the length of a drag only, a low-level mouse hook
+/// watches where each move is headed: a move that would take the pointer onto
+/// another screen puts it there (`SetCursorPos`, which Windows doesn't hold)
+/// instead of leaving Windows to stop it at the edge. Moves within a screen,
+/// moves into a gap between screens and moves made by other programs are left
+/// alone. The hook has a thread of its own that does nothing but wait for
+/// moves, so the pointer is never held up waiting on it.
+struct Unsnag {
+    thread: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Unsnag {
+    fn start() -> Option<Unsnag> {
+        LET_THROUGH.store(0, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || unsafe {
+            // Every move waits on it: it goes first.
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+            let mut m = MSG::default();
+            // Makes its message queue, so it can be told to stop.
+            let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(unsnag_proc), None, 0).ok();
+            let _ = tx.send(hook.is_some().then(|| GetCurrentThreadId()));
+            let Some(hook) = hook else { return };
+            // The hook is called from in here, as the mouse moves.
+            while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+                DispatchMessageW(&m);
+            }
+            let _ = UnhookWindowsHookEx(hook);
+        });
+        match rx.recv() {
+            Ok(Some(thread)) => Some(Unsnag { thread, handle: Some(handle) }),
+            _ => {
+                let _ = handle.join();
+                config::log("snap: the mouse hook that lets the pointer across screens could not be installed");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Unsnag {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Where the pointer at `from` should be put for a move headed to `to`: there,
+/// if it's on another screen; None to leave the move to Windows.
+fn across(from: POINT, to: POINT) -> Option<POINT> {
+    let (a, b) =
+        unsafe { (MonitorFromPoint(from, MONITOR_DEFAULTTONULL), MonitorFromPoint(to, MONITOR_DEFAULTTONULL)) };
+    (!b.is_invalid() && a != b).then_some(to)
+}
+
+unsafe extern "system" fn unsnag_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wp.0 == WM_MOUSEMOVE as usize && lp.0 != 0 {
+        let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        // `pt` is where the move is headed, before Windows holds it at an edge.
+        let injected = info.flags & LLMHF_INJECTED != 0;
+        let mut now = POINT::default();
+        if !injected && GetCursorPos(&mut now).is_ok() {
+            if let Some(to) = across(now, info.pt) {
+                if SetCursorPos(to.x, to.y).is_ok() {
+                    LET_THROUGH.fetch_add(1, Ordering::Relaxed);
+                    // This move is done: Windows mustn't stop it at the edge.
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    CallNextHookEx(None, code, wp, lp)
+}
+
+/// How long the pointer must stay at an edge another screen sits against
+/// before it counts as at it: a pointer crossing slowly to the next screen
+/// passes through the wider catch there, and mustn't light up a snap on its
+/// way (or be dropped into one if the button's let go on the way through).
+const SHARED_DWELL: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Where a window dropped at the pointer goes.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -405,18 +506,38 @@ const CORNER: f32 = 0.18;
 /// so a strip a little wider catches it as it slows down at the edge.
 const SHARED_EDGE: f32 = 10.0;
 
-/// How near each edge of screen `m` (left, top, right, bottom; px) counts as
-/// at it, beside the pointer at `p`: a little wider where another screen
-/// sits against it.
-fn bands(p: POINT, m: RECT, k: f32) -> [i32; 4] {
-    let wide = ((SHARED_EDGE * k).round() as i32).max(EDGE);
+/// Which edges of screen `m` (left, top, right, bottom) another screen sits
+/// against, beside the pointer at `p`.
+fn shared_edges(p: POINT, m: RECT) -> [bool; 4] {
     let beyond = [
         POINT { x: m.left - 1, y: p.y },
         POINT { x: p.x, y: m.top - 1 },
         POINT { x: m.right, y: p.y },
         POINT { x: p.x, y: m.bottom },
     ];
-    beyond.map(|q| if unsafe { MonitorFromPoint(q, MONITOR_DEFAULTTONULL) }.is_invalid() { EDGE } else { wide })
+    beyond.map(|q| !unsafe { MonitorFromPoint(q, MONITOR_DEFAULTTONULL) }.is_invalid())
+}
+
+/// How near each edge (left, top, right, bottom; px) counts as at it, at
+/// scale `k`: a little wider where another screen sits against it (`shared`).
+fn bands(shared: [bool; 4], k: f32) -> [i32; 4] {
+    let wide = ((SHARED_EDGE * k).round() as i32).max(EDGE);
+    shared.map(|s| if s { wide } else { EDGE })
+}
+
+/// `band` with the edges other screens sit against left out (never at them).
+fn outer_bands(band: [i32; 4], shared: [bool; 4]) -> [i32; 4] {
+    std::array::from_fn(|i| if shared[i] { -1 } else { band[i] })
+}
+
+/// The zone for the pointer at `p` on screen `m` (all of it), and whether it
+/// comes only from an edge another screen sits against (it then counts only
+/// once the pointer has stayed there, `SHARED_DWELL`).
+fn edge_zone(p: POINT, m: RECT) -> Option<(Zone, bool)> {
+    let shared = shared_edges(p, m);
+    let band = bands(shared, scale_of(m));
+    let zone = zone_at(p, m, band)?;
+    Some((zone, zone_at(p, m, outer_bands(band, shared)) != Some(zone)))
 }
 
 /// The zone for the pointer at `p` on a screen `m` (all of it), with `band`
@@ -733,6 +854,10 @@ pub fn on_start(window: HWND) {
         // for a window that wasn't maximised).
         let mut armed = !began_zoomed;
         let mut zone: Option<(Zone, RECT)> = None;
+        // The zone at an edge another screen sits against, and since when.
+        let mut at_shared: Option<(Zone, std::time::Instant)> = None;
+        // The pointer runs on over edges between screens, at any speed.
+        let unsnag = Unsnag::start();
         let mut strip: Option<Strip> = None;
         let mut strip_on = false;
         let mut preview = Preview::default();
@@ -767,8 +892,24 @@ pub fn on_start(window: HWND) {
             unsafe {
                 let _ = GetCursorPos(&mut p);
             }
-            let mut now = screen_at(p)
-                .and_then(|(m, work)| zone_at(p, m, bands(p, m, scale_of(m))).map(|z| (z, target(z, work))));
+            let found =
+                screen_at(p).and_then(|(m, work)| edge_zone(p, m).map(|(z, shared)| (z, target(z, work), shared)));
+            // At an edge another screen sits against, the zone counts once
+            // the pointer has stayed: on its way across, it doesn't.
+            let rested = match found {
+                Some((z, _, true)) => {
+                    let since = match at_shared {
+                        Some((was, t)) if was == z => t,
+                        _ => at_shared.insert((z, std::time::Instant::now())).1,
+                    };
+                    since.elapsed() >= SHARED_DWELL
+                }
+                _ => {
+                    at_shared = None;
+                    true
+                }
+            };
+            let mut now = found.filter(|_| rested).map(|(z, r, _)| (z, r));
             // Near the top, away from the corners: the layouts drop down, and
             // stay while the pointer's over them.
             let mut near_top = false;
@@ -796,12 +937,17 @@ pub fn on_start(window: HWND) {
                 }
             }
             if !armed {
-                armed = now.is_none() && !near_top;
+                armed = found.is_none() && now.is_none() && !near_top;
                 now = None;
             }
             zone = now;
             preview.tick(zone.map(|z| z.1), crate::shellmode::visible_rect(w), dt, animate);
             std::thread::sleep(pause);
+        }
+        drop(unsnag);
+        let through = LET_THROUGH.swap(0, Ordering::Relaxed);
+        if through > 0 {
+            config::log(&format!("snap: let the pointer across to another screen {through} time(s) in that drag"));
         }
         drop(strip);
         preview.hide();
@@ -900,6 +1046,13 @@ mod tests {
         assert_eq!(shared(1932, 300), Some(Zone::TopHalf));
         assert_eq!(shared(1932, 900), Some(Zone::BottomHalf));
         assert_eq!(shared(1940, 1200), None);
+        // Leaving out the shared edge: nothing there, the outer edges still count.
+        let outer = outer_bands([15, EDGE, EDGE, EDGE], [true, false, false, false]);
+        assert_eq!(zone_at(POINT { x: 1920, y: 300 }, m, outer), None);
+        assert_eq!(zone_at(POINT { x: 1932, y: 900 }, m, outer), None);
+        assert_eq!(zone_at(POINT { x: 2999, y: 300 }, m, outer), Some(Zone::TopHalf));
+        assert_eq!(zone_at(POINT { x: 1920, y: -420 }, m, outer), Some(Zone::TopLeft));
+        assert_eq!(bands([true, false, false, true], 1.5), [15, EDGE, EDGE, 15]);
         let work = RECT { left: 1920, top: -420, right: 3000, bottom: 1452 };
         assert_eq!(target(Zone::TopHalf, work), RECT { left: 1920, top: -420, right: 3000, bottom: 516 });
         assert_eq!(target(Zone::BottomHalf, work), RECT { left: 1920, top: 516, right: 3000, bottom: 1452 });
