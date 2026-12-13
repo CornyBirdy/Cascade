@@ -1933,6 +1933,9 @@ impl App {
                 }
             }
         }
+        // Minimised windows only go into a button when there's a taskbar
+        // to hear of it: only then is their picture held as they go.
+        crate::minanim::set_docked(hooks_wanted && self.cfg.dock);
         // Windows appearing and going: the shell tells us about top-level
         // windows only.
         if hooks_wanted && !self.shell_hooked {
@@ -3045,6 +3048,11 @@ impl App {
                 let rect = std::iter::once(&self.dock).chain(self.screens.iter()).find_map(|d| d.min_rect(info.hwnd));
                 if let Some(r) = rect {
                     info.rc = r;
+                    // Going in: Windows waits for this answer before it hides
+                    // the window, so its picture can be up before it goes.
+                    if !crate::minanim::windows_animates() {
+                        crate::minanim::hold_now(info.hwnd);
+                    }
                     return Some(LRESULT(1));
                 }
                 return Some(LRESULT(0));
@@ -4146,12 +4154,11 @@ impl App {
         // Its taskbar button takes it in (or lets it out).
         if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
             let into = event == EVENT_SYSTEM_MINIMIZESTART;
-            self.dock.on_minimize(hwnd, into);
-            for d in &mut self.screens {
-                d.on_minimize(hwnd, into);
-            }
             // Into its button where Windows won't show it going; out of it
             // always (Windows doesn't animate a restore for its shell).
+            // Started before the taskbars hear of it, so it isn't kept
+            // waiting while they redraw.
+            let mut played = false;
             if !into || !crate::minanim::windows_animates() {
                 let button = self.button_of(hwnd);
                 // Where it sits when it's out (as the restore begins it may
@@ -4159,7 +4166,16 @@ impl App {
                 let place = crate::minanim::normal_rect(hwnd);
                 if let (Some(button), Some(place)) = (button, place) {
                     crate::minanim::play(hwnd, place, button, into);
+                    played = true;
                 }
+            }
+            if into && !played {
+                // Its picture, held up as it went (see `minanim::hold`), goes.
+                crate::minanim::let_go(hwnd);
+            }
+            self.dock.on_minimize(hwnd, into);
+            for d in &mut self.screens {
+                d.on_minimize(hwnd, into);
             }
         }
         // A window was minimised: Windows may leave a stub of it on the screen;

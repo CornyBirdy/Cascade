@@ -58,6 +58,7 @@ mod menu;
 mod netstate;
 mod mft;
 mod minanim;
+mod mingpu;
 mod minmath;
 mod minpaint;
 mod mixer;
