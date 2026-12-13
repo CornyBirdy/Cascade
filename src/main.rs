@@ -67,6 +67,7 @@ mod notifications;
 mod nvml;
 mod openwith;
 mod pomodoro;
+mod prevpane;
 mod preview;
 mod priority;
 mod quickmenu;

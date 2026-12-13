@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > Updates > What's new opens the list.
 
+## 2026-12-13
+
+**Added**
+- **Files' preview pane** (untested on Windows): Alt+P (or View > Show > Preview pane) shows what's inside the file picked on the right, as Explorer's does. It uses Windows' own preview handlers (text, pictures, PDF, Office and anything an app has added one for), run in their own process, so a broken handler can't take Files down. A plain text file with no handler shows its first lines; anything else falls back to the details pane's picture and facts. It's one or the other as in Explorer: Alt+Shift+P is the details pane, and the choice is remembered. The preview lets go of its file before a rename or delete, so it can't hold it open.
+- **Ctrl+Shift+T brings back a closed Files tab** (untested on Windows): the last ten closed are kept, newest first.
+
 ## 2026-12-12
 
 **Added**
