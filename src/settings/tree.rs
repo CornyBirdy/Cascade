@@ -172,6 +172,8 @@ pub const PAGES: &[Page] = &[
         "start_show_tools",
         "start_tools_place",
         "start_search_tools",
+        "start_search_files",
+        "start_search_recent",
         "start_columns",
         "start_pinned_rows",
         "start_height",
