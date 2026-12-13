@@ -516,7 +516,7 @@ impl Widgets {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             cards: Vec::new(),
             columns: 1,
             max_h: f32::MAX,

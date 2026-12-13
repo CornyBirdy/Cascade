@@ -43,7 +43,7 @@ use crate::deskosd::{self, DeskOsd};
 use crate::desktops::{self, Desktops};
 use crate::devices::{self, Device};
 use crate::dock::{self, Dock, Hot as DockHot};
-use crate::gfx::{Align, Color, Edge, Gfx, Layer, Painter};
+use crate::gfx::{Align, Color, Edge, Fonts, Gfx, Layer, Painter};
 use crate::helper;
 use crate::icons::{self, IconResult};
 use crate::ics::{self, DAY};
@@ -192,6 +192,8 @@ enum PeekKind {
     Device,
     /// The charger was plugged in or out (`App::power`).
     Power,
+    /// Game clips: recording started, a clip saved, or a problem (`App::cap_note`).
+    Capture,
 }
 
 /// The surfaces `perf_log` times.
@@ -261,6 +263,24 @@ impl Perf {
 }
 
 /// A USB device being announced in the notch.
+/// What a game clips pop-up says.
+#[derive(Clone, Copy, PartialEq)]
+enum CapKind {
+    Recording,
+    Saved,
+    Problem,
+}
+
+struct CapNote {
+    kind: CapKind,
+    text: String,
+    /// The clip, for Play.
+    path: Option<std::path::PathBuf>,
+    /// The pointer is on the pop-up.
+    hot: bool,
+    ms: u32,
+}
+
 struct DeviceNote {
     device: Device,
     /// The serial port it got, once Windows says.
@@ -508,6 +528,9 @@ struct App {
     autoplay: Option<crate::autoplay::Prompt>,
     /// Snap layouts under a maximise button (see `snapflyout`), made when first wanted.
     snapfly: Option<crate::snapflyout::Flyout>,
+    /// Snap layouts at the top of the screen while a window is dragged there
+    /// (see `snapdrag`), made when first wanted.
+    snapstrip: Option<crate::snapdrag::Strip>,
     /// Shell mode: the emoji panel (made the first time it's opened), the
     /// window it types into, and what it's about to type.
     emoji: Option<crate::emoji::EmojiPanel>,
@@ -570,6 +593,11 @@ struct App {
     lens_on: bool,
     /// The USB device the notch is announcing.
     device: Option<DeviceNote>,
+    /// Game clips (see `capture`): the watcher, what its pop-up says, and
+    /// whether that pop-up may show over a fullscreen game (or with the notch off).
+    capture: crate::capture::Watch,
+    cap_note: Option<CapNote>,
+    cap_peek: bool,
     /// Files being dragged over a taskbar app: (taskbar, app, since when,
     /// whether its window was brought up).
     drag: Option<(usize, usize, Instant, bool)>,
@@ -1064,6 +1092,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     d.rename_selected();
                 }
             });
+            return LRESULT(0);
+        }
+        msg::CAPTURE => {
+            let b = Box::from_raw(lp.0 as *mut (crate::capture::Event, String));
+            let (e, game) = *b;
+            with_app(move |a| a.on_capture(e, game));
             return LRESULT(0);
         }
         msg::NOTE => {
@@ -1643,6 +1677,7 @@ impl App {
             banner: None,
             autoplay: None,
             snapfly: None,
+            snapstrip: None,
             emoji: None,
             deskicons: None,
             emoji_target: HWND::default(),
@@ -1671,6 +1706,9 @@ impl App {
             message: String::new(),
             message_color: theme::accent(),
             device: None,
+            capture: crate::capture::Watch::new(hwnd),
+            cap_note: None,
+            cap_peek: false,
             drag: None,
             desks: desktops::read(),
             events: Vec::new(),
@@ -1718,6 +1756,7 @@ impl App {
         }
         shell::ensure_shortcuts();
         crate::winset::start();
+        self.capture.configure(&self.cfg.clips);
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -1933,6 +1972,9 @@ impl App {
                 }
             }
         }
+        // Minimised windows only go into a button when there's a taskbar
+        // to hear of it: only then is their picture held as they go.
+        crate::minanim::set_docked(hooks_wanted && self.cfg.dock);
         // Windows appearing and going: the shell tells us about top-level
         // windows only.
         if hooks_wanted && !self.shell_hooked {
@@ -1975,12 +2017,15 @@ impl App {
         if let Some(f) = &mut self.snapfly {
             f.pop.configure();
         }
+        if let Some(s) = &mut self.snapstrip {
+            s.pop.configure();
+        }
         self.deskosd.configure();
         if let Some(b) = &mut self.banner {
             b.configure();
         }
         if let Some(p) = &mut self.autoplay {
-            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+            p.configure();
         }
         if let Some(e) = &mut self.emoji {
             e.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
@@ -2408,14 +2453,13 @@ impl App {
             else {
                 return;
             };
-            let mut p = crate::autoplay::Prompt::new(hwnd, backdrop);
-            p.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-            self.autoplay = Some(p);
+            self.autoplay = Some(crate::autoplay::Prompt::new(hwnd, backdrop));
         }
         let work = shell::work_area_of(self.dock.monitor());
         let k = self.dock.k();
+        let (anchor, from) = self.pop_anchor(work);
         if let Some(p) = &mut self.autoplay {
-            p.show(info, work, k);
+            p.show(info, anchor, k, from / k.max(0.1));
         }
     }
 
@@ -2452,6 +2496,46 @@ impl App {
         }
         if let Some(f) = &mut self.snapfly {
             f.show(w, button);
+        }
+    }
+
+    /// The snap layouts a window dragged to the top of a screen asks for (see
+    /// `snapdrag`): out of the notch when it's on that screen, else out of
+    /// the middle of the screen's top.
+    fn sync_snap_strip(&mut self) {
+        let want = crate::snapdrag::wanted();
+        if want.is_none() && self.snapstrip.is_none() {
+            return;
+        }
+        if self.snapstrip.is_none() {
+            // Click-through: the window being dragged keeps the mouse.
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            self.snapstrip = Some(crate::snapdrag::Strip::new(hwnd, backdrop));
+        }
+        let (anchor, from_w) = match want {
+            Some(w) => {
+                let (a, from) = self.pop_anchor(w.work);
+                if a.edge == Edge::Top {
+                    (a, from)
+                } else {
+                    // A notch at the bottom: the layouts still drop from the top.
+                    let centre = (w.work.left + w.work.right) / 2;
+                    let flush =
+                        unsafe { MonitorFromPoint(POINT { x: centre, y: w.work.top - 1 }, MONITOR_DEFAULTTONULL) }
+                            .is_invalid();
+                    let span = (w.work.left, w.work.right);
+                    (crate::notchpop::Anchor { edge: Edge::Top, centre, line: w.work.top, span, flush }, 0.0)
+                }
+            }
+            None => (crate::notchpop::Anchor { edge: Edge::Top, centre: 0, line: 0, span: (0, 0), flush: false }, 0.0),
+        };
+        if let Some(s) = &mut self.snapstrip {
+            s.show(want, anchor, from_w / want.map_or(1.0, |w| w.k).max(0.1));
         }
     }
 
@@ -2592,6 +2676,10 @@ impl App {
     /// A shortcut Cascade answers as the shell (see `shellmode::on_hotkey`).
     fn on_hotkey(&mut self, id: i32) {
         use shellmode::Hotkey;
+        if id == crate::capture::HOTKEY_ID {
+            self.capture.clip();
+            return;
+        }
         match shellmode::on_hotkey(id) {
             Some(Hotkey::Search | Hotkey::Start) if self.cfg.launcher => self.toggle_launcher(),
             Some(Hotkey::Snip) => crate::snip::start(self.instance, false),
@@ -2748,7 +2836,9 @@ impl App {
             View::Peek if matches!(self.peek, Some(PeekKind::Message | PeekKind::Power)) => {
                 (iw + 190.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
-            View::Peek if self.peek == Some(PeekKind::Device) => (iw + 250.0, ih + 12.0, (ih + 12.0) * 0.4),
+            View::Peek if matches!(self.peek, Some(PeekKind::Device | PeekKind::Capture)) => {
+                (iw + 250.0, ih + 12.0, (ih + 12.0) * 0.4)
+            }
             View::Peek => (iw + 110.0, ih + 12.0, (ih + 12.0) * 0.4),
             // Every tab is as wide, so the tab bar under them holds still.
             View::Expanded => match self.mode {
@@ -2775,8 +2865,9 @@ impl App {
             self.wifi_open = false;
             self.bt_open = false;
         }
-        let visible = (self.cfg.notch || self.summoned)
-            && !(self.cfg.hide_in_fullscreen && self.fullscreen && !self.cfg.notch_fullscreen);
+        // A game clips pop-up shows even over a fullscreen game, or with the notch off.
+        let visible = (self.cfg.notch || self.summoned || self.cap_peek)
+            && (self.cap_peek || !(self.cfg.hide_in_fullscreen && self.fullscreen && !self.cfg.notch_fullscreen));
         if visible != self.shown {
             self.shown = visible;
             unsafe {
@@ -2894,7 +2985,7 @@ impl App {
         let value = match kind {
             PeekKind::Volume => self.vol.0,
             PeekKind::Brightness => self.brightness as f32 / 100.0,
-            PeekKind::Timer | PeekKind::Message | PeekKind::Device | PeekKind::Power => 0.0,
+            PeekKind::Timer | PeekKind::Message | PeekKind::Device | PeekKind::Power | PeekKind::Capture => 0.0,
         };
         let again = self.peek == Some(kind) && self.view == View::Peek;
         if self.peek != Some(kind) {
@@ -2906,6 +2997,7 @@ impl App {
             let ms = match kind {
                 PeekKind::Timer | PeekKind::Message | PeekKind::Power => 4000,
                 PeekKind::Device => 6000,
+                PeekKind::Capture => self.cap_note.as_ref().map_or(4000, |n| n.ms),
                 _ => PEEK_MS,
             };
             SetTimer(Some(self.hwnd), TIMER_PEEK, ms, None);
@@ -3045,6 +3137,11 @@ impl App {
                 let rect = std::iter::once(&self.dock).chain(self.screens.iter()).find_map(|d| d.min_rect(info.hwnd));
                 if let Some(r) = rect {
                     info.rc = r;
+                    // Going in: Windows waits for this answer before it hides
+                    // the window, so its picture can be up before it goes.
+                    if !crate::minanim::windows_animates() {
+                        crate::minanim::hold_now(info.hwnd);
+                    }
                     return Some(LRESULT(1));
                 }
                 return Some(LRESULT(0));
@@ -3249,6 +3346,7 @@ impl App {
                     self.show_snap_flyout(w, button);
                 }
             }
+            m if m == crate::snapdrag::strip_msg() => self.sync_snap_strip(),
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -3539,6 +3637,54 @@ impl App {
         self.device.as_ref().is_some_and(|d| d.removed)
     }
 
+    /// Game clips' helper said something: the notch says it (see `capture`).
+    fn on_capture(&mut self, e: crate::capture::Event, game: String) {
+        use crate::capture::Event;
+        self.capture.on_event(&e);
+        let popups = self.cfg.clips.popups.clone();
+        if popups == "none" {
+            return;
+        }
+        let note = match e {
+            Event::Started { .. } if popups == "all" => {
+                let text = format!("Recording {game} \u{2014} {} s ready to save", self.cfg.clips.seconds);
+                // Not something just asked for: it waits for Quiet hours to end.
+                if self.quiet() {
+                    self.hold_line(format!("Recording {game}"));
+                    return;
+                }
+                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+            }
+            Event::Saved { secs, path } => {
+                CapNote { kind: CapKind::Saved, text: format!("Clip saved \u{2014} {secs} s"), path: Some(path), hot: false, ms: 4000 }
+            }
+            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 6000 },
+            _ => return,
+        };
+        self.cap_note = Some(note);
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
+    /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
+    fn open_capture_note(&mut self, n: &CapNote) {
+        match (n.kind, &n.path) {
+            (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--player", &path.to_string_lossy()]),
+            _ => {
+                if let Some(page) = crate::settings::tree::by_key("pg_clips") {
+                    msg::post(msg::OPEN_SETTINGS_AT, page + 1, 0);
+                }
+            }
+        }
+    }
+
     /// Cascade started late with Windows (see `shell::hint_late_autostart`).
     fn on_late_autostart(&mut self) {
         let text = "Cascade can start sooner \u{2014} right-click the taskbar";
@@ -3643,6 +3789,17 @@ impl App {
                 self.tracking = TrackMouseEvent(&mut t).is_ok();
             }
             let _ = KillTimer(Some(self.hwnd), TIMER_COLLAPSE);
+            if self.peek == Some(PeekKind::Capture) && !self.expanded {
+                // A clip pop-up stays while pointed at, to be clicked.
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+                if let Some(n) = &mut self.cap_note {
+                    if !n.hot {
+                        n.hot = true;
+                        self.dirty = true;
+                    }
+                }
+                return;
+            }
             if self.peek == Some(PeekKind::Device) && !self.expanded {
                 // A device pop-up stays while pointed at, to be clicked.
                 let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
@@ -3673,6 +3830,16 @@ impl App {
     fn on_mouse_leave(&mut self) {
         self.tracking = false;
         if self.dragging.is_some() {
+            return;
+        }
+        if self.peek == Some(PeekKind::Capture) && !self.expanded {
+            if let Some(n) = &mut self.cap_note {
+                n.hot = false;
+            }
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_PEEK, 2500, None);
+            }
+            self.dirty = true;
             return;
         }
         if self.peek == Some(PeekKind::Device) && !self.expanded {
@@ -3791,6 +3958,15 @@ impl App {
             unsafe {
                 let _ = ReleaseCapture();
             }
+            return;
+        }
+        if self.peek == Some(PeekKind::Capture) && !self.expanded {
+            if let Some(n) = self.cap_note.take() {
+                self.open_capture_note(&n);
+            }
+            self.cap_peek = false;
+            self.peek = None;
+            self.retarget();
             return;
         }
         if self.peek == Some(PeekKind::Device) && !self.expanded {
@@ -3982,6 +4158,8 @@ impl App {
                 if self.peek == Some(PeekKind::Device) {
                     self.device = None;
                 }
+                self.cap_note = None;
+                self.cap_peek = false;
                 self.peek = None;
                 self.retarget();
             }
@@ -4133,6 +4311,7 @@ impl App {
         }
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
+            self.capture.on_foreground(hwnd);
         }
         // A window began moving: in shell mode, it can be snapped by dragging it to an edge.
         if event == EVENT_SYSTEM_MOVESIZESTART {
@@ -4146,12 +4325,11 @@ impl App {
         // Its taskbar button takes it in (or lets it out).
         if event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
             let into = event == EVENT_SYSTEM_MINIMIZESTART;
-            self.dock.on_minimize(hwnd, into);
-            for d in &mut self.screens {
-                d.on_minimize(hwnd, into);
-            }
             // Into its button where Windows won't show it going; out of it
             // always (Windows doesn't animate a restore for its shell).
+            // Started before the taskbars hear of it, so it isn't kept
+            // waiting while they redraw.
+            let mut played = false;
             if !into || !crate::minanim::windows_animates() {
                 let button = self.button_of(hwnd);
                 // Where it sits when it's out (as the restore begins it may
@@ -4159,7 +4337,16 @@ impl App {
                 let place = crate::minanim::normal_rect(hwnd);
                 if let (Some(button), Some(place)) = (button, place) {
                     crate::minanim::play(hwnd, place, button, into);
+                    played = true;
                 }
+            }
+            if into && !played {
+                // Its picture, held up as it went (see `minanim::hold`), goes.
+                crate::minanim::let_go(hwnd);
+            }
+            self.dock.on_minimize(hwnd, into);
+            for d in &mut self.screens {
+                d.on_minimize(hwnd, into);
             }
         }
         // A window was minimised: Windows may leave a stub of it on the screen;
@@ -4487,6 +4674,7 @@ impl App {
             crate::priority::boost_ui_thread(&self.cfg.priority);
         }
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
+        self.capture.configure(&self.cfg.clips);
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
         theme::set_accent(&self.cfg.accent, self.cfg.accent_glass);
@@ -5079,6 +5267,9 @@ impl App {
                 WM_LBUTTONDOWN => {
                     let (x, y) = lparam_xy(lp);
                     self.dock_mut(di).on_down(x, y);
+                    // A press puts the previews away until the pointer moves
+                    // on (see `Dock::quiet`): none still on its way may come.
+                    let _ = KillTimer(Some(dock), TIMER_PREVIEW_SHOW);
                 }
                 WM_LBUTTONUP => {
                     let (x, y) = lparam_xy(lp);
@@ -6476,7 +6667,7 @@ impl App {
     fn schedule_preview(&mut self, di: usize) {
         let d = self.dock_ref(di);
         let dock = d.hwnd;
-        let has_windows = d.hovered_app().is_some_and(|i| !d.apps[i].windows.is_empty());
+        let has_windows = d.hovered_app().is_some_and(|i| !d.apps[i].windows.is_empty()) && !d.hushed();
         unsafe {
             if has_windows {
                 if self.preview_dock != di {
@@ -6496,7 +6687,7 @@ impl App {
 
     fn show_preview(&mut self) {
         let d = self.dock_ref(self.preview_dock);
-        let Some(i) = d.hovered_app() else { return };
+        let Some(i) = d.hovered_app().filter(|_| !d.hushed()) else { return };
         let app = &d.apps[i];
         if app.windows.is_empty() {
             return;
@@ -6606,6 +6797,7 @@ impl App {
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
             || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
             || self.snapfly.as_ref().is_some_and(|f| f.wants_frame())
+            || self.snapstrip.as_ref().is_some_and(|s| s.wants_frame())
             || self.emoji.as_ref().is_some_and(|e| e.wants_frame())
             || self.deskicons.as_ref().is_some_and(|d| d.dirty)
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
@@ -6772,6 +6964,10 @@ impl App {
         if let Some(f) = self.snapfly.as_mut().filter(|f| f.wants_frame()) {
             fast |= f.step(dt);
             let _ = f.render(&mut self.gfx);
+        }
+        if let Some(s) = self.snapstrip.as_mut().filter(|s| s.wants_frame()) {
+            fast |= s.step(dt);
+            let _ = s.render(&mut self.gfx);
         }
         if let Some(e) = self.emoji.as_mut().filter(|e| e.wants_frame()) {
             fast |= e.step(dt);
@@ -7048,6 +7244,7 @@ impl App {
                         self.draw_timer_peek(&p, alpha)
                     }
                     View::Peek if self.peek == Some(PeekKind::Device) => self.draw_device_peek(&p, alpha),
+                    View::Peek if self.peek == Some(PeekKind::Capture) => self.draw_capture_peek(&p, alpha),
                     View::Peek if self.peek == Some(PeekKind::Power) => self.draw_power_peek(&p, alpha),
                     View::Peek => {
                         self.draw_level_row(&p, self.origin + 16.0, th / 2.0, tw - 32.0, self.peek, alpha);
@@ -7341,6 +7538,43 @@ impl App {
 
     /// A USB device plugged in: a plug, its name (and serial port), and what
     /// clicking opens; or that it was unplugged.
+    /// Game clips: a red dot while recording, a tick for a saved clip, a
+    /// warning for a problem; the line; and Play or Settings to click.
+    fn draw_capture_peek(&self, p: &Painter, alpha: f32) {
+        let Some(n) = &self.cap_note else { return };
+        let (tw, th, _) = self.size_of(View::Peek);
+        let ox = self.origin;
+        let cy = th / 2.0;
+        let x = ox + 22.0;
+        match n.kind {
+            CapKind::Recording => p.circle(x, cy, 6.0, Color(1.0, 0.27, 0.23, alpha)),
+            CapKind::Saved => {
+                let c = GREEN.alpha(alpha);
+                p.line(x - 6.0, cy, x - 2.0, cy + 4.5, c, 2.2);
+                p.line(x - 2.0, cy + 4.5, x + 6.0, cy - 5.0, c, 2.2);
+            }
+            CapKind::Problem => {
+                p.circle(x, cy, 7.0, Color(1.0, 0.7, 0.2, alpha));
+                p.text("!", &self.gfx.fonts.small, x - 7.0, cy - 7.0, 14.0, 14.0, Align::Center, Color(0.1, 0.1, 0.1, alpha));
+            }
+        }
+        let fonts = &self.gfx.fonts;
+        let action = match n.kind {
+            CapKind::Saved if n.path.is_some() => Some("Play"),
+            CapKind::Problem => Some("Settings"),
+            _ => None,
+        };
+        let chip_w = action.map_or(0.0, |a| self.gfx.measure(a, &fonts.small) + 22.0);
+        let text_w = tw - 34.0 - 14.0 - if chip_w > 0.0 { chip_w + 8.0 } else { 0.0 };
+        p.text(&n.text, &fonts.label, ox + 36.0, 0.0, text_w, th, Align::Left, Color::white(0.95 * alpha));
+        if let Some(a) = action {
+            let (cx, ch) = (ox + tw - 14.0 - chip_w, 24.0);
+            let bg = if n.hot { theme::accent_hover() } else { theme::accent() };
+            p.rrect(cx, cy - ch / 2.0, chip_w, ch, ch / 2.0, bg.alpha(alpha));
+            p.text(a, &fonts.small, cx, cy - ch / 2.0, chip_w, ch, Align::Center, Color::white(alpha));
+        }
+    }
+
     fn draw_device_peek(&self, p: &Painter, alpha: f32) {
         let Some(d) = &self.device else { return };
         let (tw, th, _) = self.size_of(View::Peek);
@@ -7379,11 +7613,13 @@ impl App {
         let white = Color::white(0.95 * alpha);
         let (value, dim, shown) = match kind {
             Some(PeekKind::Brightness) => {
-                sun(p, x + 9.0, cy, 18.0, white);
+                fluent(p, &self.gfx.fonts, glyphs::BRIGHTNESS, x + 9.0, cy, 16.0, white, || {
+                    sun(p, x + 9.0, cy, 18.0, white)
+                });
                 (self.brightness as f32 / 100.0, !self.brightness_ok, self.brightness as f32 / 100.0)
             }
             _ => {
-                speaker(p, x + 9.0, cy, 18.0, self.vol.0, self.vol.1, white);
+                volume_glyph(p, &self.gfx.fonts, x + 9.0, cy, 16.0, self.vol.0, self.vol.1, white);
                 (self.vol.0, self.vol.1, self.vol.0)
             }
         };
@@ -7439,7 +7675,7 @@ impl App {
             let lw = self.gfx.measure(label, font);
             let start = sx + (seg - (14.0 + 6.0 + lw)) / 2.0;
             let cy = ty + TAB_H / 2.0;
-            tab_icon(p, m, self.media.is_some(), start + 7.0, cy, c);
+            tab_icon(p, &self.gfx.fonts, m, self.media.is_some(), start + 7.0, cy, c);
             p.text(label, font, start + 20.0, ty, lw + 4.0, TAB_H, Align::Left, c);
         }
     }
@@ -7774,7 +8010,7 @@ impl App {
             }
             let cy = y + WIFI_ROW / 2.0;
             let c = if d.connected { theme::accent().alpha(alpha) } else { white };
-            device_glyph(p, ox + 32.0, cy, d.kind, c);
+            device_glyph(p, fonts, ox + 32.0, cy, d.kind, c);
             p.text(&d.name, &fonts.label, ox + 52.0, y, tw - 170.0, WIFI_ROW, Align::Left, white);
             let hovered = self.hovered == Some(Hot::BtDev(i));
             let status = match (d.connected, d.audio && hovered && on) {
@@ -7846,9 +8082,11 @@ impl App {
             p.circle(icx, icy, 16.0, if on { tint.alpha(alpha) } else { Color::white(0.14 * alpha) });
             let white = Color::white(0.95 * alpha);
             match hot {
-                Hot::Wifi => net_icon(p, icx, icy, net, white, Color::white(0.32 * alpha)),
-                Hot::Bluetooth => bluetooth(p, icx, icy, white),
-                _ => bell(p, icx, icy, white),
+                Hot::Wifi => net_glyph(p, fonts, icx, icy, net, white, Color::white(0.32 * alpha)),
+                Hot::Bluetooth => {
+                    fluent(p, fonts, glyphs::BLUETOOTH, icx, icy, 16.0, white, || bluetooth(p, icx, icy, white))
+                }
+                _ => fluent(p, fonts, glyphs::RINGER, icx, icy, 16.0, white, || bell(p, icx, icy, white)),
             }
             // The Wi-Fi tile names the network you're on (or says what's
             // wrong), and has a chevron that opens the list of them.
@@ -7881,8 +8119,10 @@ impl App {
                     p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 12.0, Color::white(0.10 * alpha));
                 }
                 let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
-                p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
-                p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
+                fluent(p, fonts, 0xE76C, cx, cy, 16.0, c, || {
+                    p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
+                    p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
+                });
             }
         }
         // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb, auto ducker.
@@ -7898,7 +8138,7 @@ impl App {
             };
             p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 12.0, fill);
             let white = Color::white(0.95 * alpha);
-            quick_icon(p, key, x + qw / 2.0, QUICK_Y + 15.0, white);
+            quick_icon(p, fonts, key, x + qw / 2.0, QUICK_Y + 15.0, white);
             p.text(label, &fonts.small, x + 2.0, QUICK_Y + 25.0, qw - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // The second row: VPN, Project, Accessibility (each opens a menu).
@@ -7908,7 +8148,7 @@ impl App {
             let x = ox + 18.0 + i as f32 * (q2w + 8.0);
             let hovered = self.hovered == Some(Hot::Quick2(i));
             p.rrect(x, QUICK2_Y, q2w, QUICK_BTN_H, 12.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
-            quick2_icon(p, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
+            quick2_icon(p, fonts, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
             p.text(label, &fonts.small, x + 2.0, QUICK2_Y + 25.0, q2w - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // Sliders.
@@ -7919,9 +8159,9 @@ impl App {
         for (hot, cy, value, dim) in rows {
             let white = Color::white(if dim { 0.4 } else { 0.95 } * alpha);
             if hot == Hot::VolumeBar {
-                speaker(p, ox + 27.0, cy, 18.0, value, self.vol.1, white);
+                volume_glyph(p, fonts, ox + 27.0, cy, 16.0, value, self.vol.1, white);
             } else {
-                sun(p, ox + 27.0, cy, 18.0, white);
+                fluent(p, fonts, glyphs::BRIGHTNESS, ox + 27.0, cy, 16.0, white, || sun(p, ox + 27.0, cy, 18.0, white));
             }
             let (x0, x1) = (ox + 50.0, ox + tw - 60.0);
             let track_h = if self.hovered == Some(hot) || self.dragging == Some(hot) { 10.0 } else { 8.0 };
@@ -7990,7 +8230,9 @@ impl App {
                     if hovered && self.mixer.outputs.len() > 1 {
                         p.rrect(ox + 14.0, y + 1.0, tw - 28.0, h - 2.0, 7.0, Color::white(0.07 * alpha));
                     }
-                    speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim);
+                    fluent(p, fonts, glyphs::VOLUME[3], ox + 27.0, cy, 14.0, dim, || {
+                        speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim)
+                    });
                     let name = self.mixer.outputs.get(self.mixer.current).map_or("Output", |o| o.name.as_str());
                     p.text(name, &fonts.label, ox + 46.0, y, tw - 46.0 - 44.0, h, Align::Left, white);
                     if self.mixer.outputs.len() > 1 {
@@ -8016,7 +8258,7 @@ impl App {
                         p.rrect(ox + 14.0, y + 2.0, MIX_SLIDER_X - 22.0, h - 4.0, 6.0, Color::white(0.07 * alpha));
                     }
                     let c = if a.muted { dim } else { white };
-                    speaker(p, ox + 27.0, cy, 13.0, a.level, a.muted, c);
+                    volume_glyph(p, fonts, ox + 27.0, cy, 12.0, a.level, a.muted, c);
                     p.text(&a.name, &fonts.small, ox + 42.0, y, MIX_SLIDER_X - 54.0, h, Align::Left, c);
                 }
                 Hot::AppBar(i) => {
@@ -8234,7 +8476,18 @@ fn tab_bar(tw: f32, th: f32) -> (f32, f32, f32) {
 }
 
 /// The little picture on a tab.
-fn tab_icon(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+fn tab_icon(p: &Painter, f: &Fonts, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+    let code = match mode {
+        Mode::Media if media => glyphs::MUSIC,
+        Mode::Media => glyphs::RECENT,
+        Mode::Controls => glyphs::SLIDERS,
+        Mode::Calendar => glyphs::CALENDAR,
+    };
+    fluent(p, f, code, cx, cy, 14.0, c, || tab_drawn(p, mode, media, cx, cy, c));
+}
+
+/// `tab_icon` without the icon font.
+fn tab_drawn(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
     match mode {
         Mode::Media if media => {
             // A quaver.
@@ -8454,8 +8707,92 @@ fn airplane(p: &Painter, cx: f32, cy: f32, c: Color) {
     p.line(cx, cy + 6.5, cx + 4.0, cy + 9.0, c, 1.6);
 }
 
+/// Glyphs of Windows' icon font (Segoe Fluent Icons), as Windows' own quick
+/// settings draw them.
+mod glyphs {
+    pub const WIFI: u32 = 0xE701;
+    pub const WIFI1: u32 = 0xE872;
+    pub const WIFI2: u32 = 0xE873;
+    pub const ETHERNET: u32 = 0xE839;
+    pub const GLOBE: u32 = 0xE774;
+    pub const AIRPLANE: u32 = 0xE709;
+    pub const BLUETOOTH: u32 = 0xE702;
+    pub const RINGER: u32 = 0xEA8F;
+    pub const RINGER_SILENT: u32 = 0xE7ED;
+    pub const MOON: u32 = 0xE708;
+    pub const HOTSPOT: u32 = 0xE88A;
+    pub const VPN: u32 = 0xE705;
+    pub const PROJECT: u32 = 0xF117;
+    pub const ACCESS: u32 = 0xE776;
+    pub const VOLUME: [u32; 4] = [0xE74F, 0xE992, 0xE993, 0xE995];
+    pub const BRIGHTNESS: u32 = 0xE706;
+    pub const MUSIC: u32 = 0xE8D6;
+    pub const RECENT: u32 = 0xE823;
+    pub const SLIDERS: u32 = 0xE9E9;
+    pub const CALENDAR: u32 = 0xE787;
+}
+
+/// Glyph `code` of Windows' icon font centred on (cx, cy), `size` px; where
+/// the font isn't there (an old Windows), `fallback` draws it instead.
+fn fluent(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, size: f32, c: Color, fallback: impl FnOnce()) {
+    match (&f.icons, char::from_u32(code)) {
+        (Some(font), Some(ch)) => {
+            let k = size / 16.0;
+            let (cx, cy) = (p.snap(cx), p.snap(cy));
+            let draw = || p.text(&ch.to_string(), font, cx - 16.0, cy - 16.0, 32.0, 32.0, Align::Center, c);
+            if (k - 1.0).abs() < 0.01 {
+                draw();
+            } else {
+                p.scaled(k, cx, cy, draw);
+            }
+        }
+        _ => fallback(),
+    }
+}
+
+/// The speaker at a volume (see `speaker_tier`), in Windows' icon font.
+fn volume_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, size: f32, level: f32, muted: bool, c: Color) {
+    let code = glyphs::VOLUME[speaker_tier(level, muted) as usize];
+    fluent(p, f, code, cx, cy, size, c, || speaker(p, cx, cy, size * 1.1, level, muted, c));
+}
+
+/// The network's picture on Controls' Wi-Fi tile, in Windows' icon font
+/// where it has one (the states it hasn't are drawn, see `net_icon`).
+fn net_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, icon: crate::netstate::Icon, c: Color, dim: Color) {
+    use crate::netstate::Icon;
+    let fallback = || net_icon(p, cx, cy, icon, c, dim);
+    match icon {
+        Icon::Wifi { lit } => {
+            // The unlit arcs dim, under the lit ones.
+            if lit < 3 {
+                fluent(p, f, glyphs::WIFI, cx, cy, 16.0, dim, || {});
+            }
+            let code = match lit {
+                0 | 1 => glyphs::WIFI1,
+                2 => glyphs::WIFI2,
+                _ => glyphs::WIFI,
+            };
+            fluent(p, f, code, cx, cy, 16.0, c, fallback);
+        }
+        Icon::Ethernet => fluent(p, f, glyphs::ETHERNET, cx, cy, 16.0, c, fallback),
+        Icon::Globe => fluent(p, f, glyphs::GLOBE, cx, cy, 16.0, c, fallback),
+        Icon::Airplane => fluent(p, f, glyphs::AIRPLANE, cx, cy, 16.0, c, fallback),
+        _ => fallback(),
+    }
+}
+
 /// The picture on one of the second row's buttons (see `winset::quick::ROW`).
-fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick2_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    let code = match key {
+        "vpn" => glyphs::VPN,
+        "project" => glyphs::PROJECT,
+        _ => glyphs::ACCESS,
+    };
+    fluent(p, f, code, cx, cy, 16.0, c, || quick2_drawn(p, key, cx, cy, c));
+}
+
+/// `quick2_icon` without the icon font.
+fn quick2_drawn(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
     match key {
         "vpn" => {
             // A shield.
@@ -8483,7 +8820,19 @@ fn quick2_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
 }
 
 /// The picture on one of Controls' quick toggles (see `QUICK`).
-fn quick_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    let code = match key {
+        "win_airplane" => glyphs::AIRPLANE,
+        "win_night" => glyphs::MOON,
+        "win_hotspot" => glyphs::HOTSPOT,
+        "win_dnd" => glyphs::RINGER_SILENT,
+        _ => glyphs::VOLUME[2],
+    };
+    fluent(p, f, code, cx, cy, 16.0, c, || quick_drawn(p, key, cx, cy, c));
+}
+
+/// `quick_icon` without the icon font.
+fn quick_drawn(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
     match key {
         "win_airplane" => airplane(p, cx, cy, c),
         "win_night" => {
@@ -8547,7 +8896,17 @@ fn bluetooth(p: &Painter, cx: f32, cy: f32, c: Color) {
 
 /// A small picture of a Bluetooth device's kind: headphones, a mouse, a phone,
 /// or the Bluetooth mark.
-fn device_glyph(p: &Painter, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+    let code = match kind {
+        bt::Kind::Audio => 0xE7F6,
+        bt::Kind::Input => 0xE962,
+        bt::Kind::Phone => 0xE8EA,
+        bt::Kind::Other => 0xE702,
+    };
+    if f.icons.is_some() {
+        fluent(p, f, code, cx, cy, 16.0, c, || {});
+        return;
+    }
     match kind {
         bt::Kind::Audio => {
             // A headband over two ear cups.

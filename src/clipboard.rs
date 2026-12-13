@@ -599,7 +599,7 @@ impl ClipMenu {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             clips: Clips { state: State::Loading, items: Vec::new() },
             sel: None,
             top: 0,
@@ -889,7 +889,10 @@ impl ClipMenu {
                         p.circle(cx, cy, 12.0, Color::white(0.12));
                     }
                     let c = if clip.pinned { theme::accent() } else { Color::white(0.75) };
-                    pin_icon(&p, cx, cy, clip.pinned, c);
+                    match (&f.icons, char::from_u32(if clip.pinned { 0xE842 } else { 0xE718 })) {
+                        (Some(font), Some(ch)) => p.text(&ch.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, crate::gfx::Align::Center, c),
+                        _ => pin_icon(&p, cx, cy, clip.pinned, c),
+                    }
                 }
                 if self.sel == Some(i) {
                     // The x that takes it out of the history.

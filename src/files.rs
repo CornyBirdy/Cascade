@@ -5501,22 +5501,7 @@ pub fn run(start: Option<String>) {
         };
         let (addr, search) = (mk(ID_ADDR), mk(ID_SEARCH));
         let k = appwin::scale(hwnd);
-        let font = CreateFontW(
-            (-14.0 * k) as i32,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let font = crate::gfx::edit_font((14.0 * k) as i32, 400);
         for e in [addr, search] {
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }

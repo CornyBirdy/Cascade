@@ -7,9 +7,14 @@
 //! which Windows keeps even for a minimised window) between its place and
 //! its button on a see-through window over everything. The genie draws a
 //! still of the window, taken at its own size as it goes in (`capture`),
-//! bent a pixel line at a time (`minpaint`), each frame put on the screen
-//! whole; the still is kept for when the window comes back out. Each runs on
-//! a thread of its own.
+//! bent on the graphics card (`mingpu`, or a pixel line at a time on the
+//! processor, `minpaint`, where the card can't), each frame put on the
+//! screen whole; the still is kept for when the window comes back out. Each
+//! runs on a thread of its own.
+//!
+//! Windows hides a window the moment it's minimised, so a thread that does
+//! nothing else puts its picture back up where it was at once (`hold`), and
+//! the animation takes over from that picture: the window never blinks out.
 //!
 //! While it's on, Cascade switches Windows' own minimise animation off for
 //! the session (it would play first, as a fade where the window is, or
@@ -17,7 +22,8 @@
 //! turned off or Cascade closes. Only the running session's setting is
 //! changed, never the saved one, so a crash can't leave it off for good.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -25,17 +31,22 @@ use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
-    GdiFlush, GetDC, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ReleaseDC, SelectObject, UnionRect,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT, DIB_RGB_COLORS,
-    HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    GetMonitorInfoW, GetStockObject, MonitorFromRect, MonitorFromWindow, ReleaseDC, SelectObject, UnionRect,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH, BLENDFUNCTION, CAPTUREBLT,
+    DIB_RGB_COLORS, HBITMAP, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::minmath::{self, Edge, Style};
+use crate::mingpu;
+use crate::minmath::{self, Edge, GenieLines, Style};
 use crate::minpaint::{self, Bounds, Frame, Picture};
 
 static ON: AtomicBool = AtomicBool::new(true);
@@ -62,6 +73,12 @@ pub fn configure(on: bool, min_style: &str, restore_style: &str) {
     MIN_STYLE.store(code(min_style), Ordering::Relaxed);
     RESTORE_STYLE.store(code(restore_style), Ordering::Relaxed);
     take_over(on);
+    if on {
+        watch();
+        if MIN_STYLE.load(Ordering::Relaxed) == 1 || RESTORE_STYLE.load(Ordering::Relaxed) == 1 {
+            mingpu::warm();
+        }
+    }
     if !on {
         // Windows minimised from now on aren't caught on their way in.
         if let Ok(mut shots) = SHOTS.lock() {
@@ -381,22 +398,18 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else { return false };
         let instance: HINSTANCE = module.into();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc),
-            hInstance: instance,
-            hbrBackground: CreateSolidBrush(COLORREF(0)),
-            lpszClassName: w!("CascadeMinAnim"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
+        register_class(instance);
         let (b, edge) = (to_rect(button), edge_of(button));
+        // Going in, the window's picture has (nearly always) been held where
+        // it was since the moment it went (see `hold`): it stays up until the
+        // first frame is over it, so the window never blinks out first.
+        let mut held = if into { take_held(window) } else { None };
         // The genie, drawn from a still: taken now going in, the one kept
         // from then coming out. Going in in the Windows style, a still is
         // taken anyway when it'll come back out as a genie.
         let mut cover = None;
         if into && (style == Style::Mac || self::style(false) == Style::Mac) {
-            if let Some((pic, at, c)) = capture(window, place, instance) {
+            if let Some((pic, at, c)) = capture(window, place, instance, held.take()) {
                 if style == Style::Mac && minmath::genie_fits(to_rect(at), b, edge) {
                     draw_genie(&pic, at, button, edge, true, Some(c), instance, at_end);
                     keep(window, place, at, pic);
@@ -415,26 +428,12 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
                 }
             }
         }
+        if cover.is_none() {
+            cover = held.take();
+        }
         let mut area = RECT::default();
         let _ = UnionRect(&mut area, &place, &button);
-        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let made = CreateWindowExW(
-            ex,
-            w!("CascadeMinAnim"),
-            w!(""),
-            WS_POPUP,
-            area.left,
-            area.top,
-            area.right - area.left,
-            area.bottom - area.top,
-            None,
-            None,
-            Some(instance),
-            None,
-        );
-        let Ok(over) = made else { return false };
-        // Its own black is see-through: only the window's picture shows.
-        let _ = SetLayeredWindowAttributes(over, COLORREF(0), 0, LWA_COLORKEY);
+        let Some(over) = overlay(area, instance) else { return false };
 
         let p = to_rect(place);
         // The genie, if it fits and the window's picture is the size it should be.
@@ -459,6 +458,14 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
             let _ = DestroyWindow(over);
             return false;
         };
+        // The Windows style flies the window's visible part (not its
+        // see-through resize borders), from just where it was.
+        let mut whole = Fit { src: None, dst: place, sure: false };
+        if style == Style::Windows {
+            let size = DwmQueryThumbnailSourceSize(thumbs.0[0]).unwrap_or_default();
+            whole = fit(window, place, size);
+        }
+        let pw = to_rect(whole.dst);
         // Nothing drawn until the first frame is placed: a thumbnail not told
         // where to go shows the window at its own size in the overlay's corner.
         thumbs.hide(0);
@@ -486,8 +493,8 @@ fn fly(window: HWND, place: RECT, button: RECT, into: bool, style: Style, at_end
             let t = (began.elapsed().as_secs_f32() / dur).min(1.0);
             match style {
                 Style::Windows => {
-                    let (r, o) = minmath::windows(p, b, into, t);
-                    thumbs.show(0, local(r), None, o);
+                    let (r, o) = minmath::windows(pw, b, into, t);
+                    thumbs.show(0, local(r), whole.src, o);
                 }
                 Style::Mac => {
                     // The genie's time runs from the window to the button.
@@ -617,44 +624,37 @@ unsafe fn grab(r: RECT) -> Option<Vec<u32>> {
     got.flatten()
 }
 
-/// The window's picture (one DWM thumbnail) shown where the window was, on
-/// a see-through window of its own: what's on the screen while a still is
-/// taken of it and until the genie's first frame is up in its place.
-struct Cover {
-    over: HWND,
-    thumb: isize,
+/// The class of the see-through windows a window's thumbnail is shown on:
+/// their own black is see-through (a colour key), so only the picture shows.
+fn register_class(instance: HINSTANCE) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: instance,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: w!("CascadeMinAnim"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    });
 }
 
-impl Drop for Cover {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DwmUnregisterThumbnail(self.thumb);
-            let _ = DestroyWindow(self.over);
-        }
-    }
-}
-
-/// Takes a still of a minimised `window` whose place is `place`, at its own
-/// size: its picture is shown 1:1 where it was (Windows' thumbnail of it at
-/// its own size), and the screen is copied there, with and without it, to
-/// tell the window from its see-through edges (the invisible resize
-/// borders a thumbnail may include). The still, where on the screen it is,
-/// and the picture still showing it there (see `Cover`).
-unsafe fn capture(window: HWND, place: RECT, instance: HINSTANCE) -> Option<(Picture, RECT, Cover)> {
-    let (w, h) = (place.right - place.left, place.bottom - place.top);
-    if w <= 40 || h <= 40 {
-        return None;
-    }
+/// A see-through window over everything covering `r`, not shown yet, for
+/// thumbnails to be shown on.
+unsafe fn overlay(r: RECT, instance: HINSTANCE) -> Option<HWND> {
+    register_class(instance);
     let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let over = CreateWindowExW(
         ex,
         w!("CascadeMinAnim"),
         w!(""),
         WS_POPUP,
-        place.left,
-        place.top,
-        w,
-        h,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
         None,
         None,
         Some(instance),
@@ -662,47 +662,488 @@ unsafe fn capture(window: HWND, place: RECT, instance: HINSTANCE) -> Option<(Pic
     )
     .ok()?;
     let _ = SetLayeredWindowAttributes(over, COLORREF(0), 0, LWA_COLORKEY);
-    let Ok(thumb) = DwmRegisterThumbnail(over, window) else {
-        let _ = DestroyWindow(over);
-        return None;
+    Some(over)
+}
+
+// ------------------------------------------------- the visible part --
+
+/// How far in from each side of a window's rect (left, top, right, bottom)
+/// its visible frame is: Windows 10 and 11 give most windows see-through
+/// resize borders, which its thumbnail includes. Noted while the window is
+/// out (a minimised window's can't be asked for): when it comes to the
+/// front, after a drag, and for every window open when Cascade starts.
+static INSETS: Mutex<Vec<(isize, [i32; 4])>> = Mutex::new(Vec::new());
+
+fn note_insets(window: HWND) {
+    unsafe {
+        if window.is_invalid()
+            || IsIconic(window).as_bool()
+            || !IsWindowVisible(window).as_bool()
+            || GetAncestor(window, GA_ROOT) != window
+        {
+            return;
+        }
+        let (mut wr, mut fr) = (RECT::default(), RECT::default());
+        if GetWindowRect(window, &mut wr).is_err() {
+            return;
+        }
+        let got = DwmGetWindowAttribute(
+            window,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut fr as *mut RECT as *mut c_void,
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if got.is_err() {
+            return;
+        }
+        let ins = [fr.left - wr.left, fr.top - wr.top, wr.right - fr.right, wr.bottom - fr.bottom];
+        if ins.iter().any(|v| !(0..=64).contains(v)) {
+            return;
+        }
+        let Ok(mut all) = INSETS.lock() else { return };
+        let w = window.0 as isize;
+        if let Some(e) = all.iter_mut().find(|e| e.0 == w) {
+            e.1 = ins;
+            return;
+        }
+        if all.len() >= 512 {
+            all.retain(|e| IsWindow(Some(HWND(e.0 as *mut _))).as_bool());
+            if all.len() >= 512 {
+                all.remove(0);
+            }
+        }
+        all.push((w, ins));
+    }
+}
+
+fn insets(window: HWND) -> Option<[i32; 4]> {
+    let all = INSETS.lock().ok()?;
+    all.iter().find(|e| e.0 == window.0 as isize).map(|e| e.1)
+}
+
+unsafe extern "system" fn note_each(window: HWND, _: LPARAM) -> BOOL {
+    note_insets(window);
+    BOOL(1)
+}
+
+/// Where a window's picture goes on the screen (`dst`) and which part of
+/// its thumbnail shows there (`src`, all of it if None). `sure`: that's the
+/// window's visible part exactly, no see-through border in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    src: Option<RECT>,
+    dst: RECT,
+    sure: bool,
+}
+
+/// The fit of a window whose place is `place` and whose thumbnail is
+/// `source` big.
+fn fit(window: HWND, place: RECT, source: SIZE) -> Fit {
+    fit_with(place, source, insets(window))
+}
+
+/// The thumbnail of a window is its whole rect (see-through borders and all)
+/// as it was out: shown 1:1, the borders cut off, where its visible part
+/// was. Its place is the rect, or the screen's work area for a maximised
+/// window (whose borders hang off the screen). Anything else (borders not
+/// known, a thumbnail of another size): stretched over the place, as it is.
+fn fit_with(place: RECT, source: SIZE, insets: Option<[i32; 4]>) -> Fit {
+    let (w, h) = (place.right - place.left, place.bottom - place.top);
+    let (sx, sy) = (source.cx, source.cy);
+    let stretched = Fit { src: None, dst: place, sure: false };
+    let near = |a: i32, b: i32| (a - b).abs() <= 2;
+    if sx <= 40 || sy <= 40 {
+        return stretched;
+    }
+    let Some([il, it, ir, ib]) = insets else { return stretched };
+    if il == 0 && it == 0 && ir == 0 && ib == 0 {
+        return Fit { src: None, dst: place, sure: near(sx, w) && near(sy, h) };
+    }
+    let crop = RECT { left: il, top: it, right: sx - ir, bottom: sy - ib };
+    let (cw, ch) = (crop.right - crop.left, crop.bottom - crop.top);
+    if cw <= 40 || ch <= 40 || w - il - ir <= 40 || h - it - ib <= 40 {
+        return stretched;
+    }
+    let inner = |cw: i32, ch: i32| RECT {
+        left: place.left + il,
+        top: place.top + it,
+        right: place.left + il + cw,
+        bottom: place.top + it + ch,
     };
-    let cover = Cover { over, thumb };
-    let src = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
-    // 1:1, centred across and from the top, when it's the window's size or a
-    // little less (without the resize borders, which are at the sides and
-    // bottom); stretched over its place when it's something else.
+    if near(sx, w) && near(sy, h) {
+        return Fit { src: Some(crop), dst: inner(cw, ch), sure: true };
+    }
+    if near(sx, w + il + ir) && near(sy, h + it + ib) {
+        return Fit { src: Some(crop), dst: place, sure: true };
+    }
+    if near(sx, w - il - ir) && near(sy, h - it - ib) {
+        return Fit { src: None, dst: inner(sx, sy), sure: true };
+    }
+    stretched
+}
+
+/// The old fit, for a window whose borders aren't known: 1:1, centred
+/// across and from the top, when the thumbnail is the window's size or a
+/// little less; stretched over its place when it's something else.
+fn fit_centred(_: HWND, place: RECT, src: SIZE) -> Fit {
+    let (w, h) = (place.right - place.left, place.bottom - place.top);
     let one_to_one = src.cx > 40 && src.cy > 40 && src.cx <= w && src.cy <= h && w - src.cx <= 64 && h - src.cy <= 64;
     let dst = if one_to_one {
-        let l = (w - src.cx) / 2;
-        RECT { left: l, top: 0, right: l + src.cx, bottom: src.cy }
+        let l = place.left + (w - src.cx) / 2;
+        RECT { left: l, top: place.top, right: l + src.cx, bottom: place.top + src.cy }
     } else {
-        RECT { left: 0, top: 0, right: w, bottom: h }
+        place
     };
+    Fit { src: None, dst, sure: false }
+}
+
+// ------------------------------------------------- holding it there --
+
+/// The window's picture (one DWM thumbnail) shown where the window was, on
+/// a see-through window of its own: what's on the screen while a still is
+/// taken of it and until the first frame of its way in is up in its place.
+struct Cover {
+    over: HWND,
+    thumb: isize,
+    fit: Fit,
+}
+
+impl Cover {
+    /// Shows `window`'s picture, placed by `fitter`, where it sits (`place`).
+    unsafe fn show(
+        window: HWND,
+        place: RECT,
+        instance: HINSTANCE,
+        fitter: fn(HWND, RECT, SIZE) -> Fit,
+    ) -> Option<Cover> {
+        if place.right - place.left <= 40 || place.bottom - place.top <= 40 {
+            return None;
+        }
+        let over = overlay(place, instance)?;
+        let Ok(thumb) = DwmRegisterThumbnail(over, window) else {
+            let _ = DestroyWindow(over);
+            return None;
+        };
+        let src = DwmQueryThumbnailSourceSize(thumb).unwrap_or_default();
+        let fit = fitter(window, place, src);
+        let cover = Cover { over, thumb, fit };
+        let d = fit.dst;
+        let mut flags = DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY;
+        if fit.src.is_some() {
+            flags |= DWM_TNP_RECTSOURCE;
+        }
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: flags,
+            rcDestination: RECT {
+                left: d.left - place.left,
+                top: d.top - place.top,
+                right: d.right - place.left,
+                bottom: d.bottom - place.top,
+            },
+            rcSource: fit.src.unwrap_or_default(),
+            opacity: 255,
+            fVisible: BOOL(1),
+            fSourceClientAreaOnly: BOOL(0),
+        };
+        DwmUpdateThumbnailProperties(thumb, &props).ok()?;
+        let _ = ShowWindow(over, SW_SHOWNOACTIVATE);
+        Some(cover)
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        unsafe {
+            // The picture's gone from the screen at the next frame either way.
+            let _ = DwmUnregisterThumbnail(self.thumb);
+            if GetWindowThreadProcessId(self.over, None) == GetCurrentThreadId() {
+                let _ = DestroyWindow(self.over);
+            } else {
+                // Held by the watching thread (see `hold`): only it can destroy its window.
+                let _ = PostMessageW(Some(self.over), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// Windows' pictures held where they were the moment they went into their
+/// buttons (see `hold`), and the windows whose animation has already begun
+/// without one (`claimed`: a picture held for them now would be left behind).
+struct Holding {
+    held: Vec<(isize, Cover, Instant)>,
+    claimed: Vec<(isize, Instant)>,
+}
+
+// SAFETY: a Cover is two handles; it's destroyed through its own thread (see its Drop).
+unsafe impl Send for Holding {}
+
+static HOLDING: Mutex<Holding> = Mutex::new(Holding { held: Vec::new(), claimed: Vec::new() });
+/// The watching thread's window (see `watch`).
+static WATCHER: AtomicIsize = AtomicIsize::new(0);
+const WM_HOLD: u32 = WM_APP + 1;
+const TIMER_EXPIRE: usize = 1;
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+
+/// Whether Cascade's taskbars are there to take minimised windows in
+/// (set by the taskbar's owner): a window going with no button to go into
+/// isn't held.
+static DOCKED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_docked(on: bool) {
+    DOCKED.store(on, Ordering::Relaxed);
+}
+
+/// Starts the thread that holds a minimising window's picture where it was
+/// the moment it goes (see `hold`), and notes windows' borders (`note_insets`).
+///
+/// Windows hides a window the moment it's minimised (its own animation is
+/// off while Cascade's runs). Cascade used to put the window's picture back
+/// up only once the main thread had heard of it and a new thread had made
+/// its windows, a frame or two after: the window blinked out, then the
+/// animation began. This thread does nothing but wait for it, so its
+/// picture is back within the same frame.
+fn watch() {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(|| unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        let instance: HINSTANCE = module.into();
+        register_class(instance);
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(watch_proc),
+            hInstance: instance,
+            lpszClassName: w!("CascadeMinWatch"),
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+        let made = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("CascadeMinWatch"),
+            w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(instance),
+            None,
+        );
+        let Ok(hwnd) = made else { return };
+        WATCHER.store(hwnd.0 as isize, Ordering::Relaxed);
+        let ranges = [
+            (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        ];
+        for (lo, hi) in ranges {
+            // Cascade's own windows too (Settings, Files): they go in like any other.
+            let _ = SetWinEventHook(lo, hi, None, Some(watch_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        }
+        let _ = EnumWindows(Some(note_each), LPARAM(0));
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            DispatchMessageW(&m);
+        }
+    });
+}
+
+unsafe extern "system" fn watch_event(
+    _: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _: u32,
+    _: u32,
+) {
+    // OBJID_WINDOW / CHILDID_SELF: the window itself.
+    if object != 0 || child != 0 {
+        return;
+    }
+    match event {
+        EVENT_SYSTEM_MINIMIZESTART => hold(hwnd),
+        EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZEEND => note_insets(hwnd),
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn watch_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        WM_HOLD => {
+            hold(HWND(wp.0 as *mut _));
+            LRESULT(1)
+        }
+        WM_TIMER if wp.0 == TIMER_EXPIRE => {
+            // Pictures nobody came for (a window that turned out to have no
+            // button, or wasn't minimised after all) go.
+            let gone = HOLDING.lock().map(|mut h| {
+                h.held.retain(|e| e.2.elapsed() < Duration::from_millis(600));
+                h.claimed.retain(|e| e.1.elapsed() < Duration::from_millis(250));
+                h.held.is_empty() && h.claimed.is_empty()
+            });
+            if gone.unwrap_or(true) {
+                let _ = KillTimer(Some(hwnd), TIMER_EXPIRE);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, m, wp, lp),
+    }
+}
+
+/// Puts `window`'s picture back up where it was, over everything, as it's
+/// minimised, until its animation takes it (`take_held`) or a moment has
+/// passed. On the watching thread.
+unsafe fn hold(window: HWND) {
+    if !ON.load(Ordering::Relaxed)
+        || !DOCKED.load(Ordering::Relaxed)
+        || window.is_invalid()
+        || GetAncestor(window, GA_ROOT) != window
+    {
+        return;
+    }
+    let ex = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_APPWINDOW.0 == 0 {
+        return; // no taskbar button to go into
+    }
+    if windows_animates() {
+        return;
+    }
+    let w = window.0 as isize;
+    // Locked while it's made, so the animation finds it once it's there.
+    let Ok(mut h) = HOLDING.lock() else { return };
+    h.claimed.retain(|e| e.1.elapsed() < Duration::from_millis(250));
+    if h.held.iter().any(|e| e.0 == w) || h.claimed.iter().any(|e| e.0 == w) {
+        return;
+    }
+    let Some(place) = normal_rect(window) else { return };
+    let Ok(module) = GetModuleHandleW(None) else { return };
+    let Some(cover) = Cover::show(window, place, module.into(), fit) else { return };
+    h.held.push((w, cover, Instant::now()));
+    drop(h);
+    let watcher = HWND(WATCHER.load(Ordering::Relaxed) as *mut _);
+    let _ = SetTimer(Some(watcher), TIMER_EXPIRE, 100, None);
+}
+
+/// Holds `window`'s picture before it's minimised: Windows asks the shell
+/// where its button is (`HSHELL_GETMINRECT`) while the window is still on
+/// the screen, and waits for the answer.
+pub fn hold_now(window: HWND) {
+    let watcher = WATCHER.load(Ordering::Relaxed);
+    if watcher == 0 || !ON.load(Ordering::Relaxed) || unsafe { IsIconic(window).as_bool() } {
+        return;
+    }
+    unsafe {
+        let mut r = 0usize;
+        let _ = SendMessageTimeoutW(
+            HWND(watcher as *mut _),
+            WM_HOLD,
+            WPARAM(window.0 as usize),
+            LPARAM(0),
+            SMTO_NORMAL | SMTO_ABORTIFHUNG,
+            60,
+            Some(&mut r),
+        );
+    }
+}
+
+/// The picture held of `window` as it went, if there is one; either way, no
+/// picture is held for it from now on (its animation has begun).
+fn take_held(window: HWND) -> Option<Cover> {
+    let mut h = HOLDING.lock().ok()?;
+    let w = window.0 as isize;
+    h.claimed.push((w, Instant::now()));
+    let watcher = HWND(WATCHER.load(Ordering::Relaxed) as *mut _);
+    if !watcher.is_invalid() {
+        let _ = unsafe { SetTimer(Some(watcher), TIMER_EXPIRE, 100, None) };
+    }
+    let i = h.held.iter().position(|e| e.0 == w)?;
+    Some(h.held.remove(i).1)
+}
+
+/// `window` was minimised but won't be animated (it has no button): its
+/// held picture goes.
+pub fn let_go(window: HWND) {
+    drop(take_held(window));
+}
+
+/// How round the corners of a still of `window` are: Windows 11 rounds a
+/// window's, not a maximised one's.
+unsafe fn corner_radius(window: HWND) -> f32 {
+    let dpi = GetDpiForWindow(window).max(96) as f32;
+    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    let maximised = GetWindowPlacement(window, &mut wp).is_ok() && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
+    if maximised {
+        0.0
+    } else {
+        8.0 * dpi / 96.0
+    }
+}
+
+/// Takes a still of a minimised `window` whose place is `place`, at its own
+/// size: the screen where its picture is held (`held`, or shown now). The
+/// still, where on the screen it is, and the picture still showing it there.
+unsafe fn capture(
+    window: HWND,
+    place: RECT,
+    instance: HINSTANCE,
+    held: Option<Cover>,
+) -> Option<(Picture, RECT, Cover)> {
+    let cover = match held {
+        Some(c) => c,
+        None => {
+            let c = Cover::show(window, place, instance, fit)?;
+            let _ = DwmFlush();
+            c
+        }
+    };
+    if !cover.fit.sure {
+        // Its borders aren't known: told apart from what's behind instead.
+        drop(cover);
+        return capture_by_difference(window, place, instance);
+    }
+    let _ = DwmFlush();
+    let at = cover.fit.dst;
+    let (w, h) = ((at.right - at.left) as usize, (at.bottom - at.top) as usize);
+    let with = grab(at)?;
+    let pic = minpaint::cut(&with, w, Bounds { l: 0, t: 0, r: w, b: h }, corner_radius(window));
+    Some((pic, at, cover))
+}
+
+/// A still of a window whose borders aren't known: its picture is shown
+/// 1:1 where it was, and the screen copied there, with and without it, to
+/// tell the window from its see-through edges.
+unsafe fn capture_by_difference(window: HWND, place: RECT, instance: HINSTANCE) -> Option<(Picture, RECT, Cover)> {
+    let (w, h) = (place.right - place.left, place.bottom - place.top);
+    if w <= 40 || h <= 40 {
+        return None;
+    }
     // What's there without it (the window's already gone from the screen
     // by the next frame).
     let _ = DwmFlush();
     let without = grab(place)?;
-    let props = DWM_THUMBNAIL_PROPERTIES {
-        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
-        rcDestination: dst,
-        opacity: 255,
-        fVisible: BOOL(1),
-        fSourceClientAreaOnly: BOOL(0),
-        ..Default::default()
-    };
-    DwmUpdateThumbnailProperties(thumb, &props).ok()?;
-    let _ = ShowWindow(over, SW_SHOWNOACTIVATE);
+    let cover = Cover::show(window, place, instance, fit_centred)?;
     let _ = DwmFlush();
     let _ = DwmFlush();
     let with = grab(place)?;
-    let within = Bounds { l: dst.left as usize, t: dst.top as usize, r: dst.right as usize, b: dst.bottom as usize };
+    let d = cover.fit.dst;
+    let within = Bounds {
+        l: (d.left - place.left) as usize,
+        t: (d.top - place.top) as usize,
+        r: (d.right - place.left) as usize,
+        b: (d.bottom - place.top) as usize,
+    };
     let dpi = GetDpiForWindow(window).max(96) as f32;
     let found = minpaint::trim(&with, &without, w as usize, within, (24.0 * dpi / 96.0) as usize);
-    // Windows 11 rounds a window's corners, but not a maximised one's.
-    let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-    let maximised = GetWindowPlacement(window, &mut wp).is_ok() && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
-    let radius = if maximised { 0.0 } else { 8.0 * dpi / 96.0 };
-    let pic = minpaint::cut(&with, w as usize, found, radius);
+    let pic = minpaint::cut(&with, w as usize, found, corner_radius(window));
     let at = RECT {
         left: place.left + found.l as i32,
         top: place.top + found.t as i32,
@@ -838,6 +1279,12 @@ unsafe fn draw_genie(
 ) {
     let mut area = RECT::default();
     let _ = UnionRect(&mut area, &at, &button);
+    // On the graphics card when it can: a frame every refresh, however big
+    // the window. The processor's canvas below is the fallback.
+    if let Some(genie) = mingpu::Genie::new(pic, area) {
+        gpu_genie(genie, at, button, edge, into, cover, at_end);
+        return;
+    }
     let Some(mut canvas) = Canvas::new(area, instance) else {
         drop(cover);
         at_end();
@@ -891,6 +1338,71 @@ unsafe fn draw_genie(
             break;
         }
     }
+}
+
+/// `draw_genie` on the graphics card (see `mingpu`): each frame drawn for
+/// the screen refresh it's shown at, the clock started once the first is up
+/// (it's the window just as it was, or nothing coming out, so the hand-off
+/// from `cover` can't be seen).
+unsafe fn gpu_genie(
+    mut genie: mingpu::Genie,
+    at: RECT,
+    button: RECT,
+    edge: Edge,
+    into: bool,
+    mut cover: Option<Cover>,
+    at_end: impl FnOnce(),
+) {
+    let (p, b) = (to_rect(at), to_rect(button));
+    let dur = Style::Mac.secs(into);
+    let mut began: Option<Instant> = None;
+    let mut ok = true;
+    loop {
+        genie.wait();
+        let t = began.map_or(0.0, |s| (s.elapsed().as_secs_f32() / dur).min(1.0));
+        // The genie's time runs from the window to the button.
+        let k = if into { t } else { 1.0 - t };
+        if !genie.frame(p, b, edge, k, GenieLines::opacity(k)) {
+            ok = false;
+            break;
+        }
+        if began.is_none() {
+            // On the screen by the compositor's next frame or the one after:
+            // then the window as it was can go from under it.
+            let _ = DwmFlush();
+            let _ = DwmFlush();
+            drop(cover.take());
+            began = Some(Instant::now());
+            continue;
+        }
+        if t >= 1.0 {
+            break;
+        }
+        let mut m = MSG::default();
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+    drop(cover.take());
+    at_end();
+    if into || !ok {
+        return;
+    }
+    // Landed: the window's under its still. Let it draw, then fade the still.
+    for _ in 0..4 {
+        let _ = DwmFlush();
+    }
+    let fade = 0.12;
+    let began = Instant::now();
+    loop {
+        genie.wait();
+        let t = (began.elapsed().as_secs_f32() / fade).min(1.0);
+        if !genie.refade(1.0 - t) || t >= 1.0 {
+            break;
+        }
+    }
+    // The last, empty frame on the screen before the window goes.
+    let _ = DwmFlush();
 }
 
 /// A copy of what's on the screen in a rect, shown over it in a window of
@@ -1008,5 +1520,52 @@ impl Drop for Still {
             let _ = DeleteDC(self.mem);
             let _ = DeleteObject(self.bitmap.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLACE: RECT = RECT { left: 100, top: 50, right: 916, bottom: 657 };
+    const BORDERS: [i32; 4] = [8, 0, 8, 8];
+
+    #[test]
+    fn shows_only_the_visible_part_where_it_was() {
+        // The thumbnail's the window's rect, see-through borders and all.
+        let f = fit_with(PLACE, SIZE { cx: 816, cy: 607 }, Some(BORDERS));
+        assert!(f.sure);
+        assert_eq!(f.src, Some(RECT { left: 8, top: 0, right: 808, bottom: 599 }));
+        assert_eq!(f.dst, RECT { left: 108, top: 50, right: 908, bottom: 649 });
+    }
+
+    #[test]
+    fn a_maximised_window_fills_its_work_area() {
+        // Its place is the work area; its borders hang off the screen.
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        let f = fit_with(work, SIZE { cx: 1936, cy: 1040 }, Some(BORDERS));
+        assert!(f.sure);
+        assert_eq!(f.src, Some(RECT { left: 8, top: 0, right: 1928, bottom: 1032 }));
+        assert_eq!(f.dst, work);
+    }
+
+    #[test]
+    fn a_thumbnail_without_its_borders_goes_inside_them() {
+        let f = fit_with(PLACE, SIZE { cx: 800, cy: 599 }, Some(BORDERS));
+        assert!(f.sure);
+        assert_eq!(f.src, None);
+        assert_eq!(f.dst, RECT { left: 108, top: 50, right: 908, bottom: 649 });
+    }
+
+    #[test]
+    fn unknown_borders_stretch_it_over_its_place() {
+        let f = fit_with(PLACE, SIZE { cx: 816, cy: 607 }, None);
+        assert_eq!(f, Fit { src: None, dst: PLACE, sure: false });
+        // Borders known, but a thumbnail of some other size.
+        let f = fit_with(PLACE, SIZE { cx: 400, cy: 300 }, Some(BORDERS));
+        assert!(!f.sure);
+        // A window with no borders at all: the thumbnail's all of it.
+        let f = fit_with(PLACE, SIZE { cx: 816, cy: 607 }, Some([0; 4]));
+        assert_eq!(f, Fit { src: None, dst: PLACE, sure: true });
     }
 }
