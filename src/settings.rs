@@ -3640,6 +3640,7 @@ impl Settings {
             // EM_SETCUEBANNER: the grey hint while it is empty.
             let hint: Vec<u16> = "Search settings\0".encode_utf16().collect();
             SendMessageW(s.search_edit, 0x1501, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
+            crate::editbox::adopt(s.search_edit);
             s.place_search();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -4239,6 +4240,7 @@ impl Settings {
                     continue;
                 };
                 SendMessageW(e, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+                crate::editbox::adopt(e);
                 self.edits.push((e, r.key, loaded));
             }
         }

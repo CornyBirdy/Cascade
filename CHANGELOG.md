@@ -4,6 +4,14 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-14
+
+**Fixed**
+- **Text boxes don't flicker any more** (untested on Windows): Files' address, search and rename boxes, Notepad, the Run box, Add to Start, Bulk rename and Settings' boxes blinked whenever the window around them redrew (every animation frame, hover and keystroke), because the window painted over them and they then painted themselves back on top. Their windows now paint around them instead.
+- **Ctrl+A selects everything in a text box** (untested on Windows): in all of the boxes above and the desktop's rename box it only beeped before. **Ctrl+Backspace** deletes the word before the cursor (it typed a little box), and Ctrl+Z can bring it back. Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+Z work as before.
+- **Ctrl+V pastes into Start's search** (it did nothing), and Ctrl+Backspace there deletes a word.
+- **The desktop's rename box** uses the same font as Cascade's other text boxes, at the screen's scale, instead of Windows' small old dialog font.
+
 ## 2026-12-13
 
 **Changed**

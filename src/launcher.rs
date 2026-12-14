@@ -1803,10 +1803,30 @@ impl Launcher {
 
     pub fn on_char(&mut self, c: char) {
         match c {
-            // Ctrl+A, Ctrl+C, Ctrl+X: the search box is a plain text box too.
+            // Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V: the search box is a plain text box too.
             '\u{1}' if !self.query.is_empty() => {
                 self.all_selected = true;
                 self.dirty = true;
+            }
+            // Ctrl+V: the clipboard's text, on one line.
+            '\u{16}' => {
+                let text = crate::tools::win::clipboard_text().unwrap_or_default();
+                let line: String =
+                    text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ");
+                let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                if !line.is_empty() {
+                    self.close_popups();
+                    if self.all_selected {
+                        self.query.clear();
+                        self.caret = None;
+                        self.all_selected = false;
+                    }
+                    let at = self.caret_at();
+                    self.query.insert_str(at, &line);
+                    self.caret = Some(at + line.len());
+                    self.filter();
+                    self.dirty = true;
+                }
             }
             '\u{3}' | '\u{18}' if !self.query.is_empty() => {
                 crate::clipboard::copy(&self.query);
@@ -1881,6 +1901,12 @@ impl Launcher {
                     self.query.clear();
                     self.caret = None;
                     self.all_selected = false;
+                } else if vk == BACK && unsafe { GetKeyState(0x11) } < 0 {
+                    // Ctrl+Backspace: the word before the cursor.
+                    let at = self.caret_at();
+                    let from = word_before(&self.query, at);
+                    self.query.replace_range(from..at, "");
+                    self.caret = Some(from);
                 } else if vk == BACK {
                     let at = self.caret_at();
                     if let Some(c) = self.query[..at].chars().next_back() {
