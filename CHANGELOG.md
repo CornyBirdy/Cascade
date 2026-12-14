@@ -4,6 +4,19 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-14
+
+**Added**
+- **Game clips, phase 2: Steam-style recording** (untested on Windows):
+  - **Shortcuts you press, not type**: Settings > Apps & gaming > Game clips has a box for each shortcut. Click it, press the keys (Ctrl, Alt or Shift with any key, or an F key alone), and it's set. Esc cancels, Backspace clears it. A key that's already another clip shortcut is refused and says which.
+  - **Start and stop a recording** with **Alt+F9**: it records the game until you press it again, written to disk as it goes, so it can be as long as you like. The notch says when it starts and when it's saved.
+  - **Bookmarks** with **Alt+F11**: marks the moment on the timeline (a notch pop-up says so). Clips saved or recorded across it keep the bookmark, and Clips shows it on the clip's timeline.
+  - **Record in the background or by hand**: in the background (as before) the last moments are always kept, ready for Alt+F10; by hand, only recordings you start, using hardly any memory.
+  - **Type the clip length**: "90", "2 min" or "1:30", from 5 seconds to 30 minutes (long ones need a bigger memory limit).
+  - **Quality presets**: the Picture section is now **Quality**, with Low (720p, 30 fps), Balanced (1080p, 60 fps), High (the game's size, 60 fps), Ultra (the game's size, 120 fps, the most detail) and Custom. Bitrate, video format, frame rate, resolution, memory and the pointer moved to a sub-page, **Advanced**; changing any of the picture ones there sets Quality to Custom.
+- **Clips, a gallery and editor for game clips** (untested on Windows): a new app (Start, Settings > Game clips > Open Clips, the notch's **Open** on a saved clip, or opening a clip in Files). The gallery shows every clip and recording as a thumbnail with its length, a red dot for recordings and its bookmark count, newest first, with a row of games to show one at a time. Open one to play it on a timeline with its bookmarks; drag the start and end handles (or press I and O) to pick a part, then **Save as new clip** or **Cut this clip** (the original goes to the Recycle Bin). Cutting copies the picture and sound as they are, from the keyframe at or before the start, so it's quick and loses no quality. Add bookmarks (M, or the button), jump between them (, and .), remove one with a right-click, rename the clip (F2), show it in its folder or delete it.
+- **Clips in Files**: with game clips on, Files' sidebar has **Clips** (your clips folder, a folder per game, with thumbnails), and opening a clip there opens it in Clips.
+
 ## 2026-12-13
 
 **Changed**

@@ -358,7 +358,12 @@ thread_local! {
 /// pointer precision" however the setting itself is named.
 fn aliases(key: &str) -> &'static str {
     match key {
-        "pg_clips" | "clips" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal",
+        "pg_clips" | "clips" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal steam",
+        "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
+        "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
+        "clips_key" => "save clip hotkey shortcut instant replay",
+        "clips_preset" | "pg_clips_advanced" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
+        "clips_gallery" => "gallery editor trim cut clips videos recordings watch",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -526,6 +531,14 @@ enum Ctl {
     },
     Text {
         secret: bool,
+    },
+    /// A shortcut: click the box, then press the keys (see `capture::keys`).
+    Keys,
+    /// A length typed in a box, in seconds ("90", "2 min", "1:30"), kept
+    /// between `min` and `max` (see `capture::settings::read_secs`).
+    Secs {
+        min: u32,
+        max: u32,
     },
     /// Segmented buttons: (config value, label).
     Choice(&'static [(&'static str, &'static str)]),
@@ -2207,9 +2220,34 @@ fn rows(section: usize) -> Vec<Row> {
                 "Keeps the last moments of a game in memory while you play; a key or the notch saves them as a clip. Off, nothing of it runs.",
                 Toggle,
             ),
-            row("clips_key", "Save a clip", "The shortcut, while a game is recording (Alt+F10, Ctrl+Shift+S, F8...).", Text { secret: false }),
-            row("clips_seconds", "Clip length", "How much of the game is kept, ready to save.", slider(15.0, 300.0, 15.0, Unit::Seconds)),
-            row("clips_quality", "Quality", "Higher looks better and makes bigger files.", Choice(&[("small", "Small"), ("balanced", "Balanced"), ("high", "High")])),
+            row(
+                "clips_mode",
+                "Record",
+                "In the background: the last moments are always kept, ready to save. By hand: only recordings you start.",
+                Choice(&[("background", "In the background"), ("manual", "By hand")]),
+            ),
+            row("clips_key", "Save a clip", "Saves the last moments. Click the box, then press the keys.", Keys),
+            row("clips_record_key", "Start or stop a recording", "Records until you press it again, as long as you like.", Keys),
+            row("clips_mark_key", "Add a bookmark", "Marks the moment on the timeline; it shows in the clip in Clips.", Keys),
+            row(
+                "clips_seconds",
+                "Clip length",
+                "How much is kept, ready to save. Type seconds or minutes (90, 2 min, 1:30), up to 30 min; long ones need a bigger memory limit (Advanced).",
+                Secs { min: crate::capture::settings::MIN_SECONDS, max: crate::capture::settings::MAX_SECONDS },
+            ),
+            row(
+                "clips_preset",
+                "Quality",
+                "Low: 720p at 30 fps, small files. Balanced: 1080p at 60. High: the game's own size at 60. Ultra: the game's size at 120 fps, the most detail. Custom: set in Advanced.",
+                Choice(&[("low", "Low"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra"), ("custom", "Custom")]),
+            ),
+            row("clips_adv_note", "Changing any of these sets Quality to Custom", "", Note),
+            row(
+                "clips_quality",
+                "Bitrate",
+                "How much detail each frame keeps: higher looks better and makes bigger files.",
+                Choice(&[("small", "Small"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra")]),
+            ),
             row(
                 "clips_codec",
                 "Video format",
@@ -2223,7 +2261,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "The game's own, or smaller (kept in proportion).",
                 Choice(&[("game", "Game's"), ("1440", "1440p"), ("1080", "1080p"), ("720", "720p")]),
             ),
-            row("clips_ram_mb", "Memory limit", "The most the kept moments may take (60 s is about 300 MB).", slider(256.0, 4096.0, 256.0, Unit::Mb)),
+            row("clips_ram_mb", "Memory limit", "The most the kept moments may take (60 s at 1080p is about 200 MB).", slider(256.0, 16384.0, 256.0, Unit::Mb)),
             row("clips_cursor", "Show the pointer", "Draw the mouse pointer into clips.", Toggle),
             row(
                 "clips_audio",
@@ -2239,10 +2277,11 @@ fn rows(section: usize) -> Vec<Row> {
             row("clips_blocked", "Never record these", "Programs never to record, even if they look like games.", Text { secret: false }),
             row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips (a folder per game).", Text { secret: false }),
             row("clips_open", "Clips folder", "", Button("Open")),
+            row("clips_gallery", "Clips", "Your clips and recordings: watch, cut, bookmark, rename and delete them.", Button("Open Clips")),
             row(
                 "clips_popups",
                 "Notch pop-ups",
-                "Recording started, clip saved and problems; or only clips and problems.",
+                "Recording started, clips and recordings saved, bookmarks and problems; or only what you did and problems.",
                 Choice(&[("all", "All"), ("clips", "Clips only"), ("none", "None")]),
             ),
         ],
@@ -2473,6 +2512,8 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::MOTION, "motion_cards") => on("animations"),
         (page::GAMING, "clips_audio_include") => on("clips") && get("clips_audio") == "picked",
         (page::GAMING, "clips_audio_exclude") => on("clips") && get("clips_audio") != "game_mic",
+        // By hand, nothing is kept to save: no clip key, no length.
+        (page::GAMING, "clips_key" | "clips_seconds") => on("clips") && get("clips_mode") != "manual",
         (page::GAMING, k) if k.starts_with("clips_") => on("clips"),
         (page::MOTION, "login_look" | "login_unlock" | "login_try") => on("animations") && on("login_animation"),
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
@@ -2788,6 +2829,14 @@ fn default_of(key: &str) -> Option<String> {
     (!d.is_empty() || matches!(key, "weather_location" | "weather_url")).then_some(d)
 }
 
+/// What a text box shows for a value: a length as "90 s" or "2 min".
+fn shown_text(ctl: &Ctl, value: &str) -> String {
+    match (ctl, value.parse::<u32>()) {
+        (Ctl::Secs { .. }, Ok(n)) => crate::capture::settings::show_secs(n),
+        _ => value.to_string(),
+    }
+}
+
 /// Whether `value` differs from the default (sliders compare as numbers).
 fn changed(r: &Row, value: &str) -> Option<String> {
     let d = default_of(r.key)?;
@@ -2796,11 +2845,46 @@ fn changed(r: &Row, value: &str) -> Option<String> {
             (Ok(a), Ok(b)) => (a - b).abs() > step / 2.0,
             _ => value != d,
         },
-        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } => value != d,
+        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } | Ctl::Keys => value != d,
+        Ctl::Secs { .. } => value.parse::<u32>().ok() != d.parse::<u32>().ok(),
         _ => false,
     };
     differs.then_some(d)
 }
+
+/// A shortcut box that was clicked and is waiting for keys.
+struct KeyCapture {
+    key: &'static str,
+    /// The modifiers held now (shown as they're pressed).
+    mods: u32,
+    /// Why the last keys weren't taken.
+    note: Option<String>,
+}
+
+/// The modifiers held now, as `capture::keys` counts them.
+fn mods_held() -> u32 {
+    use crate::capture::keys::{ALT, CTRL, SHIFT, WIN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+    let down = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+    let mut m = 0;
+    if down(VK_CONTROL) {
+        m |= CTRL;
+    }
+    if down(VK_MENU) {
+        m |= ALT;
+    }
+    if down(VK_SHIFT) {
+        m |= SHIFT;
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        m |= WIN;
+    }
+    m
+}
+
+/// The other shortcut rows of game clips, to warn about one used twice.
+const CLIP_KEYS: [(&str, &str); 3] =
+    [("clips_key", "Save a clip"), ("clips_record_key", "Start or stop a recording"), ("clips_mark_key", "Add a bookmark")];
 
 pub enum Change {
     Set(&'static str, String),
@@ -2920,6 +3004,8 @@ pub struct Settings {
     slides: RefCell<HashMap<&'static str, (f32, f32)>>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
+    /// A shortcut box waiting for its keys (see `Ctl::Keys`).
+    capture: Option<KeyCapture>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
@@ -3615,6 +3701,7 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 pressed: None,
+                capture: None,
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
@@ -4145,6 +4232,8 @@ impl Settings {
             Ctl::Toggle => (x1 - 40.0, y + (h - 20.0) / 2.0, 40.0, 20.0),
             Ctl::Slider { .. } => (x1 - 170.0, y + 14.0, 170.0, h - 28.0),
             Ctl::Text { .. } => (x1 - 250.0, y + (h - 30.0) / 2.0, 250.0, 30.0),
+            Ctl::Keys => (x1 - 200.0, y + (h - 32.0) / 2.0, 200.0, 32.0),
+            Ctl::Secs { .. } => (x1 - 160.0, y + (h - 30.0) / 2.0, 160.0, 30.0),
             Ctl::Choice(opts) => {
                 let w = opts.len() as f32 * self.seg_w(i);
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
@@ -4216,12 +4305,16 @@ impl Settings {
             // One for every text row, shown or not, so a row coming back
             // finds its box; `place_edits` puts them on their rows.
             for (i, r) in rows(self.section).iter().enumerate() {
-                let Ctl::Text { secret } = r.ctl else { continue };
+                let secret = match r.ctl {
+                    Ctl::Text { secret } => secret,
+                    Ctl::Secs { .. } => false,
+                    _ => continue,
+                };
                 let mut style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
                 if secret {
                     style |= WINDOW_STYLE(0x20); // ES_PASSWORD
                 }
-                let loaded = get(r.key);
+                let loaded = shown_text(&r.ctl, &get(r.key));
                 let Ok(e) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     w!("EDIT"),
@@ -4273,7 +4366,73 @@ impl Settings {
     pub fn commit_edit(&self, edit: HWND) -> Option<Change> {
         let (_, key, loaded) = self.edits.iter().find(|(h, _, _)| *h == edit)?;
         let text = edit_text(edit).trim().to_string();
-        (text != loaded.trim()).then_some(Change::Set(key, text))
+        if text == loaded.trim() {
+            return None;
+        }
+        // A length: read in seconds or minutes, kept in range, and shown as it's kept.
+        if let Some(Ctl::Secs { min, max }) = rows(self.section).iter().find(|r| r.key == *key).map(|r| r.ctl.clone()) {
+            let secs = crate::capture::settings::read_secs(&text).map(|n| n.clamp(min, max));
+            let shown = secs.map_or(loaded.clone(), crate::capture::settings::show_secs);
+            unsafe {
+                let _ = SetWindowTextW(edit, &windows::core::HSTRING::from(shown.as_str()));
+            }
+            return secs.map(|n| Change::Set(key, n.to_string()));
+        }
+        Some(Change::Set(key, text))
+    }
+
+    /// A shortcut box is waiting for keys.
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    /// Stops waiting for keys (clicked elsewhere, or the window lost focus).
+    pub fn cancel_capture(&mut self) {
+        if self.capture.take().is_some() {
+            self.invalidate();
+        }
+    }
+
+    /// A key went down while a shortcut box waits: the shortcut, once it's
+    /// a whole one. Esc cancels; Backspace or Delete alone clears it.
+    pub fn capture_key(&mut self, vk: u32, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        use crate::capture::keys;
+        self.capture.as_ref()?;
+        self.invalidate();
+        let cap = self.capture.as_mut()?;
+        let mods = mods_held();
+        // Only modifiers so far: show them, and wait.
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            cap.mods = mods;
+            cap.note = None;
+            return None;
+        }
+        if mods == 0 && vk == 0x1B {
+            self.capture = None;
+            return None;
+        }
+        if mods == 0 && matches!(vk, 0x08 | 0x2E) {
+            let key = cap.key;
+            self.capture = None;
+            return Some(Change::Set(key, String::new()));
+        }
+        let Some(text) = keys::text(mods & !keys::WIN, vk) else {
+            cap.mods = 0;
+            cap.note = Some(if keys::key_name(vk).is_some() {
+                "Add Ctrl, Alt or Shift to that key".into()
+            } else {
+                "That key can't be used; try an F key".into()
+            });
+            return None;
+        };
+        if let Some((_, what)) = CLIP_KEYS.iter().find(|(k, _)| *k != cap.key && keys::same(&get(k), &text)) {
+            cap.mods = 0;
+            cap.note = Some(format!("{text} is {what}"));
+            return None;
+        }
+        let key = cap.key;
+        self.capture = None;
+        Some(Change::Set(key, text))
     }
 
     /// All text boxes' values (when the window closes).
@@ -4499,13 +4658,14 @@ impl Settings {
                 let r = self.rows().into_iter().nth(i)?;
                 let d = changed(&r, &get(r.key))?;
                 self.hovered = None;
-                if matches!(r.ctl, Ctl::Text { .. }) {
+                if matches!(r.ctl, Ctl::Text { .. } | Ctl::Secs { .. }) {
                     // Show the default in the text box straight away.
+                    let shown = shown_text(&r.ctl, &d);
                     if let Some((h, _, loaded)) = self.edits.iter_mut().find(|(_, key, _)| *key == r.key) {
                         unsafe {
-                            let _ = SetWindowTextW(*h, &windows::core::HSTRING::from(d.as_str()));
+                            let _ = SetWindowTextW(*h, &windows::core::HSTRING::from(shown.as_str()));
                         }
-                        *loaded = d.clone();
+                        *loaded = shown;
                     }
                 }
                 self.invalidate();
@@ -4607,6 +4767,12 @@ impl Settings {
                         let j = ((x as f32 / self.k - cx) / self.seg_w(i)).floor().clamp(0.0, opts.len() as f32 - 1.0);
                         let value = opts[j as usize].0;
                         (get(r.key) != value).then(|| Change::Set(r.key, value.to_string()))
+                    }
+                    // Waits for the keys (pressed in this window; see `capture_key`).
+                    Ctl::Keys => {
+                        self.capture = Some(KeyCapture { key: r.key, mods: 0, note: None });
+                        self.invalidate();
+                        None
                     }
                     Ctl::Button(_) => match self.own_button(r.key, get) {
                         Some(done) => done,
@@ -5058,9 +5224,46 @@ impl Settings {
                 p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
-            Ctl::Text { .. } => {
+            Ctl::Text { .. } | Ctl::Secs { .. } => {
                 p.rrect(cx, cy, cwid, ch, 6.0, Color(0.17, 0.17, 0.17, 1.0));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.12), 1.0);
+            }
+            // The shortcut as keycaps; waiting, the keys held so far (or why the last weren't taken).
+            Ctl::Keys => {
+                let waiting = self.capture.as_ref().filter(|c| c.key == r.key);
+                let hot = self.hovered == Some(Hit::Row(i));
+                p.rrect(cx, cy, cwid, ch, 6.0, Color::white(if hot || waiting.is_some() { 0.09 } else { 0.06 }));
+                let edge = if waiting.is_some() { theme::accent() } else { Color::white(0.12) };
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, edge, if waiting.is_some() { 1.5 } else { 1.0 });
+                match waiting {
+                    Some(c) => {
+                        let (text, dim) = match (&c.note, c.mods) {
+                            (Some(n), _) => (n.clone(), 0.85),
+                            (None, 0) => ("Press the keys\u{2026}".to_string(), 0.6),
+                            (None, m) => (format!("{}\u{2026}", crate::capture::keys::mods_text(m)), 0.9),
+                        };
+                        p.text(&text, &f.small, cx + 10.0, cy, cwid - 20.0, ch, Align::Left, Color::white(dim));
+                    }
+                    None => {
+                        let value = get(r.key);
+                        if value.trim().is_empty() {
+                            p.text("None", &f.body, cx + 12.0, cy, cwid - 24.0, ch, Align::Left, Color::white(0.5));
+                        } else {
+                            // Each key a cap, as Windows' own shortcut boxes show them.
+                            let mut x = cx + 8.0;
+                            for part in value.split('+').map(str::trim).filter(|s| !s.is_empty()) {
+                                let w = p.measure(part, &f.small) + 16.0;
+                                if x + w > cx + cwid - 6.0 {
+                                    break;
+                                }
+                                p.rrect(x, cy + 5.0, w, ch - 10.0, 4.0, Color::white(0.10));
+                                p.stroke_rrect(x + 0.5, cy + 5.5, w - 1.0, ch - 11.0, 4.0, Color::white(0.16), 1.0);
+                                p.text(part, &f.small, x, cy + 5.0, w, ch - 10.0, Align::Center, Color::white(0.92));
+                                x += w + 6.0;
+                            }
+                        }
+                    }
+                }
             }
             Ctl::Choice(opts) => {
                 let current = get(r.key);
@@ -6278,6 +6481,10 @@ impl Settings {
             "clips_open" => {
                 let s = crate::capture::settings::Settings { folder: get("clips_folder"), ..Default::default() };
                 crate::shell::open(&s.folder().to_string_lossy());
+                Some(None)
+            }
+            "clips_gallery" => {
+                crate::appwin::launch(&["--clips"]);
                 Some(None)
             }
             "lock_try" => {

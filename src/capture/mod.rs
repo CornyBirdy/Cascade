@@ -29,8 +29,26 @@ use crate::{config, msg};
 use games::Games;
 use settings::Settings;
 
-/// The clip key's id for RegisterHotKey (WM_HOTKEY's wParam).
+/// The shortcuts' ids for RegisterHotKey (WM_HOTKEY's wParam): save a
+/// clip, start or stop a recording, add a bookmark.
 pub const HOTKEY_ID: i32 = 0x5D01;
+pub const RECORD_ID: i32 = 0x5D02;
+pub const MARK_ID: i32 = 0x5D03;
+
+use settings::Action;
+
+fn hotkey_id(a: Action) -> i32 {
+    match a {
+        Action::Clip => HOTKEY_ID,
+        Action::Record => RECORD_ID,
+        Action::Mark => MARK_ID,
+    }
+}
+
+/// What a WM_HOTKEY id is, if it's one of these.
+pub fn action_of(id: i32) -> Option<Action> {
+    [Action::Clip, Action::Record, Action::Mark].into_iter().find(|&a| hotkey_id(a) == id)
+}
 
 /// What the helper said.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,6 +57,12 @@ pub enum Event {
     Started { codec: String, w: u32, h: u32, fps: u32 },
     /// A clip was saved.
     Saved { secs: u32, path: std::path::PathBuf },
+    /// A recording started (the record key).
+    Recording,
+    /// A recording was stopped and saved.
+    Recorded { secs: u32, path: std::path::PathBuf },
+    /// A bookmark was added.
+    Marked,
     /// Something went wrong (said as a sentence).
     Problem(String),
     /// The helper ended.
@@ -60,6 +84,12 @@ pub fn parse(line: &str) -> Option<Event> {
             let (secs, path) = rest.split_once(' ')?;
             Some(Event::Saved { secs: secs.parse().ok()?, path: path.into() })
         }
+        "recording" => Some(Event::Recording),
+        "recorded" => {
+            let (secs, path) = rest.split_once(' ')?;
+            Some(Event::Recorded { secs: secs.parse().ok()?, path: path.into() })
+        }
+        "marked" => Some(Event::Marked),
         "error" => Some(Event::Problem(rest.to_string())),
         _ => None,
     }
@@ -79,7 +109,10 @@ pub struct Watch {
     /// The game list, read on a thread when game clips turn on.
     games: Arc<Mutex<Option<Games>>>,
     running: Option<Running>,
-    key: bool,
+    /// The shortcuts registered now.
+    keys: Vec<i32>,
+    /// A recording (the record key) is running.
+    pub recording: bool,
     /// The game that last failed to record, so a broken one isn't retried at every alt-tab.
     failed: Option<(u32, Instant)>,
 }
@@ -109,7 +142,8 @@ impl Watch {
             settings: Settings::default(),
             games: Arc::new(Mutex::new(None)),
             running: None,
-            key: false,
+            keys: Vec::new(),
+            recording: false,
             failed: None,
         }
     }
@@ -201,16 +235,26 @@ impl Watch {
             post(Event::Stopped, &game);
         });
         self.running = Some(Running { child, input, pid, since: Instant::now() });
-        self.register_key();
+        self.recording = false;
+        self.register_keys();
     }
 
-    /// Saves the last `clips_seconds` (the clip key, or the notch's button).
-    pub fn clip(&mut self) {
+    fn tell(&mut self, line: &str) {
         if let Some(r) = &mut self.running {
-            let _ = writeln!(r.input, "clip");
+            let _ = writeln!(r.input, "{line}");
             let _ = r.input.flush();
         }
     }
+
+    /// A shortcut was pressed.
+    pub fn on_hotkey(&mut self, a: Action) {
+        match a {
+            Action::Clip => self.tell("clip"),
+            Action::Record => self.tell("record"),
+            Action::Mark => self.tell("mark"),
+        }
+    }
+
 
     /// The helper ended or said something.
     pub fn on_event(&mut self, e: &Event) {
@@ -219,8 +263,11 @@ impl Watch {
                 if let Some(mut r) = self.running.take() {
                     let _ = r.child.wait();
                 }
-                self.unregister_key();
+                self.recording = false;
+                self.unregister_keys();
             }
+            Event::Recording => self.recording = true,
+            Event::Recorded { .. } => self.recording = false,
             Event::Problem(_) => {
                 if let Some(r) = &self.running {
                     // A game that can't be recorded at all isn't tried again for a while.
@@ -240,7 +287,8 @@ impl Watch {
             let _ = r.input.flush();
             drop(r.input);
             crate::named("clips stop", move || {
-                for _ in 0..30 {
+                // Up to 9 s: long enough for a recording running to be finished off.
+                for _ in 0..90 {
                     if matches!(r.child.try_wait(), Ok(Some(_))) {
                         return;
                     }
@@ -250,26 +298,41 @@ impl Watch {
                 let _ = r.child.wait();
             });
         }
-        self.unregister_key();
+        self.recording = false;
+        self.unregister_keys();
     }
 
-    /// The clip key, taken only while a game records (so it's free otherwise).
-    fn register_key(&mut self) {
-        if self.key {
+    /// The shortcuts, taken only while a game records (so they're free otherwise).
+    fn register_keys(&mut self) {
+        if !self.keys.is_empty() {
             return;
         }
-        let Some((mods, vk)) = keys::parse(&self.settings.key) else { return };
         const NO_REPEAT: u32 = 0x4000;
-        self.key = unsafe { RegisterHotKey(Some(self.main), HOTKEY_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
-        if !self.key {
-            msg::note(format!("{} is taken by another app, so it can't save clips", self.settings.key));
+        let background = self.settings.background();
+        for (a, text) in self.settings.keys() {
+            // Recording by hand only: there's nothing kept to save as a clip.
+            if a == Action::Clip && !background {
+                continue;
+            }
+            let Some((mods, vk)) = keys::parse(text) else { continue };
+            let id = hotkey_id(a);
+            if unsafe { RegisterHotKey(Some(self.main), id, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok() {
+                self.keys.push(id);
+            } else {
+                let what = match a {
+                    Action::Clip => "save clips",
+                    Action::Record => "start recordings",
+                    Action::Mark => "add bookmarks",
+                };
+                msg::note(format!("{text} is taken by another app, so it can't {what}"));
+            }
         }
     }
 
-    fn unregister_key(&mut self) {
-        if std::mem::take(&mut self.key) {
+    fn unregister_keys(&mut self) {
+        for id in std::mem::take(&mut self.keys) {
             unsafe {
-                let _ = UnregisterHotKey(Some(self.main), HOTKEY_ID);
+                let _ = UnregisterHotKey(Some(self.main), id);
             }
         }
     }
@@ -279,6 +342,16 @@ impl Drop for Watch {
     fn drop(&mut self) {
         if let Some(mut r) = self.running.take() {
             let _ = writeln!(r.input, "quit");
+            let _ = r.input.flush();
+            // A recording running gets a moment to close its file properly.
+            if self.recording {
+                for _ in 0..50 {
+                    if matches!(r.child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             let _ = r.child.kill();
         }
     }
@@ -307,6 +380,14 @@ mod tests {
             Some(Event::Saved { secs: 61, path: "C:\\Users\\me\\Videos\\Cascade Clips\\Game\\Game 1.mp4".into() })
         );
         assert_eq!(parse("error No encoder"), Some(Event::Problem("No encoder".into())));
+        assert_eq!(parse("recording"), Some(Event::Recording));
+        assert_eq!(parse("marked"), Some(Event::Marked));
+        assert_eq!(
+            parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
+            Some(Event::Recorded { secs: 125, path: "C:\\Clips\\Game\\Game Recording.mp4".into() })
+        );
+        assert_eq!(action_of(RECORD_ID), Some(Action::Record));
+        assert_eq!(action_of(1), None);
         assert_eq!(parse("hello"), None);
     }
 }

@@ -63,7 +63,7 @@ const AVATAR_PX: u32 = 64;
 /// Opens Cascade's settings window (listed with the apps).
 pub const SETTINGS_TARGET: &str = "cascade:settings";
 /// Cascade's own apps in Start: (name, target, the flag that starts them).
-pub const OWN_APPS: [(&str, &str, &str); 11] = [
+pub const OWN_APPS: [(&str, &str, &str); 12] = [
     ("Files", "cascade:files", "--files"),
     ("Disk Viewer", "cascade:disk", "--disk"),
     ("Calculator", "cascade:calc", "--calc"),
@@ -72,6 +72,7 @@ pub const OWN_APPS: [(&str, &str, &str); 11] = [
     ("Clock", "cascade:clock", "--clock"),
     ("Media Player", "cascade:player", "--player"),
     ("Sound Recorder", "cascade:soundrec", "--soundrec"),
+    ("Clips", "cascade:clips", "--clips"),
     ("Paint", "cascade:paint", "--paint"),
     ("Snip", "cascade:snip", "--snip"),
     ("Quick Share", "cascade:quickshare", "--quickshare-send"),
@@ -1118,7 +1119,7 @@ impl Launcher {
 
     fn icon_id<'a>(&'a self, target: &'a str) -> &'a str {
         // Cascade's own apps each have their own icon (see `appicons`).
-        const ICONS: [(&str, &str); 12] = [
+        const ICONS: [(&str, &str); 13] = [
             (SETTINGS_TARGET, "cascade-app:Cascade.Settings"),
             ("cascade:files", "cascade-app:Cascade.Files"),
             ("cascade:disk", "cascade-app:Cascade.DiskUsage"),
@@ -1128,6 +1129,7 @@ impl Launcher {
             ("cascade:clock", "cascade-app:Cascade.Clock"),
             ("cascade:player", "cascade-app:Cascade.MediaPlayer"),
             ("cascade:soundrec", "cascade-app:Cascade.SoundRecorder"),
+            ("cascade:clips", "cascade-app:Cascade.Clips"),
             ("cascade:paint", "cascade-app:Cascade.Paint"),
             ("cascade:snip", "cascade-app:Cascade.Snip"),
             ("cascade:quickshare", "cascade-app:Cascade.QuickShare"),

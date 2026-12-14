@@ -6,12 +6,14 @@
 //! writes them to an MP4 when told `clip`.
 //!
 //! It talks to Cascade over its standard input and output, one line each way:
-//! in, `clip` and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`
-//! and `error <text>`.
+//! in, `clip`, `record` (start, or stop the recording running), `mark` and
+//! `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
+//! `recording`, `recorded <secs> <path>`, `marked` and `error <text>`.
 
 mod audio;
-mod clip;
+pub(crate) mod clip;
 mod encode;
+mod record;
 mod video;
 
 use std::collections::VecDeque;
@@ -93,6 +95,8 @@ pub(crate) struct Shared {
     pub video: Mutex<VideoRing>,
     pub tracks: Mutex<Vec<Track>>,
     pub stop: AtomicBool,
+    /// Bookmarks (times, on `now`'s clock) set this session.
+    pub marks: Mutex<Vec<i64>>,
     pub settings: Settings,
     /// How long the ring keeps, with a little over for the keyframe before it.
     pub keep: i64,
@@ -170,12 +174,15 @@ pub fn run(args: &[String]) {
             return;
         }
     }
-    let settings = config::Config::load().clips;
+    let settings = config::Config::load().clips.effective();
+    // Recording by hand only: just enough kept for a recording to start on a keyframe.
+    let kept = if settings.background() { settings.seconds as i64 } else { 4 };
     let shared = Arc::new(Shared {
         video: Mutex::new(VideoRing::default()),
         tracks: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
-        keep: (settings.seconds as i64 + 3) * SECOND,
+        marks: Mutex::new(Vec::new()),
+        keep: (kept + 3) * SECOND,
         cap: settings.ram_mb as usize * 1024 * 1024,
         settings,
         game_pid: pid,
@@ -204,6 +211,8 @@ pub fn run(args: &[String]) {
     let game = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() };
     let mut gone: Option<Instant> = None;
     let mut writing: Option<std::thread::JoinHandle<()>> = None;
+    // The recording running (the record key), and how to stop it.
+    let mut recording: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(cmd) if cmd == "quit" => break,
@@ -213,6 +222,30 @@ pub fn run(args: &[String]) {
                 }
                 let s = shared.clone();
                 writing = Some(std::thread::spawn(move || clip::save(&s)));
+            }
+            Ok(cmd) if cmd == "record" => match recording.take() {
+                Some((stop, t)) if !t.is_finished() => {
+                    stop.store(true, Ordering::Release);
+                    let _ = t.join();
+                }
+                _ => {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let (s, st) = (shared.clone(), stop.clone());
+                    recording = Some((stop, std::thread::spawn(move || record::run(&s, &st))));
+                }
+            },
+            Ok(cmd) if cmd == "mark" => {
+                let mut m = shared.marks.lock().unwrap_or_else(|e| e.into_inner());
+                // Not two for one press (a key held, or pressed twice by mistake).
+                let t = now();
+                if m.last().is_none_or(|&l| t - l > SECOND) {
+                    m.push(t);
+                    if m.len() > 1000 {
+                        m.remove(0);
+                    }
+                    drop(m);
+                    say("marked");
+                }
             }
             Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
@@ -231,6 +264,11 @@ pub fn run(args: &[String]) {
     }
     if let Some(w) = writing {
         let _ = w.join();
+    }
+    // A recording running is finished off (its file closed properly).
+    if let Some((stop, t)) = recording {
+        stop.store(true, Ordering::Release);
+        let _ = t.join();
     }
     shared.stop.store(true, Ordering::Release);
     let _ = video.join();

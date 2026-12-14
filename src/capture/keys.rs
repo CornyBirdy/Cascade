@@ -25,6 +25,24 @@ pub fn parse(text: &str) -> Option<(u32, u32)> {
     (mods != 0 || !plain).then_some((mods, key))
 }
 
+/// Named keys: (the name shown, virtual key, other spellings read).
+const NAMED: &[(&str, u32, &[&str])] = &[
+    ("Home", 0x24, &[]),
+    ("End", 0x23, &[]),
+    ("Insert", 0x2D, &["ins"]),
+    ("Delete", 0x2E, &["del"]),
+    ("PageUp", 0x21, &["pgup"]),
+    ("PageDown", 0x22, &["pgdn"]),
+    ("Pause", 0x13, &[]),
+    ("ScrollLock", 0x91, &[]),
+    ("PrintScreen", 0x2C, &["prtsc"]),
+    ("Space", 0x20, &[]),
+    ("Up", 0x26, &[]),
+    ("Down", 0x28, &[]),
+    ("Left", 0x25, &[]),
+    ("Right", 0x27, &[]),
+];
+
 fn vk(k: &str) -> Option<u32> {
     let b = k.as_bytes();
     if b.len() == 1 && (b[0].is_ascii_alphanumeric()) {
@@ -33,19 +51,42 @@ fn vk(k: &str) -> Option<u32> {
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()) {
         return (1..=24).contains(&n).then_some(0x6F + n);
     }
-    Some(match k {
-        "home" => 0x24,
-        "end" => 0x23,
-        "insert" | "ins" => 0x2D,
-        "delete" | "del" => 0x2E,
-        "pageup" | "pgup" => 0x21,
-        "pagedown" | "pgdn" => 0x22,
-        "pause" => 0x13,
-        "scrolllock" => 0x91,
-        "printscreen" | "prtsc" => 0x2C,
-        "space" => 0x20,
-        _ => return None,
-    })
+    if let Some(n) = k.strip_prefix("num").and_then(|n| n.parse::<u32>().ok()) {
+        return (n <= 9).then_some(0x60 + n);
+    }
+    NAMED.iter().find(|(name, _, other)| name.eq_ignore_ascii_case(k) || other.contains(&k)).map(|&(_, v, _)| v)
+}
+
+/// A key's name as `parse` reads it, or None for one a shortcut can't use.
+pub fn key_name(vk: u32) -> Option<String> {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_string()),
+        0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
+        0x60..=0x69 => Some(format!("Num{}", vk - 0x60)),
+        _ => NAMED.iter().find(|&&(_, v, _)| v == vk).map(|(n, _, _)| n.to_string()),
+    }
+}
+
+/// The modifiers' part of a shortcut's text ("Ctrl+Alt+").
+pub fn mods_text(mods: u32) -> String {
+    let mut s = String::new();
+    for (bit, name) in [(CTRL, "Ctrl+"), (ALT, "Alt+"), (SHIFT, "Shift+"), (WIN, "Win+")] {
+        if mods & bit != 0 {
+            s += name;
+        }
+    }
+    s
+}
+
+/// The text of a shortcut, as `parse` reads it back ("Ctrl+Shift+S").
+pub fn text(mods: u32, vk: u32) -> Option<String> {
+    let t = format!("{}{}", mods_text(mods), key_name(vk)?);
+    parse(&t).map(|_| t)
+}
+
+/// The same shortcut, however it's written.
+pub fn same(a: &str, b: &str) -> bool {
+    matches!((parse(a), parse(b)), (Some(x), Some(y)) if x == y)
 }
 
 #[cfg(test)]
@@ -60,5 +101,23 @@ mod tests {
         assert_eq!(parse("S"), None);
         assert_eq!(parse("Alt+Nope"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn writes_shortcuts_back() {
+        assert_eq!(text(CTRL | SHIFT, b'S' as u32).as_deref(), Some("Ctrl+Shift+S"));
+        assert_eq!(text(ALT, 0x79).as_deref(), Some("Alt+F10"));
+        assert_eq!(text(0, 0x77).as_deref(), Some("F8"));
+        assert_eq!(text(CTRL, 0x63).as_deref(), Some("Ctrl+Num3"));
+        // A bare letter isn't a shortcut, and Ctrl alone isn't a key.
+        assert_eq!(text(0, b'S' as u32), None);
+        assert_eq!(text(CTRL, 0x11), None);
+        assert!(same("alt + f10", "Alt+F10"));
+        assert!(!same("Alt+F9", "Alt+F10"));
+        for vk in (0x30..=0x5A).chain(0x60..=0x69).chain(0x70..=0x87).chain([0x24, 0x2C, 0x26]) {
+            if let Some(t) = text(ALT, vk) {
+                assert_eq!(parse(&t), Some((ALT, vk)), "{t}");
+            }
+        }
     }
 }

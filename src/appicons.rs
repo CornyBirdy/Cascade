@@ -231,6 +231,18 @@ fn design(id: &str) -> Option<Design> {
         "cascade.mediaplayer" => {
             vec![(Circle(0.5, 0.5, 0.40), hex(0xF4511E)), (Tri([(0.42, 0.33), (0.42, 0.67), (0.70, 0.5)]), w)]
         }
+        // A film frame with a record light: game clips.
+        "cascade.clips" => {
+            let mut v = vec![(Box(0.08, 0.18, 0.84, 0.64, 0.08), hex(0x2D2F3A)), (Box(0.18, 0.28, 0.64, 0.44, 0.04), hex(0x6C5CE7))];
+            for i in 0..4 {
+                let x = 0.155 + i as f32 * 0.2;
+                v.push((Box(x, 0.205, 0.09, 0.05, 0.015), hex(0xC4C8CC)));
+                v.push((Box(x, 0.745, 0.09, 0.05, 0.015), hex(0xC4C8CC)));
+            }
+            v.push((Tri([(0.44, 0.38), (0.44, 0.62), (0.62, 0.5)]), w));
+            v.push((Circle(0.80, 0.24, 0.10), hex(0xE53935)));
+            v
+        }
         // A microphone on its stand.
         "cascade.soundrecorder" => vec![
             (Box(0.37, 0.10, 0.26, 0.46, 0.13), hex(0xE53935)),
