@@ -27,6 +27,7 @@ mod dictate;
 mod diskmap;
 mod disktree;
 mod dock;
+mod editbox;
 mod eject;
 mod drop;
 mod ducker;

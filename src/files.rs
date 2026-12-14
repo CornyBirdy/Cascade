@@ -2562,6 +2562,7 @@ impl State {
                 return;
             };
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+            crate::editbox::adopt(edit);
             let _ = SetWindowSubclass(edit, Some(edit_proc), ID_RENAME, 0);
             let _ = SetFocus(Some(edit));
             // Select the name, not the extension, as Explorer does.
@@ -5504,6 +5505,7 @@ pub fn run(start: Option<String>) {
         let font = crate::gfx::edit_font((14.0 * k) as i32, 400);
         for e in [addr, search] {
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            crate::editbox::adopt(e);
         }
         let _ = SetWindowSubclass(addr, Some(edit_proc), ID_ADDR, 0);
         let _ = SetWindowSubclass(search, Some(edit_proc), ID_SEARCH, 0);

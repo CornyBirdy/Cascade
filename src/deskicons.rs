@@ -682,8 +682,16 @@ impl DeskIcons {
             ) else {
                 return;
             };
-            let font = windows::Win32::Graphics::Gdi::GetStockObject(windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT);
+            // The apps' text box font (see `gfx::edit_font`); it goes with the box.
+            let font = crate::gfx::edit_font((13.0 * k) as i32, 400);
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            RENAME_FONT.with(|f| {
+                let old = f.replace(font);
+                if !old.is_invalid() {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(old.into());
+                }
+            });
+            crate::editbox::adopt(edit);
             RENAMING.with(|r| *r.borrow_mut() = Some((edit, item.path.clone())));
             let _ = windows::Win32::UI::Shell::SetWindowSubclass(edit, Some(rename_proc), 1, 0);
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(edit));
@@ -1025,6 +1033,9 @@ pub fn app_under_pointer(hwnd: HWND) -> Option<HWND> {
 thread_local! {
     /// The rename box on screen and the item it renames.
     static RENAMING: RefCell<Option<(HWND, String)>> = const { RefCell::new(None) };
+    /// Its font.
+    static RENAME_FONT: std::cell::Cell<windows::Win32::Graphics::Gdi::HFONT> =
+        std::cell::Cell::new(windows::Win32::Graphics::Gdi::HFONT::default());
 }
 
 /// Ends renaming: renames the item (through the shell, as Explorer does,
@@ -1036,6 +1047,10 @@ fn finish_rename(keep: bool) {
         let n = GetWindowTextW(edit, &mut buf) as usize;
         let name = String::from_utf16_lossy(&buf[..n]).trim().to_string();
         let _ = DestroyWindow(edit);
+        let font = RENAME_FONT.with(|f| f.take());
+        if !font.is_invalid() {
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(font.into());
+        }
         if !keep || name.is_empty() {
             return;
         }

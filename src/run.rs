@@ -543,6 +543,7 @@ pub fn make_edit(parent: HWND, id: u16, paths: bool) -> HWND {
             None,
         )
         .unwrap_or_default();
+        crate::editbox::adopt(edit);
         theme_edit(edit);
         if paths {
             let _ = SHAutoComplete(edit, SHACF_FILESYSTEM | SHACF_URLALL);

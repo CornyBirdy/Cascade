@@ -259,6 +259,7 @@ impl Bulk {
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
             // EM_SETCUEBANNER: the grey words in an empty box.
             SendMessageW(edit, 0x1501, Some(WPARAM(1)), Some(LPARAM(HSTRING::from(hint).as_ptr() as isize)));
+            crate::editbox::adopt(edit);
             let _ = SetWindowSubclass(edit, Some(edit_proc), id as usize, 0);
             edit
         }
@@ -904,11 +905,8 @@ unsafe extern "system" fn edit_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM, 
             let _ = PostMessageW(Some(parent), WM_CLOSE, WPARAM(0), LPARAM(0));
             return LRESULT(0);
         }
-        WM_KEYDOWN if wp.0 == b'A' as usize && GetKeyState(VK_CONTROL.0 as i32) < 0 => {
-            SendMessageW(hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
-            return LRESULT(0);
-        }
-        WM_CHAR if matches!(wp.0, 0x0D | 0x09 | 0x1B | 0x01) => return LRESULT(0),
+        // (Ctrl+A is every text box's, in `editbox`.)
+        WM_CHAR if matches!(wp.0, 0x0D | 0x09 | 0x1B) => return LRESULT(0),
         _ => {}
     }
     DefSubclassProc(hwnd, m, wp, lp)
