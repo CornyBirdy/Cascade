@@ -467,6 +467,12 @@ clips_mark_key = Alt+F11
 # Seconds the replay keeps (5 to 1800), and the most memory it may use (MB).
 clips_seconds = 60
 clips_ram_mb = 1024
+# In the background, also keep the whole session on disk (as Steam does), to
+# go back to in Clips: at most clips_timeline_seconds (300 to 86400) and
+# clips_timeline_gb. The oldest minutes go first.
+clips_timeline = true
+clips_timeline_seconds = 3600
+clips_timeline_gb = 20
 # The picture: low, balanced, high or ultra; custom uses clips_quality,
 # clips_fps and clips_resolution below.
 clips_preset = balanced

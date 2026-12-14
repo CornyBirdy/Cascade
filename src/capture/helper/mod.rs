@@ -14,6 +14,7 @@ mod audio;
 pub(crate) mod clip;
 mod encode;
 mod record;
+mod timeline;
 mod video;
 
 use std::collections::VecDeque;
@@ -195,6 +196,11 @@ pub fn run(args: &[String]) {
     let video = std::thread::spawn(move || video::run(&v, HWND(window as *mut _)));
     let a = shared.clone();
     let audio = std::thread::spawn(move || audio::run(&a));
+    // The background timeline on disk, as Steam's (see `timeline`).
+    let timeline = (shared.settings.background() && shared.settings.timeline).then(|| {
+        let t = shared.clone();
+        std::thread::spawn(move || timeline::run(&t))
+    });
 
     // Cascade's lines, read on a thread so the game can be watched here too.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -271,6 +277,9 @@ pub fn run(args: &[String]) {
         let _ = t.join();
     }
     shared.stop.store(true, Ordering::Release);
+    if let Some(t) = timeline {
+        let _ = t.join();
+    }
     let _ = video.join();
     let _ = audio.join();
     if let Some(h) = game {

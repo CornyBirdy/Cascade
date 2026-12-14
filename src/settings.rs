@@ -364,6 +364,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_preset" | "pg_clips_advanced" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_gallery" => "gallery editor trim cut clips videos recordings watch",
+        "clips_timeline" | "clips_timeline_seconds" | "clips_timeline_gb" => "timeline background recording disk storage steam rewind hours",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -518,6 +519,7 @@ enum Unit {
     Seconds,
     Db,
     Mb,
+    Gb,
 }
 
 #[derive(Clone)]
@@ -2236,6 +2238,25 @@ fn rows(section: usize) -> Vec<Row> {
                 Secs { min: crate::capture::settings::MIN_SECONDS, max: crate::capture::settings::MAX_SECONDS },
             ),
             row(
+                "clips_timeline",
+                "Keep a timeline on disk",
+                "As Steam does: the whole time you play is also kept on disk, so you can go back to any moment in Clips and save it.",
+                Toggle,
+            ),
+            row(
+                "clips_timeline_seconds",
+                "Timeline length",
+                "How far back it goes: type minutes or hours (30 min, 2 h). The oldest minutes go first.",
+                Secs { min: crate::capture::settings::MIN_TIMELINE, max: crate::capture::settings::MAX_TIMELINE },
+            ),
+            row(
+                "clips_timeline_gb",
+                "Timeline space",
+                "The most disk it may take (an hour at Balanced is about 9 GB).",
+                slider(2.0, 500.0, 1.0, Unit::Gb),
+            ),
+            row("clips_timeline_clear", "Delete the timeline", "Clips you saved stay.", Button("Delete")),
+            row(
                 "clips_preset",
                 "Quality",
                 "Low: 720p at 30 fps, small files. Balanced: 1080p at 60. High: the game's own size at 60. Ultra: the game's size at 120 fps, the most detail. Custom: set in Advanced.",
@@ -2513,7 +2534,10 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::GAMING, "clips_audio_include") => on("clips") && get("clips_audio") == "picked",
         (page::GAMING, "clips_audio_exclude") => on("clips") && get("clips_audio") != "game_mic",
         // By hand, nothing is kept to save: no clip key, no length.
-        (page::GAMING, "clips_key" | "clips_seconds") => on("clips") && get("clips_mode") != "manual",
+        (page::GAMING, "clips_key" | "clips_seconds" | "clips_timeline") => on("clips") && get("clips_mode") != "manual",
+        (page::GAMING, "clips_timeline_seconds" | "clips_timeline_gb") => {
+            on("clips") && get("clips_mode") != "manual" && on("clips_timeline")
+        }
         (page::GAMING, k) if k.starts_with("clips_") => on("clips"),
         (page::MOTION, "login_look" | "login_unlock" | "login_try") => on("animations") && on("login_animation"),
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
@@ -2711,6 +2735,7 @@ fn fmt(v: f32, unit: Unit) -> String {
         Unit::Seconds => format!("{v:.0} s"),
         Unit::Db => format!("{v:.0} dB"),
         Unit::Mb => format!("{v:.0} MB"),
+        Unit::Gb => format!("{v:.0} GB"),
     }
 }
 
@@ -6481,6 +6506,17 @@ impl Settings {
             "clips_open" => {
                 let s = crate::capture::settings::Settings { folder: get("clips_folder"), ..Default::default() };
                 crate::shell::open(&s.folder().to_string_lossy());
+                Some(None)
+            }
+            "clips_timeline_clear" => {
+                let s = crate::capture::settings::Settings { folder: get("clips_folder"), ..Default::default() };
+                let root = crate::clips::timeline_root(&s.folder());
+                // Pieces being written now stay (the game's still playing); the rest go.
+                std::thread::spawn(move || {
+                    for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                        let _ = std::fs::remove_dir_all(e.path());
+                    }
+                });
                 Some(None)
             }
             "clips_gallery" => {

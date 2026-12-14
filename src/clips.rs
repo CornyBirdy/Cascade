@@ -103,6 +103,9 @@ pub fn list(root: &Path) -> Vec<Clip> {
     };
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let p = e.path();
+        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            continue; // the timeline (`.timeline`)
+        }
         if p.is_dir() {
             let game = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
@@ -175,83 +178,218 @@ pub fn duration(path: &Path) -> Option<f64> {
 /// track as they are), with its bookmarks; returns where the copy really
 /// starts (the keyframe at or before `from`) and its length.
 pub fn cut(src: &Path, dst: &Path, from: f64, to: f64) -> Result<(f64, f64)> {
+    let (real, len) = join(&[(src.to_path_buf(), 0.0)], dst, from, to)?;
+    if let Some(side) = Side::load(src) {
+        side.cut(real, real + len).save(dst);
+    }
+    Ok((real, len))
+}
+
+/// Copies `from`..`to` seconds of pieces laid end to end (each a file and
+/// where it starts, in seconds, all with the same tracks: a timeline's) to
+/// `dst`, as `cut` does one file. Returns where the copy really starts and
+/// its length.
+pub fn join(pieces: &[(PathBuf, f64)], dst: &Path, from: f64, to: f64) -> Result<(f64, f64)> {
     let fail = |what: &str| windows::core::Error::new(E_FAIL, what);
     let (start, end) = ((from.max(0.0) * 1e7) as i64, (to * 1e7) as i64);
     if end <= start {
         return Err(fail("nothing picked"));
     }
+    // The pieces that hold some of it (one starts where the next begins).
+    let used: Vec<&(PathBuf, f64)> = pieces
+        .iter()
+        .enumerate()
+        .filter(|(i, (_, at))| {
+            let next = pieces.get(i + 1).map_or(f64::MAX, |n| n.1);
+            *at < to && next > from
+        })
+        .map(|(_, p)| p)
+        .collect();
+    let first = used.first().ok_or_else(|| fail("nothing there"))?;
     let (base, last) = unsafe {
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src.as_os_str()), None)?;
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
         let attrs = attrs.ok_or_else(|| fail("no attributes"))?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let sink = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs)?;
-        // Every stream, as it is in the file (no decoding, no encoding).
+        // Every stream of the first piece, as it is in the file (no decoding, no encoding).
         let mut streams: Vec<(u32, bool)> = Vec::new();
-        for i in 0u32.. {
-            let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
-            reader.SetStreamSelection(i, true)?;
-            reader.SetCurrentMediaType(i, None, &t)?;
-            let video = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Video);
-            let out = sink.AddStream(&t)?;
-            sink.SetInputMediaType(out, &t, None)?;
-            streams.push((out, video));
+        {
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(first.0.as_os_str()), None)?;
+            for i in 0u32.. {
+                let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
+                let video = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Video);
+                let out = sink.AddStream(&t)?;
+                sink.SetInputMediaType(out, &t, None)?;
+                streams.push((out, video));
+            }
         }
         if streams.is_empty() {
             return Err(fail("no streams"));
         }
         let has_video = streams.iter().any(|s| s.1);
         sink.BeginWriting()?;
-        reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start))?;
-        let mut done = vec![false; streams.len()];
         let mut base: Option<i64> = None;
         let mut last = 0i64;
-        while !done.iter().all(|d| *d) {
-            let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
-            let mut sample: Option<IMFSample> = None;
-            reader.ReadSample(
-                MF_SOURCE_READER_ANY_STREAM.0 as u32,
-                0,
-                Some(&mut idx),
-                Some(&mut flags),
-                Some(&mut ts),
-                Some(&mut sample),
-            )?;
-            let i = idx as usize;
-            if i >= streams.len() {
-                break;
+        for (n, (path, at)) in used.iter().enumerate() {
+            let off = (at * 1e7) as i64;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+            let mut count = 0usize;
+            for i in 0..streams.len() as u32 {
+                let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
+                reader.SetStreamSelection(i, true)?;
+                reader.SetCurrentMediaType(i, None, &t)?;
+                count += 1;
             }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                done[i] = true;
-                continue;
+            // The first piece from the keyframe at or before the start; the rest from their beginning.
+            if n == 0 && start > off {
+                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start - off))?;
             }
-            let Some(s) = sample else { continue };
-            if ts > end {
-                done[i] = true;
-                let _ = reader.SetStreamSelection(idx, false);
-                continue;
+            let mut done = vec![false; count];
+            while !done.iter().all(|d| *d) {
+                let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
+                let mut sample: Option<IMFSample> = None;
+                reader.ReadSample(
+                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    0,
+                    Some(&mut idx),
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample),
+                )?;
+                let i = idx as usize;
+                if i >= count {
+                    break;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    done[i] = true;
+                    continue;
+                }
+                let Some(s) = sample else { continue };
+                let t = ts + off;
+                if t > end {
+                    done[i] = true;
+                    let _ = reader.SetStreamSelection(idx, false);
+                    continue;
+                }
+                // The copy starts on the picture's first keyframe (sound before it is left out).
+                if base.is_none() && (streams[i].1 || !has_video) {
+                    base = Some(t);
+                }
+                let Some(b) = base else { continue };
+                if t < b {
+                    continue;
+                }
+                s.SetSampleTime(t - b)?;
+                sink.WriteSample(streams[i].0, &s)?;
+                last = last.max(t - b + s.GetSampleDuration().unwrap_or(0));
             }
-            // The copy starts on the picture's first keyframe (sound before it is left out).
-            if base.is_none() && (streams[i].1 || !has_video) {
-                base = Some(ts);
-            }
-            let Some(b) = base else { continue };
-            if ts < b {
-                continue;
-            }
-            s.SetSampleTime(ts - b)?;
-            sink.WriteSample(streams[i].0, &s)?;
-            last = last.max(ts - b + s.GetSampleDuration().unwrap_or(0));
         }
         sink.Finalize()?;
         (base.ok_or_else(|| fail("nothing in that part"))?, last)
     };
-    let real = base as f64 / 1e7;
-    if let Some(side) = Side::load(src) {
-        side.cut(real, real + last as f64 / 1e7).save(dst);
+    Ok((base as f64 / 1e7, last as f64 / 1e7))
+}
+
+/// The background timeline's folder, in the clips folder (hidden).
+pub fn timeline_root(clips: &Path) -> PathBuf {
+    clips.join(".timeline")
+}
+
+/// One play session of the background timeline (`session.json` in its folder):
+/// the game kept on disk a minute at a time, oldest pieces let go as the
+/// length or space limit is reached.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    #[serde(default)]
+    pub game: String,
+    /// When it began (seconds since 1970).
+    #[serde(default)]
+    pub started: u64,
+    #[serde(default)]
+    pub codec: String,
+    #[serde(default)]
+    pub pieces: Vec<Piece>,
+    /// Bookmarks, in seconds from the session's start.
+    #[serde(default)]
+    pub bookmarks: Vec<f64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Piece {
+    /// Its file, in the session's folder.
+    pub file: String,
+    /// Where it starts and how long it is, in seconds from the session's start.
+    pub start: f64,
+    pub len: f64,
+    pub bytes: u64,
+}
+
+impl Session {
+    pub fn load(dir: &Path) -> Option<Session> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("session.json")).ok()?).ok()
     }
-    Ok((real, last as f64 / 1e7))
+
+    pub fn save(&self, dir: &Path) {
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let tmp = dir.join("session.json.new");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(&tmp, dir.join("session.json"));
+            }
+        }
+    }
+
+    /// From its first piece to its last's end, in seconds.
+    pub fn span(&self) -> (f64, f64) {
+        match (self.pieces.first(), self.pieces.last()) {
+            (Some(a), Some(b)) => (a.start, b.start + b.len),
+            _ => (0.0, 0.0),
+        }
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.pieces.iter().map(|p| p.bytes).sum()
+    }
+}
+
+/// Every timeline session with something in it, the newest first.
+pub fn sessions(clips: &Path) -> Vec<(PathBuf, Session)> {
+    let mut out: Vec<(PathBuf, Session)> = std::fs::read_dir(timeline_root(clips))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| Some((e.path(), Session::load(&e.path())?)))
+        .filter(|(_, s)| !s.pieces.is_empty())
+        .collect();
+    out.sort_by_key(|(_, s)| std::cmp::Reverse(s.started));
+    out
+}
+
+/// Lets the oldest pieces go (from the oldest session on) until the timeline
+/// is within `keep` seconds and `cap` bytes; a session left empty goes too.
+pub fn prune(clips: &Path, keep: f64, cap: u64) {
+    let mut all = sessions(clips);
+    all.reverse(); // oldest first
+    let mut len: f64 = all.iter().map(|(_, s)| s.pieces.iter().map(|p| p.len).sum::<f64>()).sum();
+    let mut bytes: u64 = all.iter().map(|(_, s)| s.bytes()).sum();
+    for (dir, s) in &mut all {
+        let mut changed = false;
+        while (len > keep || bytes > cap) && !s.pieces.is_empty() {
+            let p = s.pieces.remove(0);
+            let _ = std::fs::remove_file(dir.join(&p.file));
+            len -= p.len;
+            bytes = bytes.saturating_sub(p.bytes);
+            changed = true;
+        }
+        if s.pieces.is_empty() {
+            let _ = std::fs::remove_dir_all(&*dir);
+        } else if changed {
+            s.save(dir);
+        }
+        if len <= keep && bytes <= cap {
+            break;
+        }
+    }
 }
 
 /// `cut`, then the cut copy takes the original's place (the original goes to
@@ -301,5 +439,14 @@ mod tests {
         assert!(old.bookmarks.is_empty());
         let s = Side { bookmarks: vec![2.0, 10.5, 30.0], ..old };
         assert_eq!(s.cut(10.0, 20.0).bookmarks, vec![0.5]);
+    }
+
+    #[test]
+    fn sessions_span_their_pieces() {
+        let p = |start: f64| Piece { file: format!("{start}.mp4"), start, len: 60.0, bytes: 10 };
+        let s = Session { pieces: vec![p(60.0), p(120.0)], ..Default::default() };
+        assert_eq!(s.span(), (60.0, 180.0));
+        assert_eq!(s.bytes(), 20);
+        assert_eq!(Session::default().span(), (0.0, 0.0));
     }
 }

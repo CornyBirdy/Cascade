@@ -17,6 +17,12 @@ pub struct Settings {
     pub mark_key: String,
     /// `clips_seconds`: how much the replay buffer keeps.
     pub seconds: u32,
+    /// `clips_timeline`: in the background, the whole session is also kept
+    /// on disk (as Steam's background recording), to go back to in Clips.
+    pub timeline: bool,
+    /// `clips_timeline_seconds` / `clips_timeline_gb`: the most the timeline keeps.
+    pub timeline_seconds: u32,
+    pub timeline_gb: u32,
     /// `clips_ram_mb`: the most memory the buffer may hold (video and sound).
     pub ram_mb: u32,
     /// `clips_preset`: low, balanced, high or ultra set the picture by
@@ -60,6 +66,9 @@ impl Default for Settings {
             record_key: "Alt+F9".into(),
             mark_key: "Alt+F11".into(),
             seconds: 60,
+            timeline: true,
+            timeline_seconds: 3600,
+            timeline_gb: 20,
             ram_mb: 1024,
             preset: "balanced".into(),
             quality: "balanced".into(),
@@ -103,6 +112,12 @@ impl Settings {
             "clips_mark_key" => self.mark_key = v.to_string(),
             "clips_seconds" => self.seconds = num(MIN_SECONDS as f32, MAX_SECONDS as f32).unwrap_or(self.seconds),
             "clips_ram_mb" => self.ram_mb = num(128.0, 16384.0).unwrap_or(self.ram_mb),
+            "clips_timeline" => self.timeline = parse_bool(v).unwrap_or(self.timeline),
+            "clips_timeline_seconds" => {
+                self.timeline_seconds =
+                    num(MIN_TIMELINE as f32, MAX_TIMELINE as f32).unwrap_or(self.timeline_seconds)
+            }
+            "clips_timeline_gb" => self.timeline_gb = num(1.0, 2000.0).unwrap_or(self.timeline_gb),
             "clips_preset" => {
                 self.preset = one_of(&["low", "balanced", "high", "ultra", "custom"]).unwrap_or(self.preset.clone())
             }
@@ -138,6 +153,9 @@ impl Settings {
             "clips_mark_key" => self.mark_key.clone(),
             "clips_seconds" => self.seconds.to_string(),
             "clips_ram_mb" => self.ram_mb.to_string(),
+            "clips_timeline" => self.timeline.to_string(),
+            "clips_timeline_seconds" => self.timeline_seconds.to_string(),
+            "clips_timeline_gb" => self.timeline_gb.to_string(),
             "clips_preset" => self.preset.clone(),
             "clips_quality" => self.quality.clone(),
             "clips_codec" => self.codec.clone(),
@@ -214,6 +232,9 @@ impl Settings {
 /// memory, so long ones also need `clips_ram_mb`).
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 1800;
+/// Shortest and longest `clips_timeline_seconds` (5 minutes to a day).
+pub const MIN_TIMELINE: u32 = 300;
+pub const MAX_TIMELINE: u32 = 86_400;
 
 /// What a capture shortcut does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -226,8 +247,14 @@ pub enum Action {
     Mark,
 }
 
-/// Seconds as Settings shows them in its box ("45 s", "2 min", "1 min 30 s").
+/// Seconds as Settings shows them in its box ("45 s", "2 min", "1 min 30 s", "2 h").
 pub fn show_secs(secs: u32) -> String {
+    if secs >= 3600 && secs.is_multiple_of(60) {
+        return match (secs / 3600, (secs / 60) % 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        };
+    }
     match (secs / 60, secs % 60) {
         (0, s) => format!("{s} s"),
         (m, 0) => format!("{m} min"),
@@ -358,5 +385,9 @@ mod tests {
         assert_eq!(show_secs(120), "2 min");
         assert_eq!(show_secs(90), "1 min 30 s");
         assert_eq!(read_secs(&show_secs(90)), Some(90));
+        assert_eq!(show_secs(7200), "2 h");
+        assert_eq!(show_secs(5400), "1 h 30 min");
+        assert_eq!(read_secs(&show_secs(5400)), Some(5400));
+        assert_eq!(read_secs("2h"), Some(7200));
     }
 }

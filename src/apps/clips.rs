@@ -23,7 +23,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{App, Ctx, Kit, Look, Mouse};
-use crate::clips::{Clip, Side};
+use crate::clips::{Clip, Session, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
 
@@ -61,8 +61,24 @@ const RENAME: u32 = 12;
 const SHOW: u32 = 13;
 const DELETE: u32 = 14;
 const WHOLE: u32 = 15;
+const TAB_CLIPS: u32 = 20;
+const TAB_TIMELINE: u32 = 21;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
+const SESSION: u32 = 5000;
+
+/// A card in the gallery: a clip, or a timeline session.
+struct Card {
+    id: u32,
+    /// The video its thumbnail (and length) comes from.
+    thumb: PathBuf,
+    title: String,
+    line: String,
+    /// Its length, when known without the thumbnail's.
+    secs: Option<f64>,
+    recording: bool,
+    marks: usize,
+}
 
 /// A clip's thumbnail (premultiplied BGRA, `THUMB_PX` square) and length.
 struct Thumb {
@@ -109,6 +125,16 @@ struct Clips {
     status: Option<(String, Instant)>,
     /// The shortcuts, for the empty gallery's hint.
     keys: (String, String),
+    /// The gallery shows the timeline's sessions rather than clips.
+    timeline_tab: bool,
+    sessions: Vec<(PathBuf, Session)>,
+    /// The session open in the editor: its folder, it, and where its first piece starts.
+    session: Option<(PathBuf, Session, f64)>,
+    /// What the editor plays, laid end to end: each file and where it starts (one, for a clip).
+    pieces: Vec<(PathBuf, f64)>,
+    piece: usize,
+    /// The timeline's limits, for the Timeline tab's line.
+    timeline: (bool, u32, u32),
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -141,6 +167,26 @@ fn hms(s: f64) -> String {
     }
 }
 
+/// A new clip saved from the timeline: in the game's folder, named for the game and now.
+fn timeline_clip_path(root: &Path, game: &str) -> PathBuf {
+    let safe: String =
+        game.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    let safe = safe.trim().trim_end_matches('.');
+    let safe = if safe.is_empty() { "Game" } else { safe };
+    let dir = root.join(safe);
+    let _ = std::fs::create_dir_all(&dir);
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let base =
+        format!("{safe} {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let mut p = dir.join(format!("{base}.mp4"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{base} ({n}).mp4"));
+        n += 1;
+    }
+    p
+}
+
 /// A file's time as Windows' short date and time.
 fn when(t: std::time::SystemTime) -> String {
     let unix = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0) as u64;
@@ -156,12 +202,14 @@ fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color)
 impl Clips {
     fn refresh(&mut self) {
         self.clips = crate::clips::list(&self.root);
+        self.sessions = crate::clips::sessions(&self.root);
         if self.filter.as_ref().is_some_and(|g| !self.clips.iter().any(|c| &c.game == g)) {
             self.filter = None;
         }
-        // Thumbnails and lengths for the ones not asked for yet, on a thread.
+        // Thumbnails and lengths for the ones not asked for yet (a session's from its first piece), on a thread.
+        let firsts = self.sessions.iter().filter_map(|(d, s)| s.pieces.first().map(|p| d.join(&p.file)));
         let want: Vec<PathBuf> =
-            self.clips.iter().map(|c| c.path.clone()).filter(|p| !self.asked.contains(p)).collect();
+            self.clips.iter().map(|c| c.path.clone()).chain(firsts).filter(|p| !self.asked.contains(p)).collect();
         if want.is_empty() {
             return;
         }
@@ -221,9 +269,18 @@ impl Clips {
         self.playing = false;
     }
 
+    /// Plays from `at` (seconds along the whole, across pieces).
     fn load(&mut self, at: f64) {
         self.unload();
         let Some(clip) = &self.open else { return };
+        let Some(i) =
+            self.pieces.iter().rposition(|(_, s)| *s <= at + 0.001).or((!self.pieces.is_empty()).then_some(0))
+        else {
+            return;
+        };
+        self.piece = i;
+        let (path, start) = self.pieces[i].clone();
+        let at = (at - start).max(0.0);
         unsafe {
             let mut mf: Option<IMFPMediaPlayer> = None;
             if MFPCreateMediaPlayer(
@@ -241,7 +298,7 @@ impl Clips {
             }
             let Some(mf) = mf else { return };
             let mut item: Option<IMFPMediaItem> = None;
-            let url = HSTRING::from(clip.path.as_os_str());
+            let url = HSTRING::from(path.as_os_str());
             if mf.CreateMediaItemFromURL(&url, true, 0, Some(&mut item)).is_err() || item.is_none() {
                 self.say("Couldn't play this clip");
                 return;
@@ -261,7 +318,36 @@ impl Clips {
 
     fn edit(&mut self, clip: Clip) {
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
+        self.pieces = vec![(clip.path.clone(), 0.0)];
+        self.session = None;
         self.open = Some(clip);
+        self.pos = 0.0;
+        self.sel = (0.0, None);
+        self.renaming = None;
+        self.load(0.0);
+    }
+
+    /// A timeline session in the editor: its pieces played one after another.
+    fn edit_session(&mut self, i: usize) {
+        let Some((dir, s)) = self.sessions.get(i).cloned() else { return };
+        let (first, end) = s.span();
+        self.pieces = s.pieces.iter().map(|p| (dir.join(&p.file), p.start - first)).collect();
+        self.len = end - first;
+        let side = Side {
+            game: s.game.clone(),
+            kind: "timeline".into(),
+            codec: s.codec.clone(),
+            audio_tracks: vec!["Mix".into()],
+            bookmarks: s.bookmarks.iter().map(|b| b - first).filter(|b| *b >= 0.0 && *b <= end - first).collect(),
+        };
+        self.open = Some(Clip {
+            path: dir.clone(),
+            game: s.game.clone(),
+            side,
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.started),
+            bytes: s.bytes(),
+        });
+        self.session = Some((dir, s, first));
         self.pos = 0.0;
         self.sel = (0.0, None);
         self.renaming = None;
@@ -270,6 +356,8 @@ impl Clips {
 
     fn close_editor(&mut self) {
         self.unload();
+        self.session = None;
+        self.pieces.clear();
         self.open = None;
         self.renaming = None;
         self.drag = None;
@@ -293,12 +381,39 @@ impl Clips {
     }
 
     fn seek(&mut self, secs: f64) {
-        let Some(mf) = &self.mf else { return };
         let s = secs.clamp(0.0, self.len.max(0.0));
+        let i = self.pieces.iter().rposition(|(_, st)| *st <= s + 0.001).unwrap_or(0);
+        // Another piece of a timeline: that one, played or paused as this was.
+        if i != self.piece || self.mf.is_none() {
+            let was = self.playing;
+            self.load(s);
+            if !was {
+                self.toggle();
+            }
+            self.pos = s;
+            return;
+        }
+        let start = self.pieces.get(i).map_or(0.0, |p| p.1);
+        let Some(mf) = &self.mf else { return };
         unsafe {
-            let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((s * 1e7) as i64));
+            let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(((s - start) * 1e7) as i64));
         }
         self.pos = s;
+    }
+
+    /// The bookmarks were changed in the editor: kept with the clip, or the session.
+    fn save_marks(&mut self) {
+        let Some(clip) = &self.open else { return };
+        match &mut self.session {
+            Some((dir, s, first)) => {
+                s.bookmarks = clip.side.bookmarks.iter().map(|b| b + *first).collect();
+                // The session as it is on disk now (a game still playing adds pieces), with these bookmarks.
+                let mut now = Session::load(dir).unwrap_or_else(|| s.clone());
+                now.bookmarks = s.bookmarks.clone();
+                now.save(dir);
+            }
+            None => clip.side.save(&clip.path),
+        }
     }
 
     fn sel_end(&self) -> f64 {
@@ -328,7 +443,7 @@ impl Clips {
         }
         b.push(t);
         b.sort_by(|a, b| a.total_cmp(b));
-        clip.side.save(&clip.path);
+        self.save_marks();
         self.say(format!("Bookmark at {}", hms(t)));
     }
 
@@ -352,14 +467,20 @@ impl Clips {
             self.say("Pick at least a second to keep");
             return;
         }
-        if !in_place && from <= 0.5 && to >= self.len - 0.5 {
+        if !in_place && self.session.is_none() && from <= 0.5 && to >= self.len - 0.5 {
             self.say("That's the whole clip: move the start or end first");
+            return;
+        }
+        if in_place && self.session.is_some() {
             return;
         }
         self.busy = true;
         if in_place {
             self.unload();
         }
+        // From a timeline: a new clip in the game's folder, joined from its pieces.
+        let from_session = self.session.as_ref().map(|(_, s, _)| (s.clone(), self.pieces.clone()));
+        let root = self.root.clone();
         self.say(if in_place { "Cutting\u{2026}" } else { "Saving\u{2026}" });
         let hwnd = self.hwnd.0 as isize;
         crate::named("clips cut", move || {
@@ -370,7 +491,26 @@ impl Clips {
                 );
             }
             let owner = HWND(hwnd as *mut _);
-            let done: Done = if in_place {
+            let done: Done = if let Some((s, pieces)) = from_session {
+                let dst = timeline_clip_path(&root, &s.game);
+                match crate::clips::join(&pieces, &dst, from, to) {
+                    Ok((real, len)) => {
+                        let side = Side {
+                            game: s.game.clone(),
+                            kind: "clip".into(),
+                            codec: s.codec.clone(),
+                            audio_tracks: vec!["Mix".into()],
+                            bookmarks: clip.side.bookmarks.clone(),
+                        };
+                        side.cut(real, real + len).save(&dst);
+                        Ok((dst, len, false))
+                    }
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&dst);
+                        Err(e.message())
+                    }
+                }
+            } else if in_place {
                 crate::clips::trim_in_place(owner, &clip.path, from, to)
                     .map(|len| (clip.path.clone(), len, true))
                     .map_err(|e| e.message())
@@ -447,53 +587,137 @@ impl Clips {
     fn delete(&mut self) {
         let Some(clip) = self.open.clone() else { return };
         self.unload();
-        let files: Vec<String> = [clip.path.clone(), Side::path_for(&clip.path)]
-            .iter()
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        // A session goes as its whole folder.
+        let files: Vec<String> = if self.session.is_some() {
+            vec![clip.path.to_string_lossy().into_owned()]
+        } else {
+            [clip.path.clone(), Side::path_for(&clip.path)]
+                .iter()
+                .filter(|p| p.exists())
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        };
         let hwnd = self.hwnd.0 as isize;
         crate::deskicons::delete_then(self.hwnd, &files, false, move || unsafe {
             // The gallery reads the folder again once it's gone.
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
         });
-        self.say(format!("\u{201C}{}\u{201D} moved to the Recycle Bin", clip.name()));
+        let what = if self.session.is_some() { format!("{}'s timeline", clip.game) } else { clip.name() };
+        self.say(format!("\u{201C}{what}\u{201D} moved to the Recycle Bin"));
         self.close_editor();
+    }
+
+    /// The cards the gallery shows now: clips (of the game picked), or the timeline's sessions.
+    fn cards(&self) -> Vec<Card> {
+        if self.timeline_tab {
+            return self
+                .sessions
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (dir, s))| {
+                    let first = s.pieces.first()?;
+                    let (a, b) = s.span();
+                    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.started);
+                    Some(Card {
+                        id: SESSION + i as u32,
+                        thumb: dir.join(&first.file),
+                        title: s.game.clone(),
+                        line: format!("{} \u{00B7} {}", when(started), crate::appwin::size_text(s.bytes())),
+                        secs: Some(b - a),
+                        recording: false,
+                        marks: s.bookmarks.iter().filter(|m| **m >= a && **m <= b).count(),
+                    })
+                })
+                .collect();
+        }
+        self.shown()
+            .into_iter()
+            .map(|i| {
+                let c = &self.clips[i];
+                let mut line = when(c.modified);
+                if self.filter.is_none() && !c.game.is_empty() {
+                    line = format!("{} \u{00B7} {line}", c.game);
+                }
+                Card {
+                    id: CARD + i as u32,
+                    thumb: c.path.clone(),
+                    title: c.name(),
+                    line: format!("{line} \u{00B7} {}", crate::appwin::size_text(c.bytes)),
+                    secs: None,
+                    recording: c.is_recording(),
+                    marks: c.side.bookmarks.len(),
+                }
+            })
+            .collect()
     }
 
     fn draw_gallery(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         let st = super::style();
-        let shown = self.shown();
-        // The header: the title, how many and how big, and the folder.
+        let cards = self.cards();
+        // The header: the title, how many and how big, Clips or Timeline, and the folder.
         p.text("Clips", &f.title, 24.0, 10.0, 300.0, 30.0, Align::Left, st.ink(0.95));
-        let bytes: u64 = shown.iter().map(|&i| self.clips[i].bytes).sum();
-        let count = match shown.len() {
-            1 => "1 clip".to_string(),
-            n => format!("{n} clips"),
+        let sub = if self.timeline_tab {
+            let bytes: u64 = self.sessions.iter().map(|(_, s)| s.bytes()).sum();
+            let secs: f64 = self.sessions.iter().map(|(_, s)| s.pieces.iter().map(|p| p.len).sum::<f64>()).sum();
+            format!("{} kept \u{00B7} {}", hms(secs), crate::appwin::size_text(bytes))
+        } else {
+            let shown = self.shown();
+            let bytes: u64 = shown.iter().map(|&i| self.clips[i].bytes).sum();
+            let count = match shown.len() {
+                1 => "1 clip".to_string(),
+                n => format!("{n} clips"),
+            };
+            format!("{count} \u{00B7} {}", crate::appwin::size_text(bytes))
         };
-        let sub = format!("{count} \u{00B7} {}", crate::appwin::size_text(bytes));
         p.text(&sub, &f.small, 24.0, 38.0, 400.0, 18.0, Align::Left, st.ink(0.6));
         kit.button(p, f, w - 184.0, 16.0, 136.0, 32.0, "Open folder", Some(0xE838), Look::Soft, OPEN_FOLDER);
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
+        let tabs = w - 184.0 - 16.0 - 2.0 * 104.0 - 6.0;
+        for (k, (label, id, on)) in
+            [("Clips", TAB_CLIPS, !self.timeline_tab), ("Timeline", TAB_TIMELINE, self.timeline_tab)]
+                .into_iter()
+                .enumerate()
+        {
+            let look = if on { Look::Chosen } else { Look::Plain };
+            let icon = if id == TAB_CLIPS { 0xE714 } else { 0xE81C };
+            kit.button(p, f, tabs + k as f32 * 110.0, 16.0, 104.0, 32.0, label, Some(icon), look, id);
+        }
 
-        // The games, to show one at a time.
-        let games = crate::clips::games(&self.clips);
-        let mut x = 24.0;
         let y = TOP;
-        let all = std::iter::once(("All".to_string(), None)).chain(games.iter().map(|g| (g.clone(), Some(g.clone()))));
-        for (j, (label, game)) in all.enumerate() {
-            let cw = p.measure(&label, &f.body) + 28.0;
-            if x + cw > w - 24.0 {
-                break;
+        if self.timeline_tab {
+            // What the timeline is, and its limits.
+            let (on, secs, gb) = self.timeline;
+            let line = if on {
+                format!(
+                    "Everything you play is kept here for {} (at most {gb} GB), the oldest first to go. Open a session to go back to any moment and save it as a clip.",
+                    crate::capture::settings::show_secs(secs)
+                )
+            } else {
+                "The timeline is off: turn on Settings > Game clips > Keep a timeline on disk.".to_string()
+            };
+            p.text_wrap(&line, &f.small, 24.0, y + 4.0, w - 48.0, 34.0, st.ink(0.65));
+        } else {
+            // The games, to show one at a time.
+            let games = crate::clips::games(&self.clips);
+            let mut x = 24.0;
+            let all =
+                std::iter::once(("All".to_string(), None)).chain(games.iter().map(|g| (g.clone(), Some(g.clone()))));
+            for (j, (label, game)) in all.enumerate() {
+                let cw = p.measure(&label, &f.body) + 28.0;
+                if x + cw > w - 24.0 {
+                    break;
+                }
+                let look = if self.filter == game { Look::Chosen } else { Look::Soft };
+                kit.button(p, f, x, y, cw, 30.0, &label, None, look, CHIP + j as u32);
+                x += cw + 8.0;
             }
-            let look = if self.filter == game { Look::Chosen } else { Look::Soft };
-            kit.button(p, f, x, y, cw, 30.0, &label, None, look, CHIP + j as u32);
-            x += cw + 8.0;
         }
 
         let y0 = TOP + CHIPS;
-        if shown.is_empty() {
-            let msg = if self.clips.is_empty() {
+        if cards.is_empty() {
+            let msg = if self.timeline_tab {
+                "Nothing on the timeline yet: it fills while you play.".to_string()
+            } else if self.clips.is_empty() {
                 format!(
                     "No clips yet. In a game, {} saves the last moments and {} starts a recording.",
                     self.keys.0, self.keys.1
@@ -512,7 +736,7 @@ impl Clips {
         let cw = (inner - GAP * (cols - 1) as f32) / cols as f32;
         let th = cw * 9.0 / 16.0;
         let ch = th + 60.0;
-        let rows = shown.len().div_ceil(cols);
+        let rows = cards.len().div_ceil(cols);
         let total = rows as f32 * (ch + GAP);
         self.max_scroll = (total - (h - y0 - 8.0)).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
@@ -520,16 +744,14 @@ impl Clips {
         let gen = p.generation();
         let loaded = self.loaded.clone();
         let loaded = loaded.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, &i) in shown.iter().enumerate() {
+        for (n, card) in cards.iter().enumerate() {
             let (col, row) = (n % cols, n / cols);
             let cx = 24.0 + col as f32 * (cw + GAP);
             let cy = y0 + 4.0 + row as f32 * (ch + GAP) - self.scroll;
             if cy + ch < y0 || cy > h {
                 continue;
             }
-            let clip = &self.clips[i];
-            let id = CARD + i as u32;
-            let (hot, down) = kit.lit(id);
+            let (hot, down) = kit.lit(card.id);
             let r = st.r(ch, 10.0);
             st.surface(p, cx, cy, cw, ch, r, Depth::Raised);
             if hot {
@@ -547,11 +769,11 @@ impl Clips {
             let (tx, ty, tw) = (cx + 6.0, cy + 6.0, cw - 12.0);
             let tth = tw * 9.0 / 16.0;
             p.rrect(tx, ty, tw, tth, (r - 4.0).max(0.0), Color(0.0, 0.0, 0.0, 0.55));
-            let thumb = loaded.get(&clip.path);
-            let bmp = match self.bitmaps.get(&clip.path) {
+            let thumb = loaded.get(&card.thumb);
+            let bmp = match self.bitmaps.get(&card.thumb) {
                 Some((g, b)) if *g == gen => Some(b.clone()),
                 _ => thumb.and_then(|t| t.px.as_ref()).and_then(|px| p.bitmap(THUMB_PX, THUMB_PX, px)).inspect(|b| {
-                    self.bitmaps.insert(clip.path.clone(), (gen, b.clone()));
+                    self.bitmaps.insert(card.thumb.clone(), (gen, b.clone()));
                 }),
             };
             match bmp {
@@ -573,27 +795,22 @@ impl Clips {
                 bw
             };
             let mut bx = tx + tw - 6.0;
-            if let Some(s) = thumb.and_then(|t| t.secs) {
+            if let Some(s) = card.secs.or_else(|| thumb.and_then(|t| t.secs)) {
                 bx -= badge(bx, &hms(s), None) + 6.0;
             }
-            if clip.is_recording() {
+            if card.recording {
                 bx -= badge(bx, "Recording", Some(Color(1.0, 0.27, 0.23, 1.0))) + 6.0;
             }
-            if !clip.side.bookmarks.is_empty() {
-                badge(bx, &clip.side.bookmarks.len().to_string(), Some(Color(1.0, 0.76, 0.2, 1.0)));
+            if card.marks > 0 {
+                badge(bx, &card.marks.to_string(), Some(Color(1.0, 0.76, 0.2, 1.0)));
             }
             // Its name, then the game, when and how big.
-            p.text(&clip.name(), &f.body, cx + 12.0, ty + tth + 6.0, cw - 24.0, 22.0, Align::Left, st.ink(0.92));
-            let mut line = when(clip.modified);
-            if self.filter.is_none() && !clip.game.is_empty() {
-                line = format!("{} \u{00B7} {line}", clip.game);
-            }
-            line = format!("{line} \u{00B7} {}", crate::appwin::size_text(clip.bytes));
-            p.text(&line, &f.small, cx + 12.0, ty + tth + 28.0, cw - 24.0, 18.0, Align::Left, st.ink(0.58));
+            p.text(&card.title, &f.body, cx + 12.0, ty + tth + 6.0, cw - 24.0, 22.0, Align::Left, st.ink(0.92));
+            p.text(&card.line, &f.small, cx + 12.0, ty + tth + 28.0, cw - 24.0, 18.0, Align::Left, st.ink(0.58));
             if cy >= y0 - ch {
                 // Only the part that's in view takes clicks.
                 let top = cy.max(y0);
-                kit.hit(cx, top, cw, (cy + ch - top).max(0.0), id);
+                kit.hit(cx, top, cw, (cy + ch - top).max(0.0), card.id);
             }
         }
         drop(loaded);
@@ -617,8 +834,12 @@ impl Clips {
                 p.rrect(nx + 11.0 + tw.min(bw - 22.0), 22.0, 1.5, 20.0, 0.5, st.ink(0.9));
             }
             None => {
-                p.text(&clip.name(), &f.title, nx, 8.0, right - nx - 12.0, 30.0, Align::Left, st.ink(0.95));
+                let title = if self.session.is_some() { clip.game.clone() } else { clip.name() };
+                p.text(&title, &f.title, nx, 8.0, right - nx - 12.0, 30.0, Align::Left, st.ink(0.95));
                 let mut sub = clip.game.clone();
+                if self.session.is_some() {
+                    sub = format!("Timeline from {}: pick a part and save it as a clip", when(clip.modified));
+                }
                 if clip.is_recording() {
                     sub = format!("{sub} \u{00B7} Recording");
                 }
@@ -629,8 +850,11 @@ impl Clips {
                 p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
             }
         }
-        let label = if self.renaming.is_some() { "Save name" } else { "Rename" };
-        kit.button(p, f, w - 24.0 - 3.0 * 128.0 - 16.0, 16.0, 128.0, 32.0, label, Some(0xE8AC), Look::Soft, RENAME);
+        // A session can't be renamed (it's a folder of pieces).
+        if self.session.is_none() {
+            let label = if self.renaming.is_some() { "Save name" } else { "Rename" };
+            kit.button(p, f, w - 24.0 - 3.0 * 128.0 - 16.0, 16.0, 128.0, 32.0, label, Some(0xE8AC), Look::Soft, RENAME);
+        }
         kit.button(
             p,
             f,
@@ -689,7 +913,9 @@ impl Clips {
         kit.round(p, f, x + 52.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
         x += 80.0;
         let save_x = w - 24.0 - 2.0 * 150.0 - 8.0;
-        kit.button(p, f, save_x, by, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
+        if self.session.is_none() {
+            kit.button(p, f, save_x, by, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
+        }
         kit.button(p, f, save_x + 158.0, by, 150.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
         // The part picked, or what just happened.
         let text = match &self.status {
@@ -736,16 +962,27 @@ impl App for Clips {
             NEXT_MARK => self.jump_mark(true),
             SAVE_NEW => self.cut(false),
             TRIM => self.cut(true),
+            RENAME if self.session.is_some() => {}
             RENAME => match self.renaming {
                 Some(_) => self.finish_rename(),
                 None => self.renaming = self.open.as_ref().map(|c| c.name()),
             },
+            TAB_CLIPS | TAB_TIMELINE => {
+                self.timeline_tab = id == TAB_TIMELINE;
+                self.scroll = 0.0;
+                self.refresh();
+            }
             SHOW => {
-                if let Some(dir) = self.open.as_ref().and_then(|c| c.path.parent()) {
+                let dir = match &self.session {
+                    Some((d, _, _)) => Some(d.as_path()),
+                    None => self.open.as_ref().and_then(|c| c.path.parent()),
+                };
+                if let Some(dir) = dir {
                     crate::shell::open_file(dir);
                 }
             }
             DELETE => self.delete(),
+            id if id >= SESSION => self.edit_session((id - SESSION) as usize),
             id if id >= CARD => {
                 if let Some(c) = self.clips.get((id - CARD) as usize).cloned() {
                     self.edit(c);
@@ -803,8 +1040,8 @@ impl App for Clips {
                 let Some(m) = near else { return false };
                 if let Some(c) = &mut self.open {
                     c.side.bookmarks.retain(|&b| b != m);
-                    c.side.save(&c.path);
                 }
+                self.save_marks();
                 self.say(format!("Bookmark at {} removed", hms(m)));
                 true
             }
@@ -840,18 +1077,22 @@ impl App for Clips {
             u64::try_from(v).map(|t| t as f64 / 1e7).or_else(|_| i64::try_from(v).map(|t| t as f64 / 1e7)).ok()
         };
         unsafe {
-            if self.drag.is_none() {
-                if let Some(t) = mf.GetPosition(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs) {
-                    self.pos = t;
-                }
+            // Where it is along the whole (a timeline's pieces laid end to end).
+            let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
+            let local = mf.GetPosition(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs);
+            if let (None, Some(t)) = (self.drag, local) {
+                self.pos = start + t;
             }
-            if let Some(t) = mf.GetDuration(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs) {
-                if t > 0.0 {
-                    self.len = t;
-                }
+            let dur = mf.GetDuration(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs).unwrap_or(0.0);
+            if self.session.is_none() && dur > 0.0 {
+                self.len = dur;
             }
-            if self.playing && self.len > 0.0 && self.pos >= self.len - 0.2 {
-                self.playing = false;
+            // At a piece's end: on to the next one, or stop at the last.
+            if self.playing && dur > 0.0 && local.is_some_and(|t| t >= dur - 0.2) {
+                match self.pieces.get(self.piece + 1).map(|p| p.1) {
+                    Some(next) => self.load(next),
+                    None => self.playing = false,
+                }
             }
         }
         true
@@ -998,6 +1239,12 @@ pub fn run(file: Option<String>) {
             busy: false,
             status: None,
             keys: (s.key.clone(), s.record_key.clone()),
+            timeline_tab: false,
+            sessions: Vec::new(),
+            session: None,
+            pieces: Vec::new(),
+            piece: 0,
+            timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
         };
         app.refresh();
         if let Some(f) = file.filter(|f| !f.is_empty()) {
