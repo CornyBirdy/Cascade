@@ -82,7 +82,10 @@ impl Widgets {
     /// Whether a card in the panel changes by itself each second (the
     /// timers and clocks): the panel then wants a tick while it's open.
     pub fn ticks(&self) -> bool {
-        self.open && (self.cards.contains(&Card::Timer) || self.cards.contains(&Card::Focus) || self.cards.contains(&Card::Clocks))
+        self.open
+            && (self.cards.contains(&Card::Timer)
+                || self.cards.contains(&Card::Focus)
+                || self.cards.contains(&Card::Clocks))
     }
 
     /// Reads the to-dos and the note, when the Notes card is in the panel.
@@ -411,7 +414,17 @@ impl Widgets {
         let wd = s.w;
         p.text("Timer", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
         if !s.narrow() {
-            self.pill(p, f, Target::OpenClock, x + wd - 10.0 - 84.0, y + 8.0, 84.0, 22.0, "Open Clock", Color::white(0.07));
+            self.pill(
+                p,
+                f,
+                Target::OpenClock,
+                x + wd - 10.0 - 84.0,
+                y + 8.0,
+                84.0,
+                22.0,
+                "Open Clock",
+                Color::white(0.07),
+            );
         }
         self.quick_timer(p, f, ctx, x, y + 22.0, wd, s.narrow(), false);
     }
