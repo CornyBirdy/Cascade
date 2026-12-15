@@ -176,10 +176,9 @@ enum View {
 enum Mode {
     Media,
     Controls,
-    Calendar,
 }
 
-const MODES: [Mode; 3] = [Mode::Media, Mode::Controls, Mode::Calendar];
+const MODES: [Mode; 2] = [Mode::Media, Mode::Controls];
 
 #[derive(Clone, Copy, PartialEq)]
 enum PeekKind {
@@ -310,9 +309,6 @@ enum Hot {
     OutputItem(usize),
     AppMute(usize),
     AppBar(usize),
-    PomoToggle,
-    PomoReset,
-    PomoSkip,
     /// The Wi-Fi list (Controls): the chevron on the Wi-Fi tile that opens
     /// it, its back button, a network, and the ways on to Windows' own.
     WifiMore,
@@ -342,10 +338,9 @@ enum Hot {
 
 /// Controls' row of quick toggles: (label, the Windows setting it flips; see `winset`).
 /// "ducker" isn't a Windows setting: it's Cascade's own auto ducker.
-const QUICK: [(&str, &str); 5] = [
+const QUICK: [(&str, &str); 4] = [
     ("Airplane", "win_airplane"),
     ("Night light", "win_night"),
-    ("Hotspot", "win_hotspot"),
     ("DND", "win_dnd"),
     ("Auto duck", "ducker"),
 ];
@@ -356,10 +351,13 @@ const TILE_H: f32 = 50.0;
 const QUICK_Y: f32 = 68.0;
 const QUICK_BTN_H: f32 = 44.0;
 const QUICK2_Y: f32 = QUICK_Y + QUICK_BTN_H + 8.0;
-const VOL_CY: f32 = 182.0;
-const BRI_CY: f32 = 212.0;
-/// Height of Controls without the mixer (and tab bar).
-const CONTROLS_H: f32 = 234.0;
+/// Where the sliders sit, and the height of Controls without the mixer (and
+/// tab bar), with the second row of quick toggles hidden; it adds `QUICK2_H`
+/// when `quick_more` shows it.
+const VOL_CY: f32 = 130.0;
+const BRI_CY: f32 = 160.0;
+const CONTROLS_H: f32 = 182.0;
+const QUICK2_H: f32 = QUICK_BTN_H + 8.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -398,8 +396,6 @@ struct App {
     h: Spring,
     r: Spring,
     fade: Spring,
-    /// 0 to 1 as the Calendar tab's contents come in, one after another.
-    cal_in: Spring,
     /// The open notch's tab bar: where its highlight sits (the tab's index)
     /// and its fade, which unlike `fade` doesn't restart on a tab switch.
     tab: Spring,
@@ -1373,23 +1369,6 @@ fn date_text(format: PCWSTR) -> String {
     }
 }
 
-/// Local-seconds time `t` (see `ics`) in a date `format` ("ddd", "d MMM").
-fn date_at(t: i64, format: PCWSTR) -> String {
-    let st = calendar::system_time(t);
-    let mut d = [0u16; 64];
-    unsafe {
-        let n = GetDateFormatEx(
-            PCWSTR::null(),
-            ENUM_DATE_FORMATS_FLAGS(0),
-            Some(&st as *const SYSTEMTIME),
-            format,
-            Some(&mut d),
-            PCWSTR::null(),
-        );
-        String::from_utf16_lossy(&d[..(n.max(1) - 1) as usize])
-    }
-}
-
 /// The time of day of `t`, as the clock shows it ("10:30", "10:30 am").
 pub(crate) fn time_at(t: i64) -> String {
     let st = calendar::system_time(t);
@@ -1403,25 +1382,6 @@ pub(crate) fn time_at(t: i64) -> String {
             Some(&mut b),
         );
         String::from_utf16_lossy(&b[..(n.max(1) - 1) as usize])
-    }
-}
-
-/// When an event is, for the agenda: "Now", "Today 10:30", "Tomorrow",
-/// "Fri 9:00".
-fn when(e: &ics::Event, now: i64) -> String {
-    if e.start <= now && e.end > now && !e.all_day {
-        return "Now".into();
-    }
-    let days = e.start.div_euclid(DAY) - now.div_euclid(DAY);
-    let day = match days {
-        ..=0 => "Today".to_string(),
-        1 => "Tomorrow".to_string(),
-        _ => date_at(e.start, w!("ddd")),
-    };
-    if e.all_day {
-        day
-    } else {
-        format!("{day} {}", time_at(e.start))
     }
 }
 
@@ -1514,15 +1474,6 @@ fn other_screens() -> Vec<(RECT, f32)> {
     out
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
-
 impl App {
     fn new(
         hwnd: HWND,
@@ -1594,7 +1545,6 @@ impl App {
             h: size,
             r: crate::notchpop::radius_spring(0.0),
             fade: crate::notchpop::fade_spring(0.0),
-            cal_in: Spring::new(1.0, 110.0, 21.0),
             tab: Spring::new(0.0, 520.0, 42.0),
             tabs_fade: Spring::new(0.0, 260.0, 30.0),
             // Stiff and close to critically damped, so the bar keeps up with
@@ -2846,8 +2796,7 @@ impl App {
                 Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
                 Mode::Controls if self.wifi_open => (420.0, self.wifi_layout().total + TAB_BAR, 30.0),
                 Mode::Controls if self.bt_open => (420.0, self.bt_layout().total + TAB_BAR, 30.0),
-                Mode::Controls => (420.0, CONTROLS_H + TAB_BAR + self.mixer_h(), 30.0),
-                Mode::Calendar => (420.0, 194.0 + TAB_BAR + self.agenda_h(), 30.0),
+                Mode::Controls => (420.0, CONTROLS_H + self.quick2_h() + TAB_BAR + self.mixer_h(), 30.0),
             },
         };
         // A pop-up in the row is never shallower than the notch resting there.
@@ -2893,9 +2842,6 @@ impl App {
             self.fade.set(1.0);
             self.tabs_fade.snap(0.0);
             self.tabs_fade.set(1.0);
-            if view == View::Expanded && self.mode == Mode::Calendar {
-                self.replay_calendar();
-            }
             unsafe {
                 if view == View::Expanded {
                     SetTimer(Some(self.hwnd), TIMER_TICK, 1000, None);
@@ -2964,18 +2910,8 @@ impl App {
             self.hovered = None;
             self.fade.snap(0.0);
             self.fade.set(1.0);
-            if mode == Mode::Calendar {
-                self.replay_calendar();
-            }
             self.retarget();
         }
-    }
-
-    /// Starts the Calendar tab's entrance again: its days, events and timer
-    /// come in one after another (see `draw_calendar`).
-    fn replay_calendar(&mut self) {
-        self.cal_in.snap(0.0);
-        self.cal_in.set(1.0);
     }
 
     fn show_peek(&mut self, kind: PeekKind) {
@@ -3614,21 +3550,6 @@ impl App {
         }
     }
 
-    /// The next few events, for the Calendar tab.
-    fn agenda(&self) -> Vec<&ics::Event> {
-        let now = calendar::now();
-        let until = (now.div_euclid(DAY) + 7) * DAY;
-        calendar::upcoming(&self.events, now).filter(|e| e.start < until).take(3).collect()
-    }
-
-    /// Room for the agenda under the month.
-    fn agenda_h(&self) -> f32 {
-        match self.agenda().len() {
-            0 => 0.0,
-            n => 10.0 + n as f32 * 22.0,
-        }
-    }
-
     fn device_hot(&self) -> bool {
         self.device.as_ref().is_some_and(|d| d.hot)
     }
@@ -3917,6 +3838,15 @@ impl App {
         }
     }
 
+    /// Extra height Controls has while the second row of quick toggles shows.
+    fn quick2_h(&self) -> f32 {
+        if self.cfg.quick_more {
+            QUICK2_H
+        } else {
+            0.0
+        }
+    }
+
     fn mixer_h(&self) -> f32 {
         if self.mixer.outputs.is_empty() {
             return 0.0;
@@ -4030,9 +3960,6 @@ impl App {
                     self.expanded = false;
                 }
             }
-            Hot::PomoToggle => self.pomo_toggle(),
-            Hot::PomoReset => self.pomo_reset(),
-            Hot::PomoSkip => self.pomo_skip(),
             Hot::Output => self.outputs_open = !self.outputs_open && self.mixer.outputs.len() > 1,
             Hot::OutputItem(i) => {
                 if i != self.mixer.current && self.mixer.set_output(i) {
@@ -4290,7 +4217,7 @@ impl App {
                 if self.widgets.open {
                     self.widgets.dirty = true;
                 }
-                if self.view == View::Live || (self.view == View::Expanded && self.mode == Mode::Calendar) {
+                if self.view == View::Live {
                     self.dirty = true;
                 }
             }
@@ -6772,7 +6699,6 @@ impl App {
                 || !self.h.settled()
                 || !self.r.settled()
                 || !self.fade.settled()
-                || !self.cal_in.settled()
                 || !self.tab.settled()
                 || !self.tabs_fade.settled()
                 || !self.level.settled()
@@ -6859,7 +6785,6 @@ impl App {
             fast |= self.h.step(dt);
             fast |= self.r.step(dt);
             self.fade.step(dt);
-            self.cal_in.step(dt);
             fast |= self.tab.step(dt);
             self.tabs_fade.step(dt);
             fast |= self.level.step(dt);
@@ -7338,11 +7263,11 @@ impl App {
                 }
                 let q2w = (tw - 36.0 - (crate::winset::quick::ROW.len() - 1) as f32 * 8.0)
                     / crate::winset::quick::ROW.len() as f32;
-                for i in 0..crate::winset::quick::ROW.len() {
+                for i in 0..crate::winset::quick::ROW.len() * usize::from(self.cfg.quick_more) {
                     out.push((Hot::Quick2(i), 18.0 + i as f32 * (q2w + 8.0), QUICK2_Y, q2w, QUICK_BTN_H));
                 }
-                out.push((Hot::VolumeBar, 44.0, VOL_CY - 12.0, tw - 98.0, 24.0));
-                out.push((Hot::BrightnessBar, 44.0, BRI_CY - 12.0, tw - 98.0, 24.0));
+                out.push((Hot::VolumeBar, 44.0, VOL_CY + self.quick2_h() - 12.0, tw - 98.0, 24.0));
+                out.push((Hot::BrightnessBar, 44.0, BRI_CY + self.quick2_h() - 12.0, tw - 98.0, 24.0));
                 for (hot, y, h) in self.mixer_rows() {
                     let (x, w) = match hot {
                         Hot::AppMute(_) => (18.0, MIX_SLIDER_X - 26.0),
@@ -7350,11 +7275,6 @@ impl App {
                         _ => (18.0, tw - 36.0),
                     };
                     out.push((hot, x, y, w, h));
-                }
-            }
-            Mode::Calendar => {
-                for (h, cx) in [(Hot::PomoReset, 274.0), (Hot::PomoToggle, 314.0), (Hot::PomoSkip, 354.0)] {
-                    out.push((h, cx - 17.0, 150.0 - 17.0, 34.0, 34.0));
                 }
             }
         }
@@ -7661,7 +7581,6 @@ impl App {
                 Mode::Media if self.media.is_some() => "Media",
                 Mode::Media => "Home",
                 Mode::Controls => "Controls",
-                Mode::Calendar => "Calendar",
             };
             let c = Color::white(
                 if active {
@@ -7685,7 +7604,6 @@ impl App {
             Mode::Media if self.media.is_some() => self.draw_media(p, alpha),
             Mode::Media => self.draw_home(p, alpha),
             Mode::Controls => self.draw_controls(p, alpha),
-            Mode::Calendar => self.draw_calendar(p, alpha),
         }
         self.draw_tabs(p);
     }
@@ -8144,7 +8062,7 @@ impl App {
         // The second row: VPN, Project, Accessibility (each opens a menu).
         let q2 = crate::winset::quick::ROW;
         let q2w = (tw - 36.0 - (q2.len() - 1) as f32 * 8.0) / q2.len() as f32;
-        for (i, (label, key)) in q2.iter().enumerate() {
+        for (i, (label, key)) in q2.iter().enumerate().take(q2.len() * usize::from(self.cfg.quick_more)) {
             let x = ox + 18.0 + i as f32 * (q2w + 8.0);
             let hovered = self.hovered == Some(Hot::Quick2(i));
             p.rrect(x, QUICK2_Y, q2w, QUICK_BTN_H, 12.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
@@ -8153,8 +8071,8 @@ impl App {
         }
         // Sliders.
         let rows = [
-            (Hot::VolumeBar, VOL_CY, self.vol.0, self.vol.1),
-            (Hot::BrightnessBar, BRI_CY, self.brightness as f32 / 100.0, !self.brightness_ok),
+            (Hot::VolumeBar, VOL_CY + self.quick2_h(), self.vol.0, self.vol.1),
+            (Hot::BrightnessBar, BRI_CY + self.quick2_h(), self.brightness as f32 / 100.0, !self.brightness_ok),
         ];
         for (hot, cy, value, dim) in rows {
             let white = Color::white(if dim { 0.4 } else { 0.95 } * alpha);
@@ -8194,7 +8112,7 @@ impl App {
         if self.mixer.outputs.is_empty() {
             return out;
         }
-        let mut y = MIX_TOP + MIX_GAP;
+        let mut y = MIX_TOP + self.quick2_h() + MIX_GAP;
         out.push((Hot::Output, y, MIX_ROW));
         y += MIX_ROW;
         if self.outputs_open {
@@ -8220,7 +8138,7 @@ impl App {
         let white = Color::white(0.95 * alpha);
         let dim = Color::white(0.55 * alpha);
         if !self.mixer.outputs.is_empty() {
-            p.rrect(ox + 18.0, MIX_TOP + MIX_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
+            p.rrect(ox + 18.0, MIX_TOP + self.quick2_h() + MIX_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
         }
         for (hot, y, h) in self.mixer_rows() {
             let cy = y + h / 2.0;
@@ -8278,143 +8196,6 @@ impl App {
             }
         }
     }
-
-    fn draw_calendar(&self, p: &Painter, alpha: f32) {
-        // Everything comes in one after another as `cal_in` goes from 0 to 1:
-        // `stag` is how far along an item is, given when it starts.
-        let stag = |delay: f32| stagger(self.cal_in.value, delay);
-        let ox = self.origin;
-        let fonts = &self.gfx.fonts;
-        let st = unsafe { GetLocalTime() };
-        let (year, month, today) = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
-        let first_dow = (st.wDayOfWeek as i32 - (today as i32 - 1)).rem_euclid(7);
-        let col0 = (first_dow + 6) % 7; // Monday first
-        let cell = 27.0;
-        let gx = ox + 18.0;
-        // Days this month with something on.
-        let month_start = ics::days_from_civil(year, month, 1);
-        let busy: Vec<u32> = self
-            .events
-            .iter()
-            .flat_map(|e| {
-                let last = if e.end > e.start { (e.end - 1).div_euclid(DAY) } else { e.start.div_euclid(DAY) };
-                e.start.div_euclid(DAY)..=last
-            })
-            .filter_map(|d| (d >= month_start).then_some((d - month_start + 1) as u32))
-            .collect();
-
-        let head = ease_out(stag(0.0));
-        p.text(
-            &date_text(w!("MMMM yyyy")),
-            &fonts.label,
-            gx + 4.0 - (1.0 - head) * 8.0,
-            10.0,
-            7.0 * cell,
-            20.0,
-            Align::Left,
-            Color::white(0.95 * alpha * head),
-        );
-        for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
-            let a = ease_out(stag(0.05 + i as f32 * 0.03));
-            let c = Color::white(0.4 * alpha * a);
-            p.text(d, &fonts.small, gx + i as f32 * cell, 32.0 - (1.0 - a) * 4.0, cell, 16.0, Align::Center, c);
-        }
-        for day in 1..=days_in_month(year, month) {
-            let idx = col0 as u32 + day - 1;
-            let (col, row) = ((idx % 7) as f32, (idx / 7) as f32);
-            let cx = gx + col * cell;
-            // Each day rises into place a moment after the one before it.
-            let rise = stag(0.15 + idx as f32 * 0.018);
-            let cy = 50.0 + row * 24.0 + (1.0 - ease_out(rise)) * 7.0;
-            let alpha = alpha * ease_out(rise);
-            let is_today = day == today;
-            if is_today {
-                // Today's circle pops in last, with a little overshoot.
-                let pop = pop_out(stag(0.5 + idx as f32 * 0.01));
-                p.circle(cx + cell / 2.0, cy + 11.0, 11.0 * pop, theme::accent().alpha(alpha));
-            }
-            let weekend = col >= 5.0;
-            let a = if is_today {
-                1.0
-            } else if weekend {
-                0.5
-            } else {
-                0.85
-            };
-            let font = if is_today { &fonts.label } else { &fonts.small };
-            p.text(&day.to_string(), font, cx, cy, cell, 22.0, Align::Center, Color::white(a * alpha));
-            if busy.contains(&day) {
-                let c = if is_today { Color::white(alpha) } else { theme::accent().alpha(alpha) };
-                let dot = pop_out(stag(0.7 + idx as f32 * 0.01));
-                p.circle(cx + cell / 2.0, cy + 19.5, 1.6 * dot, c);
-            }
-        }
-
-        // What's coming up: the next few events this week.
-        let agenda = self.agenda();
-        if !agenda.is_empty() {
-            let tw = self.content_w;
-            let now = calendar::now();
-            p.rrect(gx, 198.0, (tw - 36.0) * ease_out(stag(0.6)), 1.0, 0.0, Color::white(0.08 * alpha));
-            for (i, e) in agenda.iter().enumerate() {
-                // Each event slides in from the left.
-                let a = ease_out(stag(0.7 + i as f32 * 0.1));
-                let alpha = alpha * a;
-                let slide = (1.0 - a) * 12.0;
-                let y = 202.0 + i as f32 * 22.0;
-                let on = e.start <= now && e.end > now;
-                let c = if on { theme::accent() } else { Color::white(0.6) };
-                p.text(&when(e, now), &fonts.small, gx + 4.0 - slide, y, 112.0, 22.0, Align::Left, c.alpha(alpha));
-                let what =
-                    if e.location.is_empty() { e.title.clone() } else { format!("{} \u{b7} {}", e.title, e.location) };
-                let x = gx + 120.0;
-                let w = ox + tw - 18.0 - x;
-                p.text(&what, &fonts.small, x - slide, y, w, 22.0, Align::Left, Color::white(0.92 * alpha));
-            }
-        }
-
-        // Focus timer: the ring draws itself round to where the timer is.
-        let timer = ease_out(stag(0.2));
-        let (rx, rw) = (ox + 226.0, 176.0);
-        let c = if self.pomo.focus { theme::accent() } else { GREEN };
-        let phase = if self.pomo.focus { "Focus" } else { "Break" };
-        p.text(phase, &fonts.label, rx, 10.0, rw, 20.0, Align::Center, c.alpha(alpha * timer));
-        let (cx, cy, r) = (ox + 314.0, 82.0, 40.0);
-        p.stroke_circle(cx, cy, r, Color::white(0.12 * alpha * timer), 4.0);
-        let a = self.pomo.progress().clamp(0.0, 0.999) * std::f32::consts::TAU * timer;
-        if a > 0.01 {
-            p.arc(cx, cy, r, -std::f32::consts::FRAC_PI_2, a - std::f32::consts::FRAC_PI_2, c.alpha(alpha), 4.0);
-        }
-        p.text(
-            &self.pomo.label(),
-            &fonts.title,
-            cx - 40.0,
-            cy - 13.0,
-            80.0,
-            26.0,
-            Align::Center,
-            Color::white(0.95 * alpha * timer),
-        );
-
-        for (n, (hot, bx)) in [(Hot::PomoReset, ox + 274.0), (Hot::PomoToggle, ox + 314.0), (Hot::PomoSkip, ox + 354.0)]
-            .into_iter()
-            .enumerate()
-        {
-            // The buttons pop in one after another under the ring.
-            let pop = pop_out(stag(0.45 + n as f32 * 0.08));
-            let alpha = alpha * pop.min(1.0);
-            let white = Color::white(0.95 * alpha);
-            let by = 150.0;
-            let bg = if self.hovered == Some(hot) { 0.18 } else { 0.09 };
-            p.circle(bx, by, 16.0, Color::white(bg * alpha));
-            match hot {
-                Hot::PomoReset => p.rrect(bx - 5.0, by - 5.0, 10.0, 10.0, 2.0, white),
-                Hot::PomoSkip => skip(p, bx, by, 12.0, 1.0, white),
-                _ if self.pomo.running() => pause(p, bx, by, white),
-                _ => play(p, bx, by, white),
-            }
-        }
-    }
 }
 
 /// How far along (0 to 1) something is that starts at `delay` while `v`, the
@@ -8457,7 +8238,7 @@ struct WifiLayout {
     total: f32,
 }
 
-const MIX_TOP: f32 = 228.0;
+const MIX_TOP: f32 = 176.0;
 const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
@@ -8481,7 +8262,6 @@ fn tab_icon(p: &Painter, f: &Fonts, mode: Mode, media: bool, cx: f32, cy: f32, c
         Mode::Media if media => glyphs::MUSIC,
         Mode::Media => glyphs::RECENT,
         Mode::Controls => glyphs::SLIDERS,
-        Mode::Calendar => glyphs::CALENDAR,
     };
     fluent(p, f, code, cx, cy, 14.0, c, || tab_drawn(p, mode, media, cx, cy, c));
 }
@@ -8507,12 +8287,6 @@ fn tab_drawn(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
             p.circle(cx - 2.0, cy - 2.8, 2.0, c);
             p.line(cx - 6.0, cy + 2.8, cx + 6.0, cy + 2.8, c, 1.3);
             p.circle(cx + 2.6, cy + 2.8, 2.0, c);
-        }
-        Mode::Calendar => {
-            p.stroke_rrect(cx - 5.6, cy - 4.4, 11.2, 10.4, 2.2, c, 1.2);
-            p.line(cx - 5.6, cy - 1.2, cx + 5.6, cy - 1.2, c, 1.2);
-            p.line(cx - 2.6, cy - 6.4, cx - 2.6, cy - 3.4, c, 1.2);
-            p.line(cx + 2.6, cy - 6.4, cx + 2.6, cy - 3.4, c, 1.2);
         }
     }
 }
@@ -8729,7 +8503,6 @@ mod glyphs {
     pub const MUSIC: u32 = 0xE8D6;
     pub const RECENT: u32 = 0xE823;
     pub const SLIDERS: u32 = 0xE9E9;
-    pub const CALENDAR: u32 = 0xE787;
 }
 
 /// Glyph `code` of Windows' icon font centred on (cx, cy), `size` px; where

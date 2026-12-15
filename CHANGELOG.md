@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-15
+
+**Changed**
+- **Controls is simpler** (untested on Windows): the notch's Calendar tab is gone (the calendar is still a card in the widgets panel, and the notch still counts down to your next event), leaving Media and Controls. Controls' quick row loses Hotspot (it's in the Wi-Fi list's buttons), and the second row (VPN, Project, Access) is hidden unless you turn on Settings > Notch > Behaviour > **More quick toggles** (`quick_more`, off).
+- **Focus is its own widget** (untested on Windows): the focus timer moved from the notch's Calendar tab to a **Focus** card in the widgets panel (start, reset, skip), and the old Timers card is now just the quick **Timer** countdown. A saved panel layout that listed `timer` keeps the quick timer; add `focus` (Settings > Widgets > Panel) to get the focus timer back. The notch still shows a running focus timer when closed.
+
 ## 2026-12-13
 
 **Changed**
