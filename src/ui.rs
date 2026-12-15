@@ -2814,6 +2814,9 @@ impl App {
             View::Peek if matches!(self.peek, Some(PeekKind::Message | PeekKind::Power)) => {
                 (iw + 190.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
+            View::Peek if self.peek == Some(PeekKind::Capture) && self.cap_two_lines() => {
+                (iw + 250.0, ih + 30.0, (ih + 12.0) * 0.4)
+            }
             View::Peek if matches!(self.peek, Some(PeekKind::Device | PeekKind::Capture)) => {
                 (iw + 250.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
@@ -3631,7 +3634,7 @@ impl App {
             Event::Marked if popups == "all" || popups == "clips" => {
                 CapNote { kind: CapKind::Marked, text: "Bookmark added".into(), path: None, hot: false, ms: 1800 }
             }
-            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 6000 },
+            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 8000 },
             _ => return,
         };
         self.cap_note = Some(note);
@@ -7573,6 +7576,16 @@ impl App {
     /// clicking opens; or that it was unplugged.
     /// Game clips: a red dot while recording, a tick for a saved clip, a
     /// warning for a problem; the line; and Play or Settings to click.
+    /// A problem too long for one line of the clips pop-up gets two, so its
+    /// reason can be read whole (the pop-up is as wide as it is either way).
+    fn cap_two_lines(&self) -> bool {
+        let Some(n) = self.cap_note.as_ref().filter(|n| n.kind == CapKind::Problem) else { return false };
+        let fonts = &self.gfx.fonts;
+        let chip_w = self.gfx.measure("Settings", &fonts.small) + 22.0;
+        let text_w = self.cfg.idle_width + 250.0 - 34.0 - 14.0 - chip_w - 8.0;
+        self.gfx.measure(&n.text, &fonts.label) > text_w
+    }
+
     fn draw_capture_peek(&self, p: &Painter, alpha: f32) {
         let Some(n) = &self.cap_note else { return };
         let (tw, th, _) = self.size_of(View::Peek);
@@ -7611,7 +7624,12 @@ impl App {
         };
         let chip_w = action.map_or(0.0, |a| self.gfx.measure(a, &fonts.small) + 22.0);
         let text_w = tw - 34.0 - 14.0 - if chip_w > 0.0 { chip_w + 8.0 } else { 0.0 };
-        p.text(&n.text, &fonts.label, ox + 36.0, 0.0, text_w, th, Align::Left, Color::white(0.95 * alpha));
+        if self.cap_two_lines() {
+            let lines = 34.0;
+            p.text_wrap(&n.text, &fonts.label, ox + 36.0, cy - lines / 2.0, text_w, lines, Color::white(0.95 * alpha));
+        } else {
+            p.text(&n.text, &fonts.label, ox + 36.0, 0.0, text_w, th, Align::Left, Color::white(0.95 * alpha));
+        }
         if let Some(a) = action {
             let (cx, ch) = (ox + tw - 14.0 - chip_w, 24.0);
             let bg = if n.hot { theme::accent_hover() } else { theme::accent() };
