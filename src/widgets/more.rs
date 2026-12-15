@@ -9,7 +9,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
 
-use super::{Action, Card, Ctx, Target, Widgets, CARD_W, GREEN, ORANGE};
+use super::{Action, Card, Ctx, Sz, Target, Widgets, GREEN, ORANGE};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::notes::{self, Todo};
 use crate::panelinfo::{self, Needs};
@@ -335,103 +335,179 @@ impl Widgets {
         }
     }
 
-    /// Focus: the focus timer (the same one as the notch's, which shows it
-    /// while it runs), with its start, reset and skip buttons.
-    pub(super) fn focus_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
-        p.text("Focus", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+    /// The focus timer's ring: its progress round (cx, cy), with its icon.
+    fn focus_ring(&self, p: &Painter, f: &Fonts, ctx: &Ctx, cx: f32, cy: f32, r: f32) {
         let pomo = ctx.pomo;
-        let top = y + 34.0;
-        let (rx, ry, r) = (x + 48.0, top + 40.0, 28.0);
         let c = if pomo.focus { theme::accent() } else { GREEN };
-        p.stroke_circle(rx, ry, r, Color::white(0.12), 4.0);
+        let line = (r / 7.0).clamp(3.0, 4.0);
+        p.stroke_circle(cx, cy, r, Color::white(0.12), line);
         let done = pomo.progress().clamp(0.0, 0.999);
         if done > 0.001 {
             let a0 = -std::f32::consts::FRAC_PI_2;
-            p.arc(rx, ry, r, a0, a0 + done * std::f32::consts::TAU, c, 4.0);
+            p.arc(cx, cy, r, a0, a0 + done * std::f32::consts::TAU, c, line);
         }
-        glyph(p, f, if pomo.focus { 0xE916 } else { 0xEC32 }, rx, ry, c);
+        glyph(p, f, if pomo.focus { 0xE916 } else { 0xEC32 }, cx, cy, c);
+    }
+
+    /// Focus, to suit its size: the focus timer's ring, time and buttons
+    /// (the same timer as the notch's, which shows it while it runs). A
+    /// single row is just that; one cell wide it's the ring and time with play.
+    pub(super) fn focus_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
+        let pomo = ctx.pomo;
+        let play = if pomo.running() { 0xE769 } else { 0xE768 };
         let phase = match (pomo.focus, pomo.running()) {
             (true, true) => "Focus, running",
             (true, false) => "Focus",
             (false, true) => "Break, running",
             (false, false) => "Break",
         };
+        if s.narrow() {
+            let tall = s.ch >= 3;
+            if !tall {
+                // The ring, the time and play in a row.
+                let cy = y + h / 2.0;
+                self.focus_ring(p, f, ctx, x + 30.0, cy, 18.0);
+                p.text(&pomo.label(), &f.title, x + 56.0, y, wd - 56.0 - 42.0, h, Align::Left, Color::white(0.95));
+                self.round(p, f, Target::PomoToggle, x + wd - 24.0, cy, 14.0, play, true);
+                return;
+            }
+            p.text("Focus", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+            let cx = x + wd / 2.0;
+            self.focus_ring(p, f, ctx, cx, y + 70.0, 26.0);
+            p.text(&pomo.label(), &f.title, x + 6.0, y + 100.0, wd - 12.0, 28.0, Align::Center, Color::white(0.95));
+            p.text(phase, &f.small, x + 6.0, y + 128.0, wd - 12.0, 16.0, Align::Center, Color::white(0.6));
+            let cy = y + 162.0;
+            self.round(p, f, Target::PomoToggle, cx - 36.0, cy, 16.0, play, true);
+            self.round(p, f, Target::PomoReset, cx, cy, 14.0, 0xE72C, false);
+            self.round(p, f, Target::PomoSkip, cx + 36.0, cy, 14.0, 0xE893, false);
+            return;
+        }
+        if s.short() {
+            let cy = y + h / 2.0;
+            self.focus_ring(p, f, ctx, x + 36.0, cy, 20.0);
+            p.text(phase, &f.small, x + 70.0, y + 7.0, 120.0, 16.0, Align::Left, Color::white(0.6));
+            p.text(&pomo.label(), &f.big, x + 68.0, y + 17.0, 120.0, 40.0, Align::Left, Color::white(0.95));
+            self.round(p, f, Target::PomoToggle, x + wd - 108.0, cy, 16.0, play, true);
+            self.round(p, f, Target::PomoReset, x + wd - 70.0, cy, 14.0, 0xE72C, false);
+            self.round(p, f, Target::PomoSkip, x + wd - 34.0, cy, 14.0, 0xE893, false);
+            return;
+        }
+        p.text("Focus", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+
+        let top = y + 34.0;
+        let (rx, ry) = (x + 48.0, top + 40.0);
+        self.focus_ring(p, f, ctx, rx, ry, 28.0);
         p.text(phase, &f.small, x + 90.0, top + 10.0, 120.0, 16.0, Align::Left, Color::white(0.6));
         p.text(&pomo.label(), &f.big, x + 88.0, top + 26.0, 120.0, 40.0, Align::Left, Color::white(0.95));
-        let play = if pomo.running() { 0xE769 } else { 0xE768 };
-        self.round(p, f, Target::PomoToggle, x + CARD_W - 108.0, ry, 16.0, play, true);
-        self.round(p, f, Target::PomoReset, x + CARD_W - 70.0, ry, 14.0, 0xE72C, false);
-        self.round(p, f, Target::PomoSkip, x + CARD_W - 34.0, ry, 14.0, 0xE893, false);
+        self.round(p, f, Target::PomoToggle, x + wd - 108.0, ry, 16.0, play, true);
+        self.round(p, f, Target::PomoReset, x + wd - 70.0, ry, 14.0, 0xE72C, false);
+        self.round(p, f, Target::PomoSkip, x + wd - 34.0, ry, 14.0, 0xE893, false);
     }
 
-    /// Timers: a quick countdown. Clock (stopwatch, alarms, more timers) is
-    /// a click away.
-    pub(super) fn timer_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+    /// Timer, to suit its size: a quick countdown, with Clock (stopwatch,
+    /// alarms, more timers) a click away on the wider ones.
+    pub(super) fn timer_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let wd = s.w;
         p.text("Timer", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        self.pill(
-            p,
-            f,
-            Target::OpenClock,
-            x + CARD_W - 10.0 - 84.0,
-            y + 8.0,
-            84.0,
-            22.0,
-            "Open Clock",
-            Color::white(0.07),
-        );
-        let top = y + 22.0;
+        if !s.narrow() {
+            self.pill(p, f, Target::OpenClock, x + wd - 10.0 - 84.0, y + 8.0, 84.0, 22.0, "Open Clock", Color::white(0.07));
+        }
+        self.quick_timer(p, f, ctx, x, y + 22.0, wd, s.narrow(), false);
+    }
+
+    /// The quick countdown: a divider at `y`, then its choices of minutes,
+    /// or (when one's set) its time, progress and buttons. `tight` for one cell wide.
+    #[allow(clippy::too_many_arguments)]
+    fn quick_timer(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, wd: f32, tight: bool, head: bool) {
+        let mut top = y;
+        if head {
+            p.rrect(x + 14.0, y, wd - 28.0, 1.0, 0.0, Color::white(0.07));
+            top = y + 8.0;
+            p.text("Timer", &f.small, x + 14.0, top, 120.0, 16.0, Align::Left, Color::white(0.6));
+        }
         match ctx.quick {
             None => {
-                let n = QUICK.len() as f32;
+                // One cell wide only the first few choices fit.
+                let choices = if tight { &QUICK[..3] } else { &QUICK[..] };
+                let n = choices.len() as f32;
                 let gap = 6.0;
-                let w = (CARD_W - 28.0 - gap * (n - 1.0)) / n;
-                for (i, m) in QUICK.iter().enumerate() {
+                let w = (wd - 28.0 - gap * (n - 1.0)) / n;
+                for (i, m) in choices.iter().enumerate() {
                     let bx = x + 14.0 + i as f32 * (w + gap);
-                    self.pill(
-                        p,
-                        f,
-                        Target::Quick(*m),
-                        bx,
-                        top + 22.0,
-                        w,
-                        28.0,
-                        &format!("{m} min"),
-                        Color::white(0.08),
-                    );
+                    let label = if tight { format!("{m}m") } else { format!("{m} min") };
+                    self.pill(p, f, Target::Quick(*m), bx, top + 22.0, w, 28.0, &label, Color::white(0.08));
                 }
             }
             Some(q) => {
                 let c = if q.running() { theme::accent() } else { Color::white(0.5) };
+                let play = if q.running() { 0xE769 } else { 0xE768 };
+                if tight {
+                    p.text(
+                        &q.label(),
+                        &f.title,
+                        x + 14.0,
+                        top + 16.0,
+                        wd - 28.0,
+                        28.0,
+                        Align::Left,
+                        Color::white(0.95),
+                    );
+                    let cy = top + 62.0;
+                    self.round(p, f, Target::QuickToggle, x + wd / 2.0 - 36.0, cy, 14.0, play, false);
+                    self.round(p, f, Target::QuickCancel, x + wd / 2.0 + 36.0, cy, 14.0, 0xE711, false);
+                    return;
+                }
                 p.text(&q.label(), &f.title, x + 14.0, top + 20.0, 96.0, 30.0, Align::Left, Color::white(0.95));
-                let (bx, bw) = (x + 104.0, CARD_W - 104.0 - 14.0 - 3.0 * 34.0);
+                let (bx, bw) = (x + 104.0, wd - 104.0 - 14.0 - 3.0 * 34.0);
                 p.rrect(bx, top + 33.0, bw, 5.0, 2.5, Color::white(0.14));
                 p.rrect(bx, top + 33.0, (bw * q.progress().clamp(0.0, 1.0)).max(5.0), 5.0, 2.5, c);
                 let cy = top + 35.0;
-                let play = if q.running() { 0xE769 } else { 0xE768 };
-                self.round(p, f, Target::QuickToggle, x + CARD_W - 14.0 - 15.0 - 68.0, cy, 14.0, play, false);
+                self.round(p, f, Target::QuickToggle, x + wd - 14.0 - 15.0 - 68.0, cy, 14.0, play, false);
                 // "+1" (a minute more).
-                let (mx, t) = (x + CARD_W - 14.0 - 15.0 - 34.0, Target::QuickMore);
+                let (mx, t) = (x + wd - 14.0 - 15.0 - 34.0, Target::QuickMore);
                 p.circle(mx, cy, 14.0, Color::white(if self.hovered == Some(t) { 0.16 } else { 0.08 }));
                 p.text("+1", &f.label, mx - 14.0, cy - 14.0, 28.0, 28.0, Align::Center, Color::white(0.95));
                 self.hits.push((t, mx - 14.0, cy - 14.0, 28.0, 28.0));
-                self.round(p, f, Target::QuickCancel, x + CARD_W - 14.0 - 15.0, cy, 14.0, 0xE711, false);
+                self.round(p, f, Target::QuickCancel, x + wd - 14.0 - 15.0, cy, 14.0, 0xE711, false);
             }
         }
     }
 
     /// World clocks: the time in the places set in Settings, with how far
     /// ahead or behind each is (summer time included, from Windows' zones).
-    pub(super) fn clocks_card(&mut self, p: &Painter, f: &Fonts, x: f32, y: f32) {
-        p.text("World clocks", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+    /// As many as fit, the rest counted by the title.
+    pub(super) fn clocks_card(&mut self, p: &Painter, f: &Fonts, x: f32, y: f32, s: Sz) {
+        let wd = s.w;
+        let head = if s.short() { 0.0 } else { 34.0 };
+        if head > 0.0 {
+            p.text("World clocks", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+        }
         if self.clocks.is_empty() {
             let msg = "Add places in Settings > Widgets > World clocks.";
-            p.text(msg, &f.small, x + 14.0, y + 34.0, CARD_W - 28.0, CLOCK_ROW, Align::Left, Color::white(0.55));
+            let top = if s.short() { y + (s.h - 18.0) / 2.0 } else { y + head };
+            p.text(
+                msg,
+                &f.small,
+                x + 14.0,
+                top,
+                wd - 28.0,
+                if s.short() { 18.0 } else { CLOCK_ROW },
+                Align::Left,
+                Color::white(0.55),
+            );
             return;
         }
-        for (i, clock) in self.clocks.iter().enumerate() {
-            let ry = y + 34.0 + i as f32 * CLOCK_ROW;
+        let fit = (((s.h - head - 6.0) / CLOCK_ROW).floor() as usize).max(1);
+        if self.clocks.len() > fit && head > 0.0 {
+            let more = format!("+{}", self.clocks.len() - fit);
+            p.text(&more, &f.small, x + wd - 14.0 - 40.0, y + 6.0, 40.0, 26.0, Align::Right, Color::white(0.45));
+        }
+        let first = if s.short() { y + (s.h - CLOCK_ROW) / 2.0 } else { y + head };
+        for (i, clock) in self.clocks.iter().take(fit).enumerate() {
+            let ry = first + i as f32 * CLOCK_ROW;
             if i > 0 {
-                p.rrect(x + 14.0, ry, CARD_W - 28.0, 1.0, 0.0, Color::white(0.06));
+                p.rrect(x + 14.0, ry, wd - 28.0, 1.0, 0.0, Color::white(0.06));
             }
             p.text(&clock.label, &f.label, x + 14.0, ry + 5.0, 190.0, 18.0, Align::Left, Color::white(0.95));
             let (time, line) = match clock.now() {
@@ -446,61 +522,57 @@ impl Widgets {
             match time {
                 Some((t, night)) => {
                     let a = if night { 0.6 } else { 0.95 };
-                    p.text(&t, &f.title, x + 14.0, ry, CARD_W - 28.0, CLOCK_ROW, Align::Right, Color::white(a));
+                    p.text(&t, &f.title, x + 14.0, ry, wd - 28.0, CLOCK_ROW, Align::Right, Color::white(a));
                 }
                 None => {
-                    p.text(
-                        "\u{2014}",
-                        &f.title,
-                        x + 14.0,
-                        ry,
-                        CARD_W - 28.0,
-                        CLOCK_ROW,
-                        Align::Right,
-                        Color::white(0.4),
-                    );
+                    p.text("\u{2014}", &f.title, x + 14.0, ry, wd - 28.0, CLOCK_ROW, Align::Right, Color::white(0.4));
                 }
             }
         }
     }
 
     /// Storage: each of the PC's drives with its free space (click one to
-    /// open it in Files).
-    pub(super) fn storage_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
-        p.text("Storage", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+    /// open it in Files), as many as fit.
+    pub(super) fn storage_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let wd = s.w;
+        let head = if s.short() { 0.0 } else { 34.0 };
+        if head > 0.0 {
+            p.text("Storage", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+        }
         let info = ctx.info;
+        let fit = (((s.h - head - 6.0) / DRIVE_ROW).floor() as usize).max(1);
+        let first = if s.short() { y + (s.h - DRIVE_ROW) / 2.0 + 2.0 } else { y + head };
         if info.drives.is_empty() {
             let msg = if info.has.drives { "No drives found" } else { "Reading drives\u{2026}" };
-            p.text(msg, &f.body, x, y + 34.0, CARD_W, DRIVE_ROW, Align::Center, Color::white(0.5));
+            p.text(msg, &f.body, x, first, wd, DRIVE_ROW, Align::Center, Color::white(0.5));
             return;
         }
-        for (i, d) in info.drives.iter().enumerate() {
-            let ry = y + 34.0 + i as f32 * DRIVE_ROW;
+        if info.drives.len() > fit && head > 0.0 {
+            let more = format!("+{}", info.drives.len() - fit);
+            p.text(&more, &f.small, x + wd - 14.0 - 40.0, y + 6.0, 40.0, 26.0, Align::Right, Color::white(0.45));
+        }
+        for (i, d) in info.drives.iter().take(fit).enumerate() {
+            let ry = first + i as f32 * DRIVE_ROW;
             let t = Target::Open(2000 + i);
             if self.hovered == Some(t) {
-                p.rrect(x + 6.0, ry - 2.0, CARD_W - 12.0, DRIVE_ROW - 2.0, 8.0, Color::white(0.06));
+                p.rrect(x + 6.0, ry - 2.0, wd - 12.0, DRIVE_ROW - 2.0, 8.0, Color::white(0.06));
             }
             let name = d.root.trim_end_matches('\\');
             let name = if d.label.is_empty() { name.to_string() } else { format!("{}  {name}", d.label) };
             p.text(&name, &f.label, x + 14.0, ry + 2.0, 150.0, 18.0, Align::Left, Color::white(0.95));
             let free = format!("{} free of {}", panelinfo::size(d.free), panelinfo::size(d.total));
-            p.text(&free, &f.small, x + 14.0, ry + 2.0, CARD_W - 28.0, 18.0, Align::Right, Color::white(0.6));
+            p.text(&free, &f.small, x + 14.0, ry + 2.0, wd - 28.0, 18.0, Align::Right, Color::white(0.6));
             let used = d.used();
             let c = if used > 0.9 { ORANGE } else { theme::accent() };
-            p.rrect(x + 14.0, ry + 25.0, CARD_W - 28.0, 6.0, 3.0, Color::white(0.12));
-            p.rrect(x + 14.0, ry + 25.0, ((CARD_W - 28.0) * used).max(6.0), 6.0, 3.0, c);
-            self.hits.push((t, x + 6.0, ry - 2.0, CARD_W - 12.0, DRIVE_ROW - 2.0));
+            p.rrect(x + 14.0, ry + 25.0, wd - 28.0, 6.0, 3.0, Color::white(0.12));
+            p.rrect(x + 14.0, ry + 25.0, ((wd - 28.0) * used).max(6.0), 6.0, 3.0, c);
+            self.hits.push((t, x + 6.0, ry - 2.0, wd - 12.0, DRIVE_ROW - 2.0));
         }
     }
 
-    /// The Recycle Bin: how much is in it and how full it is, Open (in
-    /// Files), and Empty (a second click within a moment empties it for good).
-    pub(super) fn recycle_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
-        p.text("Recycle Bin", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        let bin = ctx.info.bin;
-        let fill = bin.and_then(|b| b.fill()).unwrap_or(if bin.is_some_and(|b| b.items > 0) { 0.3 } else { 0.0 });
-        // A bin, filled as far as it is.
-        let (cx, top, bw, bh) = (x + 44.0, y + 44.0, 34.0, 44.0);
+    /// A bin with a lid, its top at `top` and centred on `cx`, filled as far as `fill`.
+    fn bin_icon(&self, p: &Painter, cx: f32, top: f32, fill: f32, scale: f32) {
+        let (bw, bh) = (34.0 * scale, 44.0 * scale);
         let c = Color::white(0.75);
         p.rrect(cx - bw / 2.0 - 4.0, top - 6.0, bw + 8.0, 4.0, 2.0, c);
         p.rrect(cx - 6.0, top - 10.0, 12.0, 4.0, 1.5, c);
@@ -510,19 +582,105 @@ impl Widgets {
             let fc = if fill > 0.9 { ORANGE } else { theme::accent() };
             p.rrect(cx - bw / 2.0 + 2.0, top + bh - 2.0 - h, bw - 4.0, h, 2.5, fc.alpha(0.85));
         }
+    }
+
+    /// The Recycle Bin: how much is in it and how full it is, Open (in
+    /// Files), and Empty (a second click within a moment empties it for good).
+    /// A cell shows the bin and its count; more room adds the size, the fill
+    /// bar and the buttons.
+    pub(super) fn recycle_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
+        let bin = ctx.info.bin;
+        let fill = bin.and_then(|b| b.fill()).unwrap_or(if bin.is_some_and(|b| b.items > 0) { 0.3 } else { 0.0 });
+        let title = bin.map(|b| match b.items {
+            0 => "Empty".to_string(),
+            1 => "1 item".to_string(),
+            n => format!("{n} items"),
+        });
+        let armed = self.bin_armed.is_some_and(|t| t.elapsed() < ARMED);
+        if s.short() {
+            self.bin_icon(p, x + 28.0, y + h / 2.0 - 12.0, fill, 0.6);
+            let Some(b) = bin else {
+                p.text("Recycle Bin", &f.label, x + 52.0, y, wd - 60.0, h, Align::Left, Color::white(0.7));
+                return;
+            };
+            let tw = if s.narrow() { wd - 56.0 } else { 130.0 };
+            p.text(
+                title.as_deref().unwrap_or(""),
+                &f.label,
+                x + 52.0,
+                y + 8.0,
+                tw,
+                22.0,
+                Align::Left,
+                Color::white(0.95),
+            );
+            p.text(&panelinfo::size(b.bytes), &f.small, x + 52.0, y + 31.0, tw, 18.0, Align::Left, Color::white(0.6));
+            if !s.narrow() {
+                let by = y + (h - 26.0) / 2.0;
+                let mut bx = x + wd - 12.0;
+                if b.items > 0 {
+                    let (label, w, fill) =
+                        if armed { ("Sure?", 60.0, RED.alpha(0.85)) } else { ("Empty", 64.0, Color::white(0.09)) };
+                    bx -= w;
+                    self.pill(p, f, Target::BinEmpty, bx, by, w, 26.0, label, fill);
+                    bx -= 6.0;
+                }
+                self.pill(p, f, Target::BinOpen, bx - 60.0, by, 60.0, 26.0, "Open", Color::white(0.09));
+            }
+            return;
+        }
+        p.text("Recycle Bin", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+        if s.narrow() {
+            // A column: the bin, how much is in it, and (with room) the buttons.
+            self.bin_icon(p, x + wd / 2.0, y + 50.0, fill, 1.0);
+            let Some(b) = bin else {
+                let msg = if ctx.info.has.bin { "Can't read" } else { "Reading\u{2026}" };
+                p.text(msg, &f.small, x + 6.0, y + 104.0, wd - 12.0, 18.0, Align::Center, Color::white(0.55));
+                return;
+            };
+            p.text(
+                title.as_deref().unwrap_or(""),
+                &f.label,
+                x + 6.0,
+                y + 100.0,
+                wd - 12.0,
+                20.0,
+                Align::Center,
+                Color::white(0.95),
+            );
+            if h >= 150.0 {
+                p.text(
+                    &panelinfo::size(b.bytes),
+                    &f.small,
+                    x + 6.0,
+                    y + 120.0,
+                    wd - 12.0,
+                    16.0,
+                    Align::Center,
+                    Color::white(0.6),
+                );
+            }
+            if h >= 200.0 {
+                let by = y + h - 34.0;
+                self.pill(p, f, Target::BinOpen, x + 14.0, by, 56.0, 24.0, "Open", Color::white(0.09));
+                if b.items > 0 {
+                    let (label, fill) = if armed { ("Sure?", RED.alpha(0.85)) } else { ("Empty", Color::white(0.09)) };
+                    self.pill(p, f, Target::BinEmpty, x + wd - 14.0 - 62.0, by, 62.0, 24.0, label, fill);
+                }
+            }
+            return;
+        }
+        // A bin, filled as far as it is.
+        self.bin_icon(p, x + 44.0, y + 44.0, fill, 1.0);
         let tx = x + 90.0;
-        let tw = CARD_W - 90.0 - 14.0;
+        let tw = wd - 90.0 - 14.0;
         let Some(b) = bin else {
             let msg = if ctx.info.has.bin { "Can't read the Recycle Bin" } else { "Reading\u{2026}" };
             p.text(msg, &f.body, tx, y + 36.0, tw, 24.0, Align::Left, Color::white(0.55));
             return;
         };
-        let title = match b.items {
-            0 => "Empty".to_string(),
-            1 => "1 item".to_string(),
-            n => format!("{n} items"),
-        };
-        p.text(&title, &f.title, tx, y + 34.0, tw, 24.0, Align::Left, Color::white(0.95));
+        p.text(title.as_deref().unwrap_or(""), &f.title, tx, y + 34.0, tw, 24.0, Align::Left, Color::white(0.95));
         let mut line = panelinfo::size(b.bytes);
         if let Some(fr) = b.fill() {
             line += &format!(" \u{b7} {:.0}% of its space", fr * 100.0);
@@ -533,10 +691,9 @@ impl Widgets {
             let fc = if fr > 0.9 { ORANGE } else { theme::accent() };
             p.rrect(tx, y + 80.0, (tw * fr).max(5.0), 5.0, 2.5, fc);
         }
-        let by = y + RECYCLE_H - 34.0;
+        let by = y + h - 34.0;
         self.pill(p, f, Target::BinOpen, tx, by, 70.0, 24.0, "Open", Color::white(0.09));
         if b.items > 0 {
-            let armed = self.bin_armed.is_some_and(|t| t.elapsed() < ARMED);
             let (label, w, fill) =
                 if armed { ("Empty for good?", 120.0, RED.alpha(0.85)) } else { ("Empty", 76.0, Color::white(0.09)) };
             self.pill(p, f, Target::BinEmpty, tx + 78.0, by, w, 24.0, label, fill);
@@ -544,66 +701,80 @@ impl Widgets {
     }
 
     /// Recent files: the newest in Downloads or Screenshots; a click opens
-    /// one, Open folder shows the folder in Files.
-    pub(super) fn files_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, h: f32) {
-        p.text("Recent files", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        self.tabs(
-            p,
-            f,
-            x + CARD_W - 10.0 - 180.0,
-            y + 8.0,
-            180.0,
-            ["Downloads", "Screenshots"],
-            self.files_tab,
-            Target::FilesTab,
-        );
+    /// one, Open folder shows the folder in Files. As many as fit; one row
+    /// tall it's the newest, with no tabs.
+    pub(super) fn files_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
         let info = ctx.info;
         let (files, dir, what) = if self.files_tab == 0 {
             (&info.downloads, &info.downloads_dir, "Downloads")
         } else {
             (&info.screenshots, &info.screenshots_dir, "Screenshots")
         };
-        let top = y + 36.0;
+        let short = s.short();
+        if !short {
+            p.text("Recent files", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+            self.tabs(
+                p,
+                f,
+                x + wd - 10.0 - 180.0,
+                y + 8.0,
+                180.0,
+                ["Downloads", "Screenshots"],
+                self.files_tab,
+                Target::FilesTab,
+            );
+        }
+        let head = if short { 0.0 } else { 36.0 };
+        // The Open folder button takes the card's bottom, from two rows tall.
+        let foot = if short || dir.is_none() { 4.0 } else { 40.0 };
+        let fit = (((h - head - foot) / FILE_ROW).floor() as usize).max(1);
+        let top = if short { y + (h - FILE_ROW) / 2.0 } else { y + head };
         if files.is_empty() {
             let msg = if info.has.files { format!("Nothing in {what} yet") } else { "Reading\u{2026}".to_string() };
-            p.text(&msg, &f.body, x, top, CARD_W, FILE_ROW, Align::Center, Color::white(0.5));
+            p.text(&msg, &f.body, x, top, wd, FILE_ROW, Align::Center, Color::white(0.5));
         }
         let code = if self.files_tab == 0 { 0xE8A5 } else { 0xEB9F };
-        for (i, file) in files.iter().enumerate() {
+        for (i, file) in files.iter().take(fit).enumerate() {
             let ry = top + i as f32 * FILE_ROW;
             let t = Target::Open(i);
             if self.hovered == Some(t) {
-                p.rrect(x + 6.0, ry, CARD_W - 12.0, FILE_ROW - 2.0, 8.0, Color::white(0.07));
+                p.rrect(x + 6.0, ry, wd - 12.0, FILE_ROW - 2.0, 8.0, Color::white(0.07));
             }
             glyph(p, f, code, x + 26.0, ry + FILE_ROW / 2.0 - 1.0, Color::white(0.7));
-            let tw = CARD_W - 48.0 - 14.0;
+            let tw = wd - 48.0 - 14.0;
             p.text(&file.name, &f.label, x + 46.0, ry + 3.0, tw, 16.0, Align::Left, Color::white(0.95));
             let line = format!("{} \u{b7} {}", panelinfo::ago(file.modified), panelinfo::size(file.bytes));
             p.text(&line, &f.small, x + 46.0, ry + 19.0, tw, 14.0, Align::Left, Color::white(0.5));
-            self.hits.push((t, x + 6.0, ry, CARD_W - 12.0, FILE_ROW - 2.0));
+            self.hits.push((t, x + 6.0, ry, wd - 12.0, FILE_ROW - 2.0));
         }
-        if dir.is_some() {
+        if dir.is_some() && !short {
             self.pill(p, f, Target::Open(1000), x + 14.0, y + h - 32.0, 110.0, 24.0, "Open folder", Color::white(0.09));
         }
     }
 
     /// Notes: to-dos (click one to tick it, × to remove it, type in the box
-    /// to add one) and a quick note (click it and type).
-    pub(super) fn notes_card(&mut self, p: &Painter, f: &Fonts, x: f32, y: f32, h: f32) {
-        p.text("Notes", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        self.tabs(
-            p,
-            f,
-            x + CARD_W - 10.0 - 150.0,
-            y + 8.0,
-            150.0,
-            ["To-dos", "Note"],
-            self.notes_tab,
-            Target::NotesTab,
-        );
+    /// to add one) and a quick note (click it and type). One row tall there
+    /// are no tabs: the first to-do and the box to add one.
+    pub(super) fn notes_card(&mut self, p: &Painter, f: &Fonts, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
+        let short = s.short();
+        if !short {
+            p.text("Notes", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+            self.tabs(
+                p,
+                f,
+                x + wd - 10.0 - 150.0,
+                y + 8.0,
+                150.0,
+                ["To-dos", "Note"],
+                self.notes_tab,
+                Target::NotesTab,
+            );
+        }
         let caret = |text: &str, on: bool| if on { format!("{text}\u{258F}") } else { text.to_string() };
-        if self.notes_tab == 1 {
-            let (ax, ay, aw, ah) = (x + 12.0, y + 36.0, CARD_W - 24.0, h - 36.0 - 12.0);
+        if self.notes_tab == 1 && !short {
+            let (ax, ay, aw, ah) = (x + 12.0, y + 36.0, wd - 24.0, h - 36.0 - 12.0);
             let typing = self.typing == Some(Typing::Note);
             let lit = typing || self.hovered == Some(Target::NoteArea);
             p.rrect(ax, ay, aw, ah, 8.0, Color::white(if lit { 0.09 } else { 0.05 }));
@@ -637,19 +808,23 @@ impl Widgets {
             return;
         }
         let order = todo_order(&self.todos);
-        let top = y + 36.0;
+        let top = if short { y + 2.0 } else { y + 36.0 };
+        // The rows have what's above the new to-do's box (and its 42 below the list).
+        let fit = if short { 1 } else { (((h - 36.0 - 42.0) / TODO_ROW).floor() as usize).max(1) };
         if self.todos.is_empty() {
-            p.text("Nothing to do", &f.body, x, top, CARD_W, TODO_ROW * 2.0, Align::Center, Color::white(0.45));
+            let area = if short { 26.0 } else { TODO_ROW * 2.0 };
+            p.text("Nothing to do", &f.body, x, top, wd, area, Align::Center, Color::white(0.45));
         }
-        let more = order.len().saturating_sub(TODO_SHOWN);
-        let shown = if more > 0 { TODO_SHOWN - 1 } else { order.len() };
+        let more = order.len().saturating_sub(fit);
+        let shown = if more > 0 && fit > 1 { fit - 1 } else { order.len().min(fit) };
+        let more = order.len() - shown;
         for (row, &i) in order.iter().take(shown).enumerate() {
             let todo = &self.todos[i];
             let ry = top + row as f32 * TODO_ROW;
             let (toggle, remove) = (Target::TodoToggle(i), Target::TodoRemove(i));
             let hot = matches!(self.hovered, Some(t) if t == toggle || t == remove);
             if hot {
-                p.rrect(x + 6.0, ry, CARD_W - 12.0, TODO_ROW - 2.0, 7.0, Color::white(0.06));
+                p.rrect(x + 6.0, ry, wd - 12.0, TODO_ROW - 2.0, 7.0, Color::white(0.06));
             }
             let (bx, by) = (x + 16.0, ry + (TODO_ROW - 2.0) / 2.0 - 7.0);
             if todo.done {
@@ -660,7 +835,7 @@ impl Widgets {
             } else {
                 p.stroke_rrect(bx + 0.5, by + 0.5, 13.0, 13.0, 3.5, Color::white(0.6), 1.2);
             }
-            let tw = CARD_W - 40.0 - 36.0;
+            let tw = wd - 40.0 - 36.0;
             let a = if todo.done { 0.4 } else { 0.92 };
             p.text(&todo.text, &f.body, x + 40.0, ry, tw, TODO_ROW - 2.0, Align::Left, Color::white(a));
             if todo.done {
@@ -669,7 +844,7 @@ impl Widgets {
                 p.line(x + 40.0, ly, x + 40.0 + lw, ly, Color::white(0.4), 1.0);
             }
             if hot {
-                let (cx, cy) = (x + CARD_W - 24.0, ry + (TODO_ROW - 2.0) / 2.0);
+                let (cx, cy) = (x + wd - 24.0, ry + (TODO_ROW - 2.0) / 2.0);
                 if self.hovered == Some(remove) {
                     p.circle(cx, cy, 10.0, Color::white(0.12));
                 }
@@ -677,18 +852,18 @@ impl Widgets {
                 p.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, c, 1.3);
                 p.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, c, 1.3);
             }
-            self.hits.push((remove, x + CARD_W - 36.0, ry, 24.0, TODO_ROW - 2.0));
-            self.hits.push((toggle, x + 6.0, ry, CARD_W - 12.0, TODO_ROW - 2.0));
+            self.hits.push((remove, x + wd - 36.0, ry, 24.0, TODO_ROW - 2.0));
+            self.hits.push((toggle, x + 6.0, ry, wd - 12.0, TODO_ROW - 2.0));
         }
-        if more > 0 {
+        if more > 0 && !short {
             let ry = top + shown as f32 * TODO_ROW;
-            let msg = format!("{} more", more + 1);
+            let msg = format!("{more} more");
             p.text(&msg, &f.small, x + 40.0, ry, 200.0, TODO_ROW - 2.0, Align::Left, Color::white(0.45));
         }
         // The box a new to-do is typed into, and Clear done beside it.
-        let any_done = self.todos.iter().any(|t| t.done);
+        let any_done = self.todos.iter().any(|t| t.done) && !short;
         let clear_w = if any_done { 78.0 } else { 0.0 };
-        let (ix, iy, iw, ih) = (x + 12.0, y + h - 38.0, CARD_W - 24.0 - clear_w, 28.0);
+        let (ix, iy, iw, ih) = (x + 12.0, y + h - 38.0, wd - 24.0 - clear_w, 28.0);
         let typing = self.typing == Some(Typing::Todo);
         let lit = typing || self.hovered == Some(Target::TodoInput);
         p.rrect(ix, iy, iw, ih, 8.0, Color::white(if lit { 0.10 } else { 0.06 }));

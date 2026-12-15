@@ -4,9 +4,12 @@
 //! the order set in Settings. It opens above the taskbar's right side and
 //! closes when you click away.
 
+mod grid;
 mod more;
 
 pub use more::CLOCKS_MAX;
+
+use grid::{Cells, Limits, CELL_H, CELL_W, GAP};
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -33,16 +36,14 @@ use crate::sysmon::{self, Readings, HISTORY};
 use crate::theme;
 use crate::weather::Weather;
 
-const CARD_W: f32 = 330.0;
 const PAD: f32 = 12.0;
-const GAP: f32 = 10.0;
 const HEADER: f32 = 40.0;
 const GREEN: Color = Color(0.40, 0.85, 0.50, 1.0);
 const ORANGE: Color = Color(1.0, 0.65, 0.30, 1.0);
 const NOTIF_ROW: f32 = 52.0;
-/// Notifications listed at once (the newest).
+/// Notifications an unsized card lists at once (the newest); a resized one lists as many as fit.
 const NOTIF_MAX: usize = 5;
-/// Clipboard items listed at once (the newest), and a row's height.
+/// Clipboard items an unsized card lists at once (the newest), and a row's height.
 const CLIP_MAX: usize = 5;
 const CLIP_ROW: f32 = 30.0;
 
@@ -113,23 +114,72 @@ struct Drag {
 /// How far (px) the pointer goes before a press on a card is a drag.
 const DRAG_FROM: i32 = 6;
 
-/// A card's corner being dragged to make it bigger or smaller (edit mode).
+/// A card's edge being dragged to make it bigger or smaller, a cell at a
+/// time (edit mode): dragging an edge outward adds cells, inward takes them away.
 struct Resize {
     card: Card,
-    /// Where the pointer went down (window px), and the card's size then
-    /// (layout units): its scale and its width and height at that scale.
+    edge: Edge,
+    /// Where the pointer went down (screen px), and the card's size then (cells).
     from: (i32, i32),
-    scale: f32,
-    size: (f32, f32),
+    cells: Cells,
 }
 
-/// The smallest and biggest a card can be drawn (see `Style`).
-const SCALE_MIN: f32 = 0.7;
-const SCALE_MAX: f32 = 1.3;
-/// The resize handle on a card's corner: how far its centre is in from the
-/// corner, and how big the grab area is.
+/// Which of a card's edges a handle is on. The panel grows from the side of
+/// the taskbar it sits above, so only the vertical edge that moves with the
+/// pointer has a handle (see `Widgets::grows_up`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// A handle's grab area on a card's edge, and how far in from the edge its dot sits.
 const HANDLE_IN: f32 = 4.0;
-const HANDLE_HIT: f32 = 30.0;
+const HANDLE_HIT: f32 = 24.0;
+
+/// A card as drawn: its size and how many cells that is. Cards draw
+/// themselves to suit it (a small music card is the art and a play button, a
+/// big one adds the progress bar and the visualiser).
+#[derive(Clone, Copy)]
+struct Sz {
+    w: f32,
+    h: f32,
+    /// Cells wide and tall.
+    cw: u8,
+    ch: u8,
+}
+
+impl Sz {
+    fn new(w: f32, h: f32) -> Self {
+        Sz { w, h, cw: grid::cells_for(w, CELL_W), ch: grid::cells_for(h, CELL_H) }
+    }
+
+    /// One row tall (no room for a title), one cell wide.
+    fn short(self) -> bool {
+        self.ch < 2
+    }
+
+    fn narrow(self) -> bool {
+        self.cw < 2
+    }
+}
+
+/// What a card can be resized to (cells wide, tall): small tiles can shrink
+/// to one cell, lists keep two cells of width so a row stays readable.
+fn limits(card: Card) -> Limits {
+    let (min, max) = match card {
+        Card::Media | Card::Weather | Card::Focus | Card::Timer | Card::Recycle => ((1, 1), (4, 6)),
+        Card::Calendar => ((1, 1), (4, 8)),
+        Card::System => ((1, 1), (4, 9)),
+        Card::Notifications | Card::Clipboard | Card::Storage | Card::Files | Card::Notes | Card::Clocks => {
+            ((2, 1), (4, 9))
+        }
+        Card::Phone => ((2, 1), (4, 6)),
+    };
+    Limits { min, max }
+}
 
 /// How many of the phone's notifications the Phone card lists.
 const PHONE_MAX: usize = 3;
@@ -139,18 +189,13 @@ pub fn from_phone(aumid: &str) -> bool {
     crate::media::is_phone(aumid)
 }
 
-/// A card's look, set in edit mode: how big it's drawn and its corners
+/// A card's look, set in edit mode: its size in cells (None: as big as its
+/// content, as cards were before they could be resized) and its corners
 /// (0 rounded, 1 square, 2 round).
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 struct Style {
-    scale: f32,
+    size: Option<Cells>,
     shape: u8,
-}
-
-impl Default for Style {
-    fn default() -> Self {
-        Style { scale: 1.0, shape: 0 }
-    }
 }
 
 impl Style {
@@ -159,15 +204,16 @@ impl Style {
     }
 }
 
-/// "media:1.15:1,system:0.9:0" -> each card's look.
+/// "media:2x3:1,system:auto:0" -> each card's look. (An older setting's
+/// scale, such as "media:1.15:1", is left behind: that card is its own size.)
 fn parse_styles(list: &str) -> Vec<(Card, Style)> {
     list.split(',')
         .filter_map(|part| {
             let mut p = part.trim().split(':');
             let card = parse_cards(p.next()?).into_iter().next()?;
-            let scale = p.next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(SCALE_MIN, SCALE_MAX);
+            let size = p.next().and_then(grid::parse_cells).map(|c| limits(card).clamp(c, 4));
             let shape = p.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) % 3;
-            Some((card, Style { scale, shape }))
+            Some((card, Style { size, shape }))
         })
         .collect()
 }
@@ -204,10 +250,10 @@ fn parse_cards(list: &str) -> Vec<Card> {
 enum Target {
     /// Edit mode on and off (the header's pencil, or Done).
     Edit,
-    /// Edit mode's button on a card (the next shape), and the corner that's
-    /// dragged to resize it.
+    /// Edit mode's button on a card (the next shape), and the handles on its
+    /// edges and corner that are dragged to resize it.
     Shape(Card),
-    Handle(Card),
+    Handle(Card, Edge),
     Prev,
     Play,
     Next,
@@ -333,8 +379,13 @@ pub struct Widgets {
     styles: Vec<(Card, Style)>,
     editing: bool,
     drag: Option<Drag>,
-    /// A card's corner being dragged (see `Resize`).
+    /// A card's edge being dragged (see `Resize`).
     resize: Option<Resize>,
+    /// The panel's grid as last laid out: cells across and down.
+    grid: (usize, usize),
+    /// Whether the panel grows upward when it gets taller (it sits above a
+    /// bottom bar, say): the cards' top edges then move with the pointer.
+    grows_up: bool,
     /// Where each card is drawn, easing to its place in the layout as cards
     /// are moved about in edit mode: (card, x, y).
     slots: Vec<(Card, Spring, Spring)>,
@@ -368,6 +419,9 @@ pub struct Widgets {
     clip_top: Spring,
     notif_count: usize,
     clip_count: usize,
+    /// How many rows the two lists show at their sizes.
+    notif_shown: usize,
+    clip_shown: usize,
     /// The World clocks card's places (from `world_clocks`).
     clocks: Vec<crate::worldclock::Clock>,
     /// The tab picked on the Recent files and Notes cards.
@@ -509,6 +563,8 @@ struct Layout {
     cards: Vec<(Card, f32, f32, f32, f32)>,
     w: f32,
     h: f32,
+    /// The grid the cards sit in: its cells across and down.
+    grid: (usize, usize),
     /// How tall it would be in one column.
     one_h: f32,
 }
@@ -534,6 +590,8 @@ impl Widgets {
             editing: false,
             drag: None,
             resize: None,
+            grid: (2, 0),
+            grows_up: true,
             slots: Vec::new(),
             hovered: None,
             tracking: false,
@@ -553,6 +611,8 @@ impl Widgets {
             clip_top: Spring::new(0.0, 420.0, 40.0),
             notif_count: 0,
             clip_count: 0,
+            notif_shown: NOTIF_MAX,
+            clip_shown: CLIP_MAX,
             clocks: Vec::new(),
             files_tab: 0,
             notes_tab: 0,
@@ -592,11 +652,8 @@ impl Widgets {
     ) {
         self.cards = parse_cards(cards);
         self.styles = parse_styles(styles);
-        self.clocks = if self.cards.contains(&Card::Clocks) {
-            crate::worldclock::clocks(clocks, CLOCKS_MAX)
-        } else {
-            Vec::new()
-        };
+        self.clocks =
+            if self.cards.contains(&Card::Clocks) { crate::worldclock::clocks(clocks, CLOCKS_MAX) } else { Vec::new() };
         self.notif_top.snap(0.0);
         self.clip_top.snap(0.0);
         // Notifications go wherever they were put (first, if never moved).
@@ -654,10 +711,17 @@ impl Widgets {
 
     /// The `widgets_style` setting for the looks as they are.
     fn styles_text(&self) -> String {
-        self.styles
+        Self::text_of(&self.styles)
+    }
+
+    fn text_of(styles: &[(Card, Style)]) -> String {
+        styles
             .iter()
             .filter(|(_, s)| *s != Style::default())
-            .map(|(c, s)| format!("{}:{}:{}", card_name(*c), s.scale, s.shape))
+            .map(|(c, s)| match s.size {
+                Some((w, h)) => format!("{}:{w}x{h}:{}", card_name(*c), s.shape),
+                None => format!("{}:auto:{}", card_name(*c), s.shape),
+            })
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -671,19 +735,41 @@ impl Widgets {
         Some(Action::Style(self.styles_text()))
     }
 
-    /// The card being resized takes the size the pointer (at window px `x`,
-    /// `y`) has dragged its corner to. The panel hangs from its bottom right,
-    /// so a card grows up and to the left: the corner dragged is its top left,
-    /// and the pointer moving up and left makes it bigger.
+    /// The pointer at window px (`x`, `y`) as screen px.
+    fn screen_at(&self, x: i32, y: i32) -> (i32, i32) {
+        let mut pt = POINT { x, y };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+        }
+        (pt.x, pt.y)
+    }
+
+    /// The card being resized takes the size the pointer has dragged its
+    /// edge to: the cells it started with, plus the whole cells the pointer
+    /// has gone outward since. It's measured on the screen from where the
+    /// button went down, because the panel moves as it grows (it hangs from
+    /// the taskbar) and window coordinates would shift under the pointer.
     fn resize_to(&mut self, x: i32, y: i32) {
         let Some(r) = &self.resize else { return };
-        let (dx, dy) = ((x - r.from.0) as f32 / self.k, (y - r.from.1) as f32 / self.k);
-        let grown = ((-dx / r.size.0) + (-dy / r.size.1)) / 2.0;
-        // Steps of 5%, so it settles on tidy sizes.
-        let scale = ((r.scale * (1.0 + grown)).clamp(SCALE_MIN, SCALE_MAX) * 20.0).round() / 20.0;
-        let card = r.card;
-        if (scale - self.style(card).scale).abs() > 1e-3 {
-            let _ = self.restyle(card, |s| s.scale = scale);
+        let (card, edge, cells) = (r.card, r.edge, r.cells);
+        let (sx, sy) = self.screen_at(x, y);
+        let (dx, dy) = ((sx - r.from.0) as f32 / self.k, (sy - r.from.1) as f32 / self.k);
+        let step = |d: f32, cell: f32| (d / (cell + GAP)).round() as i32;
+        let (mut w, mut h) = (cells.0 as i32, cells.1 as i32);
+        match edge {
+            Edge::Right => w += step(dx, CELL_W),
+            Edge::Left => w -= step(dx, CELL_W),
+            Edge::Bottom => h += step(dy, CELL_H),
+            Edge::Top => h -= step(dy, CELL_H),
+        }
+        let want = limits(card).clamp((w.clamp(1, 250) as u8, h.clamp(1, 250) as u8), (self.grid.0 as u8).max(1));
+        let now = self
+            .rects
+            .iter()
+            .find(|r| r.0 == card)
+            .map(|r| (grid::cells_for(r.3, CELL_W), grid::cells_for(r.4, CELL_H)));
+        if now != Some(want) {
+            let _ = self.restyle(card, |s| s.size = Some(want));
         }
     }
 
@@ -760,16 +846,17 @@ impl Widgets {
     pub fn on_down(&mut self, x: i32, y: i32) -> bool {
         self.drag = None;
         self.resize = None;
-        // A card's corner in edit mode: dragged to resize it.
-        if let Some(Target::Handle(card)) = self.hit(x, y) {
+        // A card's edge or corner in edit mode: dragged to resize it.
+        if let Some(Target::Handle(card, edge)) = self.hit(x, y) {
             if let Some(&(_, _, _, w, h)) = self.rects.iter().find(|r| r.0 == card) {
-                self.resize = Some(Resize { card, from: (x, y), scale: self.style(card).scale, size: (w, h) });
+                let cells = (grid::cells_for(w, CELL_W), grid::cells_for(h, CELL_H));
+                self.resize = Some(Resize { card, edge, from: self.screen_at(x, y), cells });
                 return true;
             }
         }
         let free = match self.hit(x, y) {
             None | Some(Target::System) => true,
-            Some(Target::Edit | Target::Shape(_) | Target::Handle(_)) => false,
+            Some(Target::Edit | Target::Shape(_) | Target::Handle(..)) => false,
             Some(_) => self.editing,
         };
         if !free {
@@ -914,8 +1001,8 @@ impl Widgets {
         };
         let rows = -(delta as f32) / 120.0;
         let (top, count, shown) = match card {
-            Card::Notifications => (&mut self.notif_top, self.notif_count, NOTIF_MAX),
-            Card::Clipboard => (&mut self.clip_top, self.clip_count, CLIP_MAX),
+            Card::Notifications => (&mut self.notif_top, self.notif_count, self.notif_shown),
+            Card::Clipboard => (&mut self.clip_top, self.clip_count, self.clip_shown),
             _ => return,
         };
         let last = count.saturating_sub(shown) as f32;
@@ -967,27 +1054,34 @@ impl Widgets {
         self.opened_at.elapsed() < SETTLE
     }
 
-    fn layout_in(&self, ctx: &Ctx, cols: usize) -> Layout {
-        let mut col_y = vec![HEADER; cols];
-        let mut col_w = vec![0.0f32; cols];
-        let mut placed = Vec::new();
-        for &card in &self.cards {
-            // The shorter column takes the next card, drawn at its own size.
-            let c = (0..cols).min_by(|&a, &b| col_y[a].total_cmp(&col_y[b])).unwrap_or(0);
+    /// How many cells `card` takes in a panel `across` cells wide: the size
+    /// it was given, or else as many as its content needs (two wide).
+    fn cells(&self, card: Card, ctx: &Ctx, across: u8) -> Cells {
+        let size = self.style(card).size.unwrap_or_else(|| {
             let rows = if card == Card::Calendar { self.cal_rows(ctx) } else { 0 };
-            let s = self.style(card).scale;
-            let (cw, h) = (CARD_W * s, card_height(card, ctx, rows, self.clocks.len()) * s);
-            placed.push((card, c, col_y[c], cw, h));
-            col_y[c] += h + GAP;
-            col_w[c] = col_w[c].max(cw);
-        }
-        let col_x: Vec<f32> =
-            (0..cols).map(|c| PAD + col_w[..c].iter().map(|w| w.max(CARD_W * 0.5) + GAP).sum::<f32>()).collect();
-        let out = placed.into_iter().map(|(card, c, y, cw, h)| (card, col_x[c], y, cw, h)).collect();
-        let w = PAD * 2.0 + col_w.iter().map(|w| w.max(CARD_W * 0.5)).sum::<f32>() + (cols - 1) as f32 * GAP;
-        let tallest = col_y.iter().copied().fold(HEADER, f32::max);
-        let h = if self.cards.is_empty() { HEADER + 50.0 } else { tallest - GAP + PAD };
-        Layout { cards: out, w, h, one_h: h }
+            (2, grid::cells_fit(card_height(card, ctx, rows, self.clocks.len()), CELL_H))
+        });
+        limits(card).clamp(size, across)
+    }
+
+    fn layout_in(&self, ctx: &Ctx, cols: usize) -> Layout {
+        let across = cols * 2;
+        let sizes: Vec<Cells> = self.cards.iter().map(|&c| self.cells(c, ctx, across as u8)).collect();
+        let places = grid::pack(&sizes, across);
+        let rows = grid::rows_used(&sizes, &places);
+        let out = self
+            .cards
+            .iter()
+            .zip(sizes.iter().zip(&places))
+            .map(|(&card, (&(cw, ch), &(col, row)))| {
+                let x = PAD + col as f32 * (CELL_W + GAP);
+                let y = HEADER + row as f32 * (CELL_H + GAP);
+                (card, x, y, grid::span(cw, CELL_W), grid::span(ch, CELL_H))
+            })
+            .collect();
+        let w = PAD * 2.0 + grid::span(across as u8, CELL_W);
+        let h = if self.cards.is_empty() { HEADER + 50.0 } else { HEADER + grid::span(rows as u8, CELL_H) + PAD };
+        Layout { cards: out, w, h, grid: (across, rows), one_h: h }
     }
 
     pub fn render(&mut self, gfx: &mut Gfx, ctx: &Ctx) -> Result<()> {
@@ -1005,7 +1099,8 @@ impl Widgets {
             return Ok(());
         }
         let k = self.k;
-        let Layout { cards, w, h, one_h } = self.layout(ctx);
+        let Layout { cards, w, h, one_h, grid } = self.layout(ctx);
+        self.grid = grid;
         if self.open && !self.settling() {
             self.last_wide = self.columns == 1 && cards.iter().map(|c| c.1).fold(0.0, f32::max) > PAD + 1.0;
             self.known_h = one_h;
@@ -1013,6 +1108,8 @@ impl Widgets {
         let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 16.0 * k) as i32;
         let POINT { x, y } = self.anchor.place(pw, ph, 0);
+        // Which way it grows when it gets taller: where the resize handles go.
+        self.grows_up = self.anchor.place(pw, ph + (CELL_H * k) as i32, 0).y < y;
         let (dx, dy) = self.anchor.slide(slide);
         let pos = POINT { x: x + dx, y: y + dy };
         if self.open {
@@ -1064,9 +1161,22 @@ impl Widgets {
                 let hint = "No cards. Add some in Settings > Desktop > Widgets.";
                 p.text(hint, &f.small, PAD + 4.0, HEADER, w - 2.0 * PAD, 40.0, Align::Left, Color::white(0.5));
             }
+            // While a card is resized the grid shows, so each edge has cells to snap to.
+            if self.resize.is_some() {
+                let r = 6.0;
+                for row in 0..grid.1 {
+                    for col in 0..grid.0 {
+                        let (gx, gy) = (PAD + col as f32 * (CELL_W + GAP), HEADER + row as f32 * (CELL_H + GAP));
+                        p.rrect(gx, gy, CELL_W, CELL_H, r, Color::white(0.04));
+                        p.stroke_rrect(gx + 0.5, gy + 0.5, CELL_W - 1.0, CELL_H - 1.0, r, Color::white(0.08), 1.0);
+                    }
+                }
+            }
             self.rects = cards.clone();
             // Cards glide to their places as they're moved about in edit mode
-            // (and are simply there otherwise, and while one is resized).
+            // (and are simply there otherwise, and while one is resized: the
+            // panel moves with its height then, and cards gliding would drift
+            // against the screen).
             let glide = self.editing && self.resize.is_none();
             for &(card, cx, cy, _, _) in &cards {
                 match self.slots.iter_mut().find(|s| s.0 == card) {
@@ -1099,7 +1209,7 @@ impl Widgets {
                     }
                 }
                 let (dx, dy) = self.slots.iter().find(|s| s.0 == card).map_or((cx, cy), |s| (s.1.value, s.2.value));
-                self.draw_scaled(&p, f, ctx, card, dx, dy, ch, 1.0);
+                self.draw_card(&p, f, ctx, card, dx, dy, Sz::new(cw, ch), 1.0);
                 if self.editing {
                     self.edit_tools(&p, f, card, dx, dy, cw, ch);
                 }
@@ -1109,7 +1219,7 @@ impl Widgets {
                 let keep = self.hits.len();
                 let r = self.style(card).radius();
                 p.rrect(cx + 1.0, cy + 4.0, cw, ch, r, Color(0.0, 0.0, 0.0, 0.25));
-                self.draw_scaled(&p, f, ctx, card, cx, cy, ch, 0.97);
+                self.draw_card(&p, f, ctx, card, cx, cy, Sz::new(cw, ch), 0.97);
                 // Nothing in it can be clicked while it's carried.
                 self.hits.truncate(keep);
             }
@@ -1124,27 +1234,9 @@ impl Widgets {
         shown
     }
 
-    /// `draw_card` at the card's own size (its height `ch` is as drawn): its
-    /// buttons' places scaled to match.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_scaled(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, card: Card, cx: f32, cy: f32, ch: f32, solid: f32) {
-        let s = self.style(card).scale;
-        if (s - 1.0).abs() < 1e-3 {
-            self.draw_card(p, f, ctx, card, cx, cy, ch, solid);
-            return;
-        }
-        let first = self.hits.len();
-        p.scaled(s, cx, cy, || self.draw_card(p, f, ctx, card, cx, cy, ch / s, solid));
-        for h in &mut self.hits[first..] {
-            h.1 = cx + (h.1 - cx) * s;
-            h.2 = cy + (h.2 - cy) * s;
-            h.3 *= s;
-            h.4 *= s;
-        }
-    }
-
-    /// Edit mode's outline on a card, its shape button, and the grip on its
-    /// top left corner that's dragged to resize it.
+    /// Edit mode's outline on a card, its shape button, and the handles on
+    /// its edges that are dragged to resize it (it snaps to whole cells; the
+    /// size is shown while it's dragged).
     #[allow(clippy::too_many_arguments)]
     fn edit_tools(&mut self, p: &Painter, f: &Fonts, card: Card, cx: f32, cy: f32, cw: f32, ch: f32) {
         let st = self.style(card);
@@ -1160,8 +1252,8 @@ impl Widgets {
             2.0,
         );
         // The shape button, top right.
-        let size = 26.0;
-        let (bx, by) = (cx + cw - size - 8.0, cy + 6.0);
+        let size = 22.0;
+        let (bx, by) = (cx + cw - size - 16.0, cy + 4.0);
         let shape = Target::Shape(card);
         p.circle(bx + size / 2.0, by + size / 2.0, size / 2.0 + 2.0, Color(0.08, 0.08, 0.09, 0.9));
         if self.hovered == Some(shape) {
@@ -1172,65 +1264,92 @@ impl Widgets {
             p.text(&c.to_string(), font, bx, by, size, size, Align::Center, Color::white(0.9));
         }
         self.hits.insert(0, (shape, bx, by, size, size));
-        // The grip: a dot on the corner, drawn over the outline, bigger when
-        // the pointer is on it or it's being dragged.
-        let handle = Target::Handle(card);
-        let (gx, gy) = (cx + HANDLE_IN, cy + HANDLE_IN);
-        let lit = resizing || self.hovered == Some(handle);
-        let rad = if lit { 8.0 } else { 6.5 };
-        p.circle(gx, gy, rad + 2.0, Color(0.08, 0.08, 0.09, 0.9));
-        p.circle(gx, gy, rad, accent);
-        p.circle(gx, gy, rad - 3.5, Color::white(0.95));
-        self.hits.insert(0, (handle, gx - HANDLE_HIT / 2.0, gy - HANDLE_HIT / 2.0, HANDLE_HIT, HANDLE_HIT));
-    }
-
-    /// Draws `card` with its top-left corner at (`cx`, `cy`); `solid` is how
-    /// opaque its backing is (1 for a card in place).
-    #[allow(clippy::too_many_arguments)]
-    fn draw_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, card: Card, cx: f32, cy: f32, ch: f32, solid: f32) {
-        let r = self.style(card).radius();
-        // Cards always sit on a dim backing, so text behind the panel can't
-        // cross their own text; `solid` takes it fully opaque while dragging.
-        p.rrect(cx, cy, CARD_W, ch, r, Color(0.10, 0.11, 0.13, if solid < 1.0 { solid } else { CARD_BACKING }));
-        p.rrect(cx, cy, CARD_W, ch, r, Color::white(0.05));
-        p.stroke_rrect(cx + 0.5, cy + 0.5, CARD_W - 1.0, ch - 1.0, r, Color::white(0.07), 1.0);
-        match card {
-            Card::Notifications => self.notifications_card(p, f, ctx, cx, cy),
-            Card::Media => self.media_card(p, f, ctx, cx, cy),
-            Card::System => {
-                // The whole card opens Task Manager.
-                if self.hovered == Some(Target::System) {
-                    p.rrect(cx, cy, CARD_W, ch, r, Color::white(0.04));
-                }
-                system_card(p, f, ctx, cx, cy);
-                self.hits.push((Target::System, cx, cy, CARD_W, ch));
-            }
-            Card::Weather => weather_card(p, f, ctx, cx, cy),
-            Card::Calendar => self.calendar_card(p, f, ctx, cx, cy),
-            Card::Clipboard => self.clipboard_card(p, f, ctx, cx, cy),
-            Card::Phone => self.phone_card(p, f, ctx, cx, cy, ch),
-            Card::Focus => self.focus_card(p, f, ctx, cx, cy),
-            Card::Timer => self.timer_card(p, f, ctx, cx, cy),
-            Card::Clocks => self.clocks_card(p, f, cx, cy),
-            Card::Storage => self.storage_card(p, f, ctx, cx, cy),
-            Card::Recycle => self.recycle_card(p, f, ctx, cx, cy),
-            Card::Files => self.files_card(p, f, ctx, cx, cy, ch),
-            Card::Notes => self.notes_card(p, f, cx, cy, ch),
+        // The handles: a dot in the middle of each edge that can be dragged
+        // (Android's way), drawn over the outline, bigger when the pointer is
+        // on one or it's being dragged.
+        let vertical = if self.grows_up { Edge::Top } else { Edge::Bottom };
+        for (edge, gx, gy) in [
+            (Edge::Left, cx + HANDLE_IN, cy + ch / 2.0),
+            (Edge::Right, cx + cw - HANDLE_IN, cy + ch / 2.0),
+            (vertical, cx + cw / 2.0, if vertical == Edge::Top { cy + HANDLE_IN } else { cy + ch - HANDLE_IN }),
+        ] {
+            let handle = Target::Handle(card, edge);
+            let held = self.resize.as_ref().is_some_and(|r| r.card == card && r.edge == edge);
+            let rad = if held || self.hovered == Some(handle) { 7.5 } else { 5.5 };
+            p.circle(gx, gy, rad + 2.0, Color(0.08, 0.08, 0.09, 0.9));
+            p.circle(gx, gy, rad, accent);
+            self.hits.insert(0, (handle, gx - HANDLE_HIT / 2.0, gy - HANDLE_HIT / 2.0, HANDLE_HIT, HANDLE_HIT));
+        }
+        // How many cells it is, while it's dragged.
+        if resizing {
+            let (cw_n, ch_n) = (grid::cells_for(cw, CELL_W), grid::cells_for(ch, CELL_H));
+            let label = format!("{cw_n} \u{d7} {ch_n}");
+            let (lw, lh) = (54.0, 24.0);
+            let (lx, ly) = (cx + (cw - lw) / 2.0, cy + (ch - lh) / 2.0);
+            p.rrect(lx, ly, lw, lh, lh / 2.0, Color(0.08, 0.08, 0.09, 0.92));
+            p.text(&label, &f.label, lx, ly, lw, lh, Align::Center, Color::white(0.95));
         }
     }
 
-    fn notifications_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+    /// Draws `card` with its top-left corner at (`cx`, `cy`) at size `s`;
+    /// `solid` is how opaque its backing is (1 for a card in place).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, card: Card, cx: f32, cy: f32, s: Sz, solid: f32) {
+        let r = self.style(card).radius();
+        let ch = s.h;
+        // Cards always sit on a dim backing, so text behind the panel can't
+        // cross their own text; `solid` takes it fully opaque while dragging.
+        p.rrect(cx, cy, s.w, ch, r, Color(0.10, 0.11, 0.13, if solid < 1.0 { solid } else { CARD_BACKING }));
+        p.rrect(cx, cy, s.w, ch, r, Color::white(0.05));
+        p.stroke_rrect(cx + 0.5, cy + 0.5, s.w - 1.0, ch - 1.0, r, Color::white(0.07), 1.0);
+        // Clipped to the card, so a card too small for something it draws
+        // never spills onto its neighbours.
+        p.clip(cx, cy, s.w, ch);
+        match card {
+            Card::Notifications => self.notifications_card(p, f, ctx, cx, cy, s),
+            Card::Media => self.media_card(p, f, ctx, cx, cy, s),
+            Card::System => {
+                // The whole card opens Task Manager.
+                if self.hovered == Some(Target::System) {
+                    p.rrect(cx, cy, s.w, ch, r, Color::white(0.04));
+                }
+                system_card(p, f, ctx, cx, cy, s);
+                self.hits.push((Target::System, cx, cy, s.w, ch));
+            }
+            Card::Weather => weather_card(p, f, ctx, cx, cy, s),
+            Card::Calendar => self.calendar_card(p, f, ctx, cx, cy, s),
+            Card::Clipboard => self.clipboard_card(p, f, ctx, cx, cy, s),
+            Card::Phone => self.phone_card(p, f, ctx, cx, cy, s),
+            Card::Focus => self.focus_card(p, f, ctx, cx, cy, s),
+            Card::Timer => self.timer_card(p, f, ctx, cx, cy, s),
+            Card::Clocks => self.clocks_card(p, f, cx, cy, s),
+            Card::Storage => self.storage_card(p, f, ctx, cx, cy, s),
+            Card::Recycle => self.recycle_card(p, f, ctx, cx, cy, s),
+            Card::Files => self.files_card(p, f, ctx, cx, cy, s),
+            Card::Notes => self.notes_card(p, f, cx, cy, s),
+        }
+        p.unclip();
+    }
+
+    fn notifications_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
         let n = ctx.notifs;
-        p.text("Notifications", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        let top = y + 34.0;
+        let wd = s.w;
+        // A card one row tall has no title: just the newest notification.
+        let head = if s.short() { 0.0 } else { 34.0 };
+        if head > 0.0 {
+            p.text("Notifications", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+        }
+        let rows = (((s.h - head - 6.0) / NOTIF_ROW).floor() as usize).max(1);
+        self.notif_shown = rows;
+        let top = if s.short() { y + (s.h - NOTIF_ROW) / 2.0 } else { y + head };
         let none = n.items.is_empty();
         match n.access {
             Access::Unknown if none => {
-                p.text("Loading\u{2026}", &f.body, x, top, CARD_W, NOTIF_ROW, Align::Center, Color::white(0.5));
+                p.text("Loading\u{2026}", &f.body, x, top, wd, NOTIF_ROW, Align::Center, Color::white(0.5));
             }
             Access::Denied if none => {
                 let msg = "Cascade isn't allowed to read notifications.";
-                p.text(msg, &f.small, x + 14.0, top, CARD_W - 28.0, 18.0, Align::Left, Color::white(0.6));
+                p.text(msg, &f.small, x + 14.0, top, wd - 28.0, 18.0, Align::Left, Color::white(0.6));
                 let (bx, by, bw, bh) = (x + 14.0, top + 22.0, 170.0, 24.0);
                 let a = if self.hovered == Some(Target::NotifSettings) { 0.16 } else { 0.09 };
                 p.rrect(bx, by, bw, bh, 6.0, Color::white(a));
@@ -1238,30 +1357,32 @@ impl Widgets {
                 self.hits.push((Target::NotifSettings, bx, by, bw, bh));
             }
             _ if none => {
-                p.text("No new notifications", &f.body, x, top, CARD_W, NOTIF_ROW, Align::Center, Color::white(0.5));
+                p.text("No new notifications", &f.body, x, top, wd, NOTIF_ROW, Align::Center, Color::white(0.5));
             }
             _ => {
-                let (cw, ch) = (70.0, 22.0);
-                let (bx, by) = (x + CARD_W - 10.0 - cw, y + 8.0);
-                if self.hovered == Some(Target::NotifClear) {
-                    p.rrect(bx, by, cw, ch, 6.0, Color::white(0.10));
+                if head > 0.0 {
+                    let (cw, ch) = (70.0, 22.0);
+                    let (bx, by) = (x + wd - 10.0 - cw, y + 8.0);
+                    if self.hovered == Some(Target::NotifClear) {
+                        p.rrect(bx, by, cw, ch, 6.0, Color::white(0.10));
+                    }
+                    p.text("Clear all", &f.small, bx, by, cw, ch, Align::Center, Color::white(0.75));
+                    self.hits.push((Target::NotifClear, bx, by, cw, ch));
                 }
-                p.text("Clear all", &f.small, bx, by, cw, ch, Align::Center, Color::white(0.75));
-                self.hits.push((Target::NotifClear, bx, by, cw, ch));
-                let tw = CARD_W - 28.0 - 30.0;
+                let tw = wd - 28.0 - 30.0;
                 self.notif_count = n.items.len();
-                let last = n.items.len().saturating_sub(NOTIF_MAX) as f32;
+                let last = n.items.len().saturating_sub(rows) as f32;
                 if self.notif_top.target > last {
                     self.notif_top.set(last);
                 }
                 let scroll = self.notif_top.value.clamp(0.0, last.max(0.0));
-                let view = NOTIF_MAX as f32 * NOTIF_ROW;
-                if n.items.len() > NOTIF_MAX {
+                let view = rows as f32 * NOTIF_ROW;
+                if n.items.len() > rows && head > 0.0 {
                     // How many there are, by the title.
                     let count = format!("{}", n.items.len());
                     p.text(&count, &f.small, x + 108.0, y + 6.0, 40.0, 26.0, Align::Left, Color::white(0.45));
                 }
-                p.clip(x, top, CARD_W, view);
+                p.clip(x, top, wd, view);
                 for (i, item) in n.items.iter().enumerate() {
                     let ry = top + (i as f32 - scroll) * NOTIF_ROW;
                     if ry + NOTIF_ROW <= top || ry >= top + view {
@@ -1272,15 +1393,15 @@ impl Widgets {
                     let open = Target::NotifOpen(item.id);
                     let remove = Target::NotifRemove(item.id);
                     if matches!(self.hovered, Some(t) if t == open || t == remove) {
-                        p.rrect(x + 6.0, ry + 1.0, CARD_W - 12.0, NOTIF_ROW - 2.0, 8.0, Color::white(0.06));
+                        p.rrect(x + 6.0, ry + 1.0, wd - 12.0, NOTIF_ROW - 2.0, 8.0, Color::white(0.06));
                     } else if i > 0 {
-                        p.rrect(x + 14.0, ry, CARD_W - 28.0, 1.0, 0.0, Color::white(0.06));
+                        p.rrect(x + 14.0, ry, wd - 28.0, 1.0, 0.0, Color::white(0.06));
                     }
                     p.text(&item.app, &f.small, x + 14.0, ry + 4.0, tw, 15.0, Align::Left, Color::white(0.5));
                     p.text(&item.title, &f.label, x + 14.0, ry + 18.0, tw, 16.0, Align::Left, Color::white(0.95));
                     p.text(&item.body, &f.small, x + 14.0, ry + 34.0, tw, 15.0, Align::Left, Color::white(0.65));
                     // Dismiss (before the row, so it wins the click).
-                    let (cx, cy) = (x + CARD_W - 26.0, ry + NOTIF_ROW / 2.0);
+                    let (cx, cy) = (x + wd - 26.0, ry + NOTIF_ROW / 2.0);
                     if self.hovered == Some(remove) {
                         p.circle(cx, cy, 11.0, Color::white(0.10));
                     }
@@ -1290,43 +1411,52 @@ impl Widgets {
                     if whole {
                         self.hits.push((remove, cx - 12.0, cy - 12.0, 24.0, 24.0));
                         // The rest of the row opens it.
-                        self.hits.push((open, x + 6.0, ry + 1.0, CARD_W - 12.0, NOTIF_ROW - 2.0));
+                        self.hits.push((open, x + 6.0, ry + 1.0, wd - 12.0, NOTIF_ROW - 2.0));
                     }
                 }
                 p.unclip();
-                scrollbar(p, x + CARD_W - 5.0, top + 2.0, view - 4.0, scroll, NOTIF_MAX, n.items.len());
+                scrollbar(p, x + wd - 5.0, top + 2.0, view - 4.0, scroll, rows, n.items.len());
             }
         }
     }
 
     /// The clipboard history: the newest few, click one to copy it again.
-    fn clipboard_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+    fn clipboard_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
         use clipboard::State;
-        p.text("Clipboard", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        let top = y + 34.0;
-        let note = |text: &str| p.text(text, &f.body, x, top, CARD_W, CLIP_ROW, Align::Center, Color::white(0.5));
+        let wd = s.w;
+        // One row tall: no title, just the newest items.
+        let head = if s.short() { 0.0 } else { 34.0 };
+        if head > 0.0 {
+            p.text("Clipboard", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+        }
+        let rows = (((s.h - head - 6.0) / CLIP_ROW).floor() as usize).max(1);
+        self.clip_shown = rows;
+        let top = if s.short() { y + (s.h - rows as f32 * CLIP_ROW) / 2.0 } else { y + head };
+        let note = |text: &str| p.text(text, &f.body, x, top, wd, CLIP_ROW, Align::Center, Color::white(0.5));
         match ctx.clips.state {
             State::Loading => note("Loading\u{2026}"),
             State::Off => note("Clipboard history is off in Windows"),
             State::Unavailable => note("Clipboard history isn't available"),
             State::Ready if ctx.clips.items.is_empty() => note("Nothing copied yet"),
             State::Ready => {
-                let (cw, ch) = (50.0, 22.0);
-                let (bx, by) = (x + CARD_W - 10.0 - cw, y + 8.0);
-                if self.hovered == Some(Target::ClipClear) {
-                    p.rrect(bx, by, cw, ch, 6.0, Color::white(0.10));
+                if head > 0.0 {
+                    let (cw, ch) = (50.0, 22.0);
+                    let (bx, by) = (x + wd - 10.0 - cw, y + 8.0);
+                    if self.hovered == Some(Target::ClipClear) {
+                        p.rrect(bx, by, cw, ch, 6.0, Color::white(0.10));
+                    }
+                    p.text("Clear", &f.small, bx, by, cw, ch, Align::Center, Color::white(0.75));
+                    self.hits.push((Target::ClipClear, bx, by, cw, ch));
                 }
-                p.text("Clear", &f.small, bx, by, cw, ch, Align::Center, Color::white(0.75));
-                self.hits.push((Target::ClipClear, bx, by, cw, ch));
                 let items = &ctx.clips.items;
                 self.clip_count = items.len();
-                let last = items.len().saturating_sub(CLIP_MAX) as f32;
+                let last = items.len().saturating_sub(rows) as f32;
                 if self.clip_top.target > last {
                     self.clip_top.set(last);
                 }
                 let scroll = self.clip_top.value.clamp(0.0, last.max(0.0));
-                let view = CLIP_MAX as f32 * CLIP_ROW;
-                p.clip(x, top, CARD_W, view);
+                let view = rows as f32 * CLIP_ROW;
+                p.clip(x, top, wd, view);
                 for (i, item) in items.iter().enumerate() {
                     let ry = top + (i as f32 - scroll) * CLIP_ROW;
                     if ry + CLIP_ROW <= top || ry >= top + view {
@@ -1334,22 +1464,22 @@ impl Widgets {
                     }
                     let target = Target::ClipItem(i);
                     if self.hovered == Some(target) {
-                        p.rrect(x + 6.0, ry + 1.0, CARD_W - 12.0, CLIP_ROW - 2.0, 8.0, Color::white(0.08));
+                        p.rrect(x + 6.0, ry + 1.0, wd - 12.0, CLIP_ROW - 2.0, 8.0, Color::white(0.08));
                     } else if i > 0 {
-                        p.rrect(x + 14.0, ry, CARD_W - 28.0, 1.0, 0.0, Color::white(0.06));
+                        p.rrect(x + 14.0, ry, wd - 28.0, 1.0, 0.0, Color::white(0.06));
                     }
                     let copied = self.copied.as_deref() == Some(item.id.as_str());
-                    let tw = CARD_W - 28.0 - if copied { 56.0 } else { 0.0 };
+                    let tw = wd - 28.0 - if copied { 56.0 } else { 0.0 };
                     p.text(&item.text, &f.small, x + 14.0, ry, tw, CLIP_ROW, Align::Left, Color::white(0.9));
                     if copied {
-                        p.text("Copied", &f.small, x + CARD_W - 66.0, ry, 52.0, CLIP_ROW, Align::Right, GREEN);
+                        p.text("Copied", &f.small, x + wd - 66.0, ry, 52.0, CLIP_ROW, Align::Right, GREEN);
                     }
                     if ry >= top - 3.0 && ry + CLIP_ROW <= top + view + 3.0 {
-                        self.hits.push((target, x + 6.0, ry + 1.0, CARD_W - 12.0, CLIP_ROW - 2.0));
+                        self.hits.push((target, x + 6.0, ry + 1.0, wd - 12.0, CLIP_ROW - 2.0));
                     }
                 }
                 p.unclip();
-                scrollbar(p, x + CARD_W - 5.0, top + 2.0, view - 4.0, scroll, CLIP_MAX, items.len());
+                scrollbar(p, x + wd - 5.0, top + 2.0, view - 4.0, scroll, rows, items.len());
             }
         }
     }
@@ -1368,33 +1498,58 @@ impl Widgets {
     /// Your phone through Phone Link: the notifications it mirrored here
     /// (click one to open it there, × to dismiss it), and Open Phone Link.
     /// Its music shows on the Media card, marked as from the phone.
-    fn phone_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, h: f32) {
-        p.text("Phone", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+    fn phone_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
         // A phone outline beside the title.
-        let (px, py) = (x + CARD_W - 26.0, y + 19.0);
+        let (px, py) = (x + wd - 26.0, y + 19.0);
+        // One row tall: the phone and its way into Phone Link, no list.
+        if s.short() {
+            let (px, py) = (x + 24.0, y + h / 2.0);
+            p.stroke_rrect(px - 6.0, py - 10.0, 12.0, 20.0, 3.0, Color::white(0.6), 1.3);
+            p.line(px - 2.0, py + 6.0, px + 2.0, py + 6.0, Color::white(0.6), 1.3);
+            let count = phone_items(ctx).count();
+            let line = match (ctx.notifs.access == Access::Allowed, count) {
+                (false, _) => "Phone Link".to_string(),
+                (true, 0) => "Nothing from your phone".to_string(),
+                (true, 1) => "1 notification".to_string(),
+                (true, n) => format!("{n} notifications"),
+            };
+            p.text(&line, &f.label, x + 46.0, y + 8.0, wd - 46.0 - 160.0, 22.0, Align::Left, Color::white(0.9));
+            let (bw, bh) = (140.0, 26.0);
+            let (bx, by) = (x + wd - bw - 12.0, y + (h - bh) / 2.0);
+            let a = if self.hovered == Some(Target::OpenPhoneLink) { 0.16 } else { 0.09 };
+            p.rrect(bx, by, bw, bh, 7.0, Color::white(a));
+            p.text("Open Phone Link", &f.small, bx, by, bw, bh, Align::Center, Color::white(0.9));
+            self.hits.push((Target::OpenPhoneLink, bx, by, bw, bh));
+            return;
+        }
+        p.text("Phone", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
         p.stroke_rrect(px - 5.0, py - 8.0, 10.0, 16.0, 2.5, Color::white(0.6), 1.2);
         p.line(px - 1.5, py + 5.0, px + 1.5, py + 5.0, Color::white(0.6), 1.2);
         let top = y + 34.0;
-        let items: Vec<&crate::notifications::Notif> = phone_items(ctx).collect();
-        let tw = CARD_W - 28.0 - 30.0;
+        // As many of its notifications as there's room for above the button.
+        let room = (((h - 34.0 - 40.0) / NOTIF_ROW).floor() as usize).max(1);
+        let items: Vec<&crate::notifications::Notif> =
+            ctx.notifs.items.iter().filter(|n| from_phone(&n.aumid)).take(room).collect();
+        let tw = wd - 28.0 - 30.0;
         if ctx.notifs.access != Access::Allowed {
             let msg = "Phone Link's notifications show here once Cascade can read notifications.";
-            p.text_wrap(msg, &f.small, x + 14.0, top, CARD_W - 28.0, NOTIF_ROW, Color::white(0.55));
+            p.text_wrap(msg, &f.small, x + 14.0, top, wd - 28.0, NOTIF_ROW, Color::white(0.55));
         } else if items.is_empty() {
-            p.text("Nothing from your phone", &f.body, x, top, CARD_W, NOTIF_ROW, Align::Center, Color::white(0.5));
+            p.text("Nothing from your phone", &f.body, x, top, wd, NOTIF_ROW, Align::Center, Color::white(0.5));
         }
         for (i, item) in items.iter().enumerate() {
             let ry = top + i as f32 * NOTIF_ROW;
             let open = Target::NotifOpen(item.id);
             let remove = Target::NotifRemove(item.id);
             if matches!(self.hovered, Some(t) if t == open || t == remove) {
-                p.rrect(x + 6.0, ry + 1.0, CARD_W - 12.0, NOTIF_ROW - 2.0, 8.0, Color::white(0.06));
+                p.rrect(x + 6.0, ry + 1.0, wd - 12.0, NOTIF_ROW - 2.0, 8.0, Color::white(0.06));
             } else if i > 0 {
-                p.rrect(x + 14.0, ry, CARD_W - 28.0, 1.0, 0.0, Color::white(0.06));
+                p.rrect(x + 14.0, ry, wd - 28.0, 1.0, 0.0, Color::white(0.06));
             }
             p.text(&item.title, &f.label, x + 14.0, ry + 8.0, tw, 16.0, Align::Left, Color::white(0.95));
             p.text(&item.body, &f.small, x + 14.0, ry + 26.0, tw, 15.0, Align::Left, Color::white(0.65));
-            let (cx, cy) = (x + CARD_W - 26.0, ry + NOTIF_ROW / 2.0);
+            let (cx, cy) = (x + wd - 26.0, ry + NOTIF_ROW / 2.0);
             if self.hovered == Some(remove) {
                 p.circle(cx, cy, 11.0, Color::white(0.10));
             }
@@ -1402,7 +1557,7 @@ impl Widgets {
             p.line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, c, 1.3);
             p.line(cx - 4.0, cy + 4.0, cx + 4.0, cy - 4.0, c, 1.3);
             self.hits.push((remove, cx - 12.0, cy - 12.0, 24.0, 24.0));
-            self.hits.push((open, x + 6.0, ry + 1.0, CARD_W - 12.0, NOTIF_ROW - 2.0));
+            self.hits.push((open, x + 6.0, ry + 1.0, wd - 12.0, NOTIF_ROW - 2.0));
         }
         let (bw, bh) = (150.0, 26.0);
         let (bx, by) = (x + 14.0, y + h - bh - 10.0);
@@ -1417,133 +1572,253 @@ impl Widgets {
         self.cards.contains(&Card::Phone)
     }
 
-    fn media_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+    /// What's playing, to suit its size: one row is the art with play/pause
+    /// (and the title and skip buttons from two cells wide); two rows the
+    /// art, title, progress and controls; taller adds a bigger picture and
+    /// the visualiser under it. One cell wide stacks it all in a column.
+    fn media_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
         let Some(m) = ctx.media else {
-            p.text("Nothing playing", &f.body, x, y, CARD_W, 128.0, Align::Center, Color::white(0.5));
+            p.text("Nothing playing", &f.body, x, y, wd, h, Align::Center, Color::white(0.5));
             return;
         };
-        let art = 76.0;
-        match &ctx.art {
-            Some(b) => p.image(b, x + 14.0, y + 14.0, art, art, 1.0),
-            None => p.rrect(x + 14.0, y + 14.0, art, art, 10.0, Color::white(0.10)),
+        let art_at = |p: &Painter, ax: f32, ay: f32, size: f32| match &ctx.art {
+            Some(b) => p.image(b, ax, ay, size, size, 1.0),
+            None => p.rrect(ax, ay, size, size, (size * 0.13).min(10.0), Color::white(0.10)),
+        };
+        if s.short() {
+            // A single row.
+            let art = h - 16.0;
+            art_at(p, x + 8.0, y + 8.0, art);
+            let cy = y + h / 2.0;
+            if s.narrow() {
+                self.media_button(p, Target::Play, x + wd - 8.0 - 18.0, cy, m.playing, 18.0);
+                return;
+            }
+            let controls = 3.0 * 34.0 + 6.0;
+            let tx = x + 8.0 + art + 12.0;
+            let tw = (wd - (tx - x) - controls - 8.0).max(40.0);
+            p.text(&m.title, &f.label, tx, y + 8.0, tw, 22.0, Align::Left, Color::white(0.95));
+            p.text(&m.artist, &f.small, tx, y + 30.0, tw, 18.0, Align::Left, Color::white(0.6));
+            let mid = x + wd - 8.0 - controls / 2.0;
+            for (t, dx) in [(Target::Prev, -34.0), (Target::Play, 0.0), (Target::Next, 34.0)] {
+                self.media_button(p, t, mid + dx, cy, m.playing, 15.0);
+            }
+            return;
         }
-        // Bars moving with the music, under the art.
+        if s.narrow() {
+            // One cell wide: a column of art, title, (progress,) controls.
+            let art = (wd - 28.0).min(h * 0.4).max(40.0);
+            art_at(p, x + (wd - art) / 2.0, y + 10.0, art);
+            let mut ty = y + 10.0 + art + 6.0;
+            p.text(&m.title, &f.label, x + 8.0, ty, wd - 16.0, 18.0, Align::Center, Color::white(0.95));
+            ty += 18.0;
+            let roomy = h >= 190.0;
+            if roomy {
+                p.text(&m.artist, &f.small, x + 8.0, ty, wd - 16.0, 16.0, Align::Center, Color::white(0.6));
+            }
+            let cy = y + h - 24.0;
+            if roomy {
+                self.media_progress(p, f, m, x + 14.0, cy - 38.0, wd - 28.0);
+            }
+            let mid = x + wd / 2.0;
+            for (t, dx) in [(Target::Prev, -36.0), (Target::Play, 0.0), (Target::Next, 36.0)] {
+                self.media_button(p, t, mid + dx, cy, m.playing, 15.0);
+            }
+            return;
+        }
+        // Two cells wide and at least two tall: the art on the left, with
+        // the visualiser under it, the rest on the right.
+        let art = (h - 50.0).clamp(76.0, 130.0);
+        art_at(p, x + 14.0, y + 14.0, art);
         if let Some((levels, c)) = &ctx.bars {
-            crate::ui::spectrum(p, levels, x + 14.0, y + 118.0, art, 12, 22.0, c.alpha(0.95));
+            let bars_h = (h - 14.0 - art - 18.0).clamp(22.0, 70.0);
+            crate::ui::spectrum(p, levels, x + 14.0, y + h - 10.0, art, 12, bars_h, c.alpha(0.95));
         }
         let tx = x + 14.0 + art + 14.0;
-        let tw = CARD_W - (tx - x) - 14.0;
+        let tw = wd - (tx - x) - 14.0;
         let mut text_w = tw;
         if m.phone {
             // Playing on your phone (Phone Link): a phone in the corner.
-            let (px, py) = (x + CARD_W - 22.0, y + 22.0);
+            let (px, py) = (x + wd - 22.0, y + 22.0);
             p.stroke_rrect(px - 5.0, py - 8.0, 10.0, 16.0, 2.5, Color::white(0.6), 1.2);
             p.line(px - 1.5, py + 5.0, px + 1.5, py + 5.0, Color::white(0.6), 1.2);
             text_w -= 22.0;
         }
         p.text(&m.title, &f.title, tx, y + 12.0, text_w, 24.0, Align::Left, Color::white(0.95));
         p.text(&m.artist, &f.body, tx, y + 36.0, text_w, 20.0, Align::Left, Color::white(0.6));
-        // Progress.
-        let (pos, dur) = (m.position_now(), m.duration);
-        let by = y + 66.0;
-        p.rrect(tx, by, tw, 4.0, 2.0, Color::white(0.15));
-        if dur > Duration::ZERO {
-            let t = (pos.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
-            p.rrect(tx, by, (tw * t).max(4.0), 4.0, 2.0, theme::accent());
-            p.text(&fmt_time(pos), &f.small, tx, by + 6.0, 60.0, 14.0, Align::Left, Color::white(0.5));
-            p.text(&fmt_time(dur), &f.small, tx + tw - 60.0, by + 6.0, 60.0, 14.0, Align::Right, Color::white(0.5));
-        }
-        // Controls.
-        let cy = y + 108.0;
+        let cy = y + h - 22.0;
+        self.media_progress(p, f, m, tx, cy - 42.0, tw);
         let mid = tx + tw / 2.0;
         for (t, dx) in [(Target::Prev, -48.0), (Target::Play, 0.0), (Target::Next, 48.0)] {
-            let cx = mid + dx;
-            if self.hovered == Some(t) {
-                p.circle(cx, cy, 15.0, Color::white(0.10));
-            }
-            let c = Color::white(0.92);
-            match t {
-                Target::Prev => {
-                    p.polygon(&[(cx + 5.0, cy - 6.0), (cx + 5.0, cy + 6.0), (cx - 4.0, cy)], c);
-                    p.rrect(cx - 7.0, cy - 6.0, 2.0, 12.0, 1.0, c);
-                }
-                Target::Next => {
-                    p.polygon(&[(cx - 5.0, cy - 6.0), (cx - 5.0, cy + 6.0), (cx + 4.0, cy)], c);
-                    p.rrect(cx + 5.0, cy - 6.0, 2.0, 12.0, 1.0, c);
-                }
-                _ if m.playing => {
-                    p.rrect(cx - 5.5, cy - 7.0, 4.0, 14.0, 1.2, c);
-                    p.rrect(cx + 1.5, cy - 7.0, 4.0, 14.0, 1.2, c);
-                }
-                _ => p.polygon(&[(cx - 5.0, cy - 8.0), (cx - 5.0, cy + 8.0), (cx + 7.0, cy)], c),
-            }
-            self.hits.push((t, cx - 15.0, cy - 15.0, 30.0, 30.0));
+            self.media_button(p, t, mid + dx, cy, m.playing, 15.0);
         }
+    }
+
+    /// The progress bar at (x, y) `w` wide, with the time gone and the length under it.
+    fn media_progress(&self, p: &Painter, f: &Fonts, m: &MediaInfo, x: f32, y: f32, w: f32) {
+        let (pos, dur) = (m.position_now(), m.duration);
+        p.rrect(x, y, w, 4.0, 2.0, Color::white(0.15));
+        if dur > Duration::ZERO {
+            let t = (pos.as_secs_f32() / dur.as_secs_f32()).clamp(0.0, 1.0);
+            p.rrect(x, y, (w * t).max(4.0), 4.0, 2.0, theme::accent());
+            p.text(&fmt_time(pos), &f.small, x, y + 6.0, 60.0, 14.0, Align::Left, Color::white(0.5));
+            p.text(&fmt_time(dur), &f.small, x + w - 60.0, y + 6.0, 60.0, 14.0, Align::Right, Color::white(0.5));
+        }
+    }
+
+    /// One of the media buttons (previous, play/pause, next), centred on (cx, cy).
+    fn media_button(&mut self, p: &Painter, t: Target, cx: f32, cy: f32, playing: bool, r: f32) {
+        if self.hovered == Some(t) {
+            p.circle(cx, cy, r, Color::white(0.10));
+        }
+        let c = Color::white(0.92);
+        match t {
+            Target::Prev => {
+                p.polygon(&[(cx + 5.0, cy - 6.0), (cx + 5.0, cy + 6.0), (cx - 4.0, cy)], c);
+                p.rrect(cx - 7.0, cy - 6.0, 2.0, 12.0, 1.0, c);
+            }
+            Target::Next => {
+                p.polygon(&[(cx - 5.0, cy - 6.0), (cx - 5.0, cy + 6.0), (cx + 4.0, cy)], c);
+                p.rrect(cx + 5.0, cy - 6.0, 2.0, 12.0, 1.0, c);
+            }
+            _ if playing => {
+                p.rrect(cx - 5.5, cy - 7.0, 4.0, 14.0, 1.2, c);
+                p.rrect(cx + 1.5, cy - 7.0, 4.0, 14.0, 1.2, c);
+            }
+            _ => p.polygon(&[(cx - 5.0, cy - 8.0), (cx - 5.0, cy + 8.0), (cx + 7.0, cy)], c),
+        }
+        self.hits.push((t, cx - r, cy - r, r * 2.0, r * 2.0));
     }
 }
 
-fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
-    let (s, h) = (&ctx.sampler.stats, &ctx.sampler.hist);
-    p.text("System", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-    let net_max = h.down.iter().copied().fold(100.0 * 1024.0, f32::max);
-    let mut rows: Vec<(&str, String, &VecDeque<f32>, f32, Color)> = vec![
-        ("CPU", format!("{:.0}%", s.cpu), &h.cpu, 100.0, theme::accent()),
-        (
-            "Memory",
-            format!("{:.1} / {:.0} GB   {:.0}%", s.ram_used, s.ram_total, s.ram),
-            &h.ram,
-            100.0,
-            Color(0.70, 0.55, 1.0, 1.0),
-        ),
-    ];
-    // Each NVIDIA card on a row of its own (see `gpu_rows`), or Windows' figure.
+/// One line of the System card: its label, value, history (or a fill bar) and colour.
+struct SysRow<'a> {
+    label: String,
+    value: String,
+    hist: Option<&'a VecDeque<f32>>,
+    max: f32,
+    color: Color,
+    /// A bar filled this far instead of a graph (the battery).
+    bar: Option<f32>,
+}
+
+/// System stats, to suit its size: one row is a few numbers side by side,
+/// and a taller card adds graphs, a row of each at a time (CPU, memory, each
+/// graphics card, disk, network, then the battery).
+fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+    let (st, h) = (&ctx.sampler.stats, &ctx.sampler.hist);
+    let wd = s.w;
     let gpus = &ctx.sampler.gpus;
+    let net_max = h.down.iter().copied().fold(100.0 * 1024.0, f32::max);
+    let empty = VecDeque::new();
+    let mut rows: Vec<SysRow> = vec![SysRow {
+        label: "CPU".into(),
+        value: format!("{:.0}%", st.cpu),
+        hist: Some(&h.cpu),
+        max: 100.0,
+        color: theme::accent(),
+        bar: None,
+    }];
+    rows.push(SysRow {
+        label: "Memory".into(),
+        value: if s.narrow() {
+            format!("{:.0}%", st.ram)
+        } else {
+            format!("{:.1} / {:.0} GB   {:.0}%", st.ram_used, st.ram_total, st.ram)
+        },
+        hist: Some(&h.ram),
+        max: 100.0,
+        color: Color(0.70, 0.55, 1.0, 1.0),
+        bar: None,
+    });
+    // Each NVIDIA card on a row of its own (see `gpu_rows`), or Windows' figure.
     if gpus.is_empty() {
-        if let Some(g) = s.gpu {
-            rows.push(("GPU", format!("{g:.0}%"), &h.gpu, 100.0, GREEN));
+        if let Some(g) = st.gpu {
+            rows.push(SysRow {
+                label: "GPU".into(),
+                value: format!("{g:.0}%"),
+                hist: Some(&h.gpu),
+                max: 100.0,
+                color: GREEN,
+                bar: None,
+            });
         }
     }
-    let gpu_at = rows.len();
-    if let Some(d) = s.disk {
-        rows.push(("Disk", format!("{d:.0}%"), &h.disk, 100.0, ORANGE));
-    }
-    rows.push((
-        "Network",
-        format!("\u{2193} {}   \u{2191} {}", sysmon::speed(s.down), sysmon::speed(s.up)),
-        &h.down,
-        net_max,
-        Color(0.40, 0.80, 0.90, 1.0),
-    ));
-    let w = CARD_W - 28.0;
-    let row_y = |i: usize| y + 34.0 + i as f32 * 44.0;
-    let rows_n = rows.len();
-    for (i, (label, value, hist, max, color)) in rows.into_iter().enumerate() {
-        // The cards' rows go in after CPU and memory.
-        let i = if i >= gpu_at { i + gpus.len() } else { i };
-        let ry = row_y(i);
-        p.text(label, &f.small, x + 14.0, ry, 120.0, 16.0, Align::Left, Color::white(0.6));
-        p.text(&value, &f.label, x + 14.0, ry, w, 16.0, Align::Right, Color::white(0.95));
-        spark(p, hist, x + 14.0, ry + 20.0, w, 20.0, max, color);
-    }
-    let empty = VecDeque::new();
     for (i, g) in gpus.iter().enumerate() {
-        let ry = row_y(gpu_at + i);
         let (left, right) = gpu_row(g);
-        p.text(&left, &f.small, x + 14.0, ry, w - 76.0, 16.0, Align::Left, Color::white(0.6));
-        p.text(&right, &f.label, x + 14.0, ry, w, 16.0, Align::Right, Color::white(0.95));
-        let hist = ctx.sampler.hist.gpus.get(i).unwrap_or(&empty);
-        spark(p, hist, x + 14.0, ry + 20.0, w, 20.0, 100.0, GREEN);
+        rows.push(SysRow {
+            label: if s.narrow() { "GPU".into() } else { left },
+            value: if s.narrow() { right.split("  ").next().unwrap_or_default().to_string() } else { right },
+            hist: Some(h.gpus.get(i).unwrap_or(&empty)),
+            max: 100.0,
+            color: GREEN,
+            bar: None,
+        });
     }
+    if let Some(d) = st.disk {
+        rows.push(SysRow {
+            label: "Disk".into(),
+            value: format!("{d:.0}%"),
+            hist: Some(&h.disk),
+            max: 100.0,
+            color: ORANGE,
+            bar: None,
+        });
+    }
+    rows.push(SysRow {
+        label: "Network".into(),
+        value: if s.narrow() {
+            format!("\u{2193} {}", sysmon::speed(st.down))
+        } else {
+            format!("\u{2193} {}   \u{2191} {}", sysmon::speed(st.down), sysmon::speed(st.up))
+        },
+        hist: Some(&h.down),
+        max: net_max,
+        color: Color(0.40, 0.80, 0.90, 1.0),
+        bar: None,
+    });
     // Laptops: the battery, last.
     if let Some(b) = ctx.info.battery {
-        let ry = row_y(rows_n + gpus.len());
-        let state = if b.plugged { "   plugged in" } else { "" };
-        p.text("Battery", &f.small, x + 14.0, ry, 120.0, 16.0, Align::Left, Color::white(0.6));
-        let value = format!("{}%{state}", b.percent);
-        p.text(&value, &f.label, x + 14.0, ry, w, 16.0, Align::Right, Color::white(0.95));
-        let c = if b.percent <= 20 && !b.plugged { ORANGE } else { GREEN };
-        p.rrect(x + 14.0, ry + 26.0, w, 6.0, 3.0, Color::white(0.12));
-        p.rrect(x + 14.0, ry + 26.0, (w * b.percent as f32 / 100.0).max(6.0), 6.0, 3.0, c);
+        let state = if b.plugged && !s.narrow() { "   plugged in" } else { "" };
+        rows.push(SysRow {
+            label: "Battery".into(),
+            value: format!("{}%{state}", b.percent),
+            hist: None,
+            max: 100.0,
+            color: if b.percent <= 20 && !b.plugged { ORANGE } else { GREEN },
+            bar: Some(b.percent as f32 / 100.0),
+        });
+    }
+
+    if s.short() {
+        // A few numbers side by side: as many as fit 80 wide.
+        let n = ((wd / 80.0).floor() as usize).clamp(1, rows.len());
+        let col = (wd - 12.0) / n as f32;
+        for (i, r) in rows.iter().take(n).enumerate() {
+            let cx = x + 6.0 + i as f32 * col;
+            // Just the figure that matters (the load, the speed).
+            let value = r.value.split("  ").next().unwrap_or(&r.value).to_string();
+            p.text(&r.label, &f.small, cx, y + 8.0, col, 16.0, Align::Center, Color::white(0.55));
+            p.text(&value, &f.title, cx, y + 24.0, col, 28.0, Align::Center, Color::white(0.95));
+        }
+        return;
+    }
+    p.text("System", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+    let w = wd - 28.0;
+    let fit = (((s.h - 34.0 - 6.0) / 44.0).floor() as usize).max(1);
+    for (i, r) in rows.iter().take(fit).enumerate() {
+        let ry = y + 34.0 + i as f32 * 44.0;
+        p.text(&r.label, &f.small, x + 14.0, ry, (w - 70.0).max(40.0), 16.0, Align::Left, Color::white(0.6));
+        p.text(&r.value, &f.label, x + 14.0, ry, w, 16.0, Align::Right, Color::white(0.95));
+        match (r.hist, r.bar) {
+            (Some(hist), _) => spark(p, hist, x + 14.0, ry + 20.0, w, 20.0, r.max, r.color),
+            (None, Some(fill)) => {
+                p.rrect(x + 14.0, ry + 26.0, w, 6.0, 3.0, Color::white(0.12));
+                p.rrect(x + 14.0, ry + 26.0, (w * fill).max(6.0), 6.0, 3.0, r.color);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1564,27 +1839,97 @@ fn gpu_row(g: &crate::nvml::Gpu) -> (String, String) {
     (left, right)
 }
 
-fn weather_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+/// The weather, to suit its size: the temperature with its icon in one cell,
+/// the conditions and the day's high and low in more, and from three rows
+/// tall the next few days as well.
+fn weather_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+    let (wd, h) = (s.w, s.h);
     let Some(wx) = ctx.weather else {
-        p.text("Weather isn't available", &f.body, x, y, CARD_W, 112.0, Align::Center, Color::white(0.5));
+        p.text("Weather isn't available", &f.body, x, y, wd, h, Align::Center, Color::white(0.5));
         return;
     };
-    crate::ui::weather_icon(p, x + 44.0, y + 50.0, 56.0, wx.code, wx.day, 1.0);
     let unit = if wx.fahrenheit { "F" } else { "C" };
-    p.text(
-        &format!("{:.0}\u{b0}{unit}", wx.temp),
-        &f.big,
-        x + 90.0,
-        y + 12.0,
-        130.0,
-        48.0,
-        Align::Left,
-        Color::white(0.95),
-    );
-    p.text(wx.describe(), &f.body, x + 90.0, y + 60.0, 220.0, 20.0, Align::Left, Color::white(0.7));
+    let temp = format!("{:.0}\u{b0}{unit}", wx.temp);
     let hl = format!("High {:.0}\u{b0}   Low {:.0}\u{b0}", wx.high, wx.low);
-    p.text(&hl, &f.small, x + 90.0, y + 82.0, 220.0, 18.0, Align::Left, Color::white(0.55));
-    p.text(&wx.place, &f.small, x + 14.0, y + 8.0, CARD_W - 28.0, 16.0, Align::Right, Color::white(0.55));
+    let white = Color::white(0.95);
+    if s.short() {
+        crate::ui::weather_icon(p, x + 32.0, y + h / 2.0, 38.0, wx.code, wx.day, 1.0);
+        if s.narrow() {
+            p.text(&temp, &f.title, x + 58.0, y, wd - 62.0, h, Align::Left, white);
+        } else {
+            p.text(&temp, &f.big, x + 62.0, y + 4.0, 110.0, h - 8.0, Align::Left, white);
+            let tx = x + 170.0;
+            let tw = (wd - 170.0 - 12.0).max(40.0);
+            p.text(wx.describe(), &f.body, tx, y + 9.0, tw, 20.0, Align::Left, Color::white(0.7));
+            p.text(&hl, &f.small, tx, y + 31.0, tw, 18.0, Align::Left, Color::white(0.55));
+        }
+        return;
+    }
+    // The current weather, at the top.
+    let base = if s.narrow() {
+        crate::ui::weather_icon(p, x + wd / 2.0, y + 32.0, 40.0, wx.code, wx.day, 1.0);
+        p.text(&temp, &f.title, x + 6.0, y + 52.0, wd - 12.0, 30.0, Align::Center, white);
+        p.text(wx.describe(), &f.small, x + 6.0, y + 82.0, wd - 12.0, 16.0, Align::Center, Color::white(0.7));
+        let mut bottom = y + 100.0;
+        if h >= 170.0 {
+            let short_hl = format!("{:.0}\u{b0} / {:.0}\u{b0}", wx.high, wx.low);
+            p.text(&short_hl, &f.small, x + 6.0, y + 100.0, wd - 12.0, 16.0, Align::Center, Color::white(0.55));
+            bottom = y + 122.0;
+        }
+        bottom - y
+    } else {
+        let oy = y + ((h.min(130.0) - 112.0) / 2.0).max(0.0);
+        crate::ui::weather_icon(p, x + 44.0, oy + 50.0, 56.0, wx.code, wx.day, 1.0);
+        p.text(&temp, &f.big, x + 90.0, oy + 12.0, 130.0, 48.0, Align::Left, white);
+        p.text(wx.describe(), &f.body, x + 90.0, oy + 60.0, 220.0, 20.0, Align::Left, Color::white(0.7));
+        p.text(&hl, &f.small, x + 90.0, oy + 82.0, 220.0, 18.0, Align::Left, Color::white(0.55));
+        p.text(&wx.place, &f.small, x + 14.0, oy + 8.0, wd - 28.0, 16.0, Align::Right, Color::white(0.55));
+        (oy - y) + 112.0 + 6.0
+    };
+    // The days after today: a strip of columns when there's one row of room
+    // under the current weather, a list when there's more.
+    let days: Vec<&crate::weather::Day> = wx.days.iter().skip(1).collect();
+    let room = h - base;
+    if days.is_empty() || room < 56.0 {
+        return;
+    }
+    let fy = y + base;
+    p.rrect(x + 14.0, fy - 3.0, wd - 28.0, 1.0, 0.0, Color::white(0.08));
+    if !s.narrow() && room < 84.0 {
+        let n = days.len().min(((wd - 28.0) / 62.0).floor() as usize).max(1);
+        let col = (wd - 28.0) / n as f32;
+        for (i, d) in days.iter().take(n).enumerate() {
+            let cx = x + 14.0 + col * (i as f32 + 0.5);
+            p.text(
+                WEEKDAYS[d.weekday as usize % 7],
+                &f.small,
+                cx - col / 2.0,
+                fy + 2.0,
+                col,
+                16.0,
+                Align::Center,
+                Color::white(0.6),
+            );
+            crate::ui::weather_icon(p, cx, fy + 31.0, 22.0, d.code, true, 1.0);
+            let line = format!("{:.0}\u{b0} {:.0}\u{b0}", d.high, d.low);
+            p.text(&line, &f.small, cx - col / 2.0, fy + 44.0, col, 16.0, Align::Center, Color::white(0.85));
+        }
+        return;
+    }
+    let rows = (((room - 4.0) / 26.0).floor() as usize).min(days.len());
+    for (i, d) in days.iter().take(rows).enumerate() {
+        let ry = fy + 2.0 + i as f32 * 26.0;
+        p.text(WEEKDAYS[d.weekday as usize % 7], &f.small, x + 14.0, ry, 50.0, 24.0, Align::Left, Color::white(0.6));
+        crate::ui::weather_icon(p, x + 14.0 + (wd - 28.0) * 0.4, ry + 12.0, 20.0, d.code, true, 1.0);
+        let line = if s.narrow() {
+            format!("{:.0}\u{b0} {:.0}\u{b0}", d.high, d.low)
+        } else {
+            format!("{:.0}\u{b0}  /  {:.0}\u{b0}", d.high, d.low)
+        };
+        p.text(&line, &f.small, x + 14.0, ry, wd - 28.0, 24.0, Align::Right, Color::white(0.85));
+    }
 }
 
 /// The (year, month) `offset` months from the one `now` is in.
@@ -1623,13 +1968,22 @@ impl Widgets {
         }
     }
 
-    /// The month (arrows to step through months, the title back to this one),
-    /// a dot on days with events, and the picked day's events under it.
-    fn calendar_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+    /// The calendar, to suit its size: one cell wide is today's date; a
+    /// card two or more cells wide shows the week (the days to pick from, and
+    /// that day's events if there's room) until it's four rows tall, when it
+    /// opens out to the whole month (month arrows, a dot on days with events)
+    /// with the events under it.
+    fn calendar_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        if s.narrow() {
+            return self.calendar_tile(p, f, ctx, x, y, s);
+        }
+        if s.ch < 4 {
+            return self.calendar_week(p, f, ctx, x, y, s);
+        }
+        let wd = s.w;
         // The month comes in one item after another as `cal_in` goes from 0
         // to 1 (see `ui::stagger`), the picked day's events as `cal_ev` does.
         let stag = |delay: f32| crate::ui::stagger(self.cal_in.value, delay);
-        let ev_stag = |delay: f32| crate::ui::stagger(self.cal_ev.value, delay);
         let (ease, pop) = (crate::ui::ease_out, crate::ui::pop_out);
         let now = unsafe { GetLocalTime() };
         let (year, month) = month_from(&now, self.cal_month);
@@ -1644,23 +1998,23 @@ impl Widgets {
         self.hits.push((Target::CalToday, x + 8.0, y + 6.0, tw - 40.0, 26.0));
         if self.cal_month != 0 {
             let back = "Today";
-            let (bx, bw) = (x + CARD_W - 14.0 - 56.0 - 64.0, 56.0);
+            let (bx, bw) = (x + wd - 14.0 - 56.0 - 64.0, 56.0);
             let a = if self.hovered == Some(Target::CalToday) { 0.16 } else { 0.09 };
             p.rrect(bx, y + 8.0, bw, 22.0, 6.0, Color::white(a * head));
             p.text(back, &f.small, bx, y + 8.0, bw, 22.0, Align::Center, Color::white(0.85 * head));
             self.hits.push((Target::CalToday, bx, y + 8.0, bw, 22.0));
         }
         // Month arrows.
-        for (d, cx) in [(-1, x + CARD_W - 52.0), (1, x + CARD_W - 24.0)] {
+        for (d, cx) in [(-1, x + wd - 52.0), (1, x + wd - 24.0)] {
             let t = Target::CalMonth(d);
             let cy = y + 19.0;
             if self.hovered == Some(t) {
                 p.circle(cx, cy, 12.0, Color::white(0.10));
             }
-            let s = d as f32 * 3.0;
+            let sx = d as f32 * 3.0;
             let c = Color::white(0.8);
-            p.line(cx - s, cy - 5.0, cx + s, cy, c, 1.5);
-            p.line(cx + s, cy, cx - s, cy + 5.0, c, 1.5);
+            p.line(cx - sx, cy - 5.0, cx + sx, cy, c, 1.5);
+            p.line(cx + sx, cy, cx - sx, cy + 5.0, c, 1.5);
             self.hits.push((t, cx - 13.0, cy - 13.0, 26.0, 26.0));
         }
 
@@ -1670,7 +2024,7 @@ impl Widgets {
         let today = crate::calendar::now().div_euclid(DAY);
         let picked = self.cal_day;
         let busy: Vec<i64> = ctx.events.iter().flat_map(event_days).collect();
-        let (cell, top) = ((CARD_W - 28.0) / 7.0, y + 36.0);
+        let (cell, top) = ((wd - 28.0) / 7.0, y + 36.0);
         for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
             let a = ease(stag(0.05 + i as f32 * 0.03));
             let c = Color::white(0.45 * a);
@@ -1687,6 +2041,7 @@ impl Widgets {
             );
             let date = first_day + day as i64 - 1;
             let t = Target::CalDay(date);
+            let ev_stag = |delay: f32| crate::ui::stagger(self.cal_ev.value, delay);
             let is_today = date == today;
             if is_today {
                 // Today's circle pops in after the days, with a little overshoot.
@@ -1718,15 +2073,26 @@ impl Widgets {
             self.hits.push((t, cx - cell / 2.0 - self.cal_dir * (1.0 - rise) * 10.0, cy - 14.0, cell, 28.0));
         }
 
-        // The picked day's events (or today's): the divider draws across, then each one slides in.
-        let rows = self.cal_rows(ctx);
-        if rows == 0 {
+        // The picked day's events (or today's) under the month, as many as fit.
+        let ly = y + 256.0;
+        let fit = (((s.h - 256.0 - 6.0) / CAL_ROW).floor() as isize).max(0) as usize;
+        self.cal_events(p, f, ctx, x, ly, wd, fit, false);
+    }
+
+    /// The picked day's events (or today's) from (x, `ly`): the divider draws
+    /// across, then each one slides in. Nothing when there's no room for a
+    /// row (`fit`), or when it's today with nothing on.
+    #[allow(clippy::too_many_arguments)]
+    fn cal_events(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, ly: f32, wd: f32, fit: usize, tight: bool) {
+        let ev_stag = |delay: f32| crate::ui::stagger(self.cal_ev.value, delay);
+        let ease = crate::ui::ease_out;
+        let sel = self.cal_selected();
+        let on = events_on(ctx.events, sel);
+        if fit == 0 || (on.is_empty() && self.cal_day.is_none()) {
             return;
         }
-        let sel = self.cal_selected();
-        let ly = y + 256.0;
-        p.rrect(x + 14.0, ly - 4.0, (CARD_W - 28.0) * ease(ev_stag(0.0)), 1.0, 0.0, Color::white(0.08));
-        let on = events_on(ctx.events, sel);
+        let today = crate::calendar::now().div_euclid(DAY);
+        p.rrect(x + 14.0, ly - 4.0, (wd - 28.0) * ease(ev_stag(0.0)), 1.0, 0.0, Color::white(0.08));
         if on.is_empty() {
             let a = ease(ev_stag(0.15));
             let label = if sel == today { "Nothing on today".to_string() } else { "Nothing on".to_string() };
@@ -1735,15 +2101,18 @@ impl Widgets {
                 &f.small,
                 x + 14.0 - (1.0 - a) * 12.0,
                 ly + 2.0,
-                CARD_W - 28.0,
+                wd - 28.0,
                 CAL_ROW,
                 Align::Left,
                 Color::white(0.5 * a),
             );
             return;
         }
+        // One cell wide there's less room for the time.
+        let when_w = if tight { 50.0 } else { 76.0 };
         let now_t = crate::calendar::now();
-        for (i, e) in on.iter().take(CAL_EVENTS).enumerate() {
+        let shown = on.len().min(fit);
+        for (i, e) in on.iter().take(shown).enumerate() {
             let a = ease(ev_stag(0.15 + i as f32 * 0.12));
             let ry = ly + 2.0 + i as f32 * CAL_ROW;
             let live = e.start <= now_t && e.end > now_t;
@@ -1756,10 +2125,118 @@ impl Widgets {
             };
             let c = if live { theme::accent() } else { Color::white(0.6) };
             let off = (1.0 - a) * 12.0;
-            p.text(&when, &f.small, x + 14.0 - off, ry, 76.0, CAL_ROW, Align::Left, c.alpha(a));
-            let what =
-                if e.location.is_empty() { e.title.clone() } else { format!("{} \u{b7} {}", e.title, e.location) };
-            p.text(&what, &f.small, x + 92.0 - off, ry, CARD_W - 106.0, CAL_ROW, Align::Left, Color::white(0.92 * a));
+            p.text(&when, &f.small, x + 14.0 - off, ry, when_w, CAL_ROW, Align::Left, c.alpha(a));
+            let what = if e.location.is_empty() || tight {
+                e.title.clone()
+            } else {
+                format!("{} \u{b7} {}", e.title, e.location)
+            };
+            let wx = x + 14.0 + when_w + 2.0;
+            p.text(&what, &f.small, wx - off, ry, wd - (wx - x) - 14.0, CAL_ROW, Align::Left, Color::white(0.92 * a));
+        }
+        // Events that didn't fit.
+        if on.len() > shown && shown > 0 {
+            let more = format!("+{}", on.len() - shown);
+            let ry = ly + 2.0 + (shown - 1) as f32 * CAL_ROW;
+            p.text(&more, &f.small, x + wd - 14.0 - 30.0, ry, 30.0, CAL_ROW, Align::Right, Color::white(0.45));
+        }
+    }
+
+    /// The week the picked day (or today) is in as a strip of days, then that
+    /// day's events as far as there's room. Used from two cells wide and one
+    /// row tall; click a day to see what's on.
+    fn calendar_week(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
+        let stag = |delay: f32| crate::ui::stagger(self.cal_in.value, delay);
+        let (ease, pop) = (crate::ui::ease_out, crate::ui::pop_out);
+        let sel = self.cal_selected();
+        let today = crate::calendar::now().div_euclid(DAY);
+        let start = sel - ics::weekday(sel) as i64;
+        let (year, month, _) = ics::civil_from_days(sel);
+        let strip = 54.0;
+        let top = if s.short() {
+            y + (h - strip) / 2.0
+        } else {
+            let title = format!("{} {}", MONTHS[(month - 1) as usize], year);
+            p.text(&title, &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+            // Back to today, when another day is picked.
+            if self.cal_day.is_some_and(|d| d != today) {
+                let (bx, bw) = (x + wd - 14.0 - 56.0, 56.0);
+                let a = if self.hovered == Some(Target::CalToday) { 0.16 } else { 0.09 };
+                p.rrect(bx, y + 8.0, bw, 22.0, 6.0, Color::white(a));
+                p.text("Today", &f.small, bx, y + 8.0, bw, 22.0, Align::Center, Color::white(0.85));
+                self.hits.push((Target::CalToday, bx, y + 8.0, bw, 22.0));
+            }
+            y + 34.0
+        };
+        let busy: Vec<i64> = ctx.events.iter().flat_map(event_days).collect();
+        let cell = (wd - 28.0) / 7.0;
+        let ev_stag = |delay: f32| crate::ui::stagger(self.cal_ev.value, delay);
+        for i in 0..7i64 {
+            let date = start + i;
+            let t = Target::CalDay(date);
+            let a = ease(stag(0.05 + i as f32 * 0.04));
+            let cx = x + 14.0 + cell * (i as f32 + 0.5);
+            let cy = top + 34.0;
+            let letter = ["M", "T", "W", "T", "F", "S", "S"][i as usize];
+            p.text(letter, &f.small, cx - cell / 2.0, top, cell, 16.0, Align::Center, Color::white(0.45 * a));
+            let is_today = date == today;
+            if is_today {
+                p.circle(cx, cy, 14.0 * pop(stag(0.3 + i as f32 * 0.03)), theme::accent().alpha(a));
+            } else if self.cal_day == Some(date) {
+                p.circle(cx, cy, 14.0 * pop(ev_stag(0.0).min(stag(0.3))), Color::white(0.14));
+            } else if self.hovered == Some(t) {
+                p.circle(cx, cy, 14.0, Color::white(0.08));
+            }
+            if is_today && self.cal_day.is_some_and(|d| d != today) {
+                p.stroke_circle(cx, cy, 14.0, Color::white(0.5 * a), 1.0);
+            }
+            let c = match (is_today, i >= 5) {
+                (true, _) => Color::white(1.0),
+                (false, true) => Color::white(0.55),
+                _ => Color::white(0.85),
+            };
+            let c = Color(c.0, c.1, c.2, c.3 * a);
+            let day = ics::civil_from_days(date).2;
+            p.text(&day.to_string(), &f.body, cx - cell / 2.0, cy - 12.0, cell, 24.0, Align::Center, c);
+            if busy.contains(&date) {
+                let dot = if is_today { Color::white(1.0) } else { theme::accent() };
+                p.circle(cx, cy + 10.0, 1.7, dot);
+            }
+            self.hits.push((t, cx - cell / 2.0, top, cell, strip));
+        }
+        if !s.short() {
+            let ly = top + strip + 8.0;
+            let fit = (((y + h - ly - 4.0) / CAL_ROW).floor() as isize).max(0) as usize;
+            self.cal_events(p, f, ctx, x, ly, wd, fit, false);
+        }
+    }
+
+    /// One cell wide: the day (the picked one, or today) as a date, with
+    /// what's on it below if there's more than a row of room.
+    fn calendar_tile(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
+        let (wd, h) = (s.w, s.h);
+        let sel = self.cal_selected();
+        let (_, month, day) = ics::civil_from_days(sel);
+        let ease = crate::ui::ease_out;
+        let a = ease(crate::ui::stagger(self.cal_in.value, 0.0));
+        p.text(&day.to_string(), &f.big, x + 10.0, y + 5.0, 64.0, 50.0, Align::Center, Color::white(0.95 * a));
+        let weekday = WEEKDAYS[ics::weekday(sel) as usize % 7];
+        p.text(weekday, &f.label, x + 76.0, y + 10.0, wd - 84.0, 20.0, Align::Left, Color::white(0.9 * a));
+        p.text(
+            &MONTHS[(month - 1) as usize][..3],
+            &f.small,
+            x + 76.0,
+            y + 30.0,
+            wd - 84.0,
+            18.0,
+            Align::Left,
+            Color::white(0.55 * a),
+        );
+        if !s.short() {
+            let ly = y + 68.0;
+            let fit = (((y + h - ly - 4.0) / CAL_ROW).floor() as isize).max(0) as usize;
+            self.cal_events(p, f, ctx, x, ly, wd, fit, true);
         }
     }
 }
@@ -1773,6 +2250,27 @@ mod tests {
         assert!(parse_cards("media, system,Weather,bogus,media") == [Card::Media, Card::System, Card::Weather]);
         assert!(parse_cards("").is_empty());
         assert!(parse_cards("calendar,notifications") == [Card::Calendar, Card::Notifications]);
+    }
+
+    #[test]
+    fn styles_keep_their_sizes() {
+        let styles = parse_styles("media:2x1:1,weather:auto:2,calendar:3x9:0");
+        let media = styles.iter().find(|s| s.0 == Card::Media).unwrap().1;
+        assert_eq!((media.size, media.shape), (Some((2, 1)), 1));
+        let weather = styles.iter().find(|s| s.0 == Card::Weather).unwrap().1;
+        assert_eq!((weather.size, weather.shape), (None, 2));
+        // Cards can't be wider than the panel allows (four cells), nor taller than their limit.
+        let calendar = styles.iter().find(|s| s.0 == Card::Calendar).unwrap().1;
+        assert_eq!(calendar.size, Some((3, 8)));
+        // The older scale setting has no size: the card is as big as its content.
+        let old = parse_styles("media:1.15:1");
+        assert_eq!(old[0].1, Style { size: None, shape: 1 });
+        // What's saved reads back the same.
+        let w = Widgets::text_of(&styles);
+        assert_eq!(
+            parse_styles(&w),
+            styles.iter().filter(|(_, s)| *s != Style::default()).cloned().collect::<Vec<_>>()
+        );
     }
 
     #[test]
