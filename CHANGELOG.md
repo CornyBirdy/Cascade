@@ -4,6 +4,17 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-15
+
+**Added**
+- **Game clips: record everything, or a game Cascade didn't find** (untested on Windows):
+  - **What to record**, a new choice in Settings > Apps & gaming > Game clips: **Games** (as before: games Cascade finds, recorded while their window is in front), **Fullscreen apps** (games, plus any app that fills its screen, except the desktop and ones on Never record) or **Everything** (the whole main screen all the time, the desktop included, so Alt+F10 always has the last moments, whatever you were doing). With Everything, clips go in a folder named after the app that was in front. The sound follows your Sound setting: every app as its own track (as with a game), or, with "Game and mic", all of the PC's sound as one track plus the mic.
+  - **Record this window** with **Alt+F12**: if a game wasn't found, bring its window to the front and press it. Cascade starts recording it at once and adds it to your games, so it's found next time. The notch says so ("Recording X, added to your games"), or that it's already being recorded.
+  - **Add a game that's running**: a Pick… button under More games lists the apps that are open now; pick one to add its program to your games.
+
+**Fixed**
+- **Game clips**: a recording that stopped late could hold up the next one starting (each run now has its own number).
+
 ## 2026-12-14
 
 **Added**

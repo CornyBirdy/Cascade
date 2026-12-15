@@ -15,6 +15,13 @@ pub struct Settings {
     pub record_key: String,
     /// `clips_mark_key`: adds a bookmark to the timeline (shown in Clips).
     pub mark_key: String,
+    /// `clips_this_key`: records the window in front from now on, game or
+    /// not, and adds it to `games` so it's found next time.
+    pub this_key: String,
+    /// `clips_target`: what's recorded: games (the ones found and `games`),
+    /// fullscreen (those, and any app filling its screen) or everything (the
+    /// whole main screen, all the time, the desktop included).
+    pub target: String,
     /// `clips_seconds`: how much the replay buffer keeps.
     pub seconds: u32,
     /// `clips_timeline`: in the background, the whole session is also kept
@@ -65,6 +72,8 @@ impl Default for Settings {
             key: "Alt+F10".into(),
             record_key: "Alt+F9".into(),
             mark_key: "Alt+F11".into(),
+            this_key: "Alt+F12".into(),
+            target: "games".into(),
             seconds: 60,
             timeline: true,
             timeline_seconds: 3600,
@@ -110,6 +119,10 @@ impl Settings {
             "clips_key" => self.key = v.to_string(),
             "clips_record_key" => self.record_key = v.to_string(),
             "clips_mark_key" => self.mark_key = v.to_string(),
+            "clips_this_key" => self.this_key = v.to_string(),
+            "clips_target" => {
+                self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
+            }
             "clips_seconds" => self.seconds = num(MIN_SECONDS as f32, MAX_SECONDS as f32).unwrap_or(self.seconds),
             "clips_ram_mb" => self.ram_mb = num(128.0, 16384.0).unwrap_or(self.ram_mb),
             "clips_timeline" => self.timeline = parse_bool(v).unwrap_or(self.timeline),
@@ -151,6 +164,8 @@ impl Settings {
             "clips_key" => self.key.clone(),
             "clips_record_key" => self.record_key.clone(),
             "clips_mark_key" => self.mark_key.clone(),
+            "clips_this_key" => self.this_key.clone(),
+            "clips_target" => self.target.clone(),
             "clips_seconds" => self.seconds.to_string(),
             "clips_ram_mb" => self.ram_mb.to_string(),
             "clips_timeline" => self.timeline.to_string(),
@@ -198,8 +213,13 @@ impl Settings {
     }
 
     /// The shortcuts as (what it does, text), in order.
-    pub fn keys(&self) -> [(Action, &str); 3] {
-        [(Action::Clip, &self.key), (Action::Record, &self.record_key), (Action::Mark, &self.mark_key)]
+    pub fn keys(&self) -> [(Action, &str); 4] {
+        [
+            (Action::Clip, &self.key),
+            (Action::Record, &self.record_key),
+            (Action::Mark, &self.mark_key),
+            (Action::This, &self.this_key),
+        ]
     }
 
     /// Where clips are saved, made if it isn't there.
@@ -245,6 +265,8 @@ pub enum Action {
     Record,
     /// Add a bookmark where the game is now.
     Mark,
+    /// Record the window in front, game or not.
+    This,
 }
 
 /// Seconds as Settings shows them in its box ("45 s", "2 min", "1 min 30 s", "2 h").

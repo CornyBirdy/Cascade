@@ -1032,6 +1032,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(path) = crate::startlinks::pick_remove(owner) {
                         with_app(|a| a.dock.set_pinned(&path, false));
                     }
+                } else if key == "clips_add_game" {
+                    // A program open now, added to game clips' games.
+                    if let Some(exe) = crate::capture::pick_running(owner) {
+                        with_app(|a| {
+                            let mut list = a.cfg.clips.games.trim().trim_end_matches(',').to_string();
+                            if !crate::capture::settings::names(&list).contains(&exe) {
+                                if !list.is_empty() {
+                                    list += ", ";
+                                }
+                                list += &exe;
+                                Config::set("clips_games", &list);
+                                a.reload_config();
+                                let cfg = &a.cfg;
+                                if let Some(s) = &mut a.settings {
+                                    s.sync_edits(&|k: &str| setting_value(cfg, k));
+                                }
+                            }
+                        });
+                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
@@ -2682,7 +2701,11 @@ impl App {
     fn on_hotkey(&mut self, id: i32) {
         use shellmode::Hotkey;
         if let Some(a) = crate::capture::action_of(id) {
-            self.capture.on_hotkey(a);
+            if a == crate::capture::settings::Action::This {
+                self.record_this_window();
+            } else {
+                self.capture.on_hotkey(a);
+            }
             return;
         }
         match shellmode::on_hotkey(id) {
@@ -3653,7 +3676,8 @@ impl App {
         let note = match e {
             Event::Started { .. } if popups == "all" && self.cfg.clips.background() => {
                 let ready = crate::capture::settings::show_secs(self.cfg.clips.seconds);
-                let text = format!("Recording {game} \u{2014} {ready} ready to save");
+                let what = if self.cfg.clips.target == "everything" { "your screen".to_string() } else { game.clone() };
+                let text = format!("Recording {what} \u{2014} {ready} ready to save");
                 // Not something just asked for: it waits for Quiet hours to end.
                 if self.quiet() {
                     self.hold_line(format!("Recording {game}"));
@@ -3690,6 +3714,43 @@ impl App {
             _ => return,
         };
         self.cap_note = Some(note);
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
+    /// The "record this window" key: the window in front is recorded from now
+    /// on and, if it wasn't found as a game, added to the games list.
+    fn record_this_window(&mut self) {
+        use crate::capture::This;
+        let fg = unsafe { GetForegroundWindow() };
+        let (kind, text) = match self.capture.record_this(fg) {
+            This::Started { name, add } => {
+                let text = match add {
+                    Some(exe) => {
+                        let mut list = self.cfg.clips.games.trim().trim_end_matches(',').to_string();
+                        if !list.is_empty() {
+                            list += ", ";
+                        }
+                        list += &exe;
+                        Config::set("clips_games", &list);
+                        self.reload_config();
+                        format!("Recording {name} \u{2014} added to your games")
+                    }
+                    None => format!("Recording {name}"),
+                };
+                (CapKind::Recording, text)
+            }
+            This::Already(name) => (CapKind::Recording, format!("Already recording {name}")),
+            This::Nothing => (CapKind::Problem, "Bring a game's window to the front, then press it again".to_string()),
+        };
+        self.cap_note = Some(CapNote { kind, text, path: None, hot: false, ms: 3000 });
         self.cap_peek = true;
         self.retarget();
         if self.fullscreen {
@@ -5117,6 +5178,7 @@ impl App {
             Change::Action("start_add_shortcut") => crate::startlinks::open(),
             // A menu waits for an answer: run outside the settings window's handler.
             Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
+            Change::Action("clips_add_game") => crate::winset::queue("clips_add_game"),
             Change::Action("run_open") => crate::run::open(),
             Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}

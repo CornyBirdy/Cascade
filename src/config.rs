@@ -464,6 +464,13 @@ clips_mode = background
 clips_key = Alt+F10
 clips_record_key = Alt+F9
 clips_mark_key = Alt+F11
+# Records the window in front from now on, game or not (and adds it to
+# clips_games, so it's found next time).
+clips_this_key = Alt+F12
+# What's recorded: games (found ones and clips_games), fullscreen (those, and
+# any app that fills its screen) or everything (the main screen, all the time,
+# the desktop included).
+clips_target = games
 # Seconds the replay keeps (5 to 1800), and the most memory it may use (MB).
 clips_seconds = 60
 clips_ram_mb = 1024

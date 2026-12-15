@@ -6,8 +6,8 @@
 //! writes them to an MP4 when told `clip`.
 //!
 //! It talks to Cascade over its standard input and output, one line each way:
-//! in, `clip`, `record` (start, or stop the recording running), `mark` and
-//! `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
+//! in, `clip`, `record` (start, or stop the recording running), `mark`,
+//! `app <name>` (recording the whole screen: the app in front now) and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
 //! `recording`, `recorded <secs> <path>`, `marked` and `error <text>`.
 
 mod audio;
@@ -102,11 +102,24 @@ pub(crate) struct Shared {
     /// How long the ring keeps, with a little over for the keyframe before it.
     pub keep: i64,
     pub cap: usize,
+    /// The game's process, or 0 for the whole screen.
     pub game_pid: u32,
     pub game_name: String,
+    /// Recording the whole screen: the app in front now, which clips are named for.
+    pub app: Mutex<String>,
 }
 
 impl Shared {
+    /// What a clip is named and filed by: the game, or (the whole screen) the app in front.
+    pub fn name(&self) -> String {
+        let app = self.app.lock().map(|a| a.clone()).unwrap_or_default();
+        if app.is_empty() {
+            self.game_name.clone()
+        } else {
+            app
+        }
+    }
+
     /// Adds a packet and lets the oldest go: past `keep`, or over the memory limit.
     pub fn push_video(&self, p: Packet) {
         let audio = self.tracks.lock().map(|t| t.iter().map(|t| t.bytes).sum::<usize>()).unwrap_or(0);
@@ -164,7 +177,8 @@ pub fn run(args: &[String]) {
     let pid = args.first().and_then(|a| a.parse::<u32>().ok()).unwrap_or(0);
     let hwnd = HWND(args.get(1).and_then(|a| a.parse::<isize>().ok()).unwrap_or(0) as *mut _);
     let name = args.get(2).cloned().unwrap_or_else(|| "Game".into());
-    if pid == 0 || hwnd.0.is_null() {
+    // Process 0 and no window: the whole main screen.
+    if (pid == 0) != hwnd.0.is_null() {
         say("error Nothing to record");
         return;
     }
@@ -188,6 +202,7 @@ pub fn run(args: &[String]) {
         settings,
         game_pid: pid,
         game_name: name,
+        app: Mutex::new(String::new()),
     });
     config::log(&format!("capture: recording {} (process {pid})", shared.game_name));
 
@@ -240,6 +255,9 @@ pub fn run(args: &[String]) {
                     recording = Some((stop, std::thread::spawn(move || record::run(&s, &st))));
                 }
             },
+            Ok(cmd) if cmd.starts_with("app ") => {
+                *shared.app.lock().unwrap_or_else(|e| e.into_inner()) = cmd[4..].trim().to_string();
+            }
             Ok(cmd) if cmd == "mark" => {
                 let mut m = shared.marks.lock().unwrap_or_else(|e| e.into_inner());
                 // Not two for one press (a key held, or pressed twice by mistake).

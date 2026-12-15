@@ -361,6 +361,8 @@ fn aliases(key: &str) -> &'static str {
         "pg_clips" | "clips" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal steam",
         "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
         "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
+        "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
+        "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_preset" | "pg_clips_advanced" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_gallery" => "gallery editor trim cut clips videos recordings watch",
@@ -2232,6 +2234,18 @@ fn rows(section: usize) -> Vec<Row> {
             row("clips_record_key", "Start or stop a recording", "Records until you press it again, as long as you like.", Keys),
             row("clips_mark_key", "Add a bookmark", "Marks the moment on the timeline; it shows in the clip in Clips.", Keys),
             row(
+                "clips_this_key",
+                "Record this window",
+                "A game that isn't found by itself: press it with the game in front and it's recorded now, and from then on.",
+                Keys,
+            ),
+            row(
+                "clips_target",
+                "What to record",
+                "Games: the ones found by themselves and those you add. Fullscreen apps: those, and any app that fills its screen. Everything: your whole main screen, all the time, the desktop included.",
+                Choice(&[("games", "Games"), ("fullscreen", "Fullscreen apps"), ("everything", "Everything")]),
+            ),
+            row(
                 "clips_seconds",
                 "Clip length",
                 "How much is kept, ready to save. Type seconds or minutes (90, 2 min, 1:30), up to 30 min; long ones need a bigger memory limit (Advanced).",
@@ -2295,6 +2309,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("clips_audio_exclude", "Never record", "App or program names, separated by commas.", Text { secret: false }),
             row("clips_launchers", "Find games by themselves", "Games installed by Steam, Epic, GOG, EA, Ubisoft and the Xbox app, and games Windows knows.", Toggle),
             row("clips_games", "More games", "Programs to treat as games (exe names, separated by commas).", Text { secret: false }),
+            row("clips_add_game", "Add a game that's running", "Pick it from the apps open now.", Button("Pick\u{2026}")),
             row("clips_blocked", "Never record these", "Programs never to record, even if they look like games.", Text { secret: false }),
             row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips (a folder per game).", Text { secret: false }),
             row("clips_open", "Clips folder", "", Button("Open")),
@@ -2533,6 +2548,10 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::MOTION, "motion_cards") => on("animations"),
         (page::GAMING, "clips_audio_include") => on("clips") && get("clips_audio") == "picked",
         (page::GAMING, "clips_audio_exclude") => on("clips") && get("clips_audio") != "game_mic",
+        // Everything's recorded: no window to pick, no games to find.
+        (page::GAMING, "clips_this_key" | "clips_launchers" | "clips_games" | "clips_add_game" | "clips_blocked") => {
+            on("clips") && get("clips_target") != "everything"
+        }
         // By hand, nothing is kept to save: no clip key, no length.
         (page::GAMING, "clips_key" | "clips_seconds" | "clips_timeline") => on("clips") && get("clips_mode") != "manual",
         (page::GAMING, "clips_timeline_seconds" | "clips_timeline_gb") => {
@@ -2908,8 +2927,12 @@ fn mods_held() -> u32 {
 }
 
 /// The other shortcut rows of game clips, to warn about one used twice.
-const CLIP_KEYS: [(&str, &str); 3] =
-    [("clips_key", "Save a clip"), ("clips_record_key", "Start or stop a recording"), ("clips_mark_key", "Add a bookmark")];
+const CLIP_KEYS: [(&str, &str); 4] = [
+    ("clips_key", "Save a clip"),
+    ("clips_record_key", "Start or stop a recording"),
+    ("clips_mark_key", "Add a bookmark"),
+    ("clips_this_key", "Record this window"),
+];
 
 pub enum Change {
     Set(&'static str, String),

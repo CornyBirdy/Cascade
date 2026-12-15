@@ -609,6 +609,7 @@ pub const PAGES: &[Page] = &[
     ]),
     part("pg_clips", "Game clips", "Save the last moments of a game, record and bookmark with hotkeys", 0xE714, "pg_apps", &[
         "clips",
+        "clips_target",
         "clips_mode",
         "clips_seconds",
         "#Timeline",
@@ -620,6 +621,7 @@ pub const PAGES: &[Page] = &[
         "clips_key",
         "clips_record_key",
         "clips_mark_key",
+        "clips_this_key",
         "#Quality",
         "clips_preset",
         "@",
@@ -631,6 +633,7 @@ pub const PAGES: &[Page] = &[
         "#Games",
         "clips_launchers",
         "clips_games",
+        "clips_add_game",
         "clips_blocked",
         "#Saving and pop-ups",
         "clips_folder",

@@ -42,7 +42,7 @@ fn file_safe(name: &str) -> String {
 
 /// A new file in the game's folder, named for the game and now (and `label`, if any).
 pub(super) fn clip_path(shared: &Shared, label: &str) -> PathBuf {
-    let game = file_safe(&shared.game_name);
+    let game = file_safe(&shared.name());
     let dir = shared.settings.folder().join(&game);
     let _ = std::fs::create_dir_all(&dir);
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -230,7 +230,7 @@ pub fn marks_within(marks: &[i64], t0: i64, t_end: i64) -> Vec<f64> {
 pub(super) fn side_file(shared: &Shared, path: &std::path::Path, kind: &str, codec: &str, tracks: &[String], t0: i64, t_end: i64) {
     let marks = marks_within(&shared.marks.lock().unwrap_or_else(|e| e.into_inner()), t0, t_end);
     let side = crate::clips::Side {
-        game: shared.game_name.clone(),
+        game: shared.name(),
         kind: kind.to_string(),
         codec: codec.to_string(),
         audio_tracks: tracks.to_vec(),
