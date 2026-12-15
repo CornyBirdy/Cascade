@@ -207,6 +207,8 @@ collapse_delay_ms = 300
 idle_width = 180
 idle_height = 28
 scale = 1.0
+# Controls tab: the second row of quick toggles (VPN, Project, Access).
+quick_more = false
 
 # ---- Dock ----
 dock = true
@@ -627,6 +629,7 @@ pub struct Config {
     pub collapse_delay_ms: u32,
     pub idle_width: f32,
     pub idle_height: f32,
+    pub quick_more: bool,
     pub scale: f32,
     pub dock: bool,
     pub dock_autohide: bool,
@@ -820,6 +823,7 @@ impl Default for Config {
             collapse_delay_ms: 300,
             idle_width: 180.0,
             idle_height: 28.0,
+            quick_more: false,
             scale: 1.0,
             dock: true,
             dock_autohide: false,
@@ -1200,6 +1204,7 @@ impl Config {
                 "collapse_delay_ms" => set_u(&mut c.collapse_delay_ms, 0.0, 5000.0),
                 "idle_width" => set_f(&mut c.idle_width, 60.0, 400.0),
                 "idle_height" => set_f(&mut c.idle_height, 12.0, 60.0),
+                "quick_more" => set_b(&mut c.quick_more),
                 "scale" => set_f(&mut c.scale, 0.5, 3.0),
                 "dock" => set_b(&mut c.dock),
                 "dock_autohide" => set_b(&mut c.dock_autohide),
@@ -1432,6 +1437,7 @@ impl Config {
             "collapse_delay_ms" => self.collapse_delay_ms.to_string(),
             "idle_width" => self.idle_width.to_string(),
             "idle_height" => self.idle_height.to_string(),
+            "quick_more" => b(self.quick_more),
             "scale" => self.scale.to_string(),
             "dock" => b(self.dock),
             "dock_autohide" => b(self.dock_autohide),

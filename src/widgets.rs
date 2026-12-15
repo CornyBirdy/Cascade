@@ -58,7 +58,9 @@ enum Card {
     /// Your Android phone through Phone Link: what it's notified you of, and
     /// a way into Phone Link.
     Phone,
-    /// The focus timer and a quick countdown.
+    /// The focus timer (Pomodoro).
+    Focus,
+    /// A quick countdown.
     Timer,
     /// The time in other places.
     Clocks,
@@ -87,6 +89,7 @@ fn card_name(card: Card) -> &'static str {
         Card::Calendar => "calendar",
         Card::Clipboard => "clipboard",
         Card::Phone => "phone",
+        Card::Focus => "focus",
         Card::Timer => "timer",
         Card::Clocks => "clocks",
         Card::Storage => "storage",
@@ -181,7 +184,8 @@ fn parse_cards(list: &str) -> Vec<Card> {
             "calendar" => Card::Calendar,
             "clipboard" => Card::Clipboard,
             "phone" => Card::Phone,
-            "timer" | "timers" | "pomodoro" => Card::Timer,
+            "focus" | "pomodoro" => Card::Focus,
+            "timer" | "timers" => Card::Timer,
             "clocks" | "clock" | "world_clocks" => Card::Clocks,
             "storage" | "drives" => Card::Storage,
             "recycle" | "recycle_bin" | "bin" => Card::Recycle,
@@ -482,6 +486,7 @@ fn card_height(card: Card, ctx: &Ctx, cal_rows: usize, clocks: usize) -> f32 {
             let rows = phone_items(ctx).count().clamp(1, PHONE_MAX);
             34.0 + rows as f32 * NOTIF_ROW + 40.0
         }
+        Card::Focus => more::FOCUS_H,
         Card::Timer => more::TIMER_H,
         Card::Clocks => 34.0 + clocks.max(1) as f32 * more::CLOCK_ROW + 6.0,
         Card::Storage => 34.0 + ctx.info.drives.len().max(1) as f32 * more::DRIVE_ROW + 6.0,
@@ -1204,6 +1209,7 @@ impl Widgets {
             Card::Calendar => self.calendar_card(p, f, ctx, cx, cy),
             Card::Clipboard => self.clipboard_card(p, f, ctx, cx, cy),
             Card::Phone => self.phone_card(p, f, ctx, cx, cy, ch),
+            Card::Focus => self.focus_card(p, f, ctx, cx, cy),
             Card::Timer => self.timer_card(p, f, ctx, cx, cy),
             Card::Clocks => self.clocks_card(p, f, cx, cy),
             Card::Storage => self.storage_card(p, f, ctx, cx, cy),

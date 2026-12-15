@@ -229,6 +229,7 @@ pub const PAGES: &[Page] = &[
         "notch_fullscreen",
         "scroll_volume",
         "controls_mixer",
+        "quick_more",
     ]),
     part("pg_widgets", "Widgets", "Taskbar widgets, the panel and its cards, weather, calendar, clocks and graphics cards", 0xE8A9, "pg_desktop", &[
         "#Taskbar",

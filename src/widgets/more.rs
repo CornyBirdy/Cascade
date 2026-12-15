@@ -18,7 +18,8 @@ use crate::theme;
 const RED: Color = Color(1.0, 0.46, 0.42, 1.0);
 
 /// Heights of the fixed-size cards, and rows of the others.
-pub(super) const TIMER_H: f32 = 192.0;
+pub(super) const FOCUS_H: f32 = 116.0;
+pub(super) const TIMER_H: f32 = 84.0;
 pub(super) const RECYCLE_H: f32 = 128.0;
 pub(super) const CLOCK_ROW: f32 = 44.0;
 pub(super) const DRIVE_ROW: f32 = 42.0;
@@ -81,7 +82,7 @@ impl Widgets {
     /// Whether a card in the panel changes by itself each second (the
     /// timers and clocks): the panel then wants a tick while it's open.
     pub fn ticks(&self) -> bool {
-        self.open && (self.cards.contains(&Card::Timer) || self.cards.contains(&Card::Clocks))
+        self.open && (self.cards.contains(&Card::Timer) || self.cards.contains(&Card::Focus) || self.cards.contains(&Card::Clocks))
     }
 
     /// Reads the to-dos and the note, when the Notes card is in the panel.
@@ -334,23 +335,10 @@ impl Widgets {
         }
     }
 
-    /// Timers: the focus timer (the same one as the notch's), and a quick
-    /// countdown. Clock (stopwatch, alarms, more timers) is a click away.
-    pub(super) fn timer_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
-        p.text("Timers", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-        self.pill(
-            p,
-            f,
-            Target::OpenClock,
-            x + CARD_W - 10.0 - 84.0,
-            y + 8.0,
-            84.0,
-            22.0,
-            "Open Clock",
-            Color::white(0.07),
-        );
-
-        // The focus timer.
+    /// Focus: the focus timer (the same one as the notch's, which shows it
+    /// while it runs), with its start, reset and skip buttons.
+    pub(super) fn focus_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+        p.text("Focus", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
         let pomo = ctx.pomo;
         let top = y + 34.0;
         let (rx, ry, r) = (x + 48.0, top + 40.0, 28.0);
@@ -374,11 +362,24 @@ impl Widgets {
         self.round(p, f, Target::PomoToggle, x + CARD_W - 108.0, ry, 16.0, play, true);
         self.round(p, f, Target::PomoReset, x + CARD_W - 70.0, ry, 14.0, 0xE72C, false);
         self.round(p, f, Target::PomoSkip, x + CARD_W - 34.0, ry, 14.0, 0xE893, false);
+    }
 
-        // The quick timer.
-        p.rrect(x + 14.0, y + 120.0, CARD_W - 28.0, 1.0, 0.0, Color::white(0.07));
-        let top = y + 128.0;
-        p.text("Timer", &f.small, x + 14.0, top, 120.0, 16.0, Align::Left, Color::white(0.6));
+    /// Timers: a quick countdown. Clock (stopwatch, alarms, more timers) is
+    /// a click away.
+    pub(super) fn timer_card(&mut self, p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32) {
+        p.text("Timer", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
+        self.pill(
+            p,
+            f,
+            Target::OpenClock,
+            x + CARD_W - 10.0 - 84.0,
+            y + 8.0,
+            84.0,
+            22.0,
+            "Open Clock",
+            Color::white(0.07),
+        );
+        let top = y + 22.0;
         match ctx.quick {
             None => {
                 let n = QUICK.len() as f32;

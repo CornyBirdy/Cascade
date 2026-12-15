@@ -799,7 +799,8 @@ impl Board {
                 ("calendar", "Calendar"),
                 ("clipboard", "Clipboard"),
                 ("phone", "Phone"),
-                ("timer", "Timers"),
+                ("focus", "Focus"),
+                ("timer", "Timer"),
                 ("clocks", "Clocks"),
                 ("storage", "Storage"),
                 ("recycle", "Recycle"),
@@ -1057,6 +1058,12 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             p.line(cx + 3.0, cy - 7.0, cx + 3.0, cy - 4.0, c, 1.3);
         }
         "timer" => {
+            // A clock face.
+            p.stroke_circle(cx, cy, 7.0, c, 1.3);
+            p.line(cx, cy, cx, cy - 4.0, c, 1.3);
+            p.line(cx, cy, cx + 3.0, cy + 1.5, c, 1.3);
+        }
+        "focus" => {
             // A stopwatch: its button and face.
             p.stroke_circle(cx, cy + 1.0, 6.5, c, 1.3);
             p.line(cx, cy - 8.0, cx, cy - 5.5, c, 1.4);
@@ -1116,7 +1123,8 @@ fn tile_glyph(item: &str) -> Option<char> {
         "tools" => 0xE90F,
         "phone" => 0xE8EA,
         "calendar" => 0xE787,
-        "timer" => 0xE916,
+        "focus" => 0xE916,
+        "timer" => 0xE121,
         "clocks" => 0xE774,
         "storage" => 0xEDA2,
         "recycle" => 0xE74D,
@@ -1279,6 +1287,12 @@ fn rows(section: usize) -> Vec<Row> {
                 "controls_mixer",
                 "Volume mixer",
                 "Each app playing sound on Controls, with its own volume, and the output device to pick.",
+                Toggle,
+            ),
+            row(
+                "quick_more",
+                "More quick toggles",
+                "A second row on Controls: VPN, Project (screens) and Accessibility.",
                 Toggle,
             ),
             row("usb_unplug", "Unplugging too", "Also say when one is unplugged.", Toggle),
@@ -7256,7 +7270,7 @@ mod tests {
             lanes,
             vec![
                 vec!["system", "calendar"],
-                vec!["media", "weather", "clipboard", "phone", "timer", "clocks", "storage", "recycle", "files", "notes"]
+                vec!["media", "weather", "clipboard", "phone", "focus", "timer", "clocks", "storage", "recycle", "files", "notes"]
             ]
         );
     }
