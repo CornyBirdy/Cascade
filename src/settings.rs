@@ -780,6 +780,7 @@ impl Board {
                 ("calendar", "Calendar"),
                 ("clipboard", "Clipboard"),
                 ("phone", "Phone"),
+                ("focus", "Focus"),
             ],
             Board::Start => &[("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
         }
@@ -993,6 +994,12 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             p.line(cx - 3.0, cy - 7.0, cx - 3.0, cy - 4.0, c, 1.3);
             p.line(cx + 3.0, cy - 7.0, cx + 3.0, cy - 4.0, c, 1.3);
         }
+        "focus" => {
+            // A stopwatch: its button and face.
+            p.stroke_circle(cx, cy + 1.0, 6.5, c, 1.3);
+            p.line(cx, cy - 8.0, cx, cy - 5.5, c, 1.4);
+            p.line(cx, cy + 1.0, cx + 2.5, cy - 2.0, c, 1.3);
+        }
         _ => {}
     }
 }
@@ -1011,7 +1018,8 @@ fn tile_glyph(item: &str) -> Option<char> {
         "tools" => 0xE90F,
         "phone" => 0xE8EA,
         "calendar" => 0xE787,
-        "timer" => 0xE916,
+        "focus" => 0xE916,
+        "timer" => 0xE121,
         "clocks" => 0xE774,
         "storage" => 0xEDA2,
         "recycle" => 0xE74D,
@@ -1174,6 +1182,12 @@ fn rows(section: usize) -> Vec<Row> {
                 "controls_mixer",
                 "Volume mixer",
                 "Each app playing sound on Controls, with its own volume, and the output device to pick.",
+                Toggle,
+            ),
+            row(
+                "quick_more",
+                "More quick toggles",
+                "A second row on Controls: VPN, Project (screens) and Accessibility.",
                 Toggle,
             ),
             row("usb_unplug", "Unplugging too", "Also say when one is unplugged.", Toggle),
@@ -6742,7 +6756,7 @@ mod tests {
             vec![vec!["weather", "ram"], vec!["cpu", "gpu"], vec!["music", "net", "desktops", "lang", "widgets"]]
         );
         let lanes = Board::Panel.read(&|_: &str| "stats,calendar,notifications".to_string());
-        assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone"]]);
+        assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone", "focus"]]);
     }
 
     #[test]
