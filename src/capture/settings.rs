@@ -6,13 +6,36 @@
 pub struct Settings {
     /// `clips`: the feature itself. Off, nothing of it runs.
     pub on: bool,
+    /// `clips_mode`: background (the last `seconds` always kept, ready to
+    /// save) or manual (only what `record_key` records).
+    pub mode: String,
     /// `clips_key`: saves the last `seconds` as a clip ("Alt+F10").
     pub key: String,
+    /// `clips_record_key`: starts a recording, and stops it when pressed again.
+    pub record_key: String,
+    /// `clips_mark_key`: adds a bookmark to the timeline (shown in Clips).
+    pub mark_key: String,
+    /// `clips_this_key`: records the window in front from now on, game or
+    /// not, and adds it to `games` so it's found next time.
+    pub this_key: String,
+    /// `clips_target`: what's recorded: games (the ones found and `games`),
+    /// fullscreen (those, and any app filling its screen) or everything (the
+    /// whole main screen, all the time, the desktop included).
+    pub target: String,
     /// `clips_seconds`: how much the replay buffer keeps.
     pub seconds: u32,
+    /// `clips_timeline`: in the background, the whole session is also kept
+    /// on disk (as Steam's background recording), to go back to in Clips.
+    pub timeline: bool,
+    /// `clips_timeline_seconds` / `clips_timeline_gb`: the most the timeline keeps.
+    pub timeline_seconds: u32,
+    pub timeline_gb: u32,
     /// `clips_ram_mb`: the most memory the buffer may hold (video and sound).
     pub ram_mb: u32,
-    /// `clips_quality`: small, balanced or high.
+    /// `clips_preset`: low, balanced, high or ultra set the picture by
+    /// themselves; custom uses `quality`, `fps` and `resolution` (Advanced).
+    pub preset: String,
+    /// `clips_quality`: small, balanced, high or ultra (the bitrate).
     pub quality: String,
     /// `clips_codec`: hevc, h264 or av1 (the next one down if the card has no encoder for it).
     pub codec: String,
@@ -45,9 +68,18 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             on: false,
+            mode: "background".into(),
             key: "Alt+F10".into(),
+            record_key: "Alt+F9".into(),
+            mark_key: "Alt+F11".into(),
+            this_key: "Alt+F12".into(),
+            target: "games".into(),
             seconds: 60,
+            timeline: true,
+            timeline_seconds: 3600,
+            timeline_gb: 20,
             ram_mb: 1024,
+            preset: "balanced".into(),
             quality: "balanced".into(),
             codec: "hevc".into(),
             fps: 60,
@@ -83,10 +115,28 @@ impl Settings {
         let one_of = |opts: &[&str]| opts.contains(&v).then(|| v.to_string());
         match key {
             "clips" => self.on = parse_bool(v).unwrap_or(self.on),
+            "clips_mode" => self.mode = one_of(&["background", "manual"]).unwrap_or(self.mode.clone()),
             "clips_key" => self.key = v.to_string(),
-            "clips_seconds" => self.seconds = num(15.0, 300.0).unwrap_or(self.seconds),
-            "clips_ram_mb" => self.ram_mb = num(128.0, 8192.0).unwrap_or(self.ram_mb),
-            "clips_quality" => self.quality = one_of(&["small", "balanced", "high"]).unwrap_or(self.quality.clone()),
+            "clips_record_key" => self.record_key = v.to_string(),
+            "clips_mark_key" => self.mark_key = v.to_string(),
+            "clips_this_key" => self.this_key = v.to_string(),
+            "clips_target" => {
+                self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
+            }
+            "clips_seconds" => self.seconds = num(MIN_SECONDS as f32, MAX_SECONDS as f32).unwrap_or(self.seconds),
+            "clips_ram_mb" => self.ram_mb = num(128.0, 16384.0).unwrap_or(self.ram_mb),
+            "clips_timeline" => self.timeline = parse_bool(v).unwrap_or(self.timeline),
+            "clips_timeline_seconds" => {
+                self.timeline_seconds =
+                    num(MIN_TIMELINE as f32, MAX_TIMELINE as f32).unwrap_or(self.timeline_seconds)
+            }
+            "clips_timeline_gb" => self.timeline_gb = num(1.0, 2000.0).unwrap_or(self.timeline_gb),
+            "clips_preset" => {
+                self.preset = one_of(&["low", "balanced", "high", "ultra", "custom"]).unwrap_or(self.preset.clone())
+            }
+            "clips_quality" => {
+                self.quality = one_of(&["small", "balanced", "high", "ultra"]).unwrap_or(self.quality.clone())
+            }
             "clips_codec" => self.codec = one_of(&["hevc", "h264", "av1"]).unwrap_or(self.codec.clone()),
             "clips_fps" => self.fps = num(24.0, 144.0).unwrap_or(self.fps),
             "clips_resolution" => {
@@ -110,9 +160,18 @@ impl Settings {
     pub fn get(&self, key: &str) -> String {
         match key {
             "clips" => self.on.to_string(),
+            "clips_mode" => self.mode.clone(),
             "clips_key" => self.key.clone(),
+            "clips_record_key" => self.record_key.clone(),
+            "clips_mark_key" => self.mark_key.clone(),
+            "clips_this_key" => self.this_key.clone(),
+            "clips_target" => self.target.clone(),
             "clips_seconds" => self.seconds.to_string(),
             "clips_ram_mb" => self.ram_mb.to_string(),
+            "clips_timeline" => self.timeline.to_string(),
+            "clips_timeline_seconds" => self.timeline_seconds.to_string(),
+            "clips_timeline_gb" => self.timeline_gb.to_string(),
+            "clips_preset" => self.preset.clone(),
             "clips_quality" => self.quality.clone(),
             "clips_codec" => self.codec.clone(),
             "clips_fps" => self.fps.to_string(),
@@ -131,6 +190,38 @@ impl Settings {
         }
     }
 
+    /// What the recording uses: a preset's picture filled in over the
+    /// Advanced settings (which `custom` keeps as they are).
+    pub fn effective(&self) -> Settings {
+        let mut s = self.clone();
+        let (quality, fps, resolution) = match self.preset.as_str() {
+            "low" => ("small", 30, "720"),
+            "balanced" => ("balanced", 60, "1080"),
+            "high" => ("high", 60, "game"),
+            "ultra" => ("ultra", 120, "game"),
+            _ => return s,
+        };
+        s.quality = quality.into();
+        s.fps = fps;
+        s.resolution = resolution.into();
+        s
+    }
+
+    /// Whether the replay buffer is kept (background), or only manual recordings.
+    pub fn background(&self) -> bool {
+        self.mode != "manual"
+    }
+
+    /// The shortcuts as (what it does, text), in order.
+    pub fn keys(&self) -> [(Action, &str); 4] {
+        [
+            (Action::Clip, &self.key),
+            (Action::Record, &self.record_key),
+            (Action::Mark, &self.mark_key),
+            (Action::This, &self.this_key),
+        ]
+    }
+
     /// Where clips are saved, made if it isn't there.
     pub fn folder(&self) -> std::path::PathBuf {
         let dir = if self.folder.trim().is_empty() {
@@ -147,6 +238,7 @@ impl Settings {
         let per_pixel = match self.quality.as_str() {
             "small" => 0.10,
             "high" => 0.40,
+            "ultra" => 0.60,
             _ => 0.24,
         };
         // HEVC and AV1 look as good with less.
@@ -154,6 +246,91 @@ impl Settings {
         let bps = w as f64 * h as f64 * self.fps as f64 * per_pixel * codec_k;
         bps.clamp(4_000_000.0, 150_000_000.0) as u32
     }
+}
+
+/// Shortest and longest `clips_seconds` (the replay buffer is kept in
+/// memory, so long ones also need `clips_ram_mb`).
+pub const MIN_SECONDS: u32 = 5;
+pub const MAX_SECONDS: u32 = 1800;
+/// Shortest and longest `clips_timeline_seconds` (5 minutes to a day).
+pub const MIN_TIMELINE: u32 = 300;
+pub const MAX_TIMELINE: u32 = 86_400;
+
+/// What a capture shortcut does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    /// Save the last `seconds` as a clip.
+    Clip,
+    /// Start a recording, or stop the one running.
+    Record,
+    /// Add a bookmark where the game is now.
+    Mark,
+    /// Record the window in front, game or not.
+    This,
+}
+
+/// Seconds as Settings shows them in its box ("45 s", "2 min", "1 min 30 s", "2 h").
+pub fn show_secs(secs: u32) -> String {
+    if secs >= 3600 && secs.is_multiple_of(60) {
+        return match (secs / 3600, (secs / 60) % 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        };
+    }
+    match (secs / 60, secs % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+/// What was typed in the clip length box, in seconds: "90", "90 s",
+/// "2 min", "2m", "1:30", "1 min 30 s", "1.5 min". A bare number is seconds.
+pub fn read_secs(text: &str) -> Option<u32> {
+    let t = text.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some((m, s)) = t.split_once(':') {
+        let (m, s) = (m.trim().parse::<f64>().ok()?, s.trim().parse::<f64>().ok()?);
+        return Some((m * 60.0 + s).round().max(0.0) as u32);
+    }
+    // Numbers each followed by its unit (none: seconds).
+    let mut total = 0.0f64;
+    let mut num = String::new();
+    let mut unit = String::new();
+    let mut any = false;
+    let mut flush = |num: &mut String, unit: &mut String| -> Option<()> {
+        if num.is_empty() {
+            return if unit.is_empty() { Some(()) } else { None };
+        }
+        let n = num.parse::<f64>().ok()?;
+        let k = match unit.as_str() {
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => 1.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60.0,
+            "h" | "hr" | "hour" | "hours" => 3600.0,
+            _ => return None,
+        };
+        total += n * k;
+        any = true;
+        num.clear();
+        unit.clear();
+        Some(())
+    };
+    for c in t.chars() {
+        if c.is_ascii_digit() || c == '.' || c == ',' {
+            if !unit.is_empty() {
+                flush(&mut num, &mut unit)?;
+            }
+            num.push(if c == ',' { '.' } else { c });
+        } else if c.is_ascii_alphabetic() {
+            unit.push(c);
+        } else if !c.is_whitespace() {
+            return None;
+        }
+    }
+    flush(&mut num, &mut unit)?;
+    any.then(|| total.round().max(0.0) as u32)
 }
 
 /// The user's Videos folder.
@@ -204,5 +381,35 @@ mod tests {
         // 1080p60 balanced HEVC: about 21 Mbps; H.264 about 30.
         assert_eq!(s.bitrate(1920, 1080, "h264") / 1_000_000, 29);
         assert!(s.bitrate(1920, 1080, "hevc") < s.bitrate(1920, 1080, "h264"));
+    }
+
+    #[test]
+    fn presets_fill_in_the_picture() {
+        let mut s = Settings { preset: "low".into(), ..Default::default() };
+        assert_eq!((s.effective().fps, s.effective().resolution.as_str()), (30, "720"));
+        s.preset = "custom".into();
+        s.fps = 144;
+        assert_eq!(s.effective().fps, 144);
+    }
+
+    #[test]
+    fn reads_typed_lengths() {
+        assert_eq!(read_secs("90"), Some(90));
+        assert_eq!(read_secs("90 s"), Some(90));
+        assert_eq!(read_secs("2 min"), Some(120));
+        assert_eq!(read_secs("2m"), Some(120));
+        assert_eq!(read_secs("1:30"), Some(90));
+        assert_eq!(read_secs("1 min 30 s"), Some(90));
+        assert_eq!(read_secs("1.5 min"), Some(90));
+        assert_eq!(read_secs("soon"), None);
+        assert_eq!(read_secs(""), None);
+        assert_eq!(show_secs(45), "45 s");
+        assert_eq!(show_secs(120), "2 min");
+        assert_eq!(show_secs(90), "1 min 30 s");
+        assert_eq!(read_secs(&show_secs(90)), Some(90));
+        assert_eq!(show_secs(7200), "2 h");
+        assert_eq!(show_secs(5400), "1 h 30 min");
+        assert_eq!(read_secs(&show_secs(5400)), Some(5400));
+        assert_eq!(read_secs("2h"), Some(7200));
     }
 }

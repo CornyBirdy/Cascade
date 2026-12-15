@@ -116,9 +116,18 @@ unsafe fn listen(shared: &Shared) {
     let exclude = names(&s.exclude);
     let mut sources: Vec<Source> = Vec::new();
     // The game first, always.
-    let game_track = shared.add_track("Game");
-    if let Some(k) = open_app(shared.game_pid) {
-        sources.push(Source { track: game_track, kind: k });
+    if shared.game_pid != 0 {
+        let game_track = shared.add_track("Game");
+        if let Some(k) = open_app(shared.game_pid) {
+            sources.push(Source { track: game_track, kind: k });
+        }
+    } else if s.audio == "game_mic" {
+        // The whole screen, with no one game: everything the PC plays, as one track.
+        if let Some(lb) = crate::recorder::open_sound(false) {
+            if lb.client.Start().is_ok() {
+                sources.push(Source { track: shared.add_track("PC sound"), kind: Kind::Mic(lb) });
+            }
+        }
     }
     if s.mic {
         if let Some(lb) = crate::recorder::open_sound(true) {

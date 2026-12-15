@@ -456,11 +456,34 @@ weather_url =
 # as a clip when you press clips_key (or click the notch). Off: nothing of it
 # runs. Uses the graphics card's own video encoder.
 clips = false
+# background: the last clips_seconds are always kept, ready to save; manual:
+# only recordings started with clips_record_key.
+clips_mode = background
+# Shortcuts, while a game is in front: save a clip, start (and stop) a
+# recording, and add a bookmark to the timeline.
 clips_key = Alt+F10
-# Seconds the replay keeps (15 to 300), and the most memory it may use (MB).
+clips_record_key = Alt+F9
+clips_mark_key = Alt+F11
+# Records the window in front from now on, game or not (and adds it to
+# clips_games, so it's found next time).
+clips_this_key = Alt+F12
+# What's recorded: games (found ones and clips_games), fullscreen (those, and
+# any app that fills its screen) or everything (the main screen, all the time,
+# the desktop included).
+clips_target = games
+# Seconds the replay keeps (5 to 1800), and the most memory it may use (MB).
 clips_seconds = 60
 clips_ram_mb = 1024
-# small, balanced or high.
+# In the background, also keep the whole session on disk (as Steam does), to
+# go back to in Clips: at most clips_timeline_seconds (300 to 86400) and
+# clips_timeline_gb. The oldest minutes go first.
+clips_timeline = true
+clips_timeline_seconds = 3600
+clips_timeline_gb = 20
+# The picture: low, balanced, high or ultra; custom uses clips_quality,
+# clips_fps and clips_resolution below.
+clips_preset = balanced
+# small, balanced, high or ultra.
 clips_quality = balanced
 # hevc, h264 or av1 (the next one down if the graphics card can't).
 clips_codec = hevc

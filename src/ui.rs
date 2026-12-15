@@ -266,9 +266,14 @@ impl Perf {
 /// What a game clips pop-up says.
 #[derive(Clone, Copy, PartialEq)]
 enum CapKind {
+    /// A game came up and is kept, ready to save (automatic).
     Recording,
     Saved,
     Problem,
+    /// The record key started a recording.
+    RecordStart,
+    /// A bookmark was added.
+    Marked,
 }
 
 struct CapNote {
@@ -1026,6 +1031,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     // Taken out of Start: off Pinned too.
                     if let Some(path) = crate::startlinks::pick_remove(owner) {
                         with_app(|a| a.dock.set_pinned(&path, false));
+                    }
+                } else if key == "clips_add_game" {
+                    // A program open now, added to game clips' games.
+                    if let Some(exe) = crate::capture::pick_running(owner) {
+                        with_app(|a| {
+                            let mut list = a.cfg.clips.games.trim().trim_end_matches(',').to_string();
+                            if !crate::capture::settings::names(&list).contains(&exe) {
+                                if !list.is_empty() {
+                                    list += ", ";
+                                }
+                                list += &exe;
+                                Config::set("clips_games", &list);
+                                a.reload_config();
+                                let cfg = &a.cfg;
+                                if let Some(s) = &mut a.settings {
+                                    s.sync_edits(&|k: &str| setting_value(cfg, k));
+                                }
+                            }
+                        });
                     }
                 } else {
                     crate::winset::action(key, owner);
@@ -2676,8 +2700,12 @@ impl App {
     /// A shortcut Cascade answers as the shell (see `shellmode::on_hotkey`).
     fn on_hotkey(&mut self, id: i32) {
         use shellmode::Hotkey;
-        if id == crate::capture::HOTKEY_ID {
-            self.capture.clip();
+        if let Some(a) = crate::capture::action_of(id) {
+            if a == crate::capture::settings::Action::This {
+                self.record_this_window();
+            } else {
+                self.capture.on_hotkey(a);
+            }
             return;
         }
         match shellmode::on_hotkey(id) {
@@ -3646,8 +3674,10 @@ impl App {
             return;
         }
         let note = match e {
-            Event::Started { .. } if popups == "all" => {
-                let text = format!("Recording {game} \u{2014} {} s ready to save", self.cfg.clips.seconds);
+            Event::Started { .. } if popups == "all" && self.cfg.clips.background() => {
+                let ready = crate::capture::settings::show_secs(self.cfg.clips.seconds);
+                let what = if self.cfg.clips.target == "everything" { "your screen".to_string() } else { game.clone() };
+                let text = format!("Recording {what} \u{2014} {ready} ready to save");
                 // Not something just asked for: it waits for Quiet hours to end.
                 if self.quiet() {
                     self.hold_line(format!("Recording {game}"));
@@ -3655,8 +3685,30 @@ impl App {
                 }
                 CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
             }
+            Event::Started { .. } if popups == "all" && !self.cfg.clips.background() => {
+                let text = format!("{game} \u{2014} {} records", self.cfg.clips.record_key);
+                if self.quiet() {
+                    self.hold_line(format!("Ready to record {game}"));
+                    return;
+                }
+                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+            }
             Event::Saved { secs, path } => {
-                CapNote { kind: CapKind::Saved, text: format!("Clip saved \u{2014} {secs} s"), path: Some(path), hot: false, ms: 4000 }
+                CapNote { kind: CapKind::Saved, text: format!("Clip saved \u{2014} {}", hms(secs)), path: Some(path), hot: false, ms: 4000 }
+            }
+            Event::Recording => {
+                let text = format!("Recording \u{2014} {} again to stop", self.cfg.clips.record_key);
+                CapNote { kind: CapKind::RecordStart, text, path: None, hot: false, ms: 3000 }
+            }
+            Event::Recorded { secs, path } => CapNote {
+                kind: CapKind::Saved,
+                text: format!("Recording saved \u{2014} {}", hms(secs)),
+                path: Some(path),
+                hot: false,
+                ms: 4500,
+            },
+            Event::Marked if popups == "all" || popups == "clips" => {
+                CapNote { kind: CapKind::Marked, text: "Bookmark added".into(), path: None, hot: false, ms: 1800 }
             }
             Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 6000 },
             _ => return,
@@ -3673,10 +3725,48 @@ impl App {
         self.show_peek(PeekKind::Capture);
     }
 
+    /// The "record this window" key: the window in front is recorded from now
+    /// on and, if it wasn't found as a game, added to the games list.
+    fn record_this_window(&mut self) {
+        use crate::capture::This;
+        let fg = unsafe { GetForegroundWindow() };
+        let (kind, text) = match self.capture.record_this(fg) {
+            This::Started { name, add } => {
+                let text = match add {
+                    Some(exe) => {
+                        let mut list = self.cfg.clips.games.trim().trim_end_matches(',').to_string();
+                        if !list.is_empty() {
+                            list += ", ";
+                        }
+                        list += &exe;
+                        Config::set("clips_games", &list);
+                        self.reload_config();
+                        format!("Recording {name} \u{2014} added to your games")
+                    }
+                    None => format!("Recording {name}"),
+                };
+                (CapKind::Recording, text)
+            }
+            This::Already(name) => (CapKind::Recording, format!("Already recording {name}")),
+            This::Nothing => (CapKind::Problem, "Bring a game's window to the front, then press it again".to_string()),
+        };
+        self.cap_note = Some(CapNote { kind, text, path: None, hot: false, ms: 3000 });
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
     /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
     fn open_capture_note(&mut self, n: &CapNote) {
         match (n.kind, &n.path) {
-            (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--player", &path.to_string_lossy()]),
+            (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
+            (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
             _ => {
                 if let Some(page) = crate::settings::tree::by_key("pg_clips") {
                     msg::post(msg::OPEN_SETTINGS_AT, page + 1, 0);
@@ -5020,6 +5110,16 @@ impl App {
                     }
                 }
             }
+            // Game clips' Advanced picture settings: changing one makes Quality Custom.
+            Change::Set(key @ ("clips_quality" | "clips_fps" | "clips_resolution"), v) => {
+                if self.cfg.get(key) != v {
+                    Config::set(key, &v);
+                    if self.cfg.clips.preset != "custom" {
+                        Config::set("clips_preset", "custom");
+                    }
+                    self.reload_config();
+                }
+            }
             Change::Set(key, v) => {
                 if self.cfg.get(key) != v {
                     Config::set(key, &v);
@@ -5078,6 +5178,7 @@ impl App {
             Change::Action("start_add_shortcut") => crate::startlinks::open(),
             // A menu waits for an answer: run outside the settings window's handler.
             Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
+            Change::Action("clips_add_game") => crate::winset::queue("clips_add_game"),
             Change::Action("run_open") => crate::run::open(),
             Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}
@@ -5123,7 +5224,9 @@ impl App {
                 None
             }
             WM_LBUTTONDOWN => {
-                // Clicking anywhere commits text boxes and takes focus from them.
+                // Clicking anywhere commits text boxes and takes focus from them
+                // (and a shortcut box stops waiting, unless it's clicked again).
+                s.cancel_capture();
                 let pending = s.commit_all();
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(s.hwnd));
@@ -5145,6 +5248,16 @@ impl App {
             }
             // Back, as in Windows' Settings: the mouse's back button,
             // Alt+Left, or Backspace (when no text box has the keys).
+            // A shortcut box waiting for keys takes them all (Alt and F10
+            // included, which would otherwise open the window's menu).
+            WM_KEYDOWN | WM_SYSKEYDOWN if s.capturing() => s.capture_key(wp.0 as u32, &get),
+            WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR if s.capturing() => return Some(LRESULT(0)),
+            // Alt let go just after a shortcut was taken: not the menu.
+            WM_SYSKEYUP if wp.0 == 0x12 => return Some(LRESULT(0)),
+            WM_KILLFOCUS | WM_ACTIVATE if s.capturing() && (m == WM_KILLFOCUS || wp.0 & 0xFFFF == 0) => {
+                s.cancel_capture();
+                return None;
+            }
             WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
                 s.back(&get);
                 return Some(LRESULT(1));
@@ -7557,10 +7670,22 @@ impl App {
                 p.circle(x, cy, 7.0, Color(1.0, 0.7, 0.2, alpha));
                 p.text("!", &self.gfx.fonts.small, x - 7.0, cy - 7.0, 14.0, 14.0, Align::Center, Color(0.1, 0.1, 0.1, alpha));
             }
+            // A ring round the red dot: a recording of its own, not the replay.
+            CapKind::RecordStart => {
+                p.stroke_circle(x, cy, 8.0, Color(1.0, 0.27, 0.23, alpha), 1.6);
+                p.circle(x, cy, 4.5, Color(1.0, 0.27, 0.23, alpha));
+            }
+            CapKind::Marked => {
+                let amber = Color(1.0, 0.76, 0.2, alpha);
+                fluent(p, &self.gfx.fonts, 0xE7C1, x, cy, 16.0, amber, || {
+                    p.line(x - 4.0, cy - 7.0, x - 4.0, cy + 7.0, amber, 1.8);
+                    p.polygon(&[(x - 4.0, cy - 7.0), (x + 6.0, cy - 3.5), (x - 4.0, cy)], amber);
+                });
+            }
         }
         let fonts = &self.gfx.fonts;
         let action = match n.kind {
-            CapKind::Saved if n.path.is_some() => Some("Play"),
+            CapKind::Saved if n.path.is_some() => Some("Open"),
             CapKind::Problem => Some("Settings"),
             _ => None,
         };
@@ -8734,6 +8859,15 @@ mod glyphs {
 
 /// Glyph `code` of Windows' icon font centred on (cx, cy), `size` px; where
 /// the font isn't there (an old Windows), `fallback` draws it instead.
+/// A clip's length for a pop-up: "45 s", "1:05", "1:02:03".
+fn hms(secs: u32) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{}:{:02}", secs / 60, secs % 60),
+        _ => format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60),
+    }
+}
+
 fn fluent(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, size: f32, c: Color, fallback: impl FnOnce()) {
     match (&f.icons, char::from_u32(code)) {
         (Some(font), Some(ch)) => {

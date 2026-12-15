@@ -29,8 +29,28 @@ use crate::{config, msg};
 use games::Games;
 use settings::Settings;
 
-/// The clip key's id for RegisterHotKey (WM_HOTKEY's wParam).
+/// The shortcuts' ids for RegisterHotKey (WM_HOTKEY's wParam): save a
+/// clip, start or stop a recording, add a bookmark.
 pub const HOTKEY_ID: i32 = 0x5D01;
+pub const RECORD_ID: i32 = 0x5D02;
+pub const MARK_ID: i32 = 0x5D03;
+pub const THIS_ID: i32 = 0x5D04;
+
+use settings::Action;
+
+fn hotkey_id(a: Action) -> i32 {
+    match a {
+        Action::Clip => HOTKEY_ID,
+        Action::Record => RECORD_ID,
+        Action::Mark => MARK_ID,
+        Action::This => THIS_ID,
+    }
+}
+
+/// What a WM_HOTKEY id is, if it's one of these.
+pub fn action_of(id: i32) -> Option<Action> {
+    [Action::Clip, Action::Record, Action::Mark, Action::This].into_iter().find(|&a| hotkey_id(a) == id)
+}
 
 /// What the helper said.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,10 +59,16 @@ pub enum Event {
     Started { codec: String, w: u32, h: u32, fps: u32 },
     /// A clip was saved.
     Saved { secs: u32, path: std::path::PathBuf },
+    /// A recording started (the record key).
+    Recording,
+    /// A recording was stopped and saved.
+    Recorded { secs: u32, path: std::path::PathBuf },
+    /// A bookmark was added.
+    Marked,
     /// Something went wrong (said as a sentence).
     Problem(String),
-    /// The helper ended.
-    Stopped,
+    /// The helper (`Running::id`) ended.
+    Stopped(u32),
 }
 
 /// One line of the helper's output.
@@ -60,17 +86,67 @@ pub fn parse(line: &str) -> Option<Event> {
             let (secs, path) = rest.split_once(' ')?;
             Some(Event::Saved { secs: secs.parse().ok()?, path: path.into() })
         }
+        "recording" => Some(Event::Recording),
+        "recorded" => {
+            let (secs, path) = rest.split_once(' ')?;
+            Some(Event::Recorded { secs: secs.parse().ok()?, path: path.into() })
+        }
+        "marked" => Some(Event::Marked),
         "error" => Some(Event::Problem(rest.to_string())),
         _ => None,
     }
 }
 
-/// The helper running for one game.
+/// The helper running for one game (or the whole screen: pid 0).
 struct Running {
     child: Child,
     input: ChildStdin,
     pid: u32,
     since: Instant,
+    /// Which run this is, so a late "ended" from the last one isn't taken for this one's.
+    id: u32,
+}
+
+/// What the "record this window" key did (see `Watch::record_this`).
+pub enum This {
+    /// Started recording it: its name, and its exe name to add to the games list (if it isn't on it).
+    Started { name: String, add: Option<String> },
+    /// It's already being recorded.
+    Already(String),
+    /// Nothing that can be recorded is in front (the desktop, Cascade, or everything's recorded anyway).
+    Nothing,
+}
+
+/// The name of the app at `path`: its description, or its file name.
+fn app_name(path: &str) -> String {
+    crate::icons::exe_description(path).unwrap_or_else(|| {
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+        file.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()
+    })
+}
+
+/// Windows that are the desktop or the shell, not an app.
+fn is_shell(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf) } as usize;
+    let class = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// The window covers its whole screen (fullscreen, exclusive or borderless).
+fn is_fullscreen(hwnd: HWND) -> bool {
+    unsafe {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
 }
 
 pub struct Watch {
@@ -79,9 +155,18 @@ pub struct Watch {
     /// The game list, read on a thread when game clips turn on.
     games: Arc<Mutex<Option<Games>>>,
     running: Option<Running>,
-    key: bool,
+    /// The shortcuts registered now.
+    keys: Vec<i32>,
+    /// A recording (the record key) is running.
+    pub recording: bool,
     /// The game that last failed to record, so a broken one isn't retried at every alt-tab.
     failed: Option<(u32, Instant)>,
+    /// The "record this window" key is registered (whenever clips are on).
+    this_key: bool,
+    /// Runs started, for `Running::id`.
+    runs: u32,
+    /// The app in front last told to a whole-screen helper.
+    told: String,
 }
 
 /// The window covers most of its screen (a game's own launcher or settings
@@ -109,9 +194,18 @@ impl Watch {
             settings: Settings::default(),
             games: Arc::new(Mutex::new(None)),
             running: None,
-            key: false,
+            keys: Vec::new(),
+            recording: false,
             failed: None,
+            this_key: false,
+            runs: 0,
+            told: String::new(),
         }
+    }
+
+    /// The whole screen is recorded (`clips_target = everything`).
+    fn everything(&self) -> bool {
+        self.settings.on && self.settings.target == "everything"
     }
 
     /// The settings changed (or were first read).
@@ -119,15 +213,30 @@ impl Watch {
         let old = std::mem::replace(&mut self.settings, s.clone());
         if !s.on {
             self.stop();
+            self.set_this_key(false);
             *self.games.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
-        if old == *s && self.games.lock().is_ok_and(|g| g.is_some()) {
+        // The "record this window" key, while clips are on (it has nothing to do when everything's recorded).
+        if old.this_key != s.this_key || old.target != s.target {
+            self.set_this_key(false);
+        }
+        self.set_this_key(s.target != "everything");
+        let loaded = self.games.lock().is_ok_and(|g| g.is_some());
+        if old == *s && loaded {
             return;
         }
-        // New settings take effect from the next game (or this one, the next
-        // time it comes to the front).
-        self.stop();
+        // Only the game lists changed (a game added with the key or from Settings):
+        // read them again, but leave what's recording now as it is.
+        let lists_only = Settings { games: s.games.clone(), blocked: s.blocked.clone(), ..old.clone() } == *s;
+        if !(lists_only && loaded) {
+            // New settings take effect from the next game (or this one, the next
+            // time it comes to the front).
+            self.stop();
+            if self.everything() {
+                self.start(0, HWND::default(), "Desktop");
+            }
+        }
         let (games, s) = (self.games.clone(), s.clone());
         crate::named("clips games", move || {
             let g = Games::load(&s);
@@ -148,6 +257,10 @@ impl Watch {
         if pid == 0 || pid == std::process::id() {
             return;
         }
+        if self.everything() {
+            self.follow_front(hwnd, pid);
+            return;
+        }
         if let Some(r) = &mut self.running {
             match r.child.try_wait() {
                 Ok(None) => return, // still recording (this game or the last one, for a moment)
@@ -158,15 +271,69 @@ impl Watch {
             return;
         }
         let Some(path) = crate::dock::process_path(pid) else { return };
-        let is_game = self.games.lock().ok().and_then(|g| g.as_ref().map(|g| g.is_game(&path))).unwrap_or(false);
-        if !is_game || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !is_big(hwnd) {
+        let (is_game, blocked) = self
+            .games
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|g| (g.is_game(&path), g.is_blocked(&path))))
+            .unwrap_or((false, false));
+        // Any fullscreen app, if asked for (not the desktop, and not one blocked).
+        let fullscreen = self.settings.target == "fullscreen" && !blocked && !is_shell(hwnd) && is_fullscreen(hwnd);
+        if !(is_game || fullscreen) || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !is_big(hwnd) {
             return;
         }
-        let name = crate::icons::exe_description(&path).unwrap_or_else(|| {
-            let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
-            file.trim_end_matches(".exe").trim_end_matches(".EXE").to_string()
-        });
+        self.start(pid, hwnd, &app_name(&path));
+    }
+
+    /// Recording the whole screen: tells the helper which app is in front, so
+    /// clips are named and filed by it (the desktop's are "Desktop"). Starts
+    /// the helper again if it stopped (not more than every 5 minutes after a problem).
+    fn follow_front(&mut self, hwnd: HWND, pid: u32) {
+        if self.running.as_mut().is_some_and(|r| !matches!(r.child.try_wait(), Ok(None))) {
+            self.stop();
+        }
+        if self.running.is_none() {
+            if self.failed.is_some_and(|(p, t)| p == 0 && t.elapsed().as_secs() < 300) {
+                return;
+            }
+            self.start(0, HWND::default(), "Desktop");
+        }
+        let name = if is_shell(hwnd) {
+            "Desktop".to_string()
+        } else {
+            crate::dock::process_path(pid).map(|p| app_name(&p)).unwrap_or_else(|| "Desktop".into())
+        };
+        if name != self.told {
+            self.tell(&format!("app {name}"));
+            self.told = name;
+        }
+    }
+
+    /// The "record this window" key: records the window in front from now on,
+    /// whatever it is, and says to add it to the games list so it's found next time.
+    pub fn record_this(&mut self, hwnd: HWND) -> This {
+        if !self.settings.on || self.everything() {
+            return This::Nothing;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() || is_shell(hwnd) {
+            return This::Nothing;
+        }
+        let Some(path) = crate::dock::process_path(pid) else { return This::Nothing };
+        let name = app_name(&path);
+        if self.running.as_mut().is_some_and(|r| r.pid == pid && matches!(r.child.try_wait(), Ok(None))) {
+            return This::Already(name);
+        }
+        self.stop();
+        self.failed = None;
         self.start(pid, hwnd, &name);
+        let known = self.games.lock().ok().and_then(|g| g.as_ref().map(|g| g.is_game(&path))).unwrap_or(false);
+        let exe = games::stem(&path);
+        let add = (!known && !settings::names(&self.settings.games).contains(&exe)).then_some(exe);
+        This::Started { name, add }
     }
 
     fn start(&mut self, pid: u32, hwnd: HWND, name: &str) {
@@ -191,6 +358,8 @@ impl Watch {
             return;
         };
         let game = name.to_string();
+        self.runs = self.runs.wrapping_add(1);
+        let id = self.runs;
         crate::named("clips reader", move || {
             for line in std::io::BufReader::new(output).lines() {
                 let Ok(line) = line else { break };
@@ -198,29 +367,46 @@ impl Watch {
                     post(e, &game);
                 }
             }
-            post(Event::Stopped, &game);
+            post(Event::Stopped(id), &game);
         });
-        self.running = Some(Running { child, input, pid, since: Instant::now() });
-        self.register_key();
+        self.running = Some(Running { child, input, pid, since: Instant::now(), id });
+        self.recording = false;
+        self.told.clear();
+        self.register_keys();
     }
 
-    /// Saves the last `clips_seconds` (the clip key, or the notch's button).
-    pub fn clip(&mut self) {
+    fn tell(&mut self, line: &str) {
         if let Some(r) = &mut self.running {
-            let _ = writeln!(r.input, "clip");
+            let _ = writeln!(r.input, "{line}");
             let _ = r.input.flush();
         }
     }
 
+    /// A shortcut was pressed.
+    pub fn on_hotkey(&mut self, a: Action) {
+        match a {
+            Action::Clip => self.tell("clip"),
+            Action::Record => self.tell("record"),
+            Action::Mark => self.tell("mark"),
+            // Handled by `record_this` (it needs the window in front and a pop-up).
+            Action::This => {}
+        }
+    }
+
+
     /// The helper ended or said something.
     pub fn on_event(&mut self, e: &Event) {
         match e {
-            Event::Stopped => {
+            // Only this run's end (a late one from the run before is old news).
+            Event::Stopped(id) if self.running.as_ref().is_some_and(|r| r.id == *id) => {
                 if let Some(mut r) = self.running.take() {
                     let _ = r.child.wait();
                 }
-                self.unregister_key();
+                self.recording = false;
+                self.unregister_keys();
             }
+            Event::Recording => self.recording = true,
+            Event::Recorded { .. } => self.recording = false,
             Event::Problem(_) => {
                 if let Some(r) = &self.running {
                     // A game that can't be recorded at all isn't tried again for a while.
@@ -240,7 +426,8 @@ impl Watch {
             let _ = r.input.flush();
             drop(r.input);
             crate::named("clips stop", move || {
-                for _ in 0..30 {
+                // Up to 9 s: long enough for a recording running to be finished off.
+                for _ in 0..90 {
                     if matches!(r.child.try_wait(), Ok(Some(_))) {
                         return;
                     }
@@ -250,26 +437,65 @@ impl Watch {
                 let _ = r.child.wait();
             });
         }
-        self.unregister_key();
+        self.recording = false;
+        self.unregister_keys();
     }
 
-    /// The clip key, taken only while a game records (so it's free otherwise).
-    fn register_key(&mut self) {
-        if self.key {
+    /// The shortcuts, taken only while a game records (so they're free otherwise).
+    fn register_keys(&mut self) {
+        if !self.keys.is_empty() {
             return;
         }
-        let Some((mods, vk)) = keys::parse(&self.settings.key) else { return };
         const NO_REPEAT: u32 = 0x4000;
-        self.key = unsafe { RegisterHotKey(Some(self.main), HOTKEY_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
-        if !self.key {
-            msg::note(format!("{} is taken by another app, so it can't save clips", self.settings.key));
+        let background = self.settings.background();
+        for (a, text) in self.settings.keys() {
+            // Recording by hand only: there's nothing kept to save as a clip.
+            // The "record this window" key is taken separately, whenever clips are on.
+            if (a == Action::Clip && !background) || a == Action::This {
+                continue;
+            }
+            let Some((mods, vk)) = keys::parse(text) else { continue };
+            let id = hotkey_id(a);
+            if unsafe { RegisterHotKey(Some(self.main), id, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok() {
+                self.keys.push(id);
+            } else {
+                let what = match a {
+                    Action::Clip => "save clips",
+                    Action::Record => "start recordings",
+                    Action::Mark => "add bookmarks",
+                    Action::This => "record windows",
+                };
+                msg::note(format!("{text} is taken by another app, so it can't {what}"));
+            }
         }
     }
 
-    fn unregister_key(&mut self) {
-        if std::mem::take(&mut self.key) {
+    /// Takes or lets go of the "record this window" key.
+    fn set_this_key(&mut self, on: bool) {
+        if on == self.this_key {
+            return;
+        }
+        if !on {
+            self.this_key = false;
             unsafe {
-                let _ = UnregisterHotKey(Some(self.main), HOTKEY_ID);
+                let _ = UnregisterHotKey(Some(self.main), THIS_ID);
+            }
+            return;
+        }
+        let text = self.settings.this_key.clone();
+        let Some((mods, vk)) = keys::parse(&text) else { return };
+        const NO_REPEAT: u32 = 0x4000;
+        self.this_key =
+            unsafe { RegisterHotKey(Some(self.main), THIS_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
+        if !self.this_key {
+            msg::note(format!("{text} is taken by another app, so it can't start recording a window"));
+        }
+    }
+
+    fn unregister_keys(&mut self) {
+        for id in std::mem::take(&mut self.keys) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.main), id);
             }
         }
     }
@@ -279,9 +505,58 @@ impl Drop for Watch {
     fn drop(&mut self) {
         if let Some(mut r) = self.running.take() {
             let _ = writeln!(r.input, "quit");
+            let _ = r.input.flush();
+            // A recording running gets a moment to close its file properly.
+            if self.recording {
+                for _ in 0..50 {
+                    if matches!(r.child.try_wait(), Ok(Some(_))) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
             let _ = r.child.kill();
         }
     }
+}
+
+/// The apps with a window open now (not Cascade's or the shell's), to pick
+/// one to add to the games list; its exe name, without ".exe".
+pub fn pick_running(owner: HWND) -> Option<String> {
+    use windows::Win32::Foundation::{LPARAM, TRUE};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowTextLengthW, GW_OWNER};
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let list = &mut *(lp.0 as *mut Vec<(u32, HWND)>);
+        if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).is_err() && GetWindowTextLengthW(h) > 0 && !is_shell(h) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != 0 && pid != std::process::id() && !list.iter().any(|(p, _)| *p == pid) {
+                list.push((pid, h));
+            }
+        }
+        TRUE
+    }
+    let mut wins: Vec<(u32, HWND)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut wins as *mut _ as isize));
+    }
+    let mut apps: Vec<(String, String)> = Vec::new();
+    for (pid, _) in wins {
+        let Some(path) = crate::dock::process_path(pid) else { continue };
+        let exe = games::stem(&path);
+        if exe == "explorer" || apps.iter().any(|(_, e)| *e == exe) {
+            continue;
+        }
+        apps.push((app_name(&path), exe));
+    }
+    if apps.is_empty() {
+        crate::winset::tell("No apps are open. Start the game, then pick it here.".into());
+        return None;
+    }
+    apps.sort_by_key(|(n, _)| n.to_lowercase());
+    let labels: Vec<String> = apps.iter().map(|(n, e)| format!("{n} ({e}.exe)")).collect();
+    let i = crate::winset::pick(owner, &labels, None)?;
+    apps.get(i).map(|(_, e)| e.clone())
 }
 
 /// Hands an event (and the game's name) to Cascade's window.
@@ -307,6 +582,14 @@ mod tests {
             Some(Event::Saved { secs: 61, path: "C:\\Users\\me\\Videos\\Cascade Clips\\Game\\Game 1.mp4".into() })
         );
         assert_eq!(parse("error No encoder"), Some(Event::Problem("No encoder".into())));
+        assert_eq!(parse("recording"), Some(Event::Recording));
+        assert_eq!(parse("marked"), Some(Event::Marked));
+        assert_eq!(
+            parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
+            Some(Event::Recorded { secs: 125, path: "C:\\Clips\\Game\\Game Recording.mp4".into() })
+        );
+        assert_eq!(action_of(RECORD_ID), Some(Action::Record));
+        assert_eq!(action_of(1), None);
         assert_eq!(parse("hello"), None);
     }
 }

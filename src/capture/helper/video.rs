@@ -15,7 +15,9 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -27,9 +29,18 @@ use crate::config;
 /// NV12 textures handed to the encoder in turn (it may still be reading the last few).
 const SLOTS: usize = 8;
 
+/// The screen a window is on, or (no window: the whole screen is recorded) the main one.
+unsafe fn screen_of(hwnd: HWND) -> HMONITOR {
+    if hwnd.0.is_null() {
+        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+    } else {
+        MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    }
+}
+
 /// The card the window's screen is on, and its id.
 unsafe fn adapter_for(hwnd: HWND) -> Option<(IDXGIAdapter1, u64)> {
-    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let monitor = screen_of(hwnd);
     let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
     let mut first = None;
     for i in 0.. {
@@ -208,7 +219,9 @@ struct Capture {
 impl Capture {
     unsafe fn new(rt_device: &IDirect3DDevice, hwnd: HWND, cursor: bool) -> Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd)?;
+        // No window: the main screen, everything on it (the desktop included).
+        let item: GraphicsCaptureItem =
+            if hwnd.0.is_null() { interop.CreateForMonitor(screen_of(hwnd))? } else { interop.CreateForWindow(hwnd)? };
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(rt_device, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -353,7 +366,8 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
             continue;
         }
         // The window went (a game changing display mode makes a new one): follow the game.
-        if !IsWindow(Some(hwnd)).as_bool() || t - last_frame > 3 * SECOND && !IsWindowVisible(hwnd).as_bool() {
+        let window = !hwnd.0.is_null();
+        if window && (!IsWindow(Some(hwnd)).as_bool() || t - last_frame > 3 * SECOND && !IsWindowVisible(hwnd).as_bool()) {
             if let Some(h) = main_window(shared.game_pid).filter(|h| *h != hwnd) {
                 hwnd = h;
                 cap = Capture::new(&rt_device, hwnd, s.cursor)?;

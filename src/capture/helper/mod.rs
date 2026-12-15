@@ -6,12 +6,15 @@
 //! writes them to an MP4 when told `clip`.
 //!
 //! It talks to Cascade over its standard input and output, one line each way:
-//! in, `clip` and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`
-//! and `error <text>`.
+//! in, `clip`, `record` (start, or stop the recording running), `mark`,
+//! `app <name>` (recording the whole screen: the app in front now) and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
+//! `recording`, `recorded <secs> <path>`, `marked` and `error <text>`.
 
 mod audio;
-mod clip;
+pub(crate) mod clip;
 mod encode;
+mod record;
+mod timeline;
 mod video;
 
 use std::collections::VecDeque;
@@ -93,15 +96,30 @@ pub(crate) struct Shared {
     pub video: Mutex<VideoRing>,
     pub tracks: Mutex<Vec<Track>>,
     pub stop: AtomicBool,
+    /// Bookmarks (times, on `now`'s clock) set this session.
+    pub marks: Mutex<Vec<i64>>,
     pub settings: Settings,
     /// How long the ring keeps, with a little over for the keyframe before it.
     pub keep: i64,
     pub cap: usize,
+    /// The game's process, or 0 for the whole screen.
     pub game_pid: u32,
     pub game_name: String,
+    /// Recording the whole screen: the app in front now, which clips are named for.
+    pub app: Mutex<String>,
 }
 
 impl Shared {
+    /// What a clip is named and filed by: the game, or (the whole screen) the app in front.
+    pub fn name(&self) -> String {
+        let app = self.app.lock().map(|a| a.clone()).unwrap_or_default();
+        if app.is_empty() {
+            self.game_name.clone()
+        } else {
+            app
+        }
+    }
+
     /// Adds a packet and lets the oldest go: past `keep`, or over the memory limit.
     pub fn push_video(&self, p: Packet) {
         let audio = self.tracks.lock().map(|t| t.iter().map(|t| t.bytes).sum::<usize>()).unwrap_or(0);
@@ -159,7 +177,8 @@ pub fn run(args: &[String]) {
     let pid = args.first().and_then(|a| a.parse::<u32>().ok()).unwrap_or(0);
     let hwnd = HWND(args.get(1).and_then(|a| a.parse::<isize>().ok()).unwrap_or(0) as *mut _);
     let name = args.get(2).cloned().unwrap_or_else(|| "Game".into());
-    if pid == 0 || hwnd.0.is_null() {
+    // Process 0 and no window: the whole main screen.
+    if (pid == 0) != hwnd.0.is_null() {
         say("error Nothing to record");
         return;
     }
@@ -170,16 +189,20 @@ pub fn run(args: &[String]) {
             return;
         }
     }
-    let settings = config::Config::load().clips;
+    let settings = config::Config::load().clips.effective();
+    // Recording by hand only: just enough kept for a recording to start on a keyframe.
+    let kept = if settings.background() { settings.seconds as i64 } else { 4 };
     let shared = Arc::new(Shared {
         video: Mutex::new(VideoRing::default()),
         tracks: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
-        keep: (settings.seconds as i64 + 3) * SECOND,
+        marks: Mutex::new(Vec::new()),
+        keep: (kept + 3) * SECOND,
         cap: settings.ram_mb as usize * 1024 * 1024,
         settings,
         game_pid: pid,
         game_name: name,
+        app: Mutex::new(String::new()),
     });
     config::log(&format!("capture: recording {} (process {pid})", shared.game_name));
 
@@ -188,6 +211,11 @@ pub fn run(args: &[String]) {
     let video = std::thread::spawn(move || video::run(&v, HWND(window as *mut _)));
     let a = shared.clone();
     let audio = std::thread::spawn(move || audio::run(&a));
+    // The background timeline on disk, as Steam's (see `timeline`).
+    let timeline = (shared.settings.background() && shared.settings.timeline).then(|| {
+        let t = shared.clone();
+        std::thread::spawn(move || timeline::run(&t))
+    });
 
     // Cascade's lines, read on a thread so the game can be watched here too.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -204,6 +232,8 @@ pub fn run(args: &[String]) {
     let game = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() };
     let mut gone: Option<Instant> = None;
     let mut writing: Option<std::thread::JoinHandle<()>> = None;
+    // The recording running (the record key), and how to stop it.
+    let mut recording: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(cmd) if cmd == "quit" => break,
@@ -213,6 +243,33 @@ pub fn run(args: &[String]) {
                 }
                 let s = shared.clone();
                 writing = Some(std::thread::spawn(move || clip::save(&s)));
+            }
+            Ok(cmd) if cmd == "record" => match recording.take() {
+                Some((stop, t)) if !t.is_finished() => {
+                    stop.store(true, Ordering::Release);
+                    let _ = t.join();
+                }
+                _ => {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let (s, st) = (shared.clone(), stop.clone());
+                    recording = Some((stop, std::thread::spawn(move || record::run(&s, &st))));
+                }
+            },
+            Ok(cmd) if cmd.starts_with("app ") => {
+                *shared.app.lock().unwrap_or_else(|e| e.into_inner()) = cmd[4..].trim().to_string();
+            }
+            Ok(cmd) if cmd == "mark" => {
+                let mut m = shared.marks.lock().unwrap_or_else(|e| e.into_inner());
+                // Not two for one press (a key held, or pressed twice by mistake).
+                let t = now();
+                if m.last().is_none_or(|&l| t - l > SECOND) {
+                    m.push(t);
+                    if m.len() > 1000 {
+                        m.remove(0);
+                    }
+                    drop(m);
+                    say("marked");
+                }
             }
             Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(_) => break,
@@ -232,7 +289,15 @@ pub fn run(args: &[String]) {
     if let Some(w) = writing {
         let _ = w.join();
     }
+    // A recording running is finished off (its file closed properly).
+    if let Some((stop, t)) = recording {
+        stop.store(true, Ordering::Release);
+        let _ = t.join();
+    }
     shared.stop.store(true, Ordering::Release);
+    if let Some(t) = timeline {
+        let _ = t.join();
+    }
     let _ = video.join();
     let _ = audio.join();
     if let Some(h) = game {

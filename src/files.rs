@@ -1010,12 +1010,28 @@ fn pin_glyph(path: &str) -> char {
     '\u{E8B7}'
 }
 
+/// Game clips' folder, while game clips are on (see `capture`).
+fn clips_folder() -> Option<String> {
+    let c = crate::config::Config::load().clips;
+    c.on.then(|| c.folder().to_string_lossy().into_owned())
+}
+
+/// A video with game clips' side file beside it (see `crate::clips::Side`).
+fn is_game_clip(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) && crate::clips::Side::path_for(p).exists()
+}
+
 fn sidebar(pins: &[String]) -> Vec<(char, String, Loc)> {
     let mut out = vec![('\u{E80F}', "Home".to_string(), Loc::Home)];
     for path in pins {
         let name = path.trim_end_matches('\\').rsplit('\\').next().unwrap_or(path).to_string();
         let name = if name.is_empty() { path.clone() } else { name };
         out.push((pin_glyph(path), name, Loc::Path(path.clone())));
+    }
+    // Game clips, a folder per game, under the pinned folders.
+    if let Some(dir) = clips_folder().filter(|d| !pins.iter().any(|p| p.eq_ignore_ascii_case(d))) {
+        out.push(('\u{E7FC}', "Clips".into(), Loc::Path(dir)));
     }
     out.push(('\u{E7F8}', "This PC".into(), filesio::this_pc()));
     let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
@@ -2368,6 +2384,9 @@ impl State {
         } else if let Some(dir) = shortcut_folder(&item.path) {
             // A shortcut to a folder opens it here.
             self.go(Loc::Path(dir));
+        } else if is_game_clip(&item.path) {
+            // A game clip opens in Clips, where it can be cut and bookmarked.
+            crate::appwin::launch(&["--clips", &item.path]);
         } else {
             open_file(self.hwnd, &item.path);
         }
