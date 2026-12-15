@@ -83,6 +83,11 @@ impl Games {
         self.known.contains(&lower) || self.roots.iter().any(|r| lower.starts_with(r.as_str()))
     }
 
+    /// Whether the program at `path` is on the "never record" list.
+    pub fn is_blocked(&self, path: &str) -> bool {
+        self.blocked.contains(&stem(path))
+    }
+
     /// How many places were found (for the log).
     pub fn summary(&self) -> String {
         format!("{} game folders, {} known games, {} added", self.roots.len(), self.known.len(), self.extra.len())

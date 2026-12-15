@@ -40,12 +40,16 @@ fn file_safe(name: &str) -> String {
     }
 }
 
-fn clip_path(shared: &Shared) -> PathBuf {
-    let game = file_safe(&shared.game_name);
+/// A new file in the game's folder, named for the game and now (and `label`, if any).
+pub(super) fn clip_path(shared: &Shared, label: &str) -> PathBuf {
+    let game = file_safe(&shared.name());
     let dir = shared.settings.folder().join(&game);
     let _ = std::fs::create_dir_all(&dir);
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let base = format!("{game} {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let mut base = format!("{game} {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    if !label.is_empty() {
+        base = format!("{base} {label}");
+    }
     let mut path = dir.join(format!("{base}.mp4"));
     let mut n = 2;
     while path.exists() {
@@ -93,7 +97,7 @@ pub fn mix(tracks: &[Vec<i16>]) -> Vec<i16> {
         .collect()
 }
 
-unsafe fn video_type(f: &Format) -> Result<IMFMediaType> {
+pub(super) unsafe fn video_type(f: &Format) -> Result<IMFMediaType> {
     let t = MFCreateMediaType()?;
     t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
     t.SetGUID(
@@ -115,7 +119,7 @@ unsafe fn video_type(f: &Format) -> Result<IMFMediaType> {
     Ok(t)
 }
 
-unsafe fn audio_types() -> Result<(IMFMediaType, IMFMediaType)> {
+pub(super) unsafe fn audio_types() -> Result<(IMFMediaType, IMFMediaType)> {
     let out = MFCreateMediaType()?;
     out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
@@ -134,7 +138,7 @@ unsafe fn audio_types() -> Result<(IMFMediaType, IMFMediaType)> {
     Ok((out, input))
 }
 
-fn bytes_of(pcm: &[i16]) -> Vec<u8> {
+pub(super) fn bytes_of(pcm: &[i16]) -> Vec<u8> {
     pcm.iter().flat_map(|s| s.to_le_bytes()).collect()
 }
 
@@ -166,7 +170,7 @@ fn write(shared: &Shared) -> Result<(PathBuf, f32)> {
     }
     streams.extend(names.iter().cloned().zip(sounds));
 
-    let path = clip_path(shared);
+    let path = clip_path(shared, "");
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 2)?;
@@ -211,11 +215,28 @@ fn write(shared: &Shared) -> Result<(PathBuf, f32)> {
         }
         sink.Finalize()?;
     }
-    // The tracks' names, in order, for the editor (and anyone curious).
-    let names: Vec<serde_json::Value> = streams.iter().map(|(n, _)| serde_json::Value::String(n.clone())).collect();
-    let side = serde_json::json!({ "game": shared.game_name, "codec": format.codec, "audio_tracks": names });
-    let _ = std::fs::write(path.with_extension("json"), serde_json::to_string_pretty(&side).unwrap_or_default());
+    let names: Vec<String> = streams.iter().map(|(n, _)| n.clone()).collect();
+    side_file(shared, &path, "clip", &format.codec, &names, t0, t_end);
     Ok((path, (t_end - t0) as f32 / SECOND as f32))
+}
+
+/// The bookmarks between `t0` and `t_end`, in seconds from `t0`.
+pub fn marks_within(marks: &[i64], t0: i64, t_end: i64) -> Vec<f64> {
+    marks.iter().filter(|&&m| m >= t0 && m <= t_end).map(|&m| ((m - t0) as f64 / SECOND as f64 * 10.0).round() / 10.0).collect()
+}
+
+/// The small file beside a clip or recording (see `crate::clips::Side`): the
+/// game, what it is, the tracks' names in order, and its bookmarks.
+pub(super) fn side_file(shared: &Shared, path: &std::path::Path, kind: &str, codec: &str, tracks: &[String], t0: i64, t_end: i64) {
+    let marks = marks_within(&shared.marks.lock().unwrap_or_else(|e| e.into_inner()), t0, t_end);
+    let side = crate::clips::Side {
+        game: shared.name(),
+        kind: kind.to_string(),
+        codec: codec.to_string(),
+        audio_tracks: tracks.to_vec(),
+        bookmarks: marks,
+    };
+    side.save(path);
 }
 
 #[cfg(test)]
@@ -247,5 +268,11 @@ mod tests {
         let m = mix(&[vec![30000, -30000], vec![10000, -10000]]);
         assert_eq!(m, vec![32767, -32768]);
         assert_eq!(file_safe("Half-Life: Alyx?"), "Half-Life  Alyx");
+    }
+
+    #[test]
+    fn bookmarks_inside_the_clip() {
+        let marks = [SECOND, 5 * SECOND, 12 * SECOND + SECOND / 4];
+        assert_eq!(marks_within(&marks, 4 * SECOND, 20 * SECOND), vec![1.0, 8.3]);
     }
 }

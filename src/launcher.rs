@@ -63,7 +63,7 @@ const AVATAR_PX: u32 = 64;
 /// Opens Cascade's settings window (listed with the apps).
 pub const SETTINGS_TARGET: &str = "cascade:settings";
 /// Cascade's own apps in Start: (name, target, the flag that starts them).
-pub const OWN_APPS: [(&str, &str, &str); 11] = [
+pub const OWN_APPS: [(&str, &str, &str); 12] = [
     ("Files", "cascade:files", "--files"),
     ("Disk Viewer", "cascade:disk", "--disk"),
     ("Calculator", "cascade:calc", "--calc"),
@@ -72,6 +72,7 @@ pub const OWN_APPS: [(&str, &str, &str); 11] = [
     ("Clock", "cascade:clock", "--clock"),
     ("Media Player", "cascade:player", "--player"),
     ("Sound Recorder", "cascade:soundrec", "--soundrec"),
+    ("Clips", "cascade:clips", "--clips"),
     ("Paint", "cascade:paint", "--paint"),
     ("Snip", "cascade:snip", "--snip"),
     ("Quick Share", "cascade:quickshare", "--quickshare-send"),
@@ -1118,7 +1119,7 @@ impl Launcher {
 
     fn icon_id<'a>(&'a self, target: &'a str) -> &'a str {
         // Cascade's own apps each have their own icon (see `appicons`).
-        const ICONS: [(&str, &str); 12] = [
+        const ICONS: [(&str, &str); 13] = [
             (SETTINGS_TARGET, "cascade-app:Cascade.Settings"),
             ("cascade:files", "cascade-app:Cascade.Files"),
             ("cascade:disk", "cascade-app:Cascade.DiskUsage"),
@@ -1128,6 +1129,7 @@ impl Launcher {
             ("cascade:clock", "cascade-app:Cascade.Clock"),
             ("cascade:player", "cascade-app:Cascade.MediaPlayer"),
             ("cascade:soundrec", "cascade-app:Cascade.SoundRecorder"),
+            ("cascade:clips", "cascade-app:Cascade.Clips"),
             ("cascade:paint", "cascade-app:Cascade.Paint"),
             ("cascade:snip", "cascade-app:Cascade.Snip"),
             ("cascade:quickshare", "cascade-app:Cascade.QuickShare"),
@@ -1803,10 +1805,30 @@ impl Launcher {
 
     pub fn on_char(&mut self, c: char) {
         match c {
-            // Ctrl+A, Ctrl+C, Ctrl+X: the search box is a plain text box too.
+            // Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V: the search box is a plain text box too.
             '\u{1}' if !self.query.is_empty() => {
                 self.all_selected = true;
                 self.dirty = true;
+            }
+            // Ctrl+V: the clipboard's text, on one line.
+            '\u{16}' => {
+                let text = crate::tools::win::clipboard_text().unwrap_or_default();
+                let line: String =
+                    text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ");
+                let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                if !line.is_empty() {
+                    self.close_popups();
+                    if self.all_selected {
+                        self.query.clear();
+                        self.caret = None;
+                        self.all_selected = false;
+                    }
+                    let at = self.caret_at();
+                    self.query.insert_str(at, &line);
+                    self.caret = Some(at + line.len());
+                    self.filter();
+                    self.dirty = true;
+                }
             }
             '\u{3}' | '\u{18}' if !self.query.is_empty() => {
                 crate::clipboard::copy(&self.query);
@@ -1881,6 +1903,12 @@ impl Launcher {
                     self.query.clear();
                     self.caret = None;
                     self.all_selected = false;
+                } else if vk == BACK && unsafe { GetKeyState(0x11) } < 0 {
+                    // Ctrl+Backspace: the word before the cursor.
+                    let at = self.caret_at();
+                    let from = word_before(&self.query, at);
+                    self.query.replace_range(from..at, "");
+                    self.caret = Some(from);
                 } else if vk == BACK {
                     let at = self.caret_at();
                     if let Some(c) = self.query[..at].chars().next_back() {

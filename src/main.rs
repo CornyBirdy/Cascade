@@ -19,6 +19,7 @@ mod bt;
 mod capture;
 mod calendar;
 mod clipboard;
+mod clips;
 mod config;
 mod deskicons;
 mod deskosd;
@@ -29,6 +30,7 @@ mod dictate;
 mod diskmap;
 mod disktree;
 mod dock;
+mod editbox;
 mod eject;
 mod drop;
 mod ducker;
@@ -342,6 +344,11 @@ fn main() {
     }
     if let Some(file) = after("--player") {
         apps::player::run(file);
+        return;
+    }
+    // Game clips' gallery and editor (a clip to open in the editor, if any).
+    if let Some(file) = after("--clips") {
+        apps::clips::run(file);
         return;
     }
     // A tool's window (see `tools::win`): the tool, then any files to start with.

@@ -1204,6 +1204,16 @@ pub fn has_thumbnail(name: &str) -> bool {
     ) || handlers(&ext).0
 }
 
+/// A file's thumbnail on its own (not through the icon threads): `px` square,
+/// premultiplied BGRA, the picture fitted inside. For one-off callers (the
+/// Clips app's gallery); call on a thread that has COM.
+pub fn thumbnail(path: &str, px: u32) -> Option<Vec<u8>> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        image(&wic, path, true, px)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,3 +1246,4 @@ mod tests {
         assert!(places(&job("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", false, true)).is_empty());
     }
 }
+

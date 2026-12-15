@@ -4,6 +4,44 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-15
+
+**Added**
+- **Game clips: record everything, or a game Cascade didn't find** (untested on Windows):
+  - **What to record**, a new choice in Settings > Apps & gaming > Game clips: **Games** (as before: games Cascade finds, recorded while their window is in front), **Fullscreen apps** (games, plus any app that fills its screen, except the desktop and ones on Never record) or **Everything** (the whole main screen all the time, the desktop included, so Alt+F10 always has the last moments, whatever you were doing). With Everything, clips go in a folder named after the app that was in front. The sound follows your Sound setting: every app as its own track (as with a game), or, with "Game and mic", all of the PC's sound as one track plus the mic.
+  - **Record this window** with **Alt+F12**: if a game wasn't found, bring its window to the front and press it. Cascade starts recording it at once and adds it to your games, so it's found next time. The notch says so ("Recording X, added to your games"), or that it's already being recorded.
+  - **Add a game that's running**: a Pick… button under More games lists the apps that are open now; pick one to add its program to your games.
+- **Game clips, phase 2: Steam-style recording** (untested on Windows):
+  - **Shortcuts you press, not type**: Settings > Apps & gaming > Game clips has a box for each shortcut. Click it, press the keys (Ctrl, Alt or Shift with any key, or an F key alone), and it's set. Esc cancels, Backspace clears it. A key that's already another clip shortcut is refused and says which.
+  - **Start and stop a recording** with **Alt+F9**: it records the game until you press it again, written to disk as it goes, so it can be as long as you like. The notch says when it starts and when it's saved.
+  - **Bookmarks** with **Alt+F11**: marks the moment on the timeline (a notch pop-up says so). Clips saved or recorded across it keep the bookmark, and Clips shows it on the clip's timeline.
+  - **A timeline on disk, as Steam's**: in the background, everything you play is also kept on disk, a minute at a time, for as long as you set (1 hour to start with; type "30 min" or "4 h", up to a day) and within a space limit (20 GB to start with). The oldest minutes go first. In Clips, the **Timeline** tab lists each play session; open one to scrub through all of it with its bookmarks, pick any part (across minutes) and save it as a clip, without re-encoding. Settings > Game clips > Timeline turns it off, sets the length and space, or deletes it. The timeline keeps the sound as one mix; clips saved with Alt+F10 and recordings still keep every app's track.
+  - **Record in the background or by hand**: in the background (as before) the last moments are always kept, ready for Alt+F10; by hand, only recordings you start, using hardly any memory.
+  - **Type the clip length**: "90", "2 min" or "1:30", from 5 seconds to 30 minutes (long ones need a bigger memory limit).
+  - **Quality presets**: the Picture section is now **Quality**, with Low (720p, 30 fps), Balanced (1080p, 60 fps), High (the game's size, 60 fps), Ultra (the game's size, 120 fps, the most detail) and Custom. Bitrate, video format, frame rate, resolution, memory and the pointer moved to a sub-page, **Advanced**; changing any of the picture ones there sets Quality to Custom.
+- **Clips, a gallery and editor for game clips** (untested on Windows): a new app (Start, Settings > Game clips > Open Clips, the notch's **Open** on a saved clip, or opening a clip in Files). The gallery shows every clip and recording as a thumbnail with its length, a red dot for recordings and its bookmark count, newest first, with a row of games to show one at a time. Open one to play it on a timeline with its bookmarks; drag the start and end handles (or press I and O) to pick a part, then **Save as new clip** or **Cut this clip** (the original goes to the Recycle Bin). Cutting copies the picture and sound as they are, from the keyframe at or before the start, so it's quick and loses no quality. Add bookmarks (M, or the button), jump between them (, and .), remove one with a right-click, rename the clip (F2), show it in its folder or delete it.
+- **Clips in Files**: with game clips on, Files' sidebar has **Clips** (your clips folder, a folder per game, with thumbnails), and opening a clip there opens it in Clips.
+
+**Changed**
+- **Controls is simpler** (untested on Windows): the notch's Calendar tab is gone (the calendar is still a card in the widgets panel, and the notch still counts down to your next event), leaving Media and Controls. Controls' quick row loses Hotspot (it's in the Wi-Fi list's buttons), and the second row (VPN, Project, Access) is hidden unless you turn on Settings > Notch > Behaviour > **More quick toggles** (`quick_more`, off).
+- **Focus is its own widget** (untested on Windows): the focus timer moved from the notch's Calendar tab to a **Focus** card in the widgets panel (start, reset, skip), and the old Timers card is now just the quick **Timer** countdown. A saved panel layout that listed `timer` keeps the quick timer; add `focus` (Settings > Widgets > Panel) to get the focus timer back. The notch still shows a running focus timer when closed.
+- **Widgets resize like Android's, and change to suit their size** (untested on Windows): the widgets panel is now a grid of cells, and in edit mode (the pencil) each card has a dot in the middle of its left and right edges, and of its top or bottom edge, whichever way the panel grows from the taskbar. Drag one and the card snaps to whole cells (the grid shows while you drag, with the size, such as 2 × 3, on the card), and the other cards move over to fill the gaps, as on an Android home screen. A card can't go smaller or bigger than makes sense for it, and no wider than the panel (two cells, or four with two columns). Each card draws itself to suit its size:
+  - **Music**: one cell is the art and play/pause; one row tall and two wide adds the title and skip buttons; two rows tall is the progress bar and controls with the visualiser under the art; taller makes the art bigger. One cell wide stacks it in a column.
+  - **Weather**: icon and temperature in one cell; the conditions and day's high and low in more room; from three rows tall the next days (a strip, then a list, taller), from a new five-day forecast.
+  - **Calendar**: one cell is today's date (with what's on it when taller); two wide and under four tall is this week as a strip of days with the picked day's events under it; four rows tall opens out to the whole month, as before.
+  - **System**: one row is the numbers (CPU, memory, graphics card, disk, network) side by side; taller adds a graph for each, as many as fit.
+  - **Notifications, Clipboard, Recent files, Storage, World clocks, Notes, Phone**: as many rows as fit (a single row is just the newest), the rest a scroll or a count away.
+  - **Focus, Timer and Recycle Bin**: a small tile with the ring and play, or the bin and its count, growing to the full card with the quick timer, or the fill bar and buttons.
+
+  A card with no size set is as big as its content, as before (a little taller, up to the next cell). Sizes are kept in the `widgets_style` setting (`media:2x3:0`, then the corner shape) and so in saved looks. The old corner-drag that scaled a card up and down is gone: a size set that way is dropped and that card is back to its own size.
+
+**Fixed**
+- **Game clips**: a recording that stopped late could hold up the next one starting (each run now has its own number).
+- **Text boxes don't flicker any more** (untested on Windows): Files' address, search and rename boxes, Notepad, the Run box, Add to Start, Bulk rename and Settings' boxes blinked whenever the window around them redrew (every animation frame, hover and keystroke), because the window painted over them and they then painted themselves back on top. Their windows now paint around them instead.
+- **Ctrl+A selects everything in a text box** (untested on Windows): in all of the boxes above and the desktop's rename box it only beeped before. **Ctrl+Backspace** deletes the word before the cursor (it typed a little box), and Ctrl+Z can bring it back. Ctrl+C, Ctrl+V, Ctrl+X and Ctrl+Z work as before.
+- **Ctrl+V pastes into Start's search** (it did nothing), and Ctrl+Backspace there deletes a word.
+- **The desktop's rename box** uses the same font as Cascade's other text boxes, at the screen's scale, instead of Windows' small old dialog font.
+
 ## 2026-12-13
 
 **Changed**

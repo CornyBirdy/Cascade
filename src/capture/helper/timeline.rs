@@ -1,0 +1,147 @@
+//! The background timeline (`clips_timeline`), as Steam's background
+//! recording: while a game plays, everything is also written to disk, a
+//! minute at a time, in a session folder of the clips folder's `.timeline`
+//! (see `crate::clips::Session`). The oldest minutes are let go once the
+//! timeline is longer than `clips_timeline_seconds` or bigger than
+//! `clips_timeline_gb`. Clips shows each session to scrub and save from.
+//!
+//! The pieces hold the picture as the encoder made it and the sound mixed
+//! (one track, so pieces always line up when a part is saved across them).
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use super::record::{fresh, newest_key, Writer, SOUND_LAG};
+use super::{now, Shared, SECOND};
+use crate::clips::{Piece, Session};
+use crate::config;
+
+/// How long each piece is (it ends on the first keyframe after this).
+const PIECE: i64 = 60 * SECOND;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The session's folder: "<game> <date and time>".
+fn session_dir(shared: &Shared) -> PathBuf {
+    let root = crate::clips::timeline_root(&shared.settings.folder());
+    if std::fs::create_dir_all(&root).is_ok() {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
+        unsafe {
+            let _ = SetFileAttributesW(&HSTRING::from(root.as_os_str()), FILE_ATTRIBUTE_HIDDEN);
+        }
+    }
+    let game: String =
+        shared.game_name.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let dir = root.join(format!(
+        "{} {:04}-{:02}-{:02} {:02}-{:02}-{:02}",
+        game.trim(),
+        t.wYear,
+        t.wMonth,
+        t.wDay,
+        t.wHour,
+        t.wMinute,
+        t.wSecond
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn run(shared: &Shared) {
+    if let Err(e) = write(shared) {
+        config::log(&format!("capture: timeline stopped ({e})"));
+    }
+}
+
+fn write(shared: &Shared) -> windows::core::Result<()> {
+    let never = AtomicBool::new(false);
+    let Some((format, t0)) = newest_key(shared, &never) else { return Ok(()) };
+    let dir = session_dir(shared);
+    let clips = shared.settings.folder();
+    let keep = shared.settings.timeline_seconds as f64;
+    let cap = shared.settings.timeline_gb as u64 * 1024 * 1024 * 1024;
+    let mut session = Session {
+        game: shared.game_name.clone(),
+        started: unix_now(),
+        codec: format.codec.clone(),
+        ..Default::default()
+    };
+    config::log(&format!("capture: timeline in {}", dir.display()));
+    let mut n = 1;
+    let mut piece = dir.join(format!("{n:04}.mp4"));
+    let mut w = Writer::open(&piece, &format, t0, 1)?;
+    // The keyframe the piece ends on, once it's come.
+    let mut closing: Option<i64> = None;
+    let mut marks = 0;
+    loop {
+        let stopping = shared.stop.load(std::sync::atomic::Ordering::Acquire);
+        if closing.is_none() {
+            let packets = fresh(shared, w.written);
+            // A minute in, the piece ends on the next keyframe (the next one starts there).
+            let cut = packets.iter().position(|p| p.key && p.time - w.t0 >= PIECE);
+            match cut {
+                Some(i) => {
+                    w.video(&packets[..i])?;
+                    closing = Some(packets[i].time);
+                }
+                None => w.video(&packets)?,
+            }
+        }
+        // The sound comes a moment late: a piece closes once its sound is in.
+        let at = now() - SOUND_LAG;
+        let close = match closing {
+            Some(k) => at >= k || stopping,
+            None => stopping,
+        };
+        if close {
+            w.sound(shared, closing.unwrap_or(w.end), true)?;
+            let start = (w.t0 - t0) as f64 / SECOND as f64;
+            let len = w.finish()?;
+            let bytes = std::fs::metadata(&piece).map(|m| m.len()).unwrap_or(0);
+            let file = piece.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            session.pieces.push(Piece { file, start, len, bytes });
+            save_marks(shared, &mut session, t0);
+            session.save(&dir);
+            crate::clips::prune(&clips, keep, cap);
+            // What pruning left (all of it gone, with a tiny limit: the folder's made again).
+            match Session::load(&dir) {
+                Some(s) => session.pieces = s.pieces,
+                None => {
+                    session.pieces.clear();
+                    let _ = std::fs::create_dir_all(&dir);
+                }
+            }
+            if stopping {
+                break;
+            }
+            let Some(k) = closing.take() else { break };
+            n += 1;
+            piece = dir.join(format!("{n:04}.mp4"));
+            w = Writer::open(&piece, &format, k, 1)?;
+            continue;
+        }
+        w.sound(shared, at, false)?;
+        // A bookmark: saved with the session straight away.
+        let count = shared.marks.lock().map(|m| m.len()).unwrap_or(0);
+        if count != marks {
+            marks = count;
+            if !session.pieces.is_empty() {
+                save_marks(shared, &mut session, t0);
+                session.save(&dir);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Ok(())
+}
+
+/// The session's bookmarks, from the helper's (in seconds from its start).
+fn save_marks(shared: &Shared, session: &mut Session, t0: i64) {
+    let marks = shared.marks.lock().unwrap_or_else(|e| e.into_inner());
+    session.bookmarks =
+        marks.iter().filter(|&&m| m >= t0).map(|&m| ((m - t0) as f64 / SECOND as f64 * 10.0).round() / 10.0).collect();
+}

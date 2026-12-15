@@ -80,6 +80,7 @@ impl Notepad {
             )
             .unwrap_or_default();
             SendMessageW(self.edit, 0x00C5, Some(WPARAM(0)), Some(LPARAM(0))); // EM_LIMITTEXT: no limit
+            crate::editbox::adopt(self.edit);
             self.theme_edit();
             self.set_font();
             self.place();

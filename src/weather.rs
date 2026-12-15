@@ -16,6 +16,18 @@ pub struct Weather {
     pub day: bool,
     pub place: String,
     pub fahrenheit: bool,
+    /// The coming days, today first (the widgets panel's forecast).
+    pub days: Vec<Day>,
+}
+
+/// One day of the forecast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Day {
+    /// 0 for Monday to 6 for Sunday.
+    pub weekday: u32,
+    pub high: f32,
+    pub low: f32,
+    pub code: u32,
 }
 
 impl Weather {
@@ -118,8 +130,9 @@ fn fetch(location: &str, fahrenheit: bool, gen: u32) -> Option<Weather> {
     let unit = if fahrenheit { "&temperature_unit=fahrenheit" } else { "" };
     let body = get_text(&format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}\
-         &current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min\
-         &timezone=auto&forecast_days=1{unit}"
+         &current=temperature_2m,weather_code,is_day\
+         &daily=temperature_2m_max,temperature_2m_min,weather_code\
+         &timezone=auto&forecast_days=5{unit}"
     ))?;
     let current = &body[body.find("\"current\":")?..];
     let daily = &body[body.find("\"daily\":")?..];
@@ -131,7 +144,45 @@ fn fetch(location: &str, fahrenheit: bool, gen: u32) -> Option<Weather> {
         low: number_after(daily, "\"temperature_2m_min\":[").unwrap_or(f32::NAN),
         place,
         fahrenheit,
+        days: forecast(daily),
     })
+}
+
+/// The days in the `daily` part of the answer: their dates, highs, lows and weather.
+fn forecast(daily: &str) -> Vec<Day> {
+    let dates = daily
+        .find("\"time\":[")
+        .map(|i| &daily[i + 8..])
+        .map(|rest| rest[..rest.find(']').unwrap_or(rest.len())].to_string())
+        .unwrap_or_default();
+    let highs = numbers_after(daily, "\"temperature_2m_max\":[");
+    let lows = numbers_after(daily, "\"temperature_2m_min\":[");
+    let codes = numbers_after(daily, "\"weather_code\":[");
+    dates
+        .split(',')
+        .enumerate()
+        .filter_map(|(i, date)| {
+            let mut part = date.trim().trim_matches('"').split('-');
+            let (y, m, d) = (part.next()?.parse().ok()?, part.next()?.parse().ok()?, part.next()?.parse().ok()?);
+            let (high, low) = (*highs.get(i)?, *lows.get(i)?);
+            if high.is_nan() || low.is_nan() {
+                return None;
+            }
+            Some(Day {
+                weekday: crate::ics::weekday(crate::ics::days_from_civil(y, m, d)),
+                high,
+                low,
+                code: codes.get(i).map_or(0, |c| *c as u32),
+            })
+        })
+        .collect()
+}
+
+/// The list of numbers after `key` (up to the closing bracket); a missing value is NaN.
+fn numbers_after(s: &str, key: &str) -> Vec<f32> {
+    let Some(i) = s.find(key) else { return Vec::new() };
+    let rest = &s[i + key.len()..];
+    rest[..rest.find(']').unwrap_or(rest.len())].split(',').map(|v| v.trim().parse().unwrap_or(f32::NAN)).collect()
 }
 
 /// Where the weather is for.
@@ -231,6 +282,18 @@ mod tests {
         assert_eq!(places[0].2, "Adelaide, South Australia, Australia");
         assert_eq!(places[1].3[3], "ZA");
         assert!(parse_places(r#"{"generationtime_ms":0.5}"#).is_empty());
+    }
+
+    #[test]
+    fn reads_the_forecast() {
+        let body = r#"{"current":{"time":"2026-12-15T10:00","temperature_2m":20.1},"daily_units":{"time":"iso8601"},"daily":{"time":["2026-12-15","2026-12-16","2026-12-17"],"temperature_2m_max":[24.1,26.0,null],"temperature_2m_min":[15.0,16.5,17.0],"weather_code":[1,61,95]}}"#;
+        let daily = &body[body.find("\"daily\":").unwrap()..];
+        let days = forecast(daily);
+        // 15 December 2026 is a Tuesday.
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0], Day { weekday: 1, high: 24.1, low: 15.0, code: 1 });
+        assert_eq!(days[1].weekday, 2);
+        assert_eq!(days[1].code, 61);
     }
 
     #[test]
