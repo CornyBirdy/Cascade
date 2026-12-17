@@ -50,6 +50,14 @@ pub struct Settings {
     pub exclude: String,
     /// `clips_mic`: the microphone as a track of its own.
     pub mic: bool,
+    /// `clips_mic_device`: which microphone (its Windows device id); empty
+    /// for Windows' default one.
+    pub mic_device: String,
+    /// `clips_sounds`: a short sound when a clip is saved, a recording
+    /// starts or stops, a bookmark is added or something goes wrong.
+    pub sounds: bool,
+    /// `clips_sounds_volume`: how loud those are (5 to 100).
+    pub sounds_volume: u32,
     /// `clips_launchers`: games installed by Steam, Epic and the like count as games.
     pub launchers: bool,
     /// `clips_games`: more programs to treat as games (exe names, comma-separated).
@@ -88,6 +96,9 @@ impl Default for Settings {
             include: String::new(),
             exclude: String::new(),
             mic: false,
+            mic_device: String::new(),
+            sounds: true,
+            sounds_volume: 60,
             launchers: true,
             games: String::new(),
             blocked: String::new(),
@@ -146,6 +157,9 @@ impl Settings {
             "clips_audio_include" => self.include = v.to_string(),
             "clips_audio_exclude" => self.exclude = v.to_string(),
             "clips_mic" => self.mic = parse_bool(v).unwrap_or(self.mic),
+            "clips_mic_device" => self.mic_device = v.to_string(),
+            "clips_sounds" => self.sounds = parse_bool(v).unwrap_or(self.sounds),
+            "clips_sounds_volume" => self.sounds_volume = num(5.0, 100.0).unwrap_or(self.sounds_volume),
             "clips_launchers" => self.launchers = parse_bool(v).unwrap_or(self.launchers),
             "clips_games" => self.games = v.to_string(),
             "clips_blocked" => self.blocked = v.to_string(),
@@ -180,6 +194,9 @@ impl Settings {
             "clips_audio_include" => self.include.clone(),
             "clips_audio_exclude" => self.exclude.clone(),
             "clips_mic" => self.mic.to_string(),
+            "clips_mic_device" => self.mic_device.clone(),
+            "clips_sounds" => self.sounds.to_string(),
+            "clips_sounds_volume" => self.sounds_volume.to_string(),
             "clips_launchers" => self.launchers.to_string(),
             "clips_games" => self.games.clone(),
             "clips_blocked" => self.blocked.clone(),

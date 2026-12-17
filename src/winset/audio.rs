@@ -40,7 +40,7 @@ unsafe fn take(p: PWSTR) -> String {
 }
 
 /// The devices for output (or `input`): (id, name).
-fn devices(input: bool) -> Vec<(String, String)> {
+pub(crate) fn devices(input: bool) -> Vec<(String, String)> {
     devices_in(flow(input), DEVICE_STATE_ACTIVE)
 }
 

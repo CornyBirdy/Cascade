@@ -21,11 +21,11 @@ pub mod player;
 pub mod soundrec;
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, UpdateWindow, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -53,6 +53,11 @@ impl Ctx {
         appwin::client(self.hwnd)
     }
 }
+
+/// A `tick_ms` of this or less: a tick every screen refresh (see `pump`),
+/// for anything that moves. A Windows timer can't go that fast: it rounds a
+/// 16 ms wait up to two of its 15.6 ms steps, about 32 a second.
+pub const FRAME: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mouse {
@@ -82,6 +87,12 @@ pub trait App {
     /// True to redraw.
     fn tick(&mut self, ctx: &Ctx) -> bool {
         false
+    }
+    /// The part of a window `w` by `h` that a tick (or the pointer, on the
+    /// app's canvas) changed, when it's less than the whole (x, y, w, h):
+    /// only that much is painted again.
+    fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+        None
     }
     /// The mouse outside any button (a canvas); true to redraw.
     fn mouse(&mut self, ev: Mouse, x: f32, y: f32, ctx: &Ctx) -> bool {
@@ -315,6 +326,8 @@ struct Host {
     kit: Kit,
     gfx: Option<Gfx>,
     timer: u32,
+    /// When the app was last ticked (the timer stands aside while `pump` ticks it).
+    last_tick: Instant,
     last_click: Option<(u32, Instant)>,
 }
 
@@ -341,7 +354,23 @@ fn paint(hwnd: HWND) {
             let _ = GetClientRect(hwnd, &mut r);
             let k = appwin::scale(hwnd);
             let (pw, ph) = (r.right - r.left, r.bottom - r.top);
-            if pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, style().window).is_ok() {
+            // Only the part that needs it (see `App::moved`): the rest of the
+            // window keeps what it shows.
+            let part = RECT {
+                left: ps.rcPaint.left.clamp(0, pw),
+                top: ps.rcPaint.top.clamp(0, ph),
+                right: ps.rcPaint.right.clamp(0, pw),
+                bottom: ps.rcPaint.bottom.clamp(0, ph),
+            };
+            let whole = part.left == 0 && part.top == 0 && part.right == pw && part.bottom == ph;
+            let began = if whole {
+                pw > 0 && ph > 0 && gfx.begin_dc(dc, pw, ph, k, style().window).is_ok()
+            } else {
+                part.right > part.left
+                    && part.bottom > part.top
+                    && gfx.begin_dc_part(dc, part, k, style().window).is_ok()
+            };
+            if began {
                 {
                     let p = gfx.painter();
                     let (w, h) = (pw as f32 / k, ph as f32 / k);
@@ -394,8 +423,12 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             appwin::redraw(hwnd);
         }
         WM_TIMER if wp.0 == 1 => {
-            if with(|h| h.app.tick(&c)) == Some(true) {
-                appwin::redraw(hwnd);
+            // At the screen's pace `pump` ticks the app; the timer only stands
+            // in when it can't (a menu or a box running its own loop, the
+            // window being moved).
+            let paced = with(|h| h.timer <= FRAME && h.last_tick.elapsed() < Duration::from_millis(10));
+            if paced == Some(false) {
+                step(hwnd);
             }
         }
         WM_MOUSEMOVE => {
@@ -405,10 +438,18 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let changed = now != h.kit.hover;
                 h.kit.hover = now;
                 let used = h.app.mouse(Mouse::Move, x, y, &c);
-                changed || used
+                // A button lighting up: the whole window; the app's canvas: what it says moved.
+                match (changed, used) {
+                    (true, _) => Some(None),
+                    (false, true) => {
+                        let (w, hh) = c.size();
+                        Some(h.app.moved(w, hh))
+                    }
+                    _ => None,
+                }
             });
-            if redraw == Some(true) {
-                appwin::redraw(hwnd);
+            if let Some(Some(part)) = redraw {
+                invalidate(hwnd, part);
             }
             let mut t = TRACKMOUSEEVENT {
                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -553,13 +594,114 @@ pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl F
     let Ok(gfx) = Gfx::new() else { return };
     let Some(hwnd) = appwin::create(class, title, w, h, Some(proc)) else { return };
     appwin::identity(hwnd, aumid);
+    // Child windows (a video, text boxes) draw themselves: painting the
+    // app never covers them, so they don't flicker or have to repaint.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        SetWindowLongW(hwnd, GWL_STYLE, (style | WS_CLIPCHILDREN.0) as i32);
+    }
     let app = make(&ctx(hwnd));
     HOST.with(|h| {
-        *h.borrow_mut() = Some(Host { app, kit: Kit::default(), gfx: Some(gfx), timer: 0, last_click: None })
+        *h.borrow_mut() = Some(Host {
+            app,
+            kit: Kit::default(),
+            gfx: Some(gfx),
+            timer: 0,
+            last_tick: Instant::now(),
+            last_click: None,
+        })
     });
     appwin::redraw(hwnd);
-    appwin::run();
+    pump(hwnd);
     HOST.with(|h| h.borrow_mut().take());
+}
+
+/// Paints `part` of the window again (x, y, w, h in logical pixels), or all of it.
+fn invalidate(hwnd: HWND, part: Option<(f32, f32, f32, f32)>) {
+    let Some((x, y, w, h)) = part else {
+        appwin::redraw(hwnd);
+        return;
+    };
+    let k = appwin::scale(hwnd);
+    // Out to whole pixels, and one more all round for smoothed edges.
+    let r = RECT {
+        left: (x * k).floor() as i32 - 1,
+        top: (y * k).floor() as i32 - 1,
+        right: ((x + w) * k).ceil() as i32 + 1,
+        bottom: ((y + h) * k).ceil() as i32 + 1,
+    };
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), Some(&r), false);
+    }
+}
+
+/// Ticks the app, and paints again what that changed.
+fn step(hwnd: HWND) {
+    let c = ctx(hwnd);
+    let moved = with(|h| {
+        h.last_tick = Instant::now();
+        if !h.app.tick(&c) {
+            return None;
+        }
+        let (w, hh) = c.size();
+        Some(h.app.moved(w, hh))
+    })
+    .flatten();
+    if let Some(part) = moved {
+        invalidate(hwnd, part);
+    }
+}
+
+/// Runs the window's messages until it's closed. While the app wants a tick
+/// every frame (`FRAME`), it gets one per screen refresh, painted at once,
+/// rather than the Windows timer's 32 or so a second; otherwise it waits for
+/// messages (and its timer) as usual.
+fn pump(hwnd: HWND) {
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::System::Threading::*;
+    unsafe {
+        let timer =
+            CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)
+                .or_else(|_| CreateWaitableTimerW(None, false, PCWSTR::null()))
+                .ok();
+        let mut m = MSG::default();
+        'run: loop {
+            let frames = with(|h| (1..=FRAME).contains(&h.app.tick_ms())).unwrap_or(false);
+            if !frames {
+                if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
+                    break;
+                }
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+                continue;
+            }
+            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                if m.message == WM_QUIT {
+                    break 'run;
+                }
+                let _ = TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            step(hwnd);
+            // Paint now, then wait for the screen's next refresh.
+            let _ = UpdateWindow(hwnd);
+            let t = Instant::now();
+            let flushed = DwmFlush().is_ok();
+            if !flushed || t.elapsed() < Duration::from_millis(1) {
+                // Nothing for Windows to put on screen: a few ms by the clock
+                // instead (woken early by any message).
+                if let Some(t) = timer {
+                    let due = -60_000i64;
+                    if SetWaitableTimer(t, &due, 0, None, None, false).is_ok() {
+                        MsgWaitForMultipleObjects(Some(&[t]), false, INFINITE, QS_ALLINPUT);
+                    }
+                }
+            }
+        }
+        if let Some(t) = timer {
+            let _ = CloseHandle(t);
+        }
+    }
 }
 
 /// A file picker for opening, run on its own thread so the window keeps drawing.

@@ -130,7 +130,8 @@ unsafe fn listen(shared: &Shared) {
         }
     }
     if s.mic {
-        if let Some(lb) = crate::recorder::open_sound(true) {
+        // The microphone picked in Clips' settings, or Windows' default one.
+        if let Some(lb) = crate::recorder::open_device(true, &s.mic_device) {
             if lb.client.Start().is_ok() {
                 sources.push(Source { track: shared.add_track("Microphone"), kind: Kind::Mic(lb) });
             }

@@ -1229,6 +1229,12 @@ impl Painter<'_> {
         self.gfx.generation
     }
 
+    /// Which render target this is, among several (with `generation`: a
+    /// bitmap made for one can't be drawn on another).
+    pub fn target_id(&self) -> usize {
+        windows::core::Interface::as_raw(self.rt) as usize
+    }
+
     /// Moves everything drawn after it by (x, y); `translate(0.0, 0.0)` undoes it.
     pub fn translate(&self, x: f32, y: f32) {
         unsafe { self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y)) };

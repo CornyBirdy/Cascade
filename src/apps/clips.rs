@@ -22,7 +22,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, Ctx, Kit, Look, Mouse};
+use super::{App, Ctx, Kit, Look, Mouse, FRAME};
 use crate::clips::{Clip, Session, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::spring::Spring;
@@ -90,6 +90,13 @@ const FADE_IN: f32 = 0.25;
 const POP: f32 = 0.35;
 /// Cards come in one after another, this far apart (the first dozen).
 const STAGGER: f32 = 0.03;
+/// How long the playhead glides to where a jump sent it, before it keeps
+/// step with the picture again.
+const HEAD_GLIDE: f32 = 0.3;
+/// While dragging along the timeline, the picture is asked for a new place
+/// at most this often: Windows' player works through every seek it's given,
+/// one after another, so one per mouse move left the picture seconds behind.
+const SCRUB_GAP: Duration = Duration::from_millis(70);
 
 /// Fast at first, settling gently (cubic ease-out).
 fn ease_out(t: f32) -> f32 {
@@ -136,6 +143,10 @@ struct Anim {
     b: Spring,
     /// The timeline's marks should be where they go now, not glide there.
     track_fresh: bool,
+    /// When the playhead was sent somewhere new (a seek): it glides there
+    /// for a moment; otherwise, while playing, it's drawn exactly where the
+    /// picture is (a spring would trail behind it).
+    head_jump: Option<Instant>,
     /// The status line coming in (the editor's) and the toast (the gallery's).
     say: Spring,
     toast: Spring,
@@ -160,6 +171,7 @@ impl Anim {
             a: px(),
             b: px(),
             track_fresh: true,
+            head_jump: None,
             say: Spring::reveal(1.0),
             toast: Spring::reveal(0.0),
             toast_text: String::new(),
@@ -214,7 +226,9 @@ impl Anim {
     /// something is still moving.
     fn step(&mut self) -> bool {
         let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(1.0 / 30.0);
+        // A late frame moves things on by its real time, up to a limit (a
+        // long stall shouldn't jump everything to the end).
+        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(1.0 / 20.0);
         self.last = now;
         for s in [
             &mut self.scene,
@@ -307,6 +321,11 @@ struct Clips {
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
+    /// Dragging along the timeline: where the picture should go next (see
+    /// `SCRUB_GAP`), when the last seek was, and whether to play on after.
+    scrub: Option<f64>,
+    last_seek: Instant,
+    resume: bool,
     /// Game clips' settings, open over the gallery (the gear).
     settings: Option<super::clipset::View>,
 }
@@ -614,6 +633,10 @@ impl Clips {
 
     fn seek(&mut self, secs: f64) {
         let s = secs.clamp(0.0, self.len.max(0.0));
+        self.last_seek = Instant::now();
+        if self.drag.is_none() {
+            self.anim.head_jump = Some(Instant::now());
+        }
         let i = self.pieces.iter().rposition(|(_, st)| *st <= s + 0.001).unwrap_or(0);
         // Another piece of a timeline: that one, played or paused as this was.
         if i != self.piece || self.mf.is_none() {
@@ -631,6 +654,19 @@ impl Clips {
             let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(((s - start) * 1e7) as i64));
         }
         self.pos = s;
+    }
+
+    /// Dragging along the timeline: the playhead follows the pointer at once,
+    /// the picture as fast as the player can keep up (see `SCRUB_GAP`).
+    fn scrub_to(&mut self, secs: f64) {
+        let s = secs.clamp(0.0, self.len.max(0.0));
+        self.pos = s;
+        if self.last_seek.elapsed() >= SCRUB_GAP {
+            self.scrub = None;
+            self.seek(s);
+        } else {
+            self.scrub = Some(s);
+        }
     }
 
     /// The bookmarks were changed in the editor: kept with the clip, or the session.
@@ -1249,7 +1285,13 @@ impl Clips {
         };
         follow(&mut an.a, to_a, drag == Some(Drag::Start));
         follow(&mut an.b, to_b, drag == Some(Drag::End));
-        follow(&mut an.head, to_head, drag.is_some());
+        // Playing, the playhead keeps step with the picture; it only glides
+        // for a moment after a jump.
+        if an.head_jump.is_some_and(|t| t.elapsed().as_secs_f32() >= HEAD_GLIDE) {
+            an.head_jump = None;
+        }
+        let live = self.playing && an.head_jump.is_none();
+        follow(&mut an.head, to_head, drag.is_some() || live);
         let (a, b, hx) = (an.a.value, an.b.value, an.head.value);
         p.rrect(tx, ty, tw, th, 6.0, st.wash(0.10));
         p.rrect(a, ty, (b - a).max(0.0), th, 6.0, st.accent.alpha(0.32));
@@ -1453,6 +1495,13 @@ impl App for Clips {
                 } else {
                     Drag::Head
                 });
+                // Held still while it's dragged, so each place shows at once;
+                // it plays on when let go.
+                self.resume = self.playing;
+                if self.playing {
+                    self.toggle();
+                }
+                self.last_seek = Instant::now() - SCRUB_GAP;
                 self.mouse(Mouse::Move, x, y, ctx);
                 true
             }
@@ -1478,10 +1527,22 @@ impl App for Clips {
                     Drag::Head => {}
                 }
                 // The picture follows (a handle shows the frame it's on).
-                self.seek(t);
+                self.scrub_to(t);
                 true
             }
-            Mouse::Up => self.drag.take().is_some(),
+            Mouse::Up => {
+                if self.drag.take().is_none() {
+                    return false;
+                }
+                // The last place it was dragged to, then on playing if it was.
+                if let Some(t) = self.scrub.take() {
+                    self.seek(t);
+                }
+                if std::mem::take(&mut self.resume) && !self.playing {
+                    self.toggle();
+                }
+                true
+            }
             // Right-click on a bookmark takes it away.
             Mouse::RightDown if on_track => {
                 let near = self.marks().into_iter().find(|&m| (x_of(m) - x).abs() <= 6.0);
@@ -1514,15 +1575,25 @@ impl App for Clips {
         self.hover_h.take().is_some()
     }
 
+    fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+        // In the editor, once it has come in, only the panel under the
+        // picture moves (the playhead, the handles, what just happened).
+        if self.settings.is_some() || self.open.is_none() || !self.anim.scene.settled() {
+            return None;
+        }
+        Some((0.0, h - PANEL - 8.0, w, PANEL + 8.0))
+    }
+
     fn tick_ms(&self) -> u32 {
         if let Some(s) = &self.settings {
-            return if s.busy() { 16 } else { 0 };
+            return if s.busy() { FRAME } else { 0 };
         }
-        // Frames while something moves; otherwise only what the page needs.
-        if self.anim.busy() {
-            16
+        // Every frame while something moves (the playhead too, while it
+        // plays); otherwise only what the page needs.
+        if self.anim.busy() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+            FRAME
         } else if self.open.is_some() {
-            80
+            250
         } else if self.status.is_some() {
             500
         } else {
@@ -1542,6 +1613,13 @@ impl App for Clips {
         if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 6) && !self.busy {
             self.status = None;
             return true;
+        }
+        // The picture catches up with a drag along the timeline.
+        if let Some(t) = self.scrub {
+            if self.last_seek.elapsed() >= SCRUB_GAP {
+                self.scrub = None;
+                self.seek(t);
+            }
         }
         let Some(mf) = self.mf.clone() else { return animated || self.status.is_some() };
         let before = (self.len, self.pos);
@@ -1778,6 +1856,9 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
             anim: Anim::new(),
             hover_h: None,
+            scrub: None,
+            last_seek: Instant::now(),
+            resume: false,
             settings: None,
         };
         app.refresh();
