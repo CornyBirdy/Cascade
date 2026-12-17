@@ -4,6 +4,15 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-17
+
+**Changed**
+- **Widgets panel edit mode, reworked** (untested on Windows):
+  - **Resize from the corners**: in edit mode each card has a bracket on its two top corners (bottom corners if the panel hangs from a top bar). Drag one and the card changes width and height together, a whole cell at a time, with the grid and the size (such as 2 × 3) showing while you drag. This replaces the separate width and height dots in the middle of the edges.
+  - **Cards only move in edit mode**: outside it, pressing and dragging a card does nothing (a click still works as a click). In edit mode, drag a card by anywhere but its buttons to move it.
+  - **Add widget and Remove**: edit mode's header has **Add widget** beside Done. It opens a sheet of every widget not on the panel (its icon, name and what it shows); pick one and it's added at the end. Each card in edit mode has a pill in its middle with its corner shape and a **Remove** (bin) button. Removing Notifications turns `widgets_notifications` off, and adding it turns it back on. Esc closes the sheet, then leaves edit mode, before it closes the panel.
+  - **Animations**: cards ease to their new size and place when resized, moved or when another card is added or removed; an added card grows in, a removed one shrinks and fades away while the rest close the gap; the panel itself grows and shrinks smoothly from the taskbar instead of jumping; the Add widget sheet fades and slides in, its tiles one after another. All of it on the same spring as panels opening. With Cascade's animations or Windows' Animation effects off, everything simply moves into place.
+
 ## 2026-12-15
 
 **Added**
