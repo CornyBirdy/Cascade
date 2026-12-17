@@ -5305,8 +5305,6 @@ impl App {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
             }
-            // Back, as in Windows' Settings: the mouse's back button,
-            // Alt+Left, or Backspace (when no text box has the keys).
             // A Bluetooth pairing's PIN, typed into the Bluetooth list.
             WM_CHAR if s.typing_pin() => {
                 s.pin_key(char::from_u32(wp.0 as u32), 0);
@@ -5316,6 +5314,8 @@ impl App {
                 s.pin_key(None, wp.0 as u32);
                 return Some(LRESULT(0));
             }
+            // Back, as in Windows' Settings: the mouse's back button,
+            // Alt+Left, or Backspace (when no text box has the keys).
             // Alt let go (after Alt+Left): not the menu.
             WM_SYSKEYUP if wp.0 == 0x12 => return Some(LRESULT(0)),
             WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
