@@ -62,7 +62,9 @@ dependencies = [
  "sha1",
  "sha2",
  "windows",
+ "windows-collections",
  "windows-core",
+ "windows-future",
  "windows-numerics",
 ]
 

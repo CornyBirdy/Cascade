@@ -1,20 +1,18 @@
 //! Devices: the mouse (primary button, pointer speed and precision, the
 //! wheel, double-click speed), the keyboard (repeat delay and rate, the
-//! text cursor's blink, access-key underlines) and paired Bluetooth devices
-//! (to remove one). As Windows' Settings > Bluetooth & devices, through the
-//! same system parameters it sets, so every app follows at once.
+//! text cursor's blink, access-key underlines). As Windows' Settings >
+//! Bluetooth & devices, through the same system parameters it sets, so every
+//! app follows at once. (Bluetooth devices are `crate::bt`'s.)
 
 use std::ffi::c_void;
 
 use windows::core::BOOL;
-use windows::Devices::Bluetooth::{BluetoothDevice, BluetoothLEDevice};
-use windows::Devices::Enumeration::DeviceInformation;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Input::KeyboardAndMouse::SwapMouseButton;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{changed, confirm, pick, set_reg_dword, set_reg_text, tell};
+use super::{pick, set_reg_dword, set_reg_text};
 use crate::config;
 
 const SAVE: SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(3); // SPIF_UPDATEINIFILE | SPIF_SENDCHANGE
@@ -76,61 +74,6 @@ fn set_precision(on: bool) {
     }
 }
 
-// ------------------------------------------------------------ bluetooth --
-
-static PAIRED: super::Slow<Vec<(String, windows::core::HSTRING)>> = super::Slow::new();
-
-/// The paired Bluetooth devices: (name, Windows' id for it).
-fn paired() -> Vec<(String, windows::core::HSTRING)> {
-    let mut out: Vec<(String, windows::core::HSTRING)> = Vec::new();
-    for sel in [
-        BluetoothDevice::GetDeviceSelectorFromPairingState(true),
-        BluetoothLEDevice::GetDeviceSelectorFromPairingState(true),
-    ] {
-        let Ok(all) = sel.and_then(|s| DeviceInformation::FindAllAsyncAqsFilter(&s)).and_then(|op| op.get()) else {
-            continue;
-        };
-        for i in 0..all.Size().unwrap_or(0) {
-            let Ok(info) = all.GetAt(i) else { continue };
-            let (Ok(name), Ok(id)) = (info.Name(), info.Id()) else { continue };
-            let name = name.to_string_lossy();
-            if !name.is_empty() && !out.iter().any(|(n, _)| *n == name) {
-                out.push((name, id));
-            }
-        }
-    }
-    out.sort_by_key(|(n, _)| n.to_lowercase());
-    out
-}
-
-fn remove_device(owner: HWND) {
-    let list = paired();
-    if list.is_empty() {
-        tell("No Bluetooth devices are paired with this PC.".into());
-        return;
-    }
-    let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
-    let Some(i) = pick(owner, &names, None) else { return };
-    let (name, id) = list[i].clone();
-    if !confirm(owner, &format!("Remove \u{201c}{name}\u{201d}? To use it again, pair it again.")) {
-        return;
-    }
-    std::thread::spawn(move || {
-        let r = DeviceInformation::CreateFromIdAsync(&id)
-            .and_then(|op| op.get())
-            .and_then(|d| d.Pairing())
-            .and_then(|p| p.UnpairAsync())
-            .and_then(|op| op.get())
-            .and_then(|r| r.Status());
-        config::log(&format!("bluetooth: removed {name}: {r:?}"));
-        PAIRED.forget();
-        if !matches!(r, Ok(s) if s.0 == 0 || s.0 == 1) {
-            crate::msg::note(format!("Windows wouldn't remove {name}"));
-        }
-        changed();
-    });
-}
-
 // -------------------------------------------------------------- the page --
 
 pub fn get(key: &str) -> Option<String> {
@@ -166,16 +109,8 @@ pub fn get(key: &str) -> Option<String> {
     })
 }
 
-pub fn desc(key: &str) -> Option<String> {
-    Some(match key {
-        "win_bt_devices" => match PAIRED.get(std::time::Duration::from_secs(5), paired).map(|l| l.len()) {
-            None => "Reading\u{2026}".into(),
-            Some(0) => "None paired yet.".into(),
-            Some(1) => "1 device paired. Pick it to remove it.".into(),
-            Some(n) => format!("{n} devices paired. Pick one to remove it."),
-        },
-        _ => return None,
-    })
+pub fn desc(_key: &str) -> Option<String> {
+    None
 }
 
 pub fn shown(_key: &str) -> Option<bool> {
@@ -246,7 +181,6 @@ pub fn action(key: &str, owner: HWND) -> Option<()> {
         "win_mouse_more" => {
             crate::shell::launch("control.exe", "main.cpl", false);
         }
-        "win_bt_devices" => remove_device(owner),
         _ => return None,
     }
     Some(())
