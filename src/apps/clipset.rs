@@ -1214,9 +1214,11 @@ fn appwin_redraw(hwnd: HWND) {
 }
 
 /// Has the running Cascade read the config file again (its game clips pick up
-/// the change at once). With no Cascade running there's nothing to tell.
+/// the change at once). With nothing running there's nothing to tell.
 fn tell_cascade() {
-    if let Some(main) = crate::helper::main_window() {
+    // Cascade, or Cascade Clips on its own (see `clipshost`).
+    let host = unsafe { FindWindowW(super::clipshost::CLASS, windows::core::PCWSTR::null()).ok() };
+    for main in [crate::helper::main_window(), host].into_iter().flatten() {
         unsafe {
             let _ = PostMessageW(Some(main), crate::msg::RELOAD, WPARAM(0), LPARAM(0));
         }

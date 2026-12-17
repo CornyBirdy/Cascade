@@ -12,6 +12,7 @@ pub mod calc;
 pub mod camera;
 pub mod clips;
 pub mod clipset;
+pub mod clipshost;
 pub mod clock;
 pub mod notepad;
 pub mod paint;

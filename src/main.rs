@@ -279,6 +279,12 @@ fn main() {
         return;
     }
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned());
+    // Cascade Clips on its own (built with the `clips-only` feature): with no
+    // arguments it runs game clips in the background, with a tray icon.
+    if cfg!(feature = "clips-only") && !args.iter().any(|a| a == "--capture" || a == "--clips") {
+        apps::clipshost::run();
+        return;
+    }
     // Snip runs in the Cascade that's running: tell it to start one.
     // Sending with Quick Share: the files after the flag.
     if let Some(i) = args.iter().position(|a| a == "--quickshare-send") {

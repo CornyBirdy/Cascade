@@ -35,6 +35,9 @@ jobs:
         run: cargo test --release
       - name: Build
         run: cargo build --release
+      # Cascade Clips on its own (see src/apps/clipshost.rs): the same code with `clips-only`.
+      - name: Build Cascade Clips
+        run: cargo build --release --features clips-only --bin cascade-clips
       # The installer carries the exe just built, so it comes after it.
       - name: Installer
         shell: pwsh
@@ -50,12 +53,14 @@ jobs:
         run: |
           "cascade.exe: {0:N0} KB" -f ((Get-Item target/release/cascade.exe).Length / 1KB)
           "CascadeSetup.exe: {0:N0} KB" -f ((Get-Item setup/target/release/CascadeSetup.exe).Length / 1KB)
+          "cascade-clips.exe: {0:N0} KB" -f ((Get-Item target/release/cascade-clips.exe).Length / 1KB)
       - uses: actions/upload-artifact@v4
         with:
           name: cascade
           path: |
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
+            target/release/cascade-clips.exe
       # The release notes are the newest section of CHANGELOG.md.
       - name: Release notes
         shell: bash
@@ -101,6 +106,7 @@ jobs:
           files: |
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
+            target/release/cascade-clips.exe
           prerelease: true
           draft: false
           make_latest: false
