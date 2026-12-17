@@ -4,6 +4,22 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-17
+
+**Added**
+- **Bluetooth without Windows' wizard** (untested on Windows): pairing, connecting and removing devices is all Cascade now.
+  - **Add device** in the notch's Bluetooth list (Controls, the chevron on the Bluetooth tile) and in Settings > Network & devices > Bluetooth & printers looks for devices nearby (headphones, speakers, mice, keyboards, controllers, phones) and lists them as they're found. Pick one to pair it. When Windows needs you to check something, Cascade asks in the notch or in Settings: a code to compare with the one the device shows (**They match** or **Cancel**), a code to type on a keyboard, or a PIN to type in. The old white Add a device wizard is gone.
+  - **Your devices** show their battery when Windows knows it (headphones and most mice and controllers), and each has a details page in the notch (the chevron on its row): status, battery, type, **Connect** or **Disconnect** for anything that plays sound, and **Remove device** (click twice). Settings' list has the same buttons on each device.
+  - The list's buttons are now **Add device** and **Bluetooth settings** (Cascade's page). **Windows quick settings** is gone.
+- **Wi-Fi without Windows' list** (untested on Windows):
+  - **Type the password in the notch**: picking a secured network Windows doesn't know opens a password box right there (with an eye to show what you typed, Ctrl+V to paste, Enter to connect, Esc to cancel). Cascade saves the network and joins it, and if the password was wrong it says so, asks again and doesn't keep the bad one.
+  - **Hidden network**: a button under the list for a network that doesn't show its name (its name, and a password unless it's open).
+  - **Network details**: the chevron on each network shows its status, signal, security, band and channel, and for the one you're on, its speed, Wi-Fi standard and access point. From there, **Disconnect**, **Connect**, or **Forget** a saved network (click twice).
+  - The list's buttons are now **Hidden network**, **Wi-Fi settings** (Cascade's page) and **Phone hotspot**. **Quick settings** (Windows') is gone.
+
+**Changed**
+- What still opens Windows' own UI from Controls, because Windows doesn't let another program do it: **Phone hotspot** (Phone Link's Instant Hotspot only starts from Windows' network list), networks that sign in with an account (802.1X "Enterprise" Wi-Fi), adding a new VPN or one that asks for its password (Windows' VPN dialer), and the Notifications tile when Cascade's taskbar is off. A Bluetooth device that pairs with a password or an address (rare) can't be paired from Cascade and says so.
+
 ## 2026-12-15
 
 **Added**

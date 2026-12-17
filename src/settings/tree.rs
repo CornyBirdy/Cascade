@@ -513,8 +513,7 @@ pub const PAGES: &[Page] = &[
     ]),
     part("pg_bluetooth", "Bluetooth & printers", "Pair devices, and printers and scanners", 0xE702, "pg_devices", &[
         "win_bt",
-        "win_bt_add",
-        "win_bt_devices",
+        "win_bt_list",
         "win_printers",
     ]),
     part("pg_mouse", "Mouse", "Speed, acceleration, scrolling, the buttons and the pointer", 0xE962, "pg_devices", &[
