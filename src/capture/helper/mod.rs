@@ -17,6 +17,8 @@ mod record;
 mod timeline;
 mod video;
 
+pub(crate) use video::out_size;
+
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +104,8 @@ pub(crate) struct Shared {
     /// How long the ring keeps, with a little over for the keyframe before it.
     pub keep: i64,
     pub cap: usize,
+    /// Whether the memory limit's been logged as what's shortening the ring.
+    pub cap_noted: AtomicBool,
     /// The game's process, or 0 for the whole screen.
     pub game_pid: u32,
     pub game_name: String,
@@ -121,18 +125,24 @@ impl Shared {
     }
 
     /// Adds a packet and lets the oldest go: past `keep`, or over the memory limit.
+    ///
+    /// The limit counts the sound too. When it's what makes room, the sound
+    /// older than the picture left is let go as well: it can't be saved
+    /// without a picture, and it would only eat the room the picture needs.
     pub fn push_video(&self, p: Packet) {
         let audio = self.tracks.lock().map(|t| t.iter().map(|t| t.bytes).sum::<usize>()).unwrap_or(0);
         let mut v = self.video.lock().unwrap_or_else(|e| e.into_inner());
         v.bytes += p.data.len();
         let newest = p.time;
         v.packets.push_back(p);
+        let mut by_limit = false;
         loop {
             let too_old = v.packets.front().is_some_and(|f| newest - f.time > self.keep);
             let too_big = v.bytes + audio > self.cap && v.packets.len() > 1;
             if !(too_old || too_big) {
                 break;
             }
+            by_limit |= too_big;
             // Drop up to the next keyframe, so the ring always starts on one.
             let Some(first) = v.packets.pop_front() else { break };
             v.bytes -= first.data.len();
@@ -140,6 +150,28 @@ impl Shared {
                 let f = v.packets.pop_front().unwrap();
                 v.bytes -= f.data.len();
             }
+        }
+        if !by_limit {
+            return;
+        }
+        let Some(oldest) = v.packets.front().map(|f| f.time) else { return };
+        drop(v);
+        if let Ok(mut tracks) = self.tracks.lock() {
+            for track in tracks.iter_mut() {
+                while track.chunks.front().is_some_and(|c| oldest - c.time > SECOND) {
+                    let c = track.chunks.pop_front().unwrap();
+                    track.bytes -= c.pcm.len() * 2;
+                }
+            }
+        }
+        // Said once: how much the limit really keeps, when that's less than asked for.
+        let kept = (newest - oldest) / SECOND;
+        if kept < self.keep / SECOND - 3 && !self.cap_noted.swap(true, Ordering::Relaxed) {
+            config::log(&format!(
+                "capture: the memory limit ({} MB) keeps only about {kept} s, less than the {} s asked for; the oldest goes first",
+                self.cap / (1024 * 1024),
+                self.keep / SECOND - 3
+            ));
         }
     }
 
@@ -199,6 +231,7 @@ pub fn run(args: &[String]) {
         marks: Mutex::new(Vec::new()),
         keep: (kept + 3) * SECOND,
         cap: settings.ram_mb as usize * 1024 * 1024,
+        cap_noted: AtomicBool::new(false),
         settings,
         game_pid: pid,
         game_name: name,

@@ -248,6 +248,76 @@ impl Settings {
     }
 }
 
+/// What the memory buffer takes a second for each sound track: 48 kHz, 16-bit stereo.
+const PCM_BYTES: f64 = 48_000.0 * 4.0;
+/// What a second of the timeline's sound takes on disk (AAC at 192 kbit/s).
+const AAC_BYTES: f64 = 24_000.0;
+
+impl Settings {
+    /// The picture as it'll be recorded from a `sw`×`sh` screen: (width,
+    /// height, fps, bytes a second of video), for the quality set now.
+    pub fn picture(&self, sw: u32, sh: u32) -> (u32, u32, u32, f64) {
+        let e = self.effective();
+        let (w, h) = crate::capture::helper::out_size(sw, sh, &e.resolution);
+        (w, h, e.fps.clamp(24, 144), e.bitrate(w, h, &e.codec) as f64 / 8.0)
+    }
+
+    /// How the quality reads in a sentence: "Balanced (1920\u{00D7}1080 at 60 fps)".
+    pub fn picture_label(&self, sw: u32, sh: u32) -> String {
+        let (w, h, fps, _) = self.picture(sw, sh);
+        let name = match self.preset.as_str() {
+            "low" => "Low",
+            "balanced" => "Balanced",
+            "high" => "High",
+            "ultra" => "Ultra",
+            _ => "your custom quality",
+        };
+        format!("{name} ({w}\u{00D7}{h} at {fps} fps)")
+    }
+
+    /// How many sound tracks are likely kept at once (the game, the
+    /// microphone, and the other apps heard; a guess to size the memory by).
+    fn tracks(&self) -> f64 {
+        1.0 + if self.mic { 1.0 } else { 0.0 } + if self.audio == "all" { 1.0 } else { 0.0 }
+    }
+
+    /// About how many seconds `ram_mb` of memory keeps (the picture and the sound).
+    pub fn memory_holds(&self, sw: u32, sh: u32) -> f64 {
+        let per_s = self.picture(sw, sh).3 + self.tracks() * PCM_BYTES;
+        self.ram_mb as f64 * 1024.0 * 1024.0 / per_s
+    }
+
+    /// About how many seconds `timeline_gb` of disk keeps.
+    pub fn disk_holds(&self, sw: u32, sh: u32) -> f64 {
+        let per_s = self.picture(sw, sh).3 + AAC_BYTES;
+        self.timeline_gb as f64 * 1024.0 * 1024.0 * 1024.0 / per_s
+    }
+
+    /// About how many bytes `secs` of timeline take on disk.
+    pub fn disk_for(&self, secs: f64, sw: u32, sh: u32) -> f64 {
+        (self.picture(sw, sh).3 + AAC_BYTES) * secs
+    }
+}
+
+/// A length for an estimate: "45 s", "13 min", "2 h 5 min", "3 days".
+pub fn about_len(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    if secs < 120.0 {
+        return format!("{} s", ((secs / 5.0).round() as u32 * 5).max(5));
+    }
+    if secs < 3600.0 {
+        return format!("{} min", (secs / 60.0).round() as u32);
+    }
+    if secs < 2.0 * 86_400.0 {
+        let m = (secs / 300.0).round() as u32 * 5;
+        return match (m / 60, m % 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        };
+    }
+    format!("{} days", (secs / 86_400.0).round() as u32)
+}
+
 /// Shortest and longest `clips_seconds` (the replay buffer is kept in
 /// memory, so long ones also need `clips_ram_mb`).
 pub const MIN_SECONDS: u32 = 5;
@@ -381,6 +451,33 @@ mod tests {
         // 1080p60 balanced HEVC: about 21 Mbps; H.264 about 30.
         assert_eq!(s.bitrate(1920, 1080, "h264") / 1_000_000, 29);
         assert!(s.bitrate(1920, 1080, "hevc") < s.bitrate(1920, 1080, "h264"));
+    }
+
+    #[test]
+    fn spaces_hold_a_length() {
+        let s = Settings::default();
+        // Balanced 1080p60 HEVC: about 2.6 MB/s of video, so 1 GB of memory
+        // (with two sound tracks at 0.19 MB/s each) holds about 6 minutes.
+        let m = s.memory_holds(1920, 1080);
+        assert!((300.0..420.0).contains(&m), "{m}");
+        // 20 GB of disk at the same: about 2 h 15 min.
+        let d = s.disk_holds(1920, 1080);
+        assert!((7500.0..8500.0).contains(&d), "{d}");
+        // A better picture holds less; double the space holds twice as much.
+        let hi = Settings { preset: "ultra".into(), ..Default::default() };
+        assert!(hi.memory_holds(2560, 1440) < m);
+        let big = Settings { ram_mb: 2048, ..Default::default() };
+        assert!((big.memory_holds(1920, 1080) / m - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn lengths_read_plainly() {
+        assert_eq!(about_len(3.0), "5 s");
+        assert_eq!(about_len(47.0), "45 s");
+        assert_eq!(about_len(400.0), "7 min");
+        assert_eq!(about_len(7600.0), "2 h 5 min");
+        assert_eq!(about_len(7200.0), "2 h");
+        assert_eq!(about_len(400_000.0), "5 days");
     }
 
     #[test]
