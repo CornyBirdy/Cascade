@@ -515,7 +515,7 @@ pub fn caption_press(hwnd: HWND, b: u8) {
 /// Cascade's apps as the taskbar knows them: (AppUserModelID, name, how
 /// it's started, Windows' stock icon for it, and a file whose icon is
 /// better where there is one: Windows' own app of the same kind).
-pub const OWN_APPS: [(&str, &str, &str, i32, &str); 16] = [
+pub const OWN_APPS: [(&str, &str, &str, i32, &str); 17] = [
     ("Cascade.Files", "Files", "--files", 3, ""),
     ("Cascade.Photos", "Photos", "--view", 72, ""),
     ("Cascade.DiskUsage", "Disk Viewer", "--disk", 8, ""),
@@ -526,6 +526,7 @@ pub const OWN_APPS: [(&str, &str, &str, i32, &str); 16] = [
     ("Cascade.MediaPlayer", "Media Player", "--player", 73, "%ProgramFiles%\\Windows Media Player\\wmplayer.exe"),
     ("Cascade.SoundRecorder", "Sound Recorder", "--soundrec", 71, ""),
     ("Cascade.Clips", "Clips", "--clips", 73, ""),
+    ("Cascade.Packages", "Packages", "--packages", 2, ""),
     ("Cascade.Paint", "Paint", "--paint", 72, "mspaint.exe"),
     ("Cascade.Snip", "Snip", "--snip", 72, ""),
     ("Cascade.QuickShare", "Quick Share", "--quickshare-send", 72, ""),

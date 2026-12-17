@@ -73,6 +73,7 @@ mod notifications;
 mod nvml;
 mod openwith;
 mod openwithhost;
+mod packages;
 mod panelinfo;
 mod pomodoro;
 mod prevpane;
@@ -227,6 +228,12 @@ pub mod msg {
     pub const PANEL_INFO: u32 = WM_APP + 59;
     /// Game clips' helper said something (a boxed `(capture::Event, String)`: the event and the game).
     pub const CAPTURE: u32 = WM_APP + 60;
+    /// Packages changed (the Packages window, see `packages::changed`): read
+    /// them again. wParam `packages::install::LET_GO`: first stop what runs
+    /// from packages, one's being updated or removed.
+    pub const PACKAGES: u32 = WM_APP + 61;
+    /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
+    pub const PACKAGE_SAID: u32 = WM_APP + 62;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -347,8 +354,22 @@ fn main() {
         return;
     }
     // Game clips' gallery and editor (a clip to open in the editor, if any).
+    // An installed package that plays Clips' role opens its own instead.
     if let Some(file) = after("--clips") {
+        if std::env::var_os(packages::GUARD).is_none() {
+            if let Some(p) = packages::role_package("clips") {
+                let from = args.iter().position(|a| a == "--clips").unwrap_or(0);
+                if p.run(&args[from..]) {
+                    return;
+                }
+            }
+        }
         apps::clips::run(file);
+        return;
+    }
+    // The Packages window (see `apps::packages`), on one package if named.
+    if let Some(id) = after("--packages") {
+        apps::packages::run(id);
         return;
     }
     // A tool's window (see `tools::win`): the tool, then any files to start with.

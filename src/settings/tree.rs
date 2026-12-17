@@ -700,6 +700,10 @@ pub const PAGES: &[Page] = &[
         "priority",
     ]),
     whole("pg_features", "Features", "Every extra, to switch on and off", 0xE734, "pg_cascade", page::FEATURES),
+    part("pg_packages", "Packages", "Optional parts of Cascade: install, update, turn on or off and remove", 0xE7B8, "pg_cascade", &[
+        "packages_open",
+        "packages_folder",
+    ]),
     part("pg_updates", "Updates", "New builds of Cascade, where they come from, and Windows Update", 0xE895, "pg_cascade", &[
         "update_check_now",
         "update_now",

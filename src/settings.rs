@@ -367,6 +367,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_preset" | "pg_clips_advanced" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_gallery" => "gallery editor trim cut clips videos recordings watch",
         "clips_timeline" | "clips_timeline_seconds" | "clips_timeline_gb" => "timeline background recording disk storage steam rewind hours",
+        "pg_packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -2481,6 +2482,14 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_cascade_files", "Cascade's files"),
             row("open_config", "Config file", "Every setting, as plain text.", Button("Open")),
             row("open_folder", "Data folder", "Config, pinned apps and logs.", Button("Open")),
+            // Packages (see `packages`): their own window does the work.
+            row("packages_open", "Packages", "", Button("Open Packages")),
+            row(
+                "packages_folder",
+                "Packages folder",
+                "Where installed packages live, a folder each. One that's off doesn't run at all.",
+                Button("Open"),
+            ),
             row(
                 "defender_exclude",
                 "Stop Windows Security deleting Cascade",
@@ -3372,6 +3381,7 @@ impl Settings {
             "screens_info" => Some(crate::mouseedge::info()),
             "resources" => Some(crate::usage::summary()),
             "start_remove_shortcut" => Some(crate::startlinks::summary()),
+            "packages_open" => Some(crate::packages::summary()),
             k if k.starts_with("win_") => crate::winset::desc(k),
             _ => None,
         };
@@ -4121,7 +4131,11 @@ impl Settings {
             }
         } else if r.key == "about" && build > 0 {
             format!("{} Build {build}.", r.desc)
-        } else if r.key == "screens_info" || r.key == "resources" || r.key == "start_remove_shortcut" {
+        } else if r.key == "screens_info"
+            || r.key == "resources"
+            || r.key == "start_remove_shortcut"
+            || r.key == "packages_open"
+        {
             self.slow_desc(r.key).unwrap_or_default()
         } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
             text

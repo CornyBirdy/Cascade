@@ -1695,7 +1695,7 @@ mod tests {
 
     #[test]
     fn advanced_settings_are_marked_and_work_one_by_one() {
-        for tool in super::super::TOOLS.iter().filter(|t| t.kind == super::super::Kind::Window) {
+        for tool in super::super::all().iter().filter(|t| t.kind == super::super::Kind::Window) {
             let Some(spec) = spec(tool.id) else { continue };
             for o in spec.advanced {
                 assert!(key_of(o).starts_with("adv_"), "{}: {}", tool.id, key_of(o));

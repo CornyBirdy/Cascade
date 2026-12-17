@@ -13,6 +13,7 @@ pub mod camera;
 pub mod clips;
 pub mod clock;
 pub mod notepad;
+pub mod packages;
 pub mod paint;
 pub mod player;
 pub mod soundrec;
