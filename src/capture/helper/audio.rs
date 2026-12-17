@@ -212,7 +212,10 @@ unsafe fn drain(shared: &Shared, src: &Source) {
         };
         // When it was heard, on the picture's clock.
         let time = if qpc_pos != 0 { qpc_pos as i64 } else { now() - frames as i64 * SECOND / rate as i64 };
-        shared.push_sound(src.track, Chunk { time, pcm: Arc::from(pcm) });
+        // On hold (another game in front): heard, and let go.
+        if !shared.held() {
+            shared.push_sound(src.track, Chunk { time: shared.on_clock(time), pcm: Arc::from(pcm) });
+        }
     }
 }
 

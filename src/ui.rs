@@ -3650,11 +3650,20 @@ impl App {
         if popups == "none" {
             return;
         }
+        // Two games open: which one a clip is of, and which is on hold.
+        let held = self.capture.held_game().map(str::to_string);
+        let of = |what: &str| match &held {
+            Some(_) => format!("{what} of {game}"),
+            None => what.to_string(),
+        };
         let note = match e {
             Event::Started { .. } if popups == "all" && self.cfg.clips.background() => {
                 let ready = crate::capture::settings::show_secs(self.cfg.clips.seconds);
                 let what = if self.cfg.clips.target == "everything" { "your screen".to_string() } else { game.clone() };
-                let text = format!("Recording {what} \u{2014} {ready} ready to save");
+                let text = match &held {
+                    Some(h) => format!("Recording {what} \u{2014} {h} on hold"),
+                    None => format!("Recording {what} \u{2014} {ready} ready to save"),
+                };
                 // Not something just asked for: it waits for Quiet hours to end.
                 if self.quiet() {
                     self.hold_line(format!("Recording {game}"));
@@ -3671,7 +3680,19 @@ impl App {
                 CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
             }
             Event::Saved { secs, path } => {
-                CapNote { kind: CapKind::Saved, text: format!("Clip saved \u{2014} {}", hms(secs)), path: Some(path), hot: false, ms: 4000 }
+                CapNote { kind: CapKind::Saved, text: format!("{} saved \u{2014} {}", of("Clip"), hms(secs)), path: Some(path), hot: false, ms: 4000 }
+            }
+            // The game on hold came back to the front (two games open).
+            Event::Back { held } if popups == "all" => {
+                let text = match held {
+                    Some(h) => format!("Recording {game} again \u{2014} {h} on hold"),
+                    None => format!("Recording {game} again"),
+                };
+                if self.quiet() {
+                    self.hold_line(format!("Recording {game}"));
+                    return;
+                }
+                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
             }
             Event::Recording => {
                 let text = format!("Recording \u{2014} {} again to stop", self.cfg.clips.record_key);
@@ -3679,7 +3700,7 @@ impl App {
             }
             Event::Recorded { secs, path } => CapNote {
                 kind: CapKind::Saved,
-                text: format!("Recording saved \u{2014} {}", hms(secs)),
+                text: format!("{} saved \u{2014} {}", of("Recording"), hms(secs)),
                 path: Some(path),
                 hot: false,
                 ms: 4500,

@@ -23,7 +23,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::encode::Encoder;
-use super::{now, say, Shared, SECOND};
+use super::{say, Shared, SECOND};
 use crate::config;
 
 /// NV12 textures handed to the encoder in turn (it may still be reading the last few).
@@ -528,7 +528,7 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
         .collect::<Result<_>>()?;
     let mut conv: Option<Convert> = None;
     let frame = SECOND / fps as i64;
-    let start = now();
+    let start = shared.clock();
     let mut next = start;
     let mut slot = 0usize;
     let mut got_first = false;
@@ -548,7 +548,12 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
             drop(v);
             shared.push_video(p);
         })?;
-        let t = now();
+        // On hold (another game in front): nothing new is taken, the clock stands still.
+        if shared.held() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            continue;
+        }
+        let t = shared.clock();
         if t < next {
             std::thread::sleep(std::time::Duration::from_micros(((next - t) / 10).clamp(500, 4000) as u64));
             continue;
