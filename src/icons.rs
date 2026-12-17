@@ -134,6 +134,9 @@ unsafe fn load(wic: Option<&IWICImagingFactory>, id: &str, own: Option<&str>) ->
     if link.target.is_none() {
         link.target = program_of_app_id(id);
     }
+    if link.target.is_none() {
+        link.target = squirrel_launcher(link.app_id.as_deref().unwrap_or(id));
+    }
     IconResult { id: id.to_string(), name, pixels, stand_in: false, link }
 }
 
@@ -171,6 +174,24 @@ fn program_of_app_id(id: &str) -> Option<String> {
         s
     };
     (!folder.is_empty()).then(|| format!("{folder}\\{path}").to_lowercase())
+}
+
+/// The launcher of a Squirrel (Electron) app from the app id it gives its
+/// Start entry, for an entry that doesn't say what it starts: Discord's
+/// `com.squirrel.Discord.Discord` is `%LOCALAPPDATA%\Discord\Update.exe`,
+/// which starts the newest `app-x.y.z\Discord.exe` (see `dock::same_install`),
+/// as Slack's `com.squirrel.slack.slack` is Slack's. Lowercased, like
+/// `link_of`'s; nothing unless that launcher is there.
+fn squirrel_launcher(id: &str) -> Option<String> {
+    let id = id.to_lowercase();
+    let aumid = id.strip_prefix("shell:appsfolder\\").unwrap_or(&id);
+    let (name, _exe) = aumid.strip_prefix("com.squirrel.")?.split_once('.')?;
+    if name.is_empty() || name.contains(['\\', '/', ':']) || name.contains("..") {
+        return None;
+    }
+    let local = std::env::var("LOCALAPPDATA").ok()?;
+    let launcher = format!("{local}\\{name}\\update.exe");
+    std::path::Path::new(&launcher).is_file().then(|| launcher.to_lowercase())
 }
 
 /// What shows while an app's real icon is stuck: the plain icon for its

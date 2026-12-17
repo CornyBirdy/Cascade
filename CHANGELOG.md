@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-17
+
+**Fixed**
+- **Discord (and other apps that update into a new folder) no longer shows twice in the dock**: an app pinned from its open window is pinned by its program's path, and Discord keeps that program in a folder named after its version (`app-1.0.9218\Discord.exe`). After an update the window ran from a new folder (`app-1.0.9219`), so it no longer matched its pin and got a second icon of its own. The dock now treats every version of a program as the same app, so the window goes back under its pin, and the pin moves to the new version by itself (on the next scan while it runs, at start-up, and when you click it) so it starts the version in use and keeps its icon once the old folder is deleted. This works for any app with version folders (Squirrel/Electron apps such as Slack, Opera's `124.0.x` folders, `v2.3` folders). Start pins of Squirrel apps (`com.squirrel.Discord.Discord` and the like) that don't say what they start now find their `Update.exe` launcher from their app id, so their windows join them too. `cascade.log` says when a pin follows an update ("dock: pin ... follows its update").
+
 ## 2026-12-15
 
 **Added**
