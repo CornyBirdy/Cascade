@@ -524,7 +524,23 @@ fn pinned_path() -> std::path::PathBuf {
 
 fn load_pinned() -> Vec<String> {
     match std::fs::read_to_string(pinned_path()) {
-        Ok(t) => t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
+        Ok(t) => {
+            let mut list: Vec<String> = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            // A program pinned by its path in a version folder that has since
+            // updated (Discord's app-1.0.x): the pin follows the newest one.
+            let mut moved = false;
+            for id in &mut list {
+                if let Some(newer) = newest_install(id) {
+                    config::log(&format!("dock: pin {id} now points at its newer install {newer}"));
+                    *id = newer;
+                    moved = true;
+                }
+            }
+            if moved {
+                let _ = std::fs::write(pinned_path(), list.join("\r\n") + "\r\n");
+            }
+            list
+        }
         Err(_) => {
             let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
             vec![format!("{windir}\\explorer.exe")]
@@ -685,6 +701,94 @@ fn same_install(target: &str, path: &str) -> bool {
     let Some(stem) = file.strip_suffix(".exe").filter(|s| s.len() >= 3) else { return false };
     let folder: String = dir.rsplit('\\').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
     folder.starts_with(stem) || (folder.len() >= 4 && stem.starts_with(&folder))
+}
+
+/// Whether `seg`, one folder of a path, is named after a version of the
+/// program in it: Discord's `app-1.0.9218` (and every Squirrel/Electron
+/// app's), Opera's `124.0.5705.42`, `v2.3`, `1.2.3-beta.1`. Lowercased.
+fn is_version_dir(seg: &str) -> bool {
+    let s = seg.strip_prefix("app-").or_else(|| seg.strip_prefix('v')).unwrap_or(seg);
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    core.contains('.')
+        && core.starts_with(|c: char| c.is_ascii_digit())
+        && core.ends_with(|c: char| c.is_ascii_digit())
+        && core.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// `path` with each folder named after a version (`is_version_dir`) as `*`,
+/// so every version of a program reads the same: Discord's
+/// `discord\app-1.0.9218\discord.exe` and, after it updates,
+/// `discord\app-1.0.9219\discord.exe` are both `discord\*\discord.exe`.
+/// The file's own name is kept. Lowercased.
+fn versionless(path: &str) -> String {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len().saturating_sub(1);
+    let parts: Vec<&str> =
+        parts.iter().enumerate().map(|(i, p)| if i > 0 && i < last && is_version_dir(p) { "*" } else { p }).collect();
+    parts.join("\\")
+}
+
+/// Whether `a` and `b` are the same program, maybe different versions of it
+/// (see `versionless`). Both lowercased.
+fn same_program(a: &str, b: &str) -> bool {
+    a == b || versionless(a) == versionless(b)
+}
+
+/// The numbers of `path`'s version folders, to tell which of two installs
+/// of a program is newer (`app-1.0.9219` beats `app-1.0.9218`, and
+/// `1.10` beats `1.9`). Lowercased.
+fn version_key(path: &str) -> Vec<Vec<u64>> {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len().saturating_sub(1);
+    parts[..last]
+        .iter()
+        .filter(|p| is_version_dir(p))
+        .map(|p| {
+            let s = p.strip_prefix("app-").or_else(|| p.strip_prefix('v')).unwrap_or(p);
+            s.split(['-', '+']).next().unwrap_or("").split('.').map(|n| n.parse().unwrap_or(0)).collect()
+        })
+        .collect()
+}
+
+/// Whether an app id is a program's path (what pinning a running app pins),
+/// not a Start entry, a shortcut or one of Cascade's own apps.
+fn is_program_path(id: &str) -> bool {
+    (id.get(1..3) == Some(":\\") || id.starts_with("\\\\")) && id.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// The newest installed version of the program at `path`, when that's not
+/// `path` itself: a program pinned from its running window is pinned by its
+/// path, and an app that updates into a new version folder (Discord's
+/// `app-1.0.9219` beside `app-1.0.9218`, which Squirrel keeps for a while,
+/// then deletes) leaves that pin starting the old version, or nothing.
+/// Looks beside the last version folder in `path` for others holding the
+/// same program.
+fn newest_install(path: &str) -> Option<String> {
+    if !is_program_path(path) {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len() - 1;
+    let k = (1..last).rev().find(|&i| is_version_dir(&parts[i].to_ascii_lowercase()))?;
+    let parent = parts[..k].join("\\");
+    let rest = parts[k + 1..].join("\\");
+    let mut best: Option<(Vec<Vec<u64>>, String)> =
+        std::path::Path::new(path).is_file().then(|| (version_key(&path.to_ascii_lowercase()), path.to_string()));
+    for e in std::fs::read_dir(&parent).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !is_version_dir(&name.to_ascii_lowercase()) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let candidate = format!("{parent}\\{name}\\{rest}");
+        if !std::path::Path::new(&candidate).is_file() {
+            continue;
+        }
+        let key = version_key(&candidate.to_ascii_lowercase());
+        if best.as_ref().is_none_or(|(b, _)| key > *b) {
+            best = Some((key, candidate));
+        }
+    }
+    best.map(|(_, p)| p).filter(|p| !p.eq_ignore_ascii_case(path))
 }
 
 /// The class of Windows' copy, move and delete progress window (the one
@@ -1662,6 +1766,9 @@ impl Dock {
                 Some(i) if self.apps[i].pinned => Some(i),
                 _ => self.pin_for(h, &id).or(exact),
             };
+            if let Some(i) = found {
+                self.follow_update(i, &id);
+            }
             match found.map(|i| &mut self.apps[i]) {
                 Some(a) => a.windows.push(h),
                 None => {
@@ -1696,10 +1803,18 @@ impl Dock {
             return None;
         }
         let path = id.to_lowercase();
-        let pins: Vec<(usize, &PinLink)> = (0..self.apps.len())
+        // A program pinned by its own path (pinned from its running window)
+        // stands for that program, whichever version of it is running now.
+        let pins: Vec<(usize, PinLink)> = (0..self.apps.len())
             .filter(|&i| self.apps[i].pinned)
-            .filter_map(|i| Some((i, self.links.get(&self.apps[i].id.to_ascii_lowercase())?)))
-            .filter(|(_, l)| l.app_id.is_some() || l.target.is_some())
+            .filter_map(|i| {
+                let pin = &self.apps[i].id;
+                let mut l = self.links.get(&pin.to_ascii_lowercase()).cloned().unwrap_or_default();
+                if l.target.is_none() && is_program_path(pin) {
+                    l.target = Some(pin.to_lowercase());
+                }
+                (l.app_id.is_some() || l.target.is_some()).then_some((i, l))
+            })
             .collect();
         if pins.is_empty() {
             return None;
@@ -1708,12 +1823,31 @@ impl Dock {
         let same_app = |i: usize, l: &PinLink| {
             app_id.as_ref().is_some_and(|w| {
                 l.app_id.as_ref() == Some(w) || self.apps[i].id.eq_ignore_ascii_case(&format!("shell:AppsFolder\\{w}"))
-            }) || l.target.as_deref() == Some(path.as_str())
+            }) || l.target.as_deref().is_some_and(|t| same_program(t, &path))
         };
         pins.iter()
             .find(|(i, l)| same_app(*i, l))
             .or_else(|| pins.iter().find(|(_, l)| l.target.as_deref().is_some_and(|t| same_install(t, &path))))
             .map(|(i, _)| *i)
+    }
+
+    /// Pin `i` was pinned by its program's path and a newer version of that
+    /// program (`id`) is running: the pin moves to it, so it starts the
+    /// version in use, and keeps its icon after the old folder is deleted.
+    fn follow_update(&mut self, i: usize, id: &str) {
+        let pin = &self.apps[i].id;
+        if !self.apps[i].pinned || !is_program_path(pin) || pin.eq_ignore_ascii_case(id) {
+            return;
+        }
+        let (old, new) = (pin.to_lowercase(), id.to_lowercase());
+        if versionless(&old) != versionless(&new) || version_key(&new) <= version_key(&old) {
+            return;
+        }
+        config::log(&format!("dock: pin {pin} follows its update to {id}"));
+        self.apps[i].id = id.to_string();
+        self.request_icon(id);
+        self.save_pinned();
+        self.dirty = true;
     }
 
     pub fn tracks(&self, h: HWND) -> bool {
@@ -2308,6 +2442,16 @@ impl Dock {
 
     /// Click on an app: launch it, focus it, minimise it or cycle its windows.
     pub fn activate(&mut self, i: usize) {
+        // A pin of a program's path in a version folder starts the newest
+        // version installed, which may have come since it was pinned.
+        if let Some(newer) =
+            self.apps.get(i).filter(|a| a.pinned && a.windows.is_empty()).and_then(|a| newest_install(&a.id))
+        {
+            config::log(&format!("dock: pin {} now points at its newer install {newer}", self.apps[i].id));
+            self.apps[i].id = newer.clone();
+            self.request_icon(&newer);
+            self.save_pinned();
+        }
         let Some(app) = self.apps.get_mut(i) else { return };
         if app.windows.is_empty() {
             shell::open(&app.id);
@@ -3432,6 +3576,54 @@ mod tests {
         // Nor anything of Windows' own, which all shares one folder.
         let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
         assert!(!same_install(&format!(r"{windir}\explorer.exe"), &format!(r"{windir}\windows\windows.exe")));
+    }
+
+    #[test]
+    fn versioned_pins_follow_updates() {
+        let old = r"c:\users\a\appdata\local\discord\app-1.0.9218\discord.exe";
+        let new = r"c:\users\a\appdata\local\discord\app-1.0.9219\discord.exe";
+        assert!(same_program(old, new));
+        assert!(version_key(new) > version_key(old));
+        assert!(version_key(r"c:\x\1.10\x.exe") > version_key(r"c:\x\1.9\x.exe"));
+        // Not another program in the same version folder.
+        assert!(!same_program(old, r"c:\users\a\appdata\local\discord\app-1.0.9219\crashpad.exe"));
+        // Nor Discord's other channels.
+        assert!(!same_program(old, r"c:\users\a\appdata\local\discordptb\app-1.0.1100\discordptb.exe"));
+        // Opera's and other version folders, with or without a prefix.
+        assert!(same_program(r"c:\p\opera\124.0.5705.42\opera.exe", r"c:\p\opera\125.0.1\opera.exe"));
+        assert!(same_program(r"c:\p\app\v2.3\app.exe", r"c:\p\app\v2.4-beta.1\app.exe"));
+        // Folders that only look a bit like versions stay as they are.
+        for seg in ["app", "x64", "2024", "win7x64", "app-", "1.", "cef.win7x64"] {
+            assert!(!is_version_dir(seg), "{seg}");
+        }
+        assert!(is_program_path(r"C:\Users\a\Discord\app-1.0\Discord.exe"));
+        assert!(!is_program_path(r"shell:AppsFolder\com.squirrel.Discord.Discord"));
+        assert!(!is_program_path("cascade-app:Cascade.Files"));
+    }
+
+    #[test]
+    fn newest_install_finds_the_updated_folder() {
+        let root = std::env::temp_dir().join(format!("cascade-dock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for v in ["app-1.0.9218", "app-1.0.9219", "app-1.0.900"] {
+            std::fs::create_dir_all(root.join(v)).unwrap();
+            std::fs::write(root.join(v).join("Discord.exe"), b"").unwrap();
+        }
+        std::fs::create_dir_all(root.join("app-1.0.9999")).unwrap(); // no Discord.exe in it
+        let base = root.to_string_lossy().replace('/', "\\");
+        // Only run where paths look like Windows' (a drive letter).
+        if is_program_path(&format!("{base}\\app-1.0.9218\\Discord.exe")) {
+            let got = newest_install(&format!("{base}\\app-1.0.9218\\Discord.exe"));
+            assert_eq!(
+                got.map(|p| p.to_lowercase()),
+                Some(format!("{base}\\app-1.0.9219\\Discord.exe").to_lowercase())
+            );
+            assert_eq!(newest_install(&format!("{base}\\app-1.0.9219\\Discord.exe")), None);
+            // The pinned folder is gone: still the newest one left.
+            let got = newest_install(&format!("{base}\\app-1.0.5\\Discord.exe"));
+            assert!(got.is_some_and(|p| p.to_lowercase().contains("app-1.0.9219")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
