@@ -639,6 +639,7 @@ fn cat_colour(c: tools::Cat) -> Color {
         tools::Cat::Audio => Color(0.93, 0.38, 0.6, 1.0),
         tools::Cat::Video => Color(0.93, 0.33, 0.3, 1.0),
         tools::Cat::Pc => Color(0.35, 0.75, 0.4, 1.0),
+        tools::Cat::Packages => Color(0.55, 0.55, 0.62, 1.0),
     }
 }
 
@@ -724,7 +725,7 @@ pub enum Target {
     ToolBack,
     /// A category on the Tools page (scrolls to it).
     ToolChip(usize),
-    /// A tool, by its place in `tools::TOOLS`: a tile, or a row while searching tools.
+    /// A tool, by its place in `tools::all()`: a tile, or a row while searching tools.
     Tool(usize),
     /// A row of the open tool's answers.
     ToolRow(usize),
@@ -939,7 +940,7 @@ pub struct Launcher {
     tool_qr: Option<(usize, Vec<bool>)>,
     /// Bumped each time a tool opens, so a late answer from a thread is dropped.
     tool_gen: u32,
-    /// The tools that match the search on the Tools page (places in `tools::TOOLS`).
+    /// The tools that match the search on the Tools page (places in `tools::all()`).
     tool_hits: Vec<usize>,
     /// The Tools section in the left column: how far it's scrolled (and
     /// where that's easing to), and where it was last drawn (layout units),
@@ -1226,7 +1227,7 @@ impl Launcher {
             } else {
                 self.tool_hits = tools::find(&self.query)
                     .into_iter()
-                    .filter_map(|t| tools::TOOLS.iter().position(|x| x.id == t.id))
+                    .filter_map(|t| tools::all().iter().position(|x| x.id == t.id))
                     .collect();
             }
             self.selected = 0;
@@ -1493,7 +1494,7 @@ impl Launcher {
         let mut y = 0.0;
         let mut cats = Vec::new();
         for c in tools::Cat::ALL {
-            let n = tools::TOOLS.iter().filter(|t| t.cat == c).count();
+            let n = tools::all().iter().filter(|t| t.cat == c).count();
             cats.push((c, y));
             y += CAT_ROW + n.div_ceil(cols) as f32 * TILE_H + 8.0;
         }
@@ -1507,7 +1508,7 @@ impl Launcher {
         let mut y = 0.0;
         let mut cats = Vec::new();
         for c in tools::Cat::ALL {
-            let n = tools::TOOLS.iter().filter(|t| t.cat == c).count();
+            let n = tools::all().iter().filter(|t| t.cat == c).count();
             cats.push((c, y));
             y += COL_CAT + n.div_ceil(cols) as f32 * COL_TILE_H + 4.0;
         }
@@ -1794,6 +1795,13 @@ impl Launcher {
     fn launch(&self, target: String) -> Action {
         if target == SETTINGS_TARGET {
             Action::Settings
+        } else if let Some(rest) = target.strip_prefix("package:") {
+            // A package's Start entry ("package:<id>:<n>"), or the Packages window ("package:").
+            match rest.rsplit_once(':') {
+                Some((id, n)) => crate::packages::open_entry(id, n.parse().unwrap_or(0)),
+                None => crate::packages::open_window(rest),
+            }
+            Action::Close
         } else if let Some((_, _, flag)) = OWN_APPS.iter().find(|a| a.1 == target) {
             record_launch(&target);
             record_pick(&self.query, &target);
@@ -1893,7 +1901,7 @@ impl Launcher {
             TAB if self.geo.show_tools && self.tool.is_none() => self.open_tools(!self.tools_page),
             ENTER if self.tool.is_some() => return self.tool_row_action(self.selected),
             ENTER if self.tools_page => {
-                let id = self.tool_hits.get(self.selected).and_then(|&i| tools::TOOLS.get(i)).map(|t| t.id)?;
+                let id = self.tool_hits.get(self.selected).and_then(|&i| tools::all().get(i)).map(|t| t.id)?;
                 return self.open_tool(id, None);
             }
             ESC if self.searching() => {
@@ -2075,7 +2083,7 @@ impl Launcher {
                 None
             }
             Target::Tool(i) => {
-                let id = tools::TOOLS.get(i)?.id;
+                let id = tools::all().get(i)?.id;
                 let from_column = !self.tools_page;
                 let action = self.open_tool(id, None);
                 // (Only an in-Start tool stays open to come back from.)
@@ -2907,7 +2915,7 @@ impl Launcher {
             if y0 + COL_CAT > top && y0 < bottom {
                 p.text(c.name(), &f.small, g.mx + 4.0, y0, w, COL_CAT - 4.0, Align::Left, Color::white(0.55));
             }
-            for (k, (i, tool)) in tools::TOOLS.iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
+            for (k, (i, tool)) in tools::all().iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
                 let (col, row) = (k % cols, k / cols);
                 let (tx, ty) = (g.mx + col as f32 * CELL_W, y0 + COL_CAT + row as f32 * COL_TILE_H);
                 if ty + COL_TILE_H < top || ty > bottom {
@@ -3116,7 +3124,7 @@ impl Launcher {
             let w = cw + 6.0;
             p.clip(g.mx - 6.0, top, w, bottom - top);
             for (n, &i) in self.tool_hits.iter().enumerate() {
-                let Some(tool) = tools::TOOLS.get(i) else { continue };
+                let Some(tool) = tools::all().get(i) else { continue };
                 let e = ease(n);
                 let y = row_at(n, e);
                 if y + RESULT_ROW < top || y > bottom {
@@ -3194,7 +3202,7 @@ impl Launcher {
             if y0 + CAT_ROW > top && y0 < bottom {
                 p.text(c.name(), &f.label, g.mx + 4.0, y0, 200.0, CAT_ROW - 6.0, Align::Left, Color::white(0.9));
             }
-            for (k, (i, tool)) in tools::TOOLS.iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
+            for (k, (i, tool)) in tools::all().iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
                 let (col, row) = (k % cols, k / cols);
                 let (tx, ty) = (g.mx + col as f32 * tw, y0 + CAT_ROW + row as f32 * TILE_H);
                 if ty + TILE_H < top || ty > bottom {

@@ -280,6 +280,12 @@ fn design(id: &str) -> Option<Design> {
             (Circle(0.64, 0.67, 0.09), w),
         ],
         // A toolbox: its lid and handle, the box, and a latch.
+        // A parcel: a box with its lid and a strip of tape down the middle.
+        "cascade.packages" => vec![
+            (Box(0.12, 0.30, 0.76, 0.58, 0.07), hex(0xC8925A)),
+            (Box(0.08, 0.20, 0.84, 0.18, 0.05), hex(0xDDA56A)),
+            (Box(0.44, 0.20, 0.12, 0.68, 0.02), hex(0x6C5CE7)),
+        ],
         "cascade.tools" => vec![
             (Line(0.38, 0.22, 0.38, 0.30, 0.06), hex(0x8D99A3)),
             (Line(0.62, 0.22, 0.62, 0.30, 0.06), hex(0x8D99A3)),

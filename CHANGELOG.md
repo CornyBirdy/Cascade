@@ -32,6 +32,13 @@ Settings > Cascade > What's new shows the latest.
   - **Add a folder** looks in any other folder of clips (one folder per game, or videos on their own).
   - The notch says how it's going ("Importing 2 of 5, Apex Legends") and when it's done ("Imported 5 clips", with **Open** to play the first), or what went wrong, as game capture's pop-ups do.
 
+- **Packages: optional parts of Cascade, each with its own program** (untested on Windows): a package is a folder in `%APPDATA%\Cascade\packages` with a `package.json` and an exe. One that's off doesn't run at all.
+  - **Packages window** (Start > Tools > Packages, Settings > Cascade > Packages, or search "packages"): a card for each package with an on/off switch, Open, Settings, Update and Remove (press Remove twice). Install one from a GitHub repo (paste `owner/repo` or a release zip's link) or **From a file…** (a zip). Update appears when the package's GitHub repo has a newer release.
+  - **Start's Tools** has a **Packages** group: each package's own cards (found by search too) and the Packages card.
+  - **Files' sidebar** shows folders packages add.
+  - **Background packages** can show notch pop-ups and hear which window is in front, through plain text lines (how to make one: `docs/packages.md`).
+  - **Clips is the first package**: it's still built into Cascade and works as before (its switch is the same Game clips setting), but an installed Clips package takes over from the built-in copy, and removing it hands back.
+
 ## 2026-12-15
 
 **Added**

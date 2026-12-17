@@ -600,6 +600,10 @@ struct App {
     /// whether that pop-up may show over a fullscreen game (or with the notch off).
     capture: crate::capture::Watch,
     cap_note: Option<CapNote>,
+    /// Host packages running now (see `packages::host`).
+    hosts: crate::packages::host::Hosts,
+    /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
+    pkg_from: Option<String>,
     cap_peek: bool,
     /// Files being dragged over a taskbar app: (taskbar, app, since when,
     /// whether its window was brought up).
@@ -1106,6 +1110,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let b = Box::from_raw(lp.0 as *mut (crate::capture::Event, String));
             let (e, game) = *b;
             with_app(move |a| a.on_capture(e, game));
+            return LRESULT(0);
+        }
+        msg::PACKAGES => {
+            let let_go = wp.0 == crate::packages::install::LET_GO;
+            with_app(move |a| a.on_packages(let_go));
+            return LRESULT(0);
+        }
+        msg::PACKAGE_SAID => {
+            let b = Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said));
+            let (id, said) = *b;
+            with_app(move |a| a.on_package_said(id, said));
             return LRESULT(0);
         }
         msg::NOTE => {
@@ -1670,6 +1685,8 @@ impl App {
             device: None,
             capture: crate::capture::Watch::new(hwnd),
             cap_note: None,
+            hosts: Default::default(),
+            pkg_from: None,
             cap_peek: false,
             drag: None,
             desks: desktops::read(),
@@ -1719,6 +1736,7 @@ impl App {
         shell::ensure_shortcuts();
         crate::winset::start();
         self.capture.configure(&self.cfg.clips);
+        self.hosts.sync();
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -3626,6 +3644,7 @@ impl App {
             _ => return,
         };
         self.cap_note = Some(note);
+        self.pkg_from = None;
         self.cap_peek = true;
         self.retarget();
         if self.fullscreen {
@@ -3663,6 +3682,7 @@ impl App {
             This::Nothing => (CapKind::Problem, "Bring a game's window to the front, then press it again".to_string()),
         };
         self.cap_note = Some(CapNote { kind, text, path: None, hot: false, ms: 3000 });
+        self.pkg_from = None;
         self.cap_peek = true;
         self.retarget();
         if self.fullscreen {
@@ -3695,6 +3715,61 @@ impl App {
         // A problem's chip opens the Import window again, not Settings.
         let path = path.or_else(|| (kind == CapKind::Problem).then(|| std::path::PathBuf::from("--clips-import")));
         self.cap_note = Some(CapNote { kind, text, path, hot: false, ms });
+        self.pkg_from = None;
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ =
+                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
+    /// Packages changed (see `packages::changed`): read them again, start or
+    /// stop host packages. `let_go`: one's being updated or removed, so stop
+    /// what runs from packages until the next change says it's done.
+    fn on_packages(&mut self, let_go: bool) {
+        crate::packages::reload();
+        crate::tools::refresh();
+        if let_go {
+            self.hosts.let_go();
+            if crate::packages::role_package("clips").is_some() {
+                self.capture.stop();
+            }
+            return;
+        }
+        // A role package's switch is a setting (Clips: `clips`).
+        self.reload_config();
+        self.hosts.sync();
+    }
+
+    /// A host package said something: a pop-up in the notch, in Clips'
+    /// frame, held during Quiet hours unless it's a result or a problem.
+    fn on_package_said(&mut self, id: String, said: crate::packages::host::Said) {
+        use crate::packages::host::Said;
+        let (kind, text, file) = match said {
+            Said::Ended(n) => {
+                self.hosts.ended(&id, n);
+                return;
+            }
+            Said::Popup { kind, text, file } => (kind, text, file),
+        };
+        let kind = match kind.as_str() {
+            "done" => CapKind::Saved,
+            "problem" => CapKind::Problem,
+            "recording" => CapKind::Recording,
+            _ => CapKind::Marked,
+        };
+        if matches!(kind, CapKind::Recording | CapKind::Marked) && self.quiet() {
+            self.hold_line(text);
+            return;
+        }
+        let ms = if kind == CapKind::Problem { 6000 } else { 4000 };
+        self.cap_note = Some(CapNote { kind, text, path: file, hot: false, ms });
+        self.pkg_from = Some(id);
         self.cap_peek = true;
         self.retarget();
         if self.fullscreen {
@@ -3709,6 +3784,15 @@ impl App {
 
     /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
     fn open_capture_note(&mut self, n: &CapNote) {
+        // A package's pop-up: its file, else the package (the Packages window for a problem).
+        if let Some(id) = self.pkg_from.take() {
+            match (&n.path, n.kind) {
+                (Some(path), _) => crate::shell::open(&path.to_string_lossy()),
+                (None, CapKind::Problem) => crate::packages::open_window(&id),
+                _ => crate::packages::open_entry(&id, 0),
+            }
+            return;
+        }
         match (n.kind, &n.path) {
             (CapKind::Import, _) => crate::clipimport::open_window(),
             (CapKind::Problem, Some(p)) if p.as_os_str() == "--clips-import" => crate::clipimport::open_window(),
@@ -4352,6 +4436,13 @@ impl App {
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
             self.capture.on_foreground(hwnd);
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid != 0 && pid != std::process::id() {
+                self.hosts.on_foreground(pid);
+            }
         }
         // A window began moving: in shell mode, it can be snapped by dragging it to an edge.
         if event == EVENT_SYSTEM_MOVESIZESTART {
@@ -5109,6 +5200,11 @@ impl App {
             }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
+            Change::Action("packages_open") => crate::packages::open_window(""),
+            Change::Action("packages_folder") => {
+                let _ = std::fs::create_dir_all(crate::packages::dir());
+                crate::appwin::launch(&["--files", &crate::packages::dir().to_string_lossy()]);
+            }
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
             Change::Action("defender_exclude") => {
                 std::thread::spawn(|| {
@@ -7640,6 +7736,13 @@ impl App {
                     p.line(x + 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
                     p.line(x - 7.0, cy + 7.0, x + 7.0, cy + 7.0, c, 1.8);
                 });
+            }
+            // A package's own news: its glyph.
+            CapKind::Marked if self.pkg_from.is_some() => {
+                let g =
+                    self.pkg_from.as_deref().and_then(crate::packages::get).map_or(crate::packages::BOX, |p| p.glyph());
+                let c = theme::accent().alpha(alpha);
+                fluent(p, &self.gfx.fonts, g, x, cy, 16.0, c, || p.circle(x, cy, 5.0, c));
             }
             CapKind::Marked => {
                 let amber = Color(1.0, 0.76, 0.2, alpha);

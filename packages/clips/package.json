@@ -1,0 +1,11 @@
+{
+  "id": "clips",
+  "name": "Clips",
+  "version": "Built in",
+  "publisher": "Cascade",
+  "description": "Save the last moments of a game, record and bookmark with hotkeys, then cut and share clips.",
+  "icon": "E714",
+  "entry": "cascade.exe",
+  "role": "clips",
+  "start": [{ "name": "Clips", "icon": "E714", "args": ["--clips"] }]
+}

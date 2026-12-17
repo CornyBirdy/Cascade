@@ -1033,6 +1033,12 @@ fn sidebar(pins: &[String]) -> Vec<(char, String, Loc)> {
     if let Some(dir) = clips_folder().filter(|d| !pins.iter().any(|p| p.eq_ignore_ascii_case(d))) {
         out.push(('\u{E7FC}', "Clips".into(), Loc::Path(dir)));
     }
+    // Folders packages add (see `packages::places`).
+    for (g, name, path) in crate::packages::places() {
+        if !pins.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+            out.push((char::from_u32(g).unwrap_or('\u{E8B7}'), name, Loc::Path(path)));
+        }
+    }
     out.push(('\u{E7F8}', "This PC".into(), filesio::this_pc()));
     let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     for i in 0..26u8 {
