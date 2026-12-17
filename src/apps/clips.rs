@@ -45,6 +45,9 @@ const VIDEO_CLICK: u32 = WM_APP + 6;
 const LOADED: u32 = WM_APP + 10;
 /// A cut finished (lparam: a boxed `Done`).
 const CUT_DONE: u32 = WM_APP + 11;
+/// Open the settings (from `--clips --settings` while Clips is open; wparam:
+/// the row of `clipset::ROWS` to show, plus one, or 0).
+const OPEN_SETTINGS: u32 = WM_APP + 12;
 
 // Buttons.
 const BACK: u32 = 1;
@@ -302,6 +305,8 @@ struct Clips {
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
+    /// Game clips' settings, open over the gallery (the gear).
+    settings: Option<super::clipset::View>,
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -360,21 +365,6 @@ fn when(t: std::time::SystemTime) -> String {
     crate::filesio::date_text(unix + 116_444_736_000_000_000)
 }
 
-/// Opens Settings > Apps & gaming > Game clips: in the running Cascade (this
-/// app is a process of its own), or in a Cascade started for it.
-fn open_clip_settings() {
-    let Some(page) = crate::settings::tree::by_key("pg_clips") else { return };
-    unsafe {
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        match FindWindowW(w!("CascadeWindow"), w!("Cascade")) {
-            Ok(main) => {
-                let _ = PostMessageW(Some(main), crate::msg::OPEN_SETTINGS_AT, WPARAM(page + 1), LPARAM(0));
-            }
-            Err(_) => crate::appwin::launch(&["--settings"]),
-        }
-    }
-}
-
 fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color) {
     if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(code)) {
         p.text(&ch.to_string(), font, x, y, size, size, Align::Center, c);
@@ -409,6 +399,40 @@ impl Clips {
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
             }
         });
+    }
+
+    /// Opens game clips' settings over the gallery (at setting `key`, if any).
+    fn open_settings(&mut self, key: Option<&str>) {
+        if self.open.is_some() {
+            self.close_editor();
+        }
+        match &mut self.settings {
+            Some(s) => s.go_to(key),
+            None => self.settings = Some(super::clipset::View::new(self.hwnd, key)),
+        }
+    }
+
+    /// The settings, once they've gone (closed with no animation, or at its end).
+    fn settings_gone(&mut self) -> bool {
+        if !self.settings.as_ref().is_some_and(|s| s.done()) {
+            return false;
+        }
+        self.settings = None;
+        self.settings_closed();
+        true
+    }
+
+    /// The settings were closed: what the gallery shows of them, read again.
+    fn settings_closed(&mut self) {
+        let s = crate::config::Config::load().clips;
+        self.keys = (s.key.clone(), s.record_key.clone());
+        self.timeline = (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb);
+        let root = s.folder();
+        if root != self.root {
+            self.root = root;
+            self.filter = None;
+        }
+        self.refresh();
     }
 
     fn shown(&self) -> Vec<usize> {
@@ -945,7 +969,7 @@ impl Clips {
                     crate::capture::settings::show_secs(secs)
                 )
             } else {
-                "The timeline is off: turn on Settings > Game clips > Keep a timeline on disk.".to_string()
+                "The timeline is off: turn on Keep a timeline on disk in Clips' settings (the gear).".to_string()
             };
             p.text_wrap(&line, &f.small, 24.0, y + 4.0, w - 48.0, 34.0, st.ink(0.65));
         } else {
@@ -1310,6 +1334,16 @@ impl Clips {
 
 impl App for Clips {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
+        // The settings, over the gallery (which fades out as they come in).
+        if let Some(t) = self.settings.as_ref().map(|s| s.shown_by()) {
+            if t < 0.999 {
+                p.faded(1.0 - t, 0.0, 0.0, w, h, || self.draw_gallery(p, f, w, h, kit));
+            }
+            if let Some(s) = &mut self.settings {
+                s.draw(p, f, w, h, kit);
+            }
+            return;
+        }
         if self.open.is_some() {
             self.draw_editor(p, f, w, h, kit);
         } else {
@@ -1337,7 +1371,13 @@ impl App for Clips {
     }
 
     fn press(&mut self, id: u32, ctx: &Ctx) {
+        if self.settings.as_mut().is_some_and(|s| s.press(id)) {
+            self.settings_gone();
+            ctx.redraw();
+            return;
+        }
         match id {
+            SETTINGS => self.open_settings(None),
             BACK => self.close_editor(),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             REFRESH => self.refresh(),
@@ -1360,7 +1400,6 @@ impl App for Clips {
                 self.reset_view();
                 self.refresh();
             }
-            SETTINGS => open_clip_settings(),
             SHOW => {
                 let dir = match &self.session {
                     Some((d, _, _)) => Some(d.as_path()),
@@ -1388,6 +1427,9 @@ impl App for Clips {
     }
 
     fn mouse(&mut self, ev: Mouse, x: f32, y: f32, ctx: &Ctx) -> bool {
+        if let Some(s) = &mut self.settings {
+            return s.mouse(ev, x, y);
+        }
         if self.open.is_none() {
             return false;
         }
@@ -1452,6 +1494,9 @@ impl App for Clips {
     }
 
     fn wheel(&mut self, delta: i32, _: &Ctx) -> bool {
+        if let Some(s) = &mut self.settings {
+            return s.wheel(delta);
+        }
         if self.open.is_some() {
             return false;
         }
@@ -1466,6 +1511,9 @@ impl App for Clips {
     }
 
     fn tick_ms(&self) -> u32 {
+        if let Some(s) = &self.settings {
+            return if s.busy() { 16 } else { 0 };
+        }
         // Frames while something moves; otherwise only what the page needs.
         if self.anim.busy() {
             16
@@ -1479,6 +1527,10 @@ impl App for Clips {
     }
 
     fn tick(&mut self, _: &Ctx) -> bool {
+        if let Some(s) = &mut self.settings {
+            let moved = s.tick();
+            return self.settings_gone() || moved;
+        }
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
         let moving = self.anim.step();
@@ -1516,6 +1568,11 @@ impl App for Clips {
     }
 
     fn key(&mut self, vk: u16, ctx: &Ctx) -> bool {
+        if let Some(s) = &mut self.settings {
+            let used = s.key(vk);
+            self.settings_gone();
+            return used;
+        }
         let key = VIRTUAL_KEY(vk);
         if self.renaming.is_some() {
             match key {
@@ -1559,6 +1616,9 @@ impl App for Clips {
     }
 
     fn char(&mut self, c: char, _: &Ctx) -> bool {
+        if self.settings.is_some() {
+            return false;
+        }
         let Some(name) = &mut self.renaming else { return false };
         if !c.is_control() && !"<>:\"/\\|?*".contains(c) && name.chars().count() < 120 {
             name.push(c);
@@ -1594,19 +1654,69 @@ impl App for Clips {
                 let done = unsafe { Box::from_raw(lp.0 as *mut Done) };
                 self.cut_done(*done);
             }
+            OPEN_SETTINGS => {
+                let key = wp.0.checked_sub(1).and_then(|i| super::clipset::ROWS.get(i)).map(|r| r.key);
+                self.open_settings(key);
+            }
             _ => return false,
         }
         true
     }
 
     fn closing(&mut self, _: &Ctx) -> bool {
+        // Text typed in the settings is kept.
+        if let Some(s) = &mut self.settings {
+            s.close();
+        }
         self.unload();
         true
     }
+
+    fn command(&mut self, id: u16, code: u16, _: &Ctx) {
+        if let Some(s) = &mut self.settings {
+            s.command(id, code);
+        }
+    }
+
+    fn edit_brush(&self) -> Option<HBRUSH> {
+        self.settings.as_ref().map(|s| s.brush())
+    }
+
+    fn restyled(&mut self, _: &Ctx) {
+        if let Some(s) = &mut self.settings {
+            s.restyled();
+        }
+    }
+
+    fn capturing(&self) -> bool {
+        self.settings.as_ref().is_some_and(|s| s.capturing())
+    }
+}
+
+/// `cascade.exe --clips --settings [key]`: game clips' settings, in the Clips
+/// that's open (brought to the front), or in a new one.
+pub fn run_settings(key: Option<String>) {
+    let row = key.as_deref().and_then(|k| super::clipset::ROWS.iter().position(|r| r.key == k));
+    unsafe {
+        if let Ok(open) = FindWindowW(w!("CascadeClips"), PCWSTR::null()) {
+            let _ = PostMessageW(Some(open), OPEN_SETTINGS, WPARAM(row.map_or(0, |i| i + 1)), LPARAM(0));
+            if IsIconic(open).as_bool() {
+                let _ = ShowWindow(open, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(open);
+            return;
+        }
+    }
+    start(None, Some(key));
 }
 
 /// `cascade.exe --clips [clip]`: the gallery, or a clip in the editor.
 pub fn run(file: Option<String>) {
+    start(file, None);
+}
+
+/// The gallery (a clip open in the editor, or the settings open at a setting).
+fn start(file: Option<String>, settings: Option<Option<String>>) {
     super::run(w!("CascadeClips"), "Clips", "Cascade.Clips", 1180, 780, |ctx| unsafe {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         let wc = WNDCLASSEXW {
@@ -1664,8 +1774,12 @@ pub fn run(file: Option<String>) {
             timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
             anim: Anim::new(),
             hover_h: None,
+            settings: None,
         };
         app.refresh();
+        if let Some(key) = settings {
+            app.open_settings(key.as_deref());
+        }
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             let path = PathBuf::from(&f);
             let clip = app.clips.iter().find(|c| c.path == path).cloned().or_else(|| {

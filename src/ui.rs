@@ -1028,25 +1028,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(path) = crate::startlinks::pick_remove(owner) {
                         with_app(|a| a.dock.set_pinned(&path, false));
                     }
-                } else if key == "clips_add_game" {
-                    // A program open now, added to game clips' games.
-                    if let Some(exe) = crate::capture::pick_running(owner) {
-                        with_app(|a| {
-                            let mut list = a.cfg.clips.games.trim().trim_end_matches(',').to_string();
-                            if !crate::capture::settings::names(&list).contains(&exe) {
-                                if !list.is_empty() {
-                                    list += ", ";
-                                }
-                                list += &exe;
-                                Config::set("clips_games", &list);
-                                a.reload_config();
-                                let cfg = &a.cfg;
-                                if let Some(s) = &mut a.settings {
-                                    s.sync_edits(&|k: &str| setting_value(cfg, k));
-                                }
-                            }
-                        });
-                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
@@ -3691,11 +3672,8 @@ impl App {
         match (n.kind, &n.path) {
             (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
             (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
-            _ => {
-                if let Some(page) = crate::settings::tree::by_key("pg_clips") {
-                    msg::post(msg::OPEN_SETTINGS_AT, page + 1, 0);
-                }
-            }
+            // A problem: game clips' settings, in Clips.
+            _ => crate::settings::open_in_clips(None),
         }
     }
 
@@ -4885,6 +4863,8 @@ impl App {
                     Some((page.parse::<usize>().ok()?, key.to_string()))
                 });
                 match at {
+                    // Game clips' settings are in Clips.
+                    Some((_, key)) if crate::settings::in_clips(&key) => crate::settings::open_in_clips(Some(&key)),
                     Some((page, key)) => {
                         self.open_settings();
                         let cfg = &self.cfg;
@@ -5040,16 +5020,6 @@ impl App {
                     }
                 }
             }
-            // Game clips' Advanced picture settings: changing one makes Quality Custom.
-            Change::Set(key @ ("clips_quality" | "clips_fps" | "clips_resolution"), v) => {
-                if self.cfg.get(key) != v {
-                    Config::set(key, &v);
-                    if self.cfg.clips.preset != "custom" {
-                        Config::set("clips_preset", "custom");
-                    }
-                    self.reload_config();
-                }
-            }
             Change::Set(key, v) => {
                 if self.cfg.get(key) != v {
                     Config::set(key, &v);
@@ -5108,7 +5078,6 @@ impl App {
             Change::Action("start_add_shortcut") => crate::startlinks::open(),
             // A menu waits for an answer: run outside the settings window's handler.
             Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
-            Change::Action("clips_add_game") => crate::winset::queue("clips_add_game"),
             Change::Action("run_open") => crate::run::open(),
             Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}
@@ -5154,9 +5123,7 @@ impl App {
                 None
             }
             WM_LBUTTONDOWN => {
-                // Clicking anywhere commits text boxes and takes focus from them
-                // (and a shortcut box stops waiting, unless it's clicked again).
-                s.cancel_capture();
+                // Clicking anywhere commits text boxes and takes focus from them.
                 let pending = s.commit_all();
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(s.hwnd));
@@ -5178,16 +5145,8 @@ impl App {
             }
             // Back, as in Windows' Settings: the mouse's back button,
             // Alt+Left, or Backspace (when no text box has the keys).
-            // A shortcut box waiting for keys takes them all (Alt and F10
-            // included, which would otherwise open the window's menu).
-            WM_KEYDOWN | WM_SYSKEYDOWN if s.capturing() => s.capture_key(wp.0 as u32, &get),
-            WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR if s.capturing() => return Some(LRESULT(0)),
-            // Alt let go just after a shortcut was taken: not the menu.
+            // Alt let go (after Alt+Left): not the menu.
             WM_SYSKEYUP if wp.0 == 0x12 => return Some(LRESULT(0)),
-            WM_KILLFOCUS | WM_ACTIVATE if s.capturing() && (m == WM_KILLFOCUS || wp.0 & 0xFFFF == 0) => {
-                s.cancel_capture();
-                return None;
-            }
             WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
                 s.back(&get);
                 return Some(LRESULT(1));

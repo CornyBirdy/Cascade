@@ -346,6 +346,11 @@ fn main() {
         apps::player::run(file);
         return;
     }
+    // Game clips' settings, in Clips (`--clips --settings [key]`: at a setting, if one's named).
+    if args.windows(2).any(|w| w[0] == "--clips" && w[1] == "--settings") {
+        apps::clips::run_settings(after("--settings").flatten());
+        return;
+    }
     // Game clips' gallery and editor (a clip to open in the editor, if any).
     if let Some(file) = after("--clips") {
         apps::clips::run(file);
