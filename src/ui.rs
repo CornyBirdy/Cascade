@@ -273,6 +273,8 @@ enum CapKind {
     RecordStart,
     /// A bookmark was added.
     Marked,
+    /// Clips being imported from Steam or Medal (see `clipimport`).
+    Import,
 }
 
 struct CapNote {
@@ -944,6 +946,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
             if let Some(r) = crate::run::on_copydata(cds) {
                 return r;
+            }
+            // The Import clips window's progress and results (see `clipimport::note`).
+            if let Some((kind, text, path, ms)) = crate::clipimport::read_note(cds) {
+                with_app(|a| a.on_import_note(kind, text, path, ms));
+                return LRESULT(1);
             }
             if cds.dwData == crate::run::COPY_PIN {
                 let path = crate::run::copied_text(cds);
@@ -3667,9 +3674,44 @@ impl App {
         self.show_peek(PeekKind::Capture);
     }
 
+    /// The Import clips window says how it's going: shown as game capture's
+    /// pop-ups are (it was asked for, so Quiet hours don't hold it).
+    fn on_import_note(
+        &mut self,
+        kind: crate::clipimport::Note,
+        text: String,
+        path: Option<std::path::PathBuf>,
+        ms: u32,
+    ) {
+        use crate::clipimport::Note;
+        if self.cfg.clips.popups == "none" && kind != Note::Problem {
+            return;
+        }
+        let kind = match kind {
+            Note::Busy => CapKind::Import,
+            Note::Done => CapKind::Saved,
+            Note::Problem => CapKind::Problem,
+        };
+        // A problem's chip opens the Import window again, not Settings.
+        let path = path.or_else(|| (kind == CapKind::Problem).then(|| std::path::PathBuf::from("--clips-import")));
+        self.cap_note = Some(CapNote { kind, text, path, hot: false, ms });
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ =
+                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
     /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
     fn open_capture_note(&mut self, n: &CapNote) {
         match (n.kind, &n.path) {
+            (CapKind::Import, _) => crate::clipimport::open_window(),
+            (CapKind::Problem, Some(p)) if p.as_os_str() == "--clips-import" => crate::clipimport::open_window(),
             (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
             (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
             // A problem: game clips' settings, in Clips.
@@ -7589,6 +7631,16 @@ impl App {
                 p.stroke_circle(x, cy, 8.0, Color(1.0, 0.27, 0.23, alpha), 1.6);
                 p.circle(x, cy, 4.5, Color(1.0, 0.27, 0.23, alpha));
             }
+            // An arrow down into a tray: coming in.
+            CapKind::Import => {
+                let c = theme::accent().alpha(alpha);
+                fluent(p, &self.gfx.fonts, 0xE896, x, cy, 16.0, c, || {
+                    p.line(x, cy - 7.0, x, cy + 3.0, c, 1.8);
+                    p.line(x - 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
+                    p.line(x + 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
+                    p.line(x - 7.0, cy + 7.0, x + 7.0, cy + 7.0, c, 1.8);
+                });
+            }
             CapKind::Marked => {
                 let amber = Color(1.0, 0.76, 0.2, alpha);
                 fluent(p, &self.gfx.fonts, 0xE7C1, x, cy, 16.0, amber, || {
@@ -7600,6 +7652,7 @@ impl App {
         let fonts = &self.gfx.fonts;
         let action = match n.kind {
             CapKind::Saved if n.path.is_some() => Some("Open"),
+            CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
             CapKind::Problem => Some("Settings"),
             _ => None,
         };

@@ -19,6 +19,7 @@ mod bt;
 mod capture;
 mod calendar;
 mod clipboard;
+mod clipimport;
 mod clips;
 mod config;
 mod deskicons;
@@ -39,6 +40,7 @@ mod emoji;
 mod fileindex;
 mod files;
 mod filesio;
+mod fmp4;
 mod gfx;
 mod glass;
 mod glassmath;
@@ -349,6 +351,11 @@ fn main() {
     // Game clips' settings, in Clips (`--clips --settings [key]`: at a setting, if one's named).
     if args.windows(2).any(|w| w[0] == "--clips" && w[1] == "--settings") {
         apps::clips::run_settings(after("--settings").flatten());
+        return;
+    }
+    // Importing clips from Steam's game recording and Medal (see `clipimport`).
+    if args.iter().any(|a| a == "--clips-import") {
+        apps::clipimport::run();
         return;
     }
     // Game clips' gallery and editor (a clip to open in the editor, if any).

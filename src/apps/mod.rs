@@ -10,6 +10,7 @@
 
 pub mod calc;
 pub mod camera;
+pub mod clipimport;
 pub mod clips;
 pub mod clipset;
 pub mod clock;
