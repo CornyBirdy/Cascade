@@ -167,7 +167,7 @@ pub mod msg {
     pub const DESKTOPS: u32 = WM_APP + 28;
     /// Wi-Fi networks in range (a boxed `wifi::Report`).
     pub const WIFI: u32 = WM_APP + 29;
-    /// Paired Bluetooth devices (a boxed `bt::Report`).
+    /// Bluetooth changed (no payload; read it with `bt::report`).
     pub const BLUETOOTH: u32 = WM_APP + 30;
     /// Cascade started late with Windows (see `shell::hint_late_autostart`).
     pub const AUTOSTART: u32 = WM_APP + 31;

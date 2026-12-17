@@ -470,6 +470,13 @@ fn searchable(s: usize) -> Vec<Row> {
     for r in rows(s) {
         match r.ctl {
             Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Looks(_) | Ctl::Links(_) => {}
+            // The Bluetooth list is found as a link to its page.
+            Ctl::Devices => out.push(row(
+                r.key,
+                "Add or remove Bluetooth devices",
+                "Pair, connect, disconnect or remove headphones, mice, controllers and phones.",
+                Ctl::Open(tree::BLUETOOTH),
+            )),
             Ctl::Cards(Shelf::Motion) => {
                 out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
             }
@@ -606,6 +613,9 @@ enum Ctl {
     /// Opens another page (see `tree`): the whole card is the button, with
     /// the page's icon before its name and a chevron after.
     Open(usize),
+    /// Bluetooth: Add device (looking nearby, pairing with Cascade's own
+    /// prompts) and the paired devices, to connect, disconnect or remove.
+    Devices,
 }
 
 /// Which cards a `Ctl::Cards` row shows.
@@ -650,7 +660,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) => 200.0,
+        Ctl::Preview(_) | Ctl::Devices => 200.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -1983,8 +1993,7 @@ fn rows(section: usize) -> Vec<Row> {
         page::DEVICES => vec![
             heading("h_bt", "Bluetooth"),
             row("win_bt", "Bluetooth", "", Toggle),
-            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
-            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
+            row("win_bt_list", "", "", Devices),
             row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
             heading("h_mouse", "Mouse"),
             row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
@@ -2799,6 +2808,131 @@ enum Hit {
     SetupBack,
     SetupSkip,
     SetupNext,
+    /// A button in the Bluetooth list: row, which.
+    Dev(usize, DevPart),
+}
+
+/// The buttons of the Bluetooth list (`Ctl::Devices`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DevPart {
+    /// Add device, or Stop looking.
+    Search,
+    /// Pair a device found nearby.
+    Pair(usize),
+    /// The pairing question's Pair and Cancel.
+    Yes,
+    No,
+    /// A paired device's Connect or Disconnect, and Remove.
+    Connect(usize),
+    Remove(usize),
+}
+
+/// A part of the Bluetooth list, top to bottom.
+#[derive(Clone, Copy, PartialEq)]
+enum DevBlock {
+    Add,
+    Label(&'static str),
+    Looking,
+    Found(usize),
+    Prompt,
+    Note,
+    Paired(usize),
+    NonePaired,
+}
+
+impl DevBlock {
+    fn h(self) -> f32 {
+        match self {
+            DevBlock::Add | DevBlock::Paired(_) => 68.0,
+            DevBlock::Label(_) => 36.0,
+            DevBlock::Looking | DevBlock::NonePaired => 52.0,
+            DevBlock::Found(_) => 60.0,
+            DevBlock::Prompt => 112.0,
+            DevBlock::Note => 30.0,
+        }
+    }
+}
+
+/// A button of the Bluetooth list: what it does, where (x, y, w, h), its label.
+type DevButton = (DevPart, (f32, f32, f32, f32), String);
+
+/// The gap between the Bluetooth list's cards.
+const DEV_GAP: f32 = 4.0;
+
+/// What the Bluetooth list shows, in order.
+fn dev_blocks(r: &crate::bt::Report) -> Vec<DevBlock> {
+    let mut out = vec![DevBlock::Add];
+    if r.prompt.is_some() {
+        out.push(DevBlock::Prompt);
+    }
+    if r.note.is_some() {
+        out.push(DevBlock::Note);
+    }
+    if r.searching || !r.found.is_empty() {
+        out.push(DevBlock::Label("Nearby"));
+        out.extend((0..r.found.len()).map(DevBlock::Found));
+        if r.searching {
+            out.push(DevBlock::Looking);
+        }
+    }
+    out.push(DevBlock::Label("Your devices"));
+    if r.devices.is_empty() {
+        out.push(DevBlock::NonePaired);
+    }
+    out.extend((0..r.devices.len()).map(DevBlock::Paired));
+    out
+}
+
+/// The buttons of a block that's at (x, y), `w` wide: what, where, and its label.
+fn dev_buttons(
+    b: DevBlock,
+    r: &crate::bt::Report,
+    remove_armed: Option<&str>,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> Vec<DevButton> {
+    let h = b.h();
+    let bw = 120.0;
+    let right = |k: f32| (x + w - 16.0 - (k + 1.0) * bw - k * 8.0, y + (h - 32.0) / 2.0, bw, 32.0);
+    match b {
+        DevBlock::Add => {
+            let label = if r.searching { "Stop looking" } else { "Add device" };
+            vec![(DevPart::Search, right(0.0), label.into())]
+        }
+        DevBlock::Found(k) => {
+            let label = match &r.pairing {
+                Some(id) if r.found.get(k).is_some_and(|f| &f.id == id) => "Pairing\u{2026}",
+                _ => "Pair",
+            };
+            vec![(DevPart::Pair(k), right(0.0), label.into())]
+        }
+        DevBlock::Prompt => {
+            let y = y + h - 48.0;
+            let at = |k: f32| (x + w - 16.0 - (k + 1.0) * bw - k * 8.0, y, bw, 32.0);
+            let yes = match r.prompt.as_ref().map(|p| &p.ask) {
+                Some(crate::bt::Ask::TypeThere(_)) => None,
+                Some(crate::bt::Ask::Compare(_)) => Some("They match"),
+                _ => Some("Pair"),
+            };
+            let mut out = vec![(DevPart::No, at(0.0), "Cancel".to_string())];
+            if let Some(yes) = yes {
+                out.push((DevPart::Yes, at(1.0), yes.to_string()));
+            }
+            out
+        }
+        DevBlock::Paired(k) => {
+            let Some(d) = r.devices.get(k) else { return Vec::new() };
+            let armed = remove_armed == Some(d.id.as_str());
+            let mut out = vec![(DevPart::Remove(k), right(0.0), if armed { "Remove?" } else { "Remove" }.to_string())];
+            if d.audio {
+                let label = if d.connected { "Disconnect" } else { "Connect" };
+                out.push((DevPart::Connect(k), right(1.0), label.into()));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 thread_local! {
@@ -2947,6 +3081,10 @@ pub struct Settings {
     slides: RefCell<HashMap<&'static str, (f32, f32)>>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
+    /// The PIN being typed for a Bluetooth pairing that asks for one.
+    bt_pin: String,
+    /// The paired device whose Remove was clicked once (a second click removes it).
+    bt_remove: Option<String>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
@@ -3037,6 +3175,217 @@ impl Settings {
             }
             self.leave_search();
             self.go_to(tree::page_for(section));
+        }
+    }
+
+    /// Bluetooth's devices changed: the Bluetooth page's list is laid out again.
+    pub fn devices_changed(&mut self) {
+        if self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            if self.typing_pin() {
+                // The PIN is typed straight into the list: keys come here, not to a text box
+                // (unless the pairing was started from the notch, which then has them).
+                unsafe {
+                    if GetForegroundWindow() == self.hwnd {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+                    }
+                }
+            } else {
+                self.bt_pin.clear();
+            }
+            self.fit.borrow_mut().section = None;
+            self.invalidate();
+        }
+    }
+
+    /// A button in the Bluetooth list was pressed.
+    fn dev_press(&mut self, part: DevPart) {
+        use crate::bt::{send, Cmd};
+        let rep = crate::bt::report();
+        if !matches!(part, DevPart::Remove(_)) {
+            self.bt_remove = None;
+        }
+        match part {
+            DevPart::Search => send(Cmd::Search(!rep.searching)),
+            DevPart::Pair(k) => {
+                if let (Some(f), None) = (rep.found.get(k), &rep.pairing) {
+                    self.bt_pin.clear();
+                    send(Cmd::Pair(f.id.clone()));
+                }
+            }
+            DevPart::Yes => {
+                let pin = match rep.prompt.as_ref().map(|p| &p.ask) {
+                    Some(crate::bt::Ask::TypeHere) if self.bt_pin.is_empty() => return,
+                    Some(crate::bt::Ask::TypeHere) => self.bt_pin.clone(),
+                    _ => String::new(),
+                };
+                send(Cmd::Answer(Some(pin)));
+            }
+            DevPart::No => send(Cmd::Answer(None)),
+            DevPart::Connect(k) => {
+                if let Some(d) = rep.devices.get(k) {
+                    send(Cmd::Set(d.name.clone(), !d.connected));
+                }
+            }
+            DevPart::Remove(k) => {
+                if let Some(d) = rep.devices.get(k) {
+                    if self.bt_remove.as_deref() == Some(d.id.as_str()) {
+                        self.bt_remove = None;
+                        send(Cmd::Remove(d.id.clone()));
+                    } else {
+                        self.bt_remove = Some(d.id.clone());
+                    }
+                }
+            }
+        }
+        self.fit.borrow_mut().section = None;
+        self.invalidate();
+    }
+
+    /// A Bluetooth pairing wants a PIN typed here (keys go to it, not Back).
+    pub fn typing_pin(&self) -> bool {
+        self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices))
+            && matches!(crate::bt::report().prompt.map(|p| p.ask), Some(crate::bt::Ask::TypeHere))
+    }
+
+    /// A key for the PIN: a letter or digit, Backspace, Enter (pair) or Escape (cancel).
+    pub fn pin_key(&mut self, ch: Option<char>, vk: u32) {
+        match (ch, vk) {
+            (Some(c), _) if c.is_ascii_alphanumeric() && self.bt_pin.len() < 16 => self.bt_pin.push(c),
+            (None, 0x08) => {
+                self.bt_pin.pop();
+            }
+            (None, 0x0D) => self.dev_press(DevPart::Yes),
+            (None, 0x1B) => self.dev_press(DevPart::No),
+            _ => return,
+        }
+        self.invalidate();
+    }
+
+    /// Draws the Bluetooth list in `area`.
+    fn paint_devices(&self, p: &Painter, f: &Fonts, i: usize, area: (f32, f32, f32, f32)) {
+        use crate::bt::Ask;
+        crate::bt::refresh();
+        let rep = crate::bt::report();
+        let (x, w) = (area.0, area.2);
+        let mut y = area.1;
+        let white = Color::white(0.95);
+        let dim = Color::white(0.6);
+        let accent = theme::accent();
+        for b in dev_blocks(&rep) {
+            let h = b.h();
+            let lit = |part: DevPart| self.glow(Hit::Dev(i, part));
+            match b {
+                DevBlock::Label(t) => {
+                    p.text(t, &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                DevBlock::Note => {
+                    let note = rep.note.as_deref().unwrap_or("");
+                    p.text(note, &f.small, x + 4.0, y, w - 8.0, h, Align::Left, dim);
+                }
+                _ => {
+                    self.card(p, x, y, w, h, 6.0, 0.0);
+                    if !theme::layers() {
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+                    }
+                }
+            }
+            let text_w = w - 18.0 - 52.0 - 2.0 * 128.0 - 16.0;
+            let line2 = |p: &Painter, title: &str, sub: &str, c: Color| {
+                p.text(title, &f.body, x + 56.0, y + 14.0, text_w, 20.0, Align::Left, white);
+                p.text(sub, &f.small, x + 56.0, y + 35.0, text_w, 18.0, Align::Left, c);
+            };
+            match b {
+                DevBlock::Add => {
+                    crate::ui::fluent(p, f, 0xE710, x + 30.0, y + h / 2.0, 16.0, white, || {
+                        p.line(x + 22.0, y + h / 2.0, x + 38.0, y + h / 2.0, white, 1.5);
+                        p.line(x + 30.0, y + h / 2.0 - 8.0, x + 30.0, y + h / 2.0 + 8.0, white, 1.5);
+                    });
+                    let sub = if rep.searching {
+                        "Looking nearby. Put the device in pairing mode, then pick it below."
+                    } else {
+                        "Headphones, speakers, mice, keyboards, controllers and phones."
+                    };
+                    line2(p, "Add a device", sub, dim);
+                }
+                DevBlock::Looking => {
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0.0, |d| d.as_secs_f32() % 60.0);
+                    // Three dots, one lit after another: still looking.
+                    for k in 0..3 {
+                        let on = ((t * 2.5) as usize % 3) == k;
+                        p.circle(x + 22.0 + k as f32 * 9.0, y + h / 2.0, 3.0, Color::white(if on { 0.9 } else { 0.3 }));
+                    }
+                    let text = if rep.found.is_empty() {
+                        "Looking for devices\u{2026} Make sure yours is in pairing mode."
+                    } else {
+                        "Still looking\u{2026}"
+                    };
+                    p.text(text, &f.body, x + 56.0, y, w - 72.0, h, Align::Left, dim);
+                }
+                DevBlock::Found(k) => {
+                    if let Some(d) = rep.found.get(k) {
+                        crate::ui::device_glyph(p, f, x + 30.0, y + h / 2.0, d.kind, white);
+                        p.text(&d.name, &f.body, x + 56.0, y + 10.0, text_w, 20.0, Align::Left, white);
+                        p.text(d.kind.label(), &f.small, x + 56.0, y + 31.0, text_w, 18.0, Align::Left, dim);
+                    }
+                }
+                DevBlock::Prompt => {
+                    if let Some(pr) = &rep.prompt {
+                        crate::ui::fluent(p, f, 0xE702, x + 30.0, y + 30.0, 16.0, accent, || {});
+                        let title = format!("Pair with {}", pr.name);
+                        p.text(&title, &f.body, x + 56.0, y + 14.0, w - 72.0, 20.0, Align::Left, white);
+                        let body = match &pr.ask {
+                            Ask::Compare(pin) => format!("Does {} show {pin}? Pair only if it does.", pr.name),
+                            Ask::TypeThere(pin) => format!("Type {pin} on {}, then press Enter on it.", pr.name),
+                            Ask::TypeHere => format!("Type the PIN for {} (often 0000, or shown on it).", pr.name),
+                        };
+                        p.text(&body, &f.small, x + 56.0, y + 36.0, w - 72.0, 18.0, Align::Left, dim);
+                        if matches!(pr.ask, Ask::TypeHere) {
+                            // The PIN as typed, in a box, with a caret.
+                            let (bx, by, bw) = (x + 56.0, y + h - 48.0, 180.0);
+                            p.rrect(bx, by, bw, 32.0, 5.0, Color::white(0.06));
+                            p.rrect(bx + 1.0, by + 30.0, bw - 2.0, 2.0, 1.0, accent);
+                            p.text(&self.bt_pin, &f.body, bx + 10.0, by, bw - 20.0, 32.0, Align::Left, white);
+                            let tw = self.measure.as_ref().map_or(0.0, |m| m.width(&self.bt_pin, &m.body));
+                            p.line(bx + 11.0 + tw, by + 8.0, bx + 11.0 + tw, by + 24.0, white, 1.0);
+                        } else if let Ask::Compare(pin) | Ask::TypeThere(pin) = &pr.ask {
+                            p.text(pin, &f.title, x + 56.0, y + h - 50.0, 200.0, 36.0, Align::Left, white);
+                        }
+                    }
+                }
+                DevBlock::Paired(k) => {
+                    if let Some(d) = rep.devices.get(k) {
+                        let c = if d.connected { accent } else { white };
+                        crate::ui::device_glyph(p, f, x + 30.0, y + h / 2.0, d.kind, c);
+                        let mut sub = if d.connected { "Connected".to_string() } else { "Paired".to_string() };
+                        if let Some(b) = d.battery {
+                            sub.push_str(&format!(" \u{b7} {b}% battery"));
+                        }
+                        line2(p, &d.name, &sub, if d.connected { accent } else { dim });
+                    }
+                }
+                DevBlock::NonePaired => {
+                    let text = if rep.loading { "Reading your devices\u{2026}" } else { "Nothing is paired yet." };
+                    p.text(text, &f.body, x + 20.0, y, w - 40.0, h, Align::Left, dim);
+                }
+                _ => {}
+            }
+            for (part, (bx, by, bw, bh), label) in dev_buttons(b, &rep, self.bt_remove.as_deref(), x, y, w) {
+                let held = self.pressed == Some(Hit::Dev(i, part));
+                let primary = matches!(part, DevPart::Yes)
+                    || (matches!(part, DevPart::Search) && !rep.searching)
+                    || matches!(part, DevPart::Remove(k) if rep.devices.get(k).is_some_and(|d| self.bt_remove.as_deref() == Some(d.id.as_str())));
+                let fill = if primary {
+                    accent.alpha(if held { 0.8 } else { 0.9 + 0.1 * lit(part) })
+                } else {
+                    Color::white(if held { 0.035 } else { 0.06 + 0.035 * lit(part) })
+                };
+                p.rrect(bx, by, bw, bh, 5.0, fill);
+                p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.08), 1.0);
+                p.text(&label, &f.body, bx, by, bw, bh, Align::Center, white);
+            }
+            y += h + DEV_GAP;
         }
     }
 
@@ -3647,6 +3996,8 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 pressed: None,
+                bt_pin: String::new(),
+                bt_remove: None,
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
@@ -3976,7 +4327,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4109,7 +4460,13 @@ impl Settings {
                 let base = row_h(r);
                 if matches!(
                     r.ctl,
-                    Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_)
+                    Ctl::Tiles(_)
+                        | Ctl::Chips(_)
+                        | Ctl::Looks(_)
+                        | Ctl::Cards(_)
+                        | Ctl::Links(_)
+                        | Ctl::Preview(_)
+                        | Ctl::Devices
                 ) {
                     return self.visual_row_h(r, get);
                 }
@@ -4219,7 +4576,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4356,7 +4713,10 @@ impl Settings {
             }
         }
         for (i, r) in self.rows().iter().enumerate() {
-            if matches!(r.ctl, Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_)) {
+            if matches!(
+                r.ctl,
+                Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Devices
+            ) {
                 if ly < TOP - 8.0 {
                     continue;
                 }
@@ -4534,7 +4894,8 @@ impl Settings {
             | Hit::Undo
             | Hit::SetupBack
             | Hit::SetupSkip
-            | Hit::SetupNext => self.visual_down(hit, get),
+            | Hit::SetupNext
+            | Hit::Dev(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
@@ -5541,7 +5902,13 @@ impl Settings {
                 p.line(vx - 2.5, vy - 5.0, vx + 2.5, vy, c, 1.5);
                 p.line(vx + 2.5, vy, vx - 2.5, vy + 5.0, c, 1.5);
             }
-            Ctl::Note | Ctl::Heading | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {}
+            Ctl::Note
+            | Ctl::Heading
+            | Ctl::Looks(_)
+            | Ctl::Cards(_)
+            | Ctl::Links(_)
+            | Ctl::Preview(_)
+            | Ctl::Devices => {}
         }
         let value = match self.drag {
             Some((d, v)) if d == i => format!("{v}"),
@@ -5567,7 +5934,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_))
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6023,6 +6390,10 @@ impl Settings {
                 let w = self.ctl_w(&r.ctl);
                 return if start { (w * 0.34).clamp(150.0, 300.0) } else { (w * 0.28).clamp(130.0, 260.0) };
             }
+            Ctl::Devices => {
+                let blocks = dev_blocks(&crate::bt::report());
+                return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
+            }
             _ => return 0.0,
         };
         let (cols, _, h) = self.grid(r, get);
@@ -6048,6 +6419,21 @@ impl Settings {
         let area = self.ctl_rect(i, &r.ctl);
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
+            Ctl::Devices => {
+                let rep = crate::bt::report();
+                let mut y = area.1;
+                for b in dev_blocks(&rep) {
+                    for (part, (bx, by, bw, bh), _) in
+                        dev_buttons(b, &rep, self.bt_remove.as_deref(), area.0, y, area.2)
+                    {
+                        if inside(bx, by, bw, bh) {
+                            return Some(Hit::Dev(i, part));
+                        }
+                    }
+                    y += b.h() + DEV_GAP;
+                }
+                None
+            }
             Ctl::Chips(c) => {
                 let labels: Vec<&str> = self.chips(c, get).iter().map(|(_, l)| *l).collect();
                 let pills = self.pills(&labels, area.0, area.1, area.2);
@@ -6191,6 +6577,10 @@ impl Settings {
                     Some(v) => Some(Change::Set(c.key, v)),
                     None => Some(Change::Action(c.key)),
                 }
+            }
+            Hit::Dev(_, part) => {
+                self.dev_press(part);
+                None
             }
             Hit::ApplyPart(p) => {
                 if let Some(b) = &mut self.apply {
@@ -6426,6 +6816,10 @@ impl Settings {
 
     /// Whether a card's picture is playing (the window keeps drawing then).
     fn playing(&self, get: &dyn Fn(&str) -> String) -> bool {
+        // The Bluetooth list's dots while it looks for devices.
+        if crate::bt::report().searching && self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            return true;
+        }
         if let Some(Hit::Pick(i, _)) = self.hovered {
             return matches!(self.rows().get(i).map(|r| r.ctl.clone()), Some(Ctl::Tiles(p)) if p.moves());
         }
@@ -6749,6 +7143,7 @@ impl Settings {
                     }
                 }
             }
+            Ctl::Devices => self.paint_devices(p, f, i, area),
             _ => {}
         }
     }

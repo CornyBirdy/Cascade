@@ -71,6 +71,9 @@ use crate::weather::{self, Weather};
 use crate::widgets::{self, Widgets};
 use crate::wifi;
 
+mod netlists;
+use netlists::{BtPage, Field, WifiPage};
+
 /// Width of the concave flares joining the notch to the screen edge.
 const EAR: f32 = crate::notchpop::EAR;
 const PEEK_MS: u32 = 1600;
@@ -317,22 +320,34 @@ enum Hot {
     AppMute(usize),
     AppBar(usize),
     /// The Wi-Fi list (Controls): the chevron on the Wi-Fi tile that opens
-    /// it, its back button, a network, and the ways on to Windows' own.
+    /// it, its back button, a network and its details chevron, Hidden
+    /// network, and Cascade's Wi-Fi settings.
     WifiMore,
     WifiBack,
     WifiNet(usize),
+    WifiInfo(usize),
+    WifiHidden,
     WifiSettings,
     /// Opens Windows' own network list, where Phone Link's Instant Hotspot (your
     /// phone's hotspot, with its Connect button) shows; Windows has no way for
     /// another program to start that connection.
     WifiHotspot,
-    WifiQuick,
     /// The Bluetooth list (Controls): the chevron on the Bluetooth tile, its
-    /// back button, a device, and Windows' Bluetooth settings.
+    /// back button, a device and its details chevron, Add device (and a
+    /// device found nearby), and Cascade's Bluetooth settings.
     BtMore,
     BtBack,
     BtDev(usize),
+    BtInfo(usize),
+    BtAdd,
+    BtFound(usize),
     BtSettings,
+    /// A page of either list (see `netlists`): a text box, the eye that shows
+    /// a password, and the page's main and other buttons.
+    Field(usize),
+    Reveal,
+    Go,
+    Alt,
     /// Media: switch to the next app (or phone) with media.
     MediaSource,
     /// The battery's level (Home and Media): click to swap it for the time left.
@@ -475,8 +490,13 @@ struct App {
     wifi: wifi::Report,
     wifi_open: bool,
     /// The paired Bluetooth devices, shown in Controls' Bluetooth list while it's open.
-    bt_tx: Sender<bt::Cmd>,
     bt: bt::Report,
+    /// The page of the Wi-Fi and Bluetooth lists showing, their text boxes,
+    /// and a Remove or Forget clicked once (see `netlists`).
+    wifi_page: WifiPage,
+    bt_page: BtPage,
+    field: Option<Field>,
+    armed: bool,
     bt_open: bool,
     pomo: Pomodoro,
     /// The widgets panel's quick timer, while one is set.
@@ -1279,6 +1299,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let report = Box::from_raw(lp.0 as *mut wifi::Report);
             with_app(move |a| {
                 a.wifi = *report;
+                a.on_wifi_report();
                 if a.wifi_open {
                     a.retarget();
                     a.dirty = true;
@@ -1287,12 +1308,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::BLUETOOTH => {
-            let report = Box::from_raw(lp.0 as *mut bt::Report);
-            with_app(move |a| {
-                a.bt = *report;
+            with_app(|a| {
+                a.bt = bt::report();
+                a.on_bt_report();
                 a.dirty = true;
                 if a.bt_open {
                     a.retarget();
+                }
+                if let Some(s) = &mut a.settings {
+                    s.devices_changed();
                 }
             });
             return LRESULT(0);
@@ -1620,9 +1644,15 @@ impl App {
             wifi_tx: wifi::spawn(),
             wifi: wifi::Report::default(),
             wifi_open: false,
-            bt_tx: bt::spawn(),
-            bt: bt::Report::default(),
+            bt: {
+                bt::start();
+                bt::Report::default()
+            },
             bt_open: false,
+            wifi_page: WifiPage::List,
+            bt_page: BtPage::List,
+            field: None,
+            armed: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
             quick_timer: None,
             panel_info: crate::panelinfo::Info::default(),
@@ -2831,8 +2861,7 @@ impl App {
             View::Expanded => match self.mode {
                 Mode::Media if self.media.is_some() => (420.0, 148.0 + TAB_BAR, 30.0),
                 Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
-                Mode::Controls if self.wifi_open => (420.0, self.wifi_layout().total + TAB_BAR, 30.0),
-                Mode::Controls if self.bt_open => (420.0, self.bt_layout().total + TAB_BAR, 30.0),
+                Mode::Controls if self.wifi_open || self.bt_open => (420.0, self.list_h() + TAB_BAR, 30.0),
                 Mode::Controls => (420.0, CONTROLS_H + self.quick2_h() + TAB_BAR + self.mixer_h(), 30.0),
             },
         };
@@ -2848,6 +2877,9 @@ impl App {
     fn retarget(&mut self) {
         // The Wi-Fi and Bluetooth lists close with the notch.
         if !self.expanded {
+            if self.wifi_open || self.bt_open {
+                self.close_pages();
+            }
             self.wifi_open = false;
             self.bt_open = false;
         }
@@ -3181,6 +3213,21 @@ impl App {
 
     fn handle_notch(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
+            // A text box on a Wi-Fi or Bluetooth page has the keys (see `netlists`).
+            WM_CHAR if self.field.is_some() => {
+                if let Some(c) = char::from_u32(wp.0 as u32) {
+                    self.net_char(c);
+                }
+            }
+            WM_KEYDOWN if self.field.is_some() => {
+                if !self.net_key(wp.0 as u16) {
+                    return None;
+                }
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 && self.field.is_some() => {
+                self.on_keys_lost();
+                return None;
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = lparam_xy(lp);
                 self.on_mouse_move(x, y);
@@ -3331,7 +3378,7 @@ impl App {
                 self.radios = Radios::unpack(wp.0);
                 // Bluetooth came on with its list open: the devices can connect now.
                 if self.bt_open && self.radios.bluetooth == Some(true) && bt_was != Some(true) {
-                    let _ = self.bt_tx.send(bt::Cmd::List);
+                    bt::send(bt::Cmd::List);
                 }
                 // Wi-Fi just came on with the list open: see what's there.
                 if self.wifi_open && self.radios.wifi == Some(true) && was != Some(true) {
@@ -3974,7 +4021,8 @@ impl App {
         self.hovered = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_EXPAND);
-            if self.expanded {
+            // A page being typed into stays until it's done or clicked away from.
+            if self.expanded && self.field.is_none() {
                 SetTimer(Some(self.hwnd), TIMER_COLLAPSE, self.cfg.collapse_delay_ms.max(1), None);
             }
         }
@@ -4015,7 +4063,7 @@ impl App {
         self.mixer = if self.cfg.controls_mixer { Mixer::read() } else { Mixer::default() };
         // And the Bluetooth tile names what's connected.
         if self.radios.bluetooth == Some(true) {
-            let _ = self.bt_tx.send(bt::Cmd::List);
+            bt::send(bt::Cmd::List);
         }
     }
 
@@ -4118,6 +4166,10 @@ impl App {
             return;
         }
         let Some(hot) = self.hit(x, y) else { return };
+        if self.net_click(hot) {
+            self.retarget();
+            return;
+        }
         match hot {
             Hot::Tab(i) => self.set_mode(MODES[i]),
             Hot::Previous => {
@@ -4173,53 +4225,6 @@ impl App {
                 self.battery_eta = !self.battery_eta;
                 self.dirty = true;
             }
-            Hot::WifiMore => {
-                self.wifi_open = true;
-                self.wifi.note = None;
-                let _ = self.wifi_tx.send(wifi::Cmd::Scan);
-            }
-            Hot::WifiBack => self.wifi_open = false,
-            Hot::BtMore => {
-                self.bt_open = true;
-                self.bt.note = None;
-                let _ = self.bt_tx.send(bt::Cmd::List);
-            }
-            Hot::BtBack => self.bt_open = false,
-            Hot::BtDev(i) => match self.bt.devices.get(i) {
-                Some(d) if d.audio && self.radios.bluetooth != Some(false) => {
-                    let _ = self.bt_tx.send(bt::Cmd::Set(d.name.clone(), !d.connected));
-                }
-                // Mice, keyboards and the like connect by themselves.
-                Some(_) => {
-                    shell::open("ms-settings:bluetooth");
-                    self.expanded = false;
-                }
-                None => {}
-            },
-            Hot::BtSettings => {
-                shell::open("ms-settings:bluetooth");
-                self.expanded = false;
-            }
-            Hot::WifiNet(i) => {
-                if let Some(n) = self.wifi.nets.get(i).filter(|n| !n.connected) {
-                    self.wifi.note = Some(format!("Joining {}\u{2026}", n.ssid));
-                    let _ = self.wifi_tx.send(wifi::Cmd::Connect(n.clone()));
-                }
-            }
-            Hot::WifiSettings => {
-                shell::open("ms-settings:network-wifi");
-                self.expanded = false;
-            }
-            Hot::WifiHotspot => {
-                shell::open("ms-availablenetworks:");
-                self.expanded = false;
-            }
-            Hot::WifiQuick => {
-                // Windows' own quick settings, for anything Controls doesn't do
-                // (Cascade lets an injected Win+A through even when it takes the key).
-                shell::win_combo(b'A' as u16);
-                self.expanded = false;
-            }
             Hot::Quick(i) => {
                 let (_, key) = QUICK[i];
                 if key == "ducker" {
@@ -4238,6 +4243,25 @@ impl App {
                 crate::winset::quick::pick(key, self.hwnd);
             }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
+            // The Wi-Fi and Bluetooth lists' own (taken by `net_click`).
+            Hot::WifiMore
+            | Hot::WifiBack
+            | Hot::WifiNet(_)
+            | Hot::WifiInfo(_)
+            | Hot::WifiHidden
+            | Hot::WifiSettings
+            | Hot::WifiHotspot
+            | Hot::BtMore
+            | Hot::BtBack
+            | Hot::BtDev(_)
+            | Hot::BtInfo(_)
+            | Hot::BtAdd
+            | Hot::BtFound(_)
+            | Hot::BtSettings
+            | Hot::Field(_)
+            | Hot::Reveal
+            | Hot::Go
+            | Hot::Alt => {}
         }
         self.retarget();
     }
@@ -5283,6 +5307,15 @@ impl App {
             }
             // Back, as in Windows' Settings: the mouse's back button,
             // Alt+Left, or Backspace (when no text box has the keys).
+            // A Bluetooth pairing's PIN, typed into the Bluetooth list.
+            WM_CHAR if s.typing_pin() => {
+                s.pin_key(char::from_u32(wp.0 as u32), 0);
+                return Some(LRESULT(0));
+            }
+            WM_KEYDOWN if s.typing_pin() && matches!(wp.0, 0x08 | 0x0D | 0x1B) => {
+                s.pin_key(None, wp.0 as u32);
+                return Some(LRESULT(0));
+            }
             // Alt let go (after Alt+Left): not the menu.
             WM_SYSKEYUP if wp.0 == 0x12 => return Some(LRESULT(0)),
             WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
@@ -7456,29 +7489,7 @@ impl App {
                     out.push((Hot::Battery, tw - 50.0 - 82.0, 76.0, 114.0, 22.0));
                 }
             }
-            Mode::Controls if self.bt_open => {
-                let l = self.bt_layout();
-                out.push((Hot::BtBack, 14.0, 14.0, 36.0, 34.0));
-                out.push((Hot::Bluetooth, tw - 18.0 - WIFI_SWITCH_W, 17.0, WIFI_SWITCH_W, 28.0));
-                for i in 0..l.rows {
-                    out.push((Hot::BtDev(i), 14.0, l.top + i as f32 * WIFI_ROW, tw - 28.0, WIFI_ROW));
-                }
-                let bw = (tw - 36.0 - 8.0) / 2.0;
-                out.push((Hot::BtSettings, 18.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiQuick, 18.0 + bw + 8.0, l.foot, bw, WIFI_BTN_H));
-            }
-            Mode::Controls if self.wifi_open => {
-                let l = self.wifi_layout();
-                out.push((Hot::WifiBack, 14.0, 14.0, 36.0, 34.0));
-                out.push((Hot::Wifi, tw - 18.0 - WIFI_SWITCH_W, 17.0, WIFI_SWITCH_W, 28.0));
-                for i in 0..l.rows {
-                    out.push((Hot::WifiNet(i), 14.0, l.top + i as f32 * WIFI_ROW, tw - 28.0, WIFI_ROW));
-                }
-                let bw = (tw - 36.0 - 16.0) / 3.0;
-                out.push((Hot::WifiSettings, 18.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiHotspot, 18.0 + bw + 8.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiQuick, 18.0 + 2.0 * (bw + 8.0), l.foot, bw, WIFI_BTN_H));
-            }
+            Mode::Controls if self.bt_open || self.wifi_open => self.net_hotspots(tw, &mut out),
             Mode::Controls => {
                 let tile_w = (tw - 36.0 - 16.0) / 3.0;
                 // The Wi-Fi tile's chevron (opens the list) before the tile itself.
@@ -8030,220 +8041,9 @@ impl App {
         }
     }
 
-    /// Where the Wi-Fi list's parts are (content-relative y).
-    fn wifi_layout(&self) -> WifiLayout {
-        let top = 60.0;
-        let rows = self.wifi.nets.len().min(WIFI_ROWS);
-        let note = top + rows as f32 * WIFI_ROW + 4.0;
-        // A line for what's going on: scanning, nothing found, a pick's result.
-        let note_h = if self.wifi_note().is_some() { 24.0 } else { 0.0 };
-        let foot = note + note_h + 6.0;
-        WifiLayout { top, rows, note, foot, total: foot + WIFI_BTN_H + 14.0 }
-    }
-
-    /// The line under the Wi-Fi list, if there's something to say.
-    fn wifi_note(&self) -> Option<String> {
-        if self.radios.wifi == Some(false) {
-            return Some("Wi-Fi is off.".into());
-        }
-        if self.wifi.missing {
-            return Some("No Wi-Fi adapter found.".into());
-        }
-        if let Some(n) = &self.wifi.note {
-            return Some(n.clone());
-        }
-        if self.wifi.scanning {
-            return Some("Looking for networks\u{2026}".into());
-        }
-        self.wifi.nets.is_empty().then(|| "No networks in range.".into())
-    }
-
-    /// Controls' Wi-Fi list: back, the Wi-Fi switch, the networks in range
-    /// (the one you're on first), then Windows' own Wi-Fi settings and quick
-    /// settings for anything this doesn't do.
-    fn draw_wifi(&self, p: &Painter, alpha: f32) {
-        let ox = self.origin;
-        let tw = self.content_w;
-        let fonts = &self.gfx.fonts;
-        let white = Color::white(0.95 * alpha);
-        let dim = Color::white(0.55 * alpha);
-        let l = self.wifi_layout();
-        // Header: a back chevron, the title, the switch.
-        if self.hovered == Some(Hot::WifiBack) {
-            p.rrect(ox + 14.0, 14.0, 36.0, 34.0, 10.0, Color::white(0.08 * alpha));
-        }
-        let (bx, by) = (ox + 34.0, 31.0);
-        p.line(bx + 3.0, by - 7.0, bx - 4.0, by, white, 1.8);
-        p.line(bx - 4.0, by, bx + 3.0, by + 7.0, white, 1.8);
-        p.text("Wi-Fi", &fonts.title, ox + 58.0, 14.0, tw - 160.0, 34.0, Align::Left, white);
-        let on = self.radios.wifi == Some(true);
-        let (sx, sy) = (ox + tw - 18.0 - WIFI_SWITCH_W, 21.0);
-        p.rrect(
-            sx,
-            sy,
-            WIFI_SWITCH_W,
-            20.0,
-            10.0,
-            if on { theme::accent().alpha(alpha) } else { Color::white(0.18 * alpha) },
-        );
-        let knob = if on { sx + WIFI_SWITCH_W - 10.0 } else { sx + 10.0 };
-        p.circle(knob, sy + 10.0, 7.0, white);
-        // The networks.
-        for (i, n) in self.wifi.nets.iter().take(l.rows).enumerate() {
-            let y = l.top + i as f32 * WIFI_ROW;
-            if self.hovered == Some(Hot::WifiNet(i)) && !n.connected {
-                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, WIFI_ROW - 2.0, 9.0, Color::white(0.07 * alpha));
-            }
-            let cy = y + WIFI_ROW / 2.0;
-            signal_bars(
-                p,
-                ox + 30.0,
-                cy,
-                wifi::bars(n.signal),
-                if n.connected { theme::accent().alpha(alpha) } else { white },
-                alpha,
-            );
-            let name_w = tw - 150.0;
-            p.text(&n.ssid, &fonts.label, ox + 52.0, y, name_w, WIFI_ROW, Align::Left, white);
-            let mut right = ox + tw - 26.0;
-            if n.secure {
-                padlock(p, right - 5.0, cy, dim);
-                right -= 20.0;
-            }
-            let status = if n.connected {
-                "Connected"
-            } else if n.profile.is_some() {
-                "Saved"
-            } else {
-                ""
-            };
-            if !status.is_empty() {
-                let c = if n.connected { theme::accent().alpha(alpha) } else { dim };
-                p.text(status, &fonts.small, right - 80.0, y, 76.0, WIFI_ROW, Align::Right, c);
-            }
-        }
-        if let Some(note) = self.wifi_note() {
-            p.text(&note, &fonts.small, ox + 20.0, l.note, tw - 40.0, 22.0, Align::Left, dim);
-        }
-        // Ways on to Windows' own.
-        let bw = (tw - 36.0 - 16.0) / 3.0;
-        for (i, (hot, label)) in [
-            (Hot::WifiSettings, "Wi-Fi settings"),
-            (Hot::WifiHotspot, "Phone hotspot"),
-            (Hot::WifiQuick, "Quick settings"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = ox + 18.0 + i as f32 * (bw + 8.0);
-            let fill = if self.hovered == Some(hot) { 0.13 } else { 0.08 };
-            p.rrect(x, l.foot, bw, WIFI_BTN_H, 10.0, Color::white(fill * alpha));
-            p.text(label, &fonts.small, x, l.foot, bw, WIFI_BTN_H, Align::Center, white);
-        }
-    }
-
-    /// Where the Bluetooth list's parts are (content-relative y), laid out
-    /// like the Wi-Fi list.
-    fn bt_layout(&self) -> WifiLayout {
-        let top = 60.0;
-        let rows = self.bt.devices.len().min(WIFI_ROWS);
-        let note = top + rows as f32 * WIFI_ROW + 4.0;
-        let note_h = if self.bt_note().is_some() { 24.0 } else { 0.0 };
-        let foot = note + note_h + 6.0;
-        WifiLayout { top, rows, note, foot, total: foot + WIFI_BTN_H + 14.0 }
-    }
-
-    /// The line under the Bluetooth list, if there's something to say.
-    fn bt_note(&self) -> Option<String> {
-        if self.radios.bluetooth == Some(false) {
-            return Some("Bluetooth is off.".into());
-        }
-        if let Some(n) = &self.bt.note {
-            return Some(n.clone());
-        }
-        if self.bt.loading && self.bt.devices.is_empty() {
-            return Some("Looking for your devices\u{2026}".into());
-        }
-        self.bt.devices.is_empty().then(|| "Nothing paired yet: add devices in Bluetooth settings.".into())
-    }
-
-    /// The name of the first connected Bluetooth device, for its tile.
-    fn bt_connected(&self) -> Option<&str> {
-        self.bt.devices.iter().find(|d| d.connected).map(|d| d.name.as_str())
-    }
-
-    /// Controls' Bluetooth list: back, the Bluetooth switch, your paired
-    /// devices (connected first; click one that plays sound to connect or
-    /// disconnect it), then Windows' own settings.
-    fn draw_bt(&self, p: &Painter, alpha: f32) {
-        let ox = self.origin;
-        let tw = self.content_w;
-        let fonts = &self.gfx.fonts;
-        let white = Color::white(0.95 * alpha);
-        let dim = Color::white(0.55 * alpha);
-        let l = self.bt_layout();
-        if self.hovered == Some(Hot::BtBack) {
-            p.rrect(ox + 14.0, 14.0, 36.0, 34.0, 10.0, Color::white(0.08 * alpha));
-        }
-        let (bx, by) = (ox + 34.0, 31.0);
-        p.line(bx + 3.0, by - 7.0, bx - 4.0, by, white, 1.8);
-        p.line(bx - 4.0, by, bx + 3.0, by + 7.0, white, 1.8);
-        p.text("Bluetooth", &fonts.title, ox + 58.0, 14.0, tw - 160.0, 34.0, Align::Left, white);
-        let on = self.radios.bluetooth == Some(true);
-        let (sx, sy) = (ox + tw - 18.0 - WIFI_SWITCH_W, 21.0);
-        p.rrect(
-            sx,
-            sy,
-            WIFI_SWITCH_W,
-            20.0,
-            10.0,
-            if on { theme::accent().alpha(alpha) } else { Color::white(0.18 * alpha) },
-        );
-        let knob = if on { sx + WIFI_SWITCH_W - 10.0 } else { sx + 10.0 };
-        p.circle(knob, sy + 10.0, 7.0, white);
-        for (i, d) in self.bt.devices.iter().take(l.rows).enumerate() {
-            let y = l.top + i as f32 * WIFI_ROW;
-            if self.hovered == Some(Hot::BtDev(i)) {
-                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, WIFI_ROW - 2.0, 9.0, Color::white(0.07 * alpha));
-            }
-            let cy = y + WIFI_ROW / 2.0;
-            let c = if d.connected { theme::accent().alpha(alpha) } else { white };
-            device_glyph(p, fonts, ox + 32.0, cy, d.kind, c);
-            p.text(&d.name, &fonts.label, ox + 52.0, y, tw - 170.0, WIFI_ROW, Align::Left, white);
-            let hovered = self.hovered == Some(Hot::BtDev(i));
-            let status = match (d.connected, d.audio && hovered && on) {
-                (true, true) => "Disconnect",
-                (false, true) => "Connect",
-                (true, false) => "Connected",
-                (false, false) => "",
-            };
-            if !status.is_empty() {
-                let c = if d.connected && !hovered { theme::accent().alpha(alpha) } else { dim };
-                p.text(status, &fonts.small, ox + tw - 26.0 - 96.0, y, 96.0, WIFI_ROW, Align::Right, c);
-            }
-        }
-        if let Some(note) = self.bt_note() {
-            p.text(&note, &fonts.small, ox + 20.0, l.note, tw - 40.0, 22.0, Align::Left, dim);
-        }
-        let bw = (tw - 36.0 - 8.0) / 2.0;
-        for (i, (hot, label)) in
-            [(Hot::BtSettings, "More Bluetooth settings"), (Hot::WifiQuick, "Windows quick settings")]
-                .into_iter()
-                .enumerate()
-        {
-            let x = ox + 18.0 + i as f32 * (bw + 8.0);
-            let fill = if self.hovered == Some(hot) { 0.13 } else { 0.08 };
-            p.rrect(x, l.foot, bw, WIFI_BTN_H, 10.0, Color::white(fill * alpha));
-            p.text(label, &fonts.small, x, l.foot, bw, WIFI_BTN_H, Align::Center, white);
-        }
-    }
-
     fn draw_controls(&self, p: &Painter, alpha: f32) {
-        if self.wifi_open {
-            return self.draw_wifi(p, alpha);
-        }
-        if self.bt_open {
-            return self.draw_bt(p, alpha);
+        if self.wifi_open || self.bt_open {
+            return self.draw_net(p, alpha);
         }
         let ox = self.origin;
         let tw = self.content_w;
@@ -8508,15 +8308,6 @@ const WIFI_ROWS: usize = 6;
 const WIFI_BTN_H: f32 = 32.0;
 const WIFI_SWITCH_W: f32 = 40.0;
 const WIFI_MORE_W: f32 = 26.0;
-
-/// Where the parts of Controls' Wi-Fi list are (see `App::wifi_layout`).
-struct WifiLayout {
-    top: f32,
-    rows: usize,
-    note: f32,
-    foot: f32,
-    total: f32,
-}
 
 const MIX_TOP: f32 = 176.0;
 const MIX_GAP: f32 = 10.0;
@@ -8796,7 +8587,16 @@ fn hms(secs: u32) -> String {
     }
 }
 
-fn fluent(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, size: f32, c: Color, fallback: impl FnOnce()) {
+pub(crate) fn fluent(
+    p: &Painter,
+    f: &Fonts,
+    code: u32,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    c: Color,
+    fallback: impl FnOnce(),
+) {
     match (&f.icons, char::from_u32(code)) {
         (Some(font), Some(ch)) => {
             let k = size / 16.0;
@@ -8958,7 +8758,7 @@ fn bluetooth(p: &Painter, cx: f32, cy: f32, c: Color) {
 
 /// A small picture of a Bluetooth device's kind: headphones, a mouse, a phone,
 /// or the Bluetooth mark.
-fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+pub(crate) fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
     let code = match kind {
         bt::Kind::Audio => 0xE7F6,
         bt::Kind::Input => 0xE962,

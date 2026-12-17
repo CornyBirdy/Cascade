@@ -460,7 +460,6 @@ pub fn action(key: &str, owner: HWND) {
         "win_known" => net::pick_forget(owner),
         "win_hotspot_band" | "win_hotspot_security" | "win_hotspot_from" => net::pick_hotspot(key, owner),
         "win_join" => net::join(),
-        "win_bt_add" => open("DevicePairingWizard.exe"),
         "win_printers" => {
             crate::shell::launch("control.exe", "printers", false);
         }
