@@ -114,30 +114,126 @@ struct Drag {
 /// How far (px) the pointer goes before a press on a card is a drag.
 const DRAG_FROM: i32 = 6;
 
-/// A card's edge being dragged to make it bigger or smaller, a cell at a
-/// time (edit mode): dragging an edge outward adds cells, inward takes them away.
+/// A card's corner being dragged to make it bigger or smaller, a cell at a
+/// time (edit mode): dragging the corner outward adds cells across and down
+/// together, inward takes them away.
 struct Resize {
     card: Card,
-    edge: Edge,
+    /// Which corner: on the card's left or right, and top or bottom.
+    left: bool,
+    top: bool,
     /// Where the pointer went down (screen px), and the card's size then (cells).
     from: (i32, i32),
     cells: Cells,
 }
 
-/// Which of a card's edges a handle is on. The panel grows from the side of
-/// the taskbar it sits above, so only the vertical edge that moves with the
-/// pointer has a handle (see `Widgets::grows_up`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Edge {
-    Left,
-    Right,
-    Top,
-    Bottom,
+/// A corner handle's grab area, how far in from the card's corner its
+/// bracket sits, and how long each of its arms is.
+const HANDLE_HIT: f32 = 30.0;
+const HANDLE_IN: f32 = 4.0;
+const HANDLE_ARM: f32 = 14.0;
+
+/// The size (cells) a card that was `cells` becomes when its corner (on its
+/// left or right, top or bottom) has been dragged `dx`, `dy` layout units:
+/// whole cells outward add to it, inward take away, across and down at once.
+fn corner_cells(cells: Cells, left: bool, top: bool, dx: f32, dy: f32) -> (i32, i32) {
+    let step = |d: f32, cell: f32| (d / (cell + GAP)).round() as i32;
+    let (w, h) = (cells.0 as i32, cells.1 as i32);
+    (
+        w + if left { -step(dx, CELL_W) } else { step(dx, CELL_W) },
+        h + if top { -step(dy, CELL_H) } else { step(dy, CELL_H) },
+    )
 }
 
-/// A handle's grab area on a card's edge, and how far in from the edge its dot sits.
-const HANDLE_IN: f32 = 4.0;
-const HANDLE_HIT: f32 = 24.0;
+/// The spring cards and the panel's size move on (the same as panels
+/// opening, so it all feels of a piece), for values in layout units.
+fn glide_spring(v: f32) -> Spring {
+    Spring::reveal(v).pixels()
+}
+
+/// Where a card is drawn while it eases to its place and size, and how far
+/// it has come in (0 to 1: a card just added grows in). Its place is kept
+/// from the side the panel is anchored on (see `Widgets::render`), so cards
+/// stay put on the screen while the panel grows from the taskbar.
+struct Slot {
+    card: Card,
+    x: Spring,
+    y: Spring,
+    w: Spring,
+    h: Spring,
+    life: Spring,
+}
+
+impl Slot {
+    fn springs(&mut self) -> [&mut Spring; 5] {
+        [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.life]
+    }
+
+    fn settled(&self) -> bool {
+        [&self.x, &self.y, &self.w, &self.h, &self.life].iter().all(|s| s.settled())
+    }
+}
+
+/// A card that was just removed, shrinking and fading where it was while
+/// the others close the gap: (card, x, y, width, height) as anchored, and
+/// how much of it is left.
+struct Leaving {
+    card: Card,
+    at: (f32, f32, f32, f32),
+    life: Spring,
+}
+
+/// Eases `s` to `to`, or puts it there at once.
+fn ease(s: &mut Spring, to: f32, animate: bool) {
+    if animate {
+        s.set(to);
+    } else {
+        s.snap(to);
+    }
+}
+
+/// Each card as the Add widget sheet lists it: its name, a line on what it
+/// shows, and its picture in Windows' icon font.
+fn card_info(card: Card) -> (&'static str, &'static str, u32) {
+    match card {
+        Card::Notifications => ("Notifications", "Windows' notifications", 0xEA8F),
+        Card::Media => ("Media", "What's playing", 0xE8D6),
+        Card::System => ("System", "CPU, memory, GPU, disk", 0xE9D9),
+        Card::Weather => ("Weather", "Today and the days ahead", 0xE753),
+        Card::Calendar => ("Calendar", "The month and your events", 0xE787),
+        Card::Clipboard => ("Clipboard", "Copy something again", 0xE77F),
+        Card::Phone => ("Phone", "Your phone's notifications", 0xE8EA),
+        Card::Focus => ("Focus", "The focus timer", 0xE916),
+        Card::Timer => ("Timer", "A quick countdown", 0xE121),
+        Card::Clocks => ("World clocks", "The time elsewhere", 0xE774),
+        Card::Storage => ("Storage", "Drives and free space", 0xEDA2),
+        Card::Recycle => ("Recycle Bin", "Open or empty it", 0xE74D),
+        Card::Files => ("Recent files", "Downloads, screenshots", 0xE8A5),
+        Card::Notes => ("Notes", "To-dos and a note", 0xE70B),
+    }
+}
+
+/// Every card, in the order the Add widget sheet lists them.
+const ALL_CARDS: [Card; 14] = [
+    Card::Notifications,
+    Card::Media,
+    Card::System,
+    Card::Weather,
+    Card::Calendar,
+    Card::Clipboard,
+    Card::Phone,
+    Card::Focus,
+    Card::Timer,
+    Card::Clocks,
+    Card::Storage,
+    Card::Recycle,
+    Card::Files,
+    Card::Notes,
+];
+
+/// The Add widget sheet: its title row, and a tile's height.
+const SHEET_TITLE: f32 = 34.0;
+const TILE_H: f32 = 52.0;
 
 /// A card as drawn: its size and how many cells that is. Cards draw
 /// themselves to suit it (a small music card is the art and a play button, a
@@ -250,10 +346,15 @@ fn parse_cards(list: &str) -> Vec<Card> {
 enum Target {
     /// Edit mode on and off (the header's pencil, or Done).
     Edit,
-    /// Edit mode's button on a card (the next shape), and the handles on its
-    /// edges and corner that are dragged to resize it.
+    /// Edit mode's buttons on a card: the next shape, and take it off the
+    /// panel; and its corner handles (left or right, top or bottom), dragged
+    /// to resize it.
     Shape(Card),
-    Handle(Card, Edge),
+    Remove(Card),
+    Corner(Card, bool, bool),
+    /// Edit mode's Add widget (opens and closes the sheet), and a card on the sheet.
+    AddOpen,
+    AddCard(Card),
     Prev,
     Play,
     Next,
@@ -304,6 +405,9 @@ enum Target {
 pub enum Action {
     /// A card's size or shape changed in edit mode: the `widgets_style` setting.
     Style(String),
+    /// A card was added or removed in edit mode: the `widgets_panel` setting,
+    /// and `widgets_notifications` when it was the Notifications card.
+    Cards(String, Option<bool>),
     Previous,
     PlayPause,
     Next,
@@ -379,16 +483,32 @@ pub struct Widgets {
     styles: Vec<(Card, Style)>,
     editing: bool,
     drag: Option<Drag>,
-    /// A card's edge being dragged (see `Resize`).
+    /// A card's corner being dragged (see `Resize`).
     resize: Option<Resize>,
+    /// Edit mode's Add widget sheet: open, and how far it has come in.
+    picker: bool,
+    picker_in: Spring,
+    /// The World clocks setting, for a Clocks card added in edit mode.
+    clocks_cfg: String,
+    /// Whether cards move, grow and fade (Cascade's animations and
+    /// Windows' Animation effects both on), and whether the next frame is
+    /// the first since it opened (everything is simply put in place then).
+    motion: bool,
+    fresh: bool,
     /// The panel's grid as last laid out: cells across and down.
     grid: (usize, usize),
     /// Whether the panel grows upward when it gets taller (it sits above a
-    /// bottom bar, say): the cards' top edges then move with the pointer.
+    /// bottom bar, say), and leftward when it gets wider: its cards are kept
+    /// from that side, and their corners there are the ones that resize them.
     grows_up: bool,
-    /// Where each card is drawn, easing to its place in the layout as cards
-    /// are moved about in edit mode: (card, x, y).
-    slots: Vec<(Card, Spring, Spring)>,
+    grows_left: bool,
+    /// The panel's size (layout units), easing to the layout's.
+    size_w: Spring,
+    size_h: Spring,
+    /// Where each card is drawn, easing to its place and size in the layout
+    /// as cards are moved, resized, added and removed (see `Slot`).
+    slots: Vec<Slot>,
+    leaving: Vec<Leaving>,
     hovered: Option<Target>,
     tracking: bool,
     hits: Vec<(Target, f32, f32, f32, f32)>,
@@ -590,9 +710,18 @@ impl Widgets {
             editing: false,
             drag: None,
             resize: None,
+            picker: false,
+            picker_in: Spring::reveal(0.0),
+            clocks_cfg: String::new(),
+            motion: true,
+            fresh: true,
             grid: (2, 0),
             grows_up: true,
+            grows_left: true,
+            size_w: glide_spring(0.0),
+            size_h: glide_spring(0.0),
             slots: Vec::new(),
+            leaving: Vec::new(),
             hovered: None,
             tracking: false,
             hits: Vec::new(),
@@ -652,6 +781,7 @@ impl Widgets {
     ) {
         self.cards = parse_cards(cards);
         self.styles = parse_styles(styles);
+        self.clocks_cfg = clocks.to_string();
         self.clocks =
             if self.cards.contains(&Card::Clocks) { crate::worldclock::clocks(clocks, CLOCKS_MAX) } else { Vec::new() };
         self.notif_top.snap(0.0);
@@ -672,8 +802,12 @@ impl Widgets {
         self.drag = None;
         self.resize = None;
         self.slots.clear();
+        self.leaving.clear();
+        self.fresh = true;
         if !self.visible {
             self.editing = false;
+            self.picker = false;
+            self.picker_in.snap(0.0);
             self.bin_armed = None;
             self.load_notes();
             // Opened afresh: back to today on the calendar.
@@ -744,24 +878,23 @@ impl Widgets {
         (pt.x, pt.y)
     }
 
+    /// Whether cards move, grow and fade: Cascade's animations on, and
+    /// Windows' Animation effects too. Off, they're simply in their places.
+    pub fn set_motion(&mut self, on: bool) {
+        self.motion = on;
+    }
+
     /// The card being resized takes the size the pointer has dragged its
-    /// edge to: the cells it started with, plus the whole cells the pointer
-    /// has gone outward since. It's measured on the screen from where the
+    /// corner to: the cells it started with, plus the whole cells the pointer
+    /// has gone outward since, across and down at once. It's measured on the screen from where the
     /// button went down, because the panel moves as it grows (it hangs from
     /// the taskbar) and window coordinates would shift under the pointer.
     fn resize_to(&mut self, x: i32, y: i32) {
         let Some(r) = &self.resize else { return };
-        let (card, edge, cells) = (r.card, r.edge, r.cells);
+        let (card, left, top, cells) = (r.card, r.left, r.top, r.cells);
         let (sx, sy) = self.screen_at(x, y);
         let (dx, dy) = ((sx - r.from.0) as f32 / self.k, (sy - r.from.1) as f32 / self.k);
-        let step = |d: f32, cell: f32| (d / (cell + GAP)).round() as i32;
-        let (mut w, mut h) = (cells.0 as i32, cells.1 as i32);
-        match edge {
-            Edge::Right => w += step(dx, CELL_W),
-            Edge::Left => w -= step(dx, CELL_W),
-            Edge::Bottom => h += step(dy, CELL_H),
-            Edge::Top => h -= step(dy, CELL_H),
-        }
+        let (w, h) = corner_cells(cells, left, top, dx, dy);
         let want = limits(card).clamp((w.clamp(1, 250) as u8, h.clamp(1, 250) as u8), (self.grid.0 as u8).max(1));
         let now = self
             .rects
@@ -839,27 +972,35 @@ impl Widgets {
         }
     }
 
-    /// The button went down. True when it picked up a card (it might turn
-    /// into a drag), so the mouse should be captured. A card is picked up
-    /// anywhere that isn't a button (anywhere at all in edit mode but its
-    /// own buttons).
+    /// The button went down. True when it picked up a card or a corner (it
+    /// might turn into a drag), so the mouse should be captured. Cards only
+    /// move in edit mode: picked up anywhere but their own buttons, or
+    /// resized by a corner handle. Outside edit mode a press is only a click.
     pub fn on_down(&mut self, x: i32, y: i32) -> bool {
         self.drag = None;
         self.resize = None;
-        // A card's edge or corner in edit mode: dragged to resize it.
-        if let Some(Target::Handle(card, edge)) = self.hit(x, y) {
+        if !self.editing || self.picker {
+            return false;
+        }
+        let hit = self.hit(x, y);
+        // A card's corner: dragged to resize it.
+        if let Some(Target::Corner(card, left, top)) = hit {
             if let Some(&(_, _, _, w, h)) = self.rects.iter().find(|r| r.0 == card) {
                 let cells = (grid::cells_for(w, CELL_W), grid::cells_for(h, CELL_H));
-                self.resize = Some(Resize { card, edge, from: self.screen_at(x, y), cells });
+                self.resize = Some(Resize { card, left, top, from: self.screen_at(x, y), cells });
                 return true;
             }
         }
-        let free = match self.hit(x, y) {
-            None | Some(Target::System) => true,
-            Some(Target::Edit | Target::Shape(_) | Target::Handle(..)) => false,
-            Some(_) => self.editing,
-        };
-        if !free {
+        if let Some(
+            Target::Edit
+            | Target::Gear
+            | Target::AddOpen
+            | Target::AddCard(_)
+            | Target::Shape(_)
+            | Target::Remove(_)
+            | Target::Corner(..),
+        ) = hit
+        {
             return false;
         }
         let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
@@ -872,13 +1013,90 @@ impl Widgets {
         true
     }
 
+    /// The cards the Add widget sheet offers: every one not on the panel.
+    fn addable(&self) -> Vec<Card> {
+        ALL_CARDS.iter().copied().filter(|c| !self.cards.contains(c)).collect()
+    }
+
+    /// The `widgets_panel` setting for the cards as they are.
+    fn order_text(&self) -> String {
+        self.cards.iter().map(|&c| card_name(c)).collect::<Vec<_>>().join(",")
+    }
+
+    /// Puts `card` at the end of the panel (it grows in there) and closes the sheet.
+    fn add_card(&mut self, card: Card) -> Option<Action> {
+        if self.cards.contains(&card) {
+            return None;
+        }
+        self.cards.push(card);
+        match card {
+            Card::Clocks => self.clocks = crate::worldclock::clocks(&self.clocks_cfg, CLOCKS_MAX),
+            Card::Notes => self.load_notes(),
+            _ => {}
+        }
+        self.picker = false;
+        self.picker_in.set(0.0);
+        self.hovered = None;
+        self.dirty = true;
+        Some(Action::Cards(self.order_text(), (card == Card::Notifications).then_some(true)))
+    }
+
+    /// Takes `card` off the panel: it shrinks away where it was while the
+    /// others close the gap. (Its size and shape are kept for if it comes back.)
+    fn remove_card(&mut self, card: Card) -> Option<Action> {
+        let at = self.cards.iter().position(|&c| c == card)?;
+        self.cards.remove(at);
+        if self.typing.is_some() {
+            self.stop_typing();
+        }
+        if self.motion {
+            if let Some(s) = self.slots.iter().find(|s| s.card == card) {
+                let mut life = Spring::reveal(s.life.value.min(1.0));
+                life.set(0.0);
+                self.leaving.push(Leaving { card, at: (s.x.value, s.y.value, s.w.value, s.h.value), life });
+            }
+        }
+        self.slots.retain(|s| s.card != card);
+        self.hovered = None;
+        self.dirty = true;
+        Some(Action::Cards(self.order_text(), (card == Card::Notifications).then_some(false)))
+    }
+
+    /// Edit mode on or off (the sheet closes with it).
+    fn set_editing(&mut self, on: bool) {
+        self.editing = on;
+        if !on {
+            self.picker = false;
+            self.picker_in.set(0.0);
+        }
+        self.hovered = None;
+        self.dirty = true;
+    }
+
+    /// Escape: closes the Add widget sheet, or else leaves edit mode. False
+    /// when neither was open (Escape then closes the panel).
+    pub fn on_escape(&mut self) -> bool {
+        if self.picker {
+            self.picker = false;
+            self.picker_in.set(0.0);
+            self.hovered = None;
+            self.dirty = true;
+            true
+        } else if self.editing {
+            self.set_editing(false);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The button came up. If a card was being carried, it's put down: the
     /// panel's new order for the `widgets_panel` setting. Otherwise it was
     /// only a click.
     pub fn on_up(&mut self) -> Option<String> {
         let d = self.drag.take()?;
         self.dirty = true;
-        d.live.then(|| self.cards.iter().map(|&c| card_name(c)).collect::<Vec<_>>().join(","))
+        d.live.then(|| self.order_text())
     }
 
     /// Whether a card is being carried.
@@ -902,11 +1120,18 @@ impl Widgets {
         // Edit mode: its own buttons; the cards' own are asleep.
         match self.hit(x, y)? {
             Target::Edit => {
-                self.editing = !self.editing;
+                self.set_editing(!self.editing);
+                return None;
+            }
+            Target::AddOpen => {
+                self.picker = !self.picker;
+                self.picker_in.set(if self.picker { 1.0 } else { 0.0 });
                 self.hovered = None;
                 self.dirty = true;
                 return None;
             }
+            Target::AddCard(c) => return self.add_card(c),
+            Target::Remove(c) => return self.remove_card(c),
             Target::Shape(c) => return self.restyle(c, |s| s.shape = (s.shape + 1) % 3),
             _ if self.editing => return None,
             _ => {}
@@ -977,13 +1202,26 @@ impl Widgets {
                 || !self.cal_ev.settled()
                 || !self.notif_top.settled()
                 || !self.clip_top.settled()
-                || self.slots.iter().any(|s| !s.1.settled() || !s.2.settled()))
+                || !self.picker_in.settled()
+                || !self.size_w.settled()
+                || !self.size_h.settled()
+                || !self.leaving.is_empty()
+                || self.slots.iter().any(|s| !s.settled()))
     }
 
     pub fn step(&mut self, dt: f32) -> bool {
         let calendar = self.cal_in.step(dt) | self.cal_ev.step(dt);
         let lists = self.notif_top.step(dt) | self.clip_top.step(dt);
-        let moving = self.slots.iter_mut().fold(false, |m, s| s.1.step(dt) | s.2.step(dt) | m);
+        let mut moving = self.picker_in.step(dt) | self.size_w.step(dt) | self.size_h.step(dt);
+        for s in &mut self.slots {
+            for sp in s.springs() {
+                moving |= sp.step(dt);
+            }
+        }
+        for l in &mut self.leaving {
+            moving |= l.life.step(dt);
+        }
+        self.leaving.retain(|l| l.life.value > 0.02);
         self.reveal.step(dt) | calendar | lists | moving
     }
 
@@ -1105,11 +1343,28 @@ impl Widgets {
             self.last_wide = self.columns == 1 && cards.iter().map(|c| c.1).fold(0.0, f32::max) > PAD + 1.0;
             self.known_h = one_h;
         }
-        let (pw, ph) = ((w * k).ceil() as i32, (h * k).ceil() as i32);
+        // The Add widget sheet needs its room (the panel grows to hold it).
+        let addable = self.addable();
+        let sheet_h = self.sheet_height(addable.len(), grid.0);
+        let h = if self.picker { h.max(HEADER + sheet_h + PAD) } else { h };
+        // Things ease into place once it's open (not as it first comes in,
+        // when its data is still arriving and cards would wobble about).
+        let animate = self.motion && !self.fresh && (self.editing || !self.settling());
+        self.fresh = false;
+        ease(&mut self.size_w, w, animate);
+        ease(&mut self.size_h, h, animate);
+        let (aw, ah) = (self.size_w.value.max(1.0), self.size_h.value.max(1.0));
+        let (pw, ph) = ((aw * k).ceil() as i32, (ah * k).ceil() as i32);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 16.0 * k) as i32;
         let POINT { x, y } = self.anchor.place(pw, ph, 0);
-        // Which way it grows when it gets taller: where the resize handles go.
-        self.grows_up = self.anchor.place(pw, ph + (CELL_H * k) as i32, 0).y < y;
+        // Which way it grows when it gets taller or wider: its cards are kept
+        // from that side, and the corners there resize them.
+        let (up, left) = (
+            self.anchor.place(pw, ph + (CELL_H * k) as i32, 0).y < y,
+            self.anchor.place(pw + (CELL_W * k) as i32, ph, 0).x < x,
+        );
+        let turned = (up, left) != (self.grows_up, self.grows_left);
+        (self.grows_up, self.grows_left) = (up, left);
         let (dx, dy) = self.anchor.slide(slide);
         let pos = POINT { x: x + dx, y: y + dy };
         if self.open {
@@ -1118,84 +1373,81 @@ impl Widgets {
         // Glass while it slides in and out too (placed once the frame is out).
         let glass = self.acrylic && self.reveal.value > theme::GLASS_FROM;
         let screen = RECT { left: pos.x, top: pos.y, right: pos.x + pw, bottom: pos.y + ph };
+        // A place in the layout as kept from the anchored side, and back to
+        // the window as it is this frame (see `Slot`).
+        let (ox, oy) = (if left { w } else { 0.0 }, if up { h } else { 0.0 });
+        let (bx, by) = (if left { aw } else { 0.0 }, if up { ah } else { 0.0 });
 
         self.hits.clear();
         gfx.begin(&mut self.layer, pw, ph, k)?;
         {
             let p = gfx.painter();
             let f = &gfx.fonts;
-            theme::panel(&p, 0.0, 0.0, w, h, self.radius, glass, self.opacity, 0.97, 1.0);
+            theme::panel(&p, 0.0, 0.0, aw, ah, self.radius, glass, self.opacity, 0.97, 1.0);
+            self.header(&p, f, aw);
 
-            // Header: the title, edit mode's pencil (Done while editing) and the customise button.
-            let title = if self.editing { "Edit widgets" } else { "Widgets" };
-            p.text(title, &f.title, PAD + 4.0, 0.0, 200.0, HEADER, Align::Left, Color::white(0.95));
-            let (ex, ey) = (w - PAD - 16.0 - 38.0, HEADER / 2.0);
-            if self.editing {
-                let (bx, bw) = (ex - 34.0, 60.0);
-                let lit = self.hovered == Some(Target::Edit);
-                p.rrect(bx, ey - 13.0, bw, 26.0, 13.0, theme::accent().alpha(if lit { 1.0 } else { 0.85 }));
-                p.text("Done", &f.body, bx, ey - 13.0, bw, 26.0, Align::Center, Color::white(1.0));
-                self.hits.push((Target::Edit, bx, ey - 13.0, bw, 26.0));
-            } else {
-                if self.hovered == Some(Target::Edit) {
-                    p.circle(ex, ey, 15.0, Color::white(0.10));
-                }
-                if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(0xE70F)) {
-                    p.text(&ch.to_string(), font, ex - 8.0, ey - 8.0, 16.0, 16.0, Align::Center, Color::white(0.8));
-                }
-                self.hits.push((Target::Edit, ex - 15.0, ey - 15.0, 30.0, 30.0));
+            if cards.is_empty() && !self.picker {
+                let hint = if self.editing {
+                    "No widgets. Press Add widget to pick some."
+                } else {
+                    "No widgets. Press the pencil to add some."
+                };
+                p.text(hint, &f.small, PAD + 4.0, HEADER, aw - 2.0 * PAD, 40.0, Align::Left, Color::white(0.5));
             }
-            let (gx, gy) = (w - PAD - 16.0, HEADER / 2.0);
-            if self.hovered == Some(Target::Gear) {
-                p.circle(gx, gy, 15.0, Color::white(0.10));
-            }
-            let c = Color::white(0.8);
-            p.stroke_circle(gx, gy, 3.0, c, 1.3);
-            for j in 0..8 {
-                let a = j as f32 * std::f32::consts::FRAC_PI_4;
-                p.line(gx + a.cos() * 6.0, gy + a.sin() * 6.0, gx + a.cos() * 8.0, gy + a.sin() * 8.0, c, 2.0);
-            }
-            self.hits.push((Target::Gear, gx - 15.0, gy - 15.0, 30.0, 30.0));
-
-            if cards.is_empty() {
-                let hint = "No cards. Add some in Settings > Desktop > Widgets.";
-                p.text(hint, &f.small, PAD + 4.0, HEADER, w - 2.0 * PAD, 40.0, Align::Left, Color::white(0.5));
-            }
-            // While a card is resized the grid shows, so each edge has cells to snap to.
+            // While a card is resized the grid shows, so each corner has cells to snap to.
             if self.resize.is_some() {
                 let r = 6.0;
                 for row in 0..grid.1 {
                     for col in 0..grid.0 {
-                        let (gx, gy) = (PAD + col as f32 * (CELL_W + GAP), HEADER + row as f32 * (CELL_H + GAP));
+                        let gx = PAD + col as f32 * (CELL_W + GAP) - ox + bx;
+                        let gy = HEADER + row as f32 * (CELL_H + GAP) - oy + by;
                         p.rrect(gx, gy, CELL_W, CELL_H, r, Color::white(0.04));
                         p.stroke_rrect(gx + 0.5, gy + 0.5, CELL_W - 1.0, CELL_H - 1.0, r, Color::white(0.08), 1.0);
                     }
                 }
             }
-            self.rects = cards.clone();
-            // Cards glide to their places as they're moved about in edit mode
-            // (and are simply there otherwise, and while one is resized: the
-            // panel moves with its height then, and cards gliding would drift
-            // against the screen).
-            let glide = self.editing && self.resize.is_none();
-            for &(card, cx, cy, _, _) in &cards {
-                match self.slots.iter_mut().find(|s| s.0 == card) {
-                    Some(s) if glide => {
-                        s.1.set(cx);
-                        s.2.set(cy);
-                    }
+            // Where each card will be, in the window as it is now (for picking
+            // one up and for the wheel: the places cards are going to, so a
+            // card gliding under the pointer doesn't swap straight back).
+            self.rects = cards.iter().map(|&(c, cx, cy, cw, ch)| (c, cx - ox + bx, cy - oy + by, cw, ch)).collect();
+            // Cards ease to their places and sizes; one just added grows in.
+            for &(card, cx, cy, cw, ch) in &cards {
+                let (ax, ay) = (cx - ox, cy - oy);
+                match self.slots.iter_mut().find(|s| s.card == card) {
                     Some(s) => {
-                        s.1.snap(cx);
-                        s.2.snap(cy);
+                        let go = animate && !turned;
+                        ease(&mut s.x, ax, go);
+                        ease(&mut s.y, ay, go);
+                        ease(&mut s.w, cw, go);
+                        ease(&mut s.h, ch, go);
                     }
-                    None => self.slots.push((
-                        card,
-                        Spring::new(cx, 600.0, 44.0).pixels(),
-                        Spring::new(cy, 600.0, 44.0).pixels(),
-                    )),
+                    None => {
+                        let mut life = Spring::reveal(if animate { 0.0 } else { 1.0 });
+                        life.set(1.0);
+                        self.slots.push(Slot {
+                            card,
+                            x: glide_spring(ax),
+                            y: glide_spring(ay),
+                            w: glide_spring(cw),
+                            h: glide_spring(ch),
+                            life,
+                        });
+                    }
                 }
             }
-            self.slots.retain(|s| cards.iter().any(|c| c.0 == s.0));
+            self.slots.retain(|s| cards.iter().any(|c| c.0 == s.card));
+            // Cards just taken off shrink away where they were, under the rest.
+            let keep = self.hits.len();
+            let leaving: Vec<_> = self.leaving.iter().map(|l| (l.card, l.at, l.life.value.clamp(0.0, 1.0))).collect();
+            for (card, (lx, ly, lw, lh), life) in leaving {
+                let (cx, cy) = (lx + bx, ly + by);
+                p.faded(life, cx, cy, lw, lh, || {
+                    p.scaled(0.85 + 0.15 * life, cx + lw / 2.0, cy + lh / 2.0, || {
+                        self.draw_card(&p, f, ctx, card, cx, cy, Sz::new(lw, lh), 1.0);
+                    });
+                });
+            }
+            self.hits.truncate(keep);
             let carried = self.drag.as_ref().filter(|d| d.live).map(|d| (d.card, d.at, d.grab));
             let mut lifted = None;
             for (card, cx, cy, cw, ch) in cards {
@@ -1203,16 +1455,26 @@ impl Widgets {
                 if let Some((c, at, grab)) = carried {
                     if c == card {
                         // Its place stays marked while it's carried.
-                        p.stroke_rrect(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, r, Color::white(0.18), 1.0);
+                        let (mx, my) = (cx - ox + bx, cy - oy + by);
+                        p.stroke_rrect(mx + 0.5, my + 0.5, cw - 1.0, ch - 1.0, r, Color::white(0.18), 1.0);
                         lifted = Some((card, at.0 as f32 / k - grab.0, at.1 as f32 / k - grab.1, cw, ch));
                         continue;
                     }
                 }
-                let (dx, dy) = self.slots.iter().find(|s| s.0 == card).map_or((cx, cy), |s| (s.1.value, s.2.value));
-                self.draw_card(&p, f, ctx, card, dx, dy, Sz::new(cw, ch), 1.0);
-                if self.editing {
-                    self.edit_tools(&p, f, card, dx, dy, cw, ch);
-                }
+                let (dx, dy, dw, dh, life) =
+                    self.slots.iter().find(|s| s.card == card).map_or((cx - ox + bx, cy - oy + by, cw, ch, 1.0), |s| {
+                        (s.x.value + bx, s.y.value + by, s.w.value, s.h.value, s.life.value.clamp(0.0, 1.0))
+                    });
+                let cells = (grid::cells_for(cw, CELL_W), grid::cells_for(ch, CELL_H));
+                let editing = self.editing;
+                p.faded(life, dx, dy, dw, dh, || {
+                    p.scaled(0.9 + 0.1 * life, dx + dw / 2.0, dy + dh / 2.0, || {
+                        self.draw_card(&p, f, ctx, card, dx, dy, Sz::new(dw, dh), 1.0);
+                        if editing {
+                            self.edit_tools(&p, f, card, dx, dy, dw, dh, cells);
+                        }
+                    });
+                });
             }
             // The card being carried follows the pointer, over the others.
             if let Some((card, cx, cy, cw, ch)) = lifted {
@@ -1222,6 +1484,15 @@ impl Widgets {
                 self.draw_card(&p, f, ctx, card, cx, cy, Sz::new(cw, ch), 0.97);
                 // Nothing in it can be clicked while it's carried.
                 self.hits.truncate(keep);
+            }
+            // The Add widget sheet, over the cards.
+            let sheet = self.picker_in.value.clamp(0.0, 1.0);
+            if sheet > 0.005 {
+                if self.picker {
+                    // Only the header and the sheet can be clicked while it's open.
+                    self.hits.retain(|t| matches!(t.0, Target::Edit | Target::Gear | Target::AddOpen));
+                }
+                self.sheet(&p, f, &addable, aw, ah, sheet);
             }
         }
         let alpha = (self.reveal.value.clamp(0.0, 1.0) * 255.0) as u8;
@@ -1234,60 +1505,181 @@ impl Widgets {
         shown
     }
 
-    /// Edit mode's outline on a card, its shape button, and the handles on
-    /// its edges that are dragged to resize it (it snaps to whole cells; the
-    /// size is shown while it's dragged).
+    /// The header: the title, then edit mode's pencil (Add widget and Done
+    /// while editing) and the customise button, in a panel `w` wide.
+    fn header(&mut self, p: &Painter, f: &Fonts, w: f32) {
+        let title = if self.editing { "Edit widgets" } else { "Widgets" };
+        p.text(title, &f.title, PAD + 4.0, 0.0, 200.0, HEADER, Align::Left, Color::white(0.95));
+        let (ex, ey) = (w - PAD - 16.0 - 38.0, HEADER / 2.0);
+        if self.editing {
+            let (bx, bw) = (ex - 34.0, 60.0);
+            let lit = self.hovered == Some(Target::Edit);
+            p.rrect(bx, ey - 13.0, bw, 26.0, 13.0, theme::accent().alpha(if lit { 1.0 } else { 0.85 }));
+            p.text("Done", &f.body, bx, ey - 13.0, bw, 26.0, Align::Center, Color::white(1.0));
+            self.hits.push((Target::Edit, bx, ey - 13.0, bw, 26.0));
+            // Add widget (Close while its sheet is open), left of Done.
+            let (aw, label) = if self.picker { (70.0, "Close") } else { (116.0, "Add widget") };
+            let ax = bx - 8.0 - aw;
+            let lit = self.hovered == Some(Target::AddOpen);
+            p.rrect(ax, ey - 13.0, aw, 26.0, 13.0, Color::white(if lit { 0.16 } else { 0.09 }));
+            let glyph = if self.picker { 0xE711 } else { 0xE710 };
+            if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(glyph)) {
+                p.text(&ch.to_string(), font, ax + 9.0, ey - 8.0, 16.0, 16.0, Align::Center, Color::white(0.9));
+            }
+            p.text(label, &f.body, ax + 29.0, ey - 13.0, aw - 33.0, 26.0, Align::Left, Color::white(0.95));
+            self.hits.push((Target::AddOpen, ax, ey - 13.0, aw, 26.0));
+        } else {
+            if self.hovered == Some(Target::Edit) {
+                p.circle(ex, ey, 15.0, Color::white(0.10));
+            }
+            if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(0xE70F)) {
+                p.text(&ch.to_string(), font, ex - 8.0, ey - 8.0, 16.0, 16.0, Align::Center, Color::white(0.8));
+            }
+            self.hits.push((Target::Edit, ex - 15.0, ey - 15.0, 30.0, 30.0));
+        }
+        let (gx, gy) = (w - PAD - 16.0, HEADER / 2.0);
+        if self.hovered == Some(Target::Gear) {
+            p.circle(gx, gy, 15.0, Color::white(0.10));
+        }
+        let c = Color::white(0.8);
+        p.stroke_circle(gx, gy, 3.0, c, 1.3);
+        for j in 0..8 {
+            let a = j as f32 * std::f32::consts::FRAC_PI_4;
+            p.line(gx + a.cos() * 6.0, gy + a.sin() * 6.0, gx + a.cos() * 8.0, gy + a.sin() * 8.0, c, 2.0);
+        }
+        self.hits.push((Target::Gear, gx - 15.0, gy - 15.0, 30.0, 30.0));
+    }
+
+    /// How tall the Add widget sheet is with `n` cards to offer, in a panel
+    /// `across` cells wide (a tile is a cell wide).
+    fn sheet_height(&self, n: usize, across: usize) -> f32 {
+        let rows = n.max(1).div_ceil(across.max(1));
+        SHEET_TITLE + rows as f32 * (TILE_H + GAP)
+    }
+
+    /// The Add widget sheet: the cards not on the panel, a tile each, over
+    /// the cards in a panel `w` by `h`; `t` is how far it has come in.
     #[allow(clippy::too_many_arguments)]
-    fn edit_tools(&mut self, p: &Painter, f: &Fonts, card: Card, cx: f32, cy: f32, cw: f32, ch: f32) {
+    fn sheet(&mut self, p: &Painter, f: &Fonts, cards: &[Card], w: f32, h: f32, t: f32) {
+        let (x, y, sw, sh) = (PAD, HEADER + (1.0 - t) * 14.0, w - 2.0 * PAD, (h - HEADER - PAD).max(0.0));
+        let live = self.picker;
+        p.faded(t, x, y, sw, sh, || {
+            p.rrect(x, y, sw, sh, 12.0, Color(0.09, 0.10, 0.12, 0.97));
+            p.stroke_rrect(x + 0.5, y + 0.5, sw - 1.0, sh - 1.0, 12.0, Color::white(0.08), 1.0);
+            p.text("Add a widget", &f.label, x + 12.0, y, sw - 24.0, SHEET_TITLE, Align::Left, Color::white(0.7));
+            if cards.is_empty() {
+                let none = "Every widget is already on the panel.";
+                p.text(none, &f.small, x + 12.0, y + SHEET_TITLE, sw - 24.0, TILE_H, Align::Left, Color::white(0.5));
+                return;
+            }
+            let across = (((sw + GAP) / (CELL_W + GAP)).floor() as usize).max(1);
+            let tw = (sw - 24.0 - (across as f32 - 1.0) * GAP) / across as f32;
+            p.clip(x, y, sw, sh);
+            for (i, &card) in cards.iter().enumerate() {
+                let (col, row) = (i % across, i / across);
+                // Tiles come in one after another as the sheet opens.
+                let own = ((t - 0.04 * i as f32) / 0.6).clamp(0.0, 1.0);
+                let tx = x + 12.0 + col as f32 * (tw + GAP);
+                let ty = y + SHEET_TITLE + row as f32 * (TILE_H + GAP) + (1.0 - own) * 8.0;
+                let target = Target::AddCard(card);
+                let lit = self.hovered == Some(target);
+                p.rrect(tx, ty, tw, TILE_H, 10.0, Color::white(if lit { 0.13 } else { 0.06 } * own));
+                let (name, about, glyph) = card_info(card);
+                if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(glyph)) {
+                    let c = theme::accent().alpha(own);
+                    p.text(&ch.to_string(), font, tx + 12.0, ty + TILE_H / 2.0 - 8.0, 16.0, 16.0, Align::Center, c);
+                }
+                let (lx, lw) = (tx + 38.0, tw - 44.0);
+                p.text(name, &f.body, lx, ty + 8.0, lw, 18.0, Align::Left, Color::white(0.95 * own));
+                p.text(about, &f.small, lx, ty + 26.0, lw, 16.0, Align::Left, Color::white(0.55 * own));
+                if live {
+                    self.hits.push((target, tx, ty, tw, TILE_H));
+                }
+            }
+            p.unclip();
+        });
+    }
+
+    /// Edit mode on a card drawn at (`cx`, `cy`), `cw` by `ch` (as it eases;
+    /// `cells` is the size it's going to): its outline, its buttons (the next
+    /// shape, and take it off the panel) and the handles on the two corners
+    /// that move outward as it grows, each dragged to change its width and
+    /// height at once. It snaps to whole cells; the size shows while it's dragged.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_tools(&mut self, p: &Painter, f: &Fonts, card: Card, cx: f32, cy: f32, cw: f32, ch: f32, cells: Cells) {
         let st = self.style(card);
         let accent = theme::accent();
         let resizing = self.resize.as_ref().is_some_and(|r| r.card == card);
+        // Its own buttons are asleep in edit mode, so it dims a little under the tools.
+        p.rrect(cx, cy, cw, ch, st.radius(), Color(0.0, 0.0, 0.0, 0.22));
         p.stroke_rrect(
             cx + 1.0,
             cy + 1.0,
             cw - 2.0,
             ch - 2.0,
             st.radius(),
-            accent.alpha(if resizing { 1.0 } else { 0.7 }),
-            2.0,
+            accent.alpha(if resizing { 1.0 } else { 0.55 }),
+            if resizing { 2.0 } else { 1.5 },
         );
-        // The shape button, top right.
-        let size = 22.0;
-        let (bx, by) = (cx + cw - size - 16.0, cy + 4.0);
-        let shape = Target::Shape(card);
-        p.circle(bx + size / 2.0, by + size / 2.0, size / 2.0 + 2.0, Color(0.08, 0.08, 0.09, 0.9));
-        if self.hovered == Some(shape) {
-            p.circle(bx + size / 2.0, by + size / 2.0, size / 2.0, Color::white(0.14));
-        }
-        let shapes = [0xE71A_u32, 0xE739, 0xEA3A];
-        if let (Some(font), Some(c)) = (&f.icons, char::from_u32(shapes[st.shape as usize % 3])) {
-            p.text(&c.to_string(), font, bx, by, size, size, Align::Center, Color::white(0.9));
-        }
-        self.hits.insert(0, (shape, bx, by, size, size));
-        // The handles: a dot in the middle of each edge that can be dragged
-        // (Android's way), drawn over the outline, bigger when the pointer is
-        // on one or it's being dragged.
-        let vertical = if self.grows_up { Edge::Top } else { Edge::Bottom };
-        for (edge, gx, gy) in [
-            (Edge::Left, cx + HANDLE_IN, cy + ch / 2.0),
-            (Edge::Right, cx + cw - HANDLE_IN, cy + ch / 2.0),
-            (vertical, cx + cw / 2.0, if vertical == Edge::Top { cy + HANDLE_IN } else { cy + ch - HANDLE_IN }),
-        ] {
-            let handle = Target::Handle(card, edge);
-            let held = self.resize.as_ref().is_some_and(|r| r.card == card && r.edge == edge);
-            let rad = if held || self.hovered == Some(handle) { 7.5 } else { 5.5 };
-            p.circle(gx, gy, rad + 2.0, Color(0.08, 0.08, 0.09, 0.9));
-            p.circle(gx, gy, rad, accent);
-            self.hits.insert(0, (handle, gx - HANDLE_HIT / 2.0, gy - HANDLE_HIT / 2.0, HANDLE_HIT, HANDLE_HIT));
-        }
-        // How many cells it is, while it's dragged.
+        let dark = Color(0.08, 0.08, 0.09, 0.92);
+        let (mx, my) = (cx + cw / 2.0, cy + ch / 2.0);
         if resizing {
-            let (cw_n, ch_n) = (grid::cells_for(cw, CELL_W), grid::cells_for(ch, CELL_H));
-            let label = format!("{cw_n} \u{d7} {ch_n}");
-            let (lw, lh) = (54.0, 24.0);
-            let (lx, ly) = (cx + (cw - lw) / 2.0, cy + (ch - lh) / 2.0);
-            p.rrect(lx, ly, lw, lh, lh / 2.0, Color(0.08, 0.08, 0.09, 0.92));
-            p.text(&label, &f.label, lx, ly, lw, lh, Align::Center, Color::white(0.95));
+            // How many cells it is, while it's dragged.
+            let label = format!("{} \u{d7} {}", cells.0, cells.1);
+            let (lw, lh) = (60.0, 28.0);
+            p.rrect(mx - lw / 2.0, my - lh / 2.0, lw, lh, lh / 2.0, dark);
+            p.text(&label, &f.label, mx - lw / 2.0, my - lh / 2.0, lw, lh, Align::Center, Color::white(0.95));
+        } else {
+            // Its buttons in a pill in the middle: shape, then remove.
+            let (size, gap) = (26.0, 6.0);
+            let (pw, ph) = (size * 2.0 + gap + 8.0, size + 8.0);
+            p.rrect(mx - pw / 2.0, my - ph / 2.0, pw, ph, ph / 2.0, dark);
+            let shapes = [0xE71A_u32, 0xE739, 0xEA3A];
+            let buttons = [
+                (Target::Shape(card), shapes[st.shape as usize % 3], Color::white(0.14), Color::white(0.9)),
+                (Target::Remove(card), 0xE74D, Color(0.90, 0.30, 0.28, 0.85), Color::white(0.95)),
+            ];
+            for (i, (target, glyph, lit_bg, fg)) in buttons.into_iter().enumerate() {
+                let bx = mx - pw / 2.0 + 4.0 + i as f32 * (size + gap);
+                let by = my - size / 2.0;
+                if self.hovered == Some(target) {
+                    p.circle(bx + size / 2.0, by + size / 2.0, size / 2.0, lit_bg);
+                }
+                if let (Some(font), Some(c)) = (&f.icons, char::from_u32(glyph)) {
+                    p.text(&c.to_string(), font, bx, by, size, size, Align::Center, fg);
+                }
+                self.hits.insert(0, (target, bx, by, size, size));
+            }
+        }
+        // The corner handles: a bracket hugging each corner on the side the
+        // panel grows to (its top when it grows up from the taskbar), bigger
+        // when the pointer is on one or it's being dragged.
+        let top = self.grows_up;
+        let rad = st.radius().min(12.0);
+        for left in [true, false] {
+            let handle = Target::Corner(card, left, top);
+            let held = self.resize.as_ref().is_some_and(|r| r.card == card && r.left == left);
+            let big = held || self.hovered == Some(handle);
+            let (sx, sy) = (if left { -1.0 } else { 1.0 }, if top { -1.0 } else { 1.0 });
+            let kx = if left { cx + HANDLE_IN } else { cx + cw - HANDLE_IN };
+            let ky = if top { cy + HANDLE_IN } else { cy + ch - HANDLE_IN };
+            let arm = HANDLE_ARM + if big { 4.0 } else { 0.0 };
+            let a0 = match (left, top) {
+                (true, true) => std::f32::consts::PI,
+                (false, true) => std::f32::consts::PI * 1.5,
+                (false, false) => 0.0,
+                (true, false) => std::f32::consts::FRAC_PI_2,
+            };
+            let (acx, acy) = (kx - sx * rad, ky - sy * rad);
+            for (c, width) in [(dark, if big { 7.0 } else { 6.0 }), (accent, if big { 4.0 } else { 3.0 })] {
+                if rad > 0.5 {
+                    p.arc(acx, acy, rad, a0, a0 + std::f32::consts::FRAC_PI_2, c, width);
+                }
+                p.line(kx, ky - sy * rad, kx, ky - sy * (rad + arm), c, width);
+                p.line(kx - sx * rad, ky, kx - sx * (rad + arm), ky, c, width);
+            }
+            let (hx, hy) = (kx - sx * 6.0 - HANDLE_HIT / 2.0, ky - sy * 6.0 - HANDLE_HIT / 2.0);
+            self.hits.insert(0, (handle, hx, hy, HANDLE_HIT, HANDLE_HIT));
         }
     }
 
@@ -2271,6 +2663,27 @@ mod tests {
             parse_styles(&w),
             styles.iter().filter(|(_, s)| *s != Style::default()).cloned().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_corner_resizes_both_ways_at_once() {
+        // The top-right corner dragged up and right by about a cell each way.
+        assert_eq!(corner_cells((2, 2), false, true, CELL_W + 5.0, -(CELL_H + 3.0)), (3, 3));
+        // The top-left corner dragged right and down: smaller both ways.
+        assert_eq!(corner_cells((2, 3), true, true, CELL_W, CELL_H), (1, 2));
+        // A wobble short of half a cell changes nothing.
+        assert_eq!(corner_cells((2, 2), true, false, -40.0, 20.0), (2, 2));
+        // The bottom-right corner, for a panel that grows downward.
+        assert_eq!(corner_cells((1, 1), false, false, 2.0 * (CELL_W + GAP), CELL_H + GAP), (3, 2));
+    }
+
+    #[test]
+    fn every_card_can_be_added() {
+        for card in ALL_CARDS {
+            assert_eq!(parse_cards(card_name(card)), vec![card]);
+            assert!(!card_info(card).0.is_empty());
+        }
+        assert_eq!(ALL_CARDS.len(), parse_cards(&ALL_CARDS.map(card_name).join(",")).len());
     }
 
     #[test]

@@ -1,0 +1,155 @@
+# Making a Cascade package
+
+A package is an optional part of Cascade with its own program. Cascade finds it
+by its folder, shows it in the Packages window, Start's Tools and Files'
+sidebar, and starts it only while it's on. Nothing about a package is written
+into Cascade's code: a new package is a `package.json` and an exe, zipped.
+
+## The folder
+
+Installed packages live in `%APPDATA%\Cascade\packages\<id>\`:
+
+```
+%APPDATA%\Cascade\packages\hello\
+  package.json
+  hello.exe
+  (anything else it needs)
+```
+
+Cascade never writes into a package's folder. Keep your own settings there or
+in `%APPDATA%\Cascade\<id>.json`. Which packages are off is kept in
+`packages\state.json`.
+
+## package.json
+
+Only `id`, `name`, `version` and `entry` are needed. Copy this and delete what
+you don't use:
+
+```json
+{
+  "id": "hello",
+  "name": "Hello",
+  "version": "1.0.0",
+  "publisher": "Your name",
+  "description": "One line on what it does.",
+  "icon": "E8BD",
+  "min_cascade": 0,
+  "entry": "hello.exe",
+  "start": [{ "name": "Hello", "icon": "E8BD", "args": ["--window"] }],
+  "files": [{ "name": "Hello files", "icon": "E8B7", "path": "%USERPROFILE%\\Documents\\Hello" }],
+  "settings": ["--settings"],
+  "host": { "args": ["--cascade-host"], "events": ["foreground"] },
+  "source": { "github": "you/hello", "asset": "hello.zip" }
+}
+```
+
+| Field | What it does |
+| --- | --- |
+| `id` | Folder name and key: lower-case letters, digits and `-` |
+| `name`, `version`, `publisher`, `description` | What the Packages window shows. Version like `1.2.3`, compared with release tags for updates |
+| `icon` | A Segoe Fluent Icons glyph, as hex (`E714`) |
+| `min_cascade` | The lowest Cascade build it needs (0 = any) |
+| `entry` | Your exe, relative to the folder. It can't point outside it |
+| `role` | A slot of Cascade's it takes over (only `clips` for now, see below). Leave it out otherwise |
+| `start` | Cards in Start's Tools (Packages group) and Start search; each starts `entry` with its `args` |
+| `files` | Folders in Files' sidebar (`%VAR%` allowed) |
+| `settings` | Arguments that open your own settings (the Settings button in the Packages window) |
+| `host` | Run in the background while on, talking to Cascade (see below) |
+| `source` | Where Update looks: a GitHub repo's latest release and the zip asset in it |
+
+Cascade starts your exe with `CASCADE_PACKAGE=<id>` set, in your folder.
+
+## Talking to Cascade (host packages)
+
+With `host`, Cascade starts `<entry> <host.args>` when it starts or when the
+package is turned on, and stops it when it's turned off, updated or removed.
+It's plain text lines over stdin and stdout. Lines either side doesn't know
+are ignored.
+
+| Direction | Line | Meaning |
+| --- | --- | --- |
+| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages window. `info` and `recording` wait for Quiet hours to end |
+| You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
+| Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
+| Cascade to you | `quit` | Stop. After 5 seconds you're ended |
+
+When you're off, you're not running: no process, thread, timer or hotkey.
+
+### A minimal host package
+
+```rust
+// hello.exe: says hello in the notch when it starts, and whenever Notepad comes to the front.
+use std::io::{BufRead, Write};
+
+fn main() {
+    let mut out = std::io::stdout();
+    writeln!(out, "popup info\tHello from a package").ok();
+    out.flush().ok();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line == "quit" {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("foreground ") {
+            if rest.to_lowercase().ends_with("notepad.exe") {
+                writeln!(out, "popup info\tNotepad's in front").ok();
+                out.flush().ok();
+            }
+        }
+    }
+}
+```
+
+With this `package.json`:
+
+```json
+{
+  "id": "hello",
+  "name": "Hello",
+  "version": "1.0.0",
+  "entry": "hello.exe",
+  "host": { "args": [], "events": ["foreground"] }
+}
+```
+
+Build it as a Windows-subsystem exe (`#![windows_subsystem = "windows"]`) if
+it opens windows, so no console flashes.
+
+## Packaging and installing
+
+1. Zip `package.json` and your files, either at the top of the zip or in one
+   folder inside it.
+2. Install it: Packages window > **From a file…**, or attach the zip to a
+   GitHub release and paste `owner/repo` (or the zip's link) into the box at
+   the top, then **Install**.
+3. For updates, add `source` and publish each version as a release whose tag
+   is the version (`v1.1.0`). The Packages window shows **Update** when the
+   latest tag is newer than the installed `version`.
+
+The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked
+(the JSON reads, the id is valid, the entry is inside and there,
+`min_cascade` fits), then swapped in for the old copy, which is stopped first.
+
+## Roles
+
+A role package takes over a job Cascade already drives, keeping Cascade's
+side of it (the hotkeys, the notch, watching the window in front). It must
+answer the same command lines cascade.exe answers for that role. The roles
+are listed in `src/packages/mod.rs` (`ROLES`), each with the setting that
+turns it on.
+
+| Role | Switch | Command lines |
+| --- | --- | --- |
+| `clips` | `clips` | `--capture <pid> <hwnd> <name>` (lines on stdout: `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`, `recording`, `recorded <secs> <path>`, `marked`, `error <text>`; stdin: `clip`, `record`, `mark`, `app <name>`, `quit`); `--clips [file]` for the gallery |
+
+Clips ships inside cascade.exe as a *bundled* package: its manifest is
+`packages/clips/package.json` in this repo. An installed package with
+`"role": "clips"` that's usable takes over from it; remove it and the bundled
+copy is used again.
+
+## Adding a bundled package to Cascade
+
+Most packages never need this. To ship one inside cascade.exe: add its
+manifest under `packages/<id>/package.json` (with `"entry": "cascade.exe"`),
+list it in `BUNDLED` in `src/packages/mod.rs`, and make cascade.exe answer its
+arguments in `src/main.rs`.

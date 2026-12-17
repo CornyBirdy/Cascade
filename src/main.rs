@@ -19,6 +19,7 @@ mod bt;
 mod capture;
 mod calendar;
 mod clipboard;
+mod clipimport;
 mod clips;
 mod config;
 mod deskicons;
@@ -39,6 +40,7 @@ mod emoji;
 mod fileindex;
 mod files;
 mod filesio;
+mod fmp4;
 mod gfx;
 mod glass;
 mod glassmath;
@@ -73,6 +75,7 @@ mod notifications;
 mod nvml;
 mod openwith;
 mod openwithhost;
+mod packages;
 mod panelinfo;
 mod pomodoro;
 mod prevpane;
@@ -164,7 +167,7 @@ pub mod msg {
     pub const DESKTOPS: u32 = WM_APP + 28;
     /// Wi-Fi networks in range (a boxed `wifi::Report`).
     pub const WIFI: u32 = WM_APP + 29;
-    /// Paired Bluetooth devices (a boxed `bt::Report`).
+    /// Bluetooth changed (no payload; read it with `bt::report`).
     pub const BLUETOOTH: u32 = WM_APP + 30;
     /// Cascade started late with Windows (see `shell::hint_late_autostart`).
     pub const AUTOSTART: u32 = WM_APP + 31;
@@ -227,6 +230,12 @@ pub mod msg {
     pub const PANEL_INFO: u32 = WM_APP + 59;
     /// Game clips' helper said something (a boxed `(capture::Event, String)`: the event and the game).
     pub const CAPTURE: u32 = WM_APP + 60;
+    /// Packages changed (the Packages window, see `packages::changed`): read
+    /// them again. wParam `packages::install::LET_GO`: first stop what runs
+    /// from packages, one's being updated or removed.
+    pub const PACKAGES: u32 = WM_APP + 61;
+    /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
+    pub const PACKAGE_SAID: u32 = WM_APP + 62;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -346,9 +355,33 @@ fn main() {
         apps::player::run(file);
         return;
     }
+    // Game clips' settings, in Clips (`--clips --settings [key]`: at a setting, if one's named).
+    if args.windows(2).any(|w| w[0] == "--clips" && w[1] == "--settings") {
+        apps::clips::run_settings(after("--settings").flatten());
+        return;
+    }
+    // Importing clips from Steam's game recording and Medal (see `clipimport`).
+    if args.iter().any(|a| a == "--clips-import") {
+        apps::clipimport::run();
+        return;
+    }
     // Game clips' gallery and editor (a clip to open in the editor, if any).
+    // An installed package that plays Clips' role opens its own instead.
     if let Some(file) = after("--clips") {
+        if std::env::var_os(packages::GUARD).is_none() {
+            if let Some(p) = packages::role_package("clips") {
+                let from = args.iter().position(|a| a == "--clips").unwrap_or(0);
+                if p.run(&args[from..]) {
+                    return;
+                }
+            }
+        }
         apps::clips::run(file);
+        return;
+    }
+    // The Packages window (see `apps::packages`), on one package if named.
+    if let Some(id) = after("--packages") {
+        apps::packages::run(id);
         return;
     }
     // A tool's window (see `tools::win`): the tool, then any files to start with.

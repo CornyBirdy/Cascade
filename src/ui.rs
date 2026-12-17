@@ -71,6 +71,9 @@ use crate::weather::{self, Weather};
 use crate::widgets::{self, Widgets};
 use crate::wifi;
 
+mod netlists;
+use netlists::{BtPage, Field, WifiPage};
+
 /// Width of the concave flares joining the notch to the screen edge.
 const EAR: f32 = crate::notchpop::EAR;
 const PEEK_MS: u32 = 1600;
@@ -273,6 +276,8 @@ enum CapKind {
     RecordStart,
     /// A bookmark was added.
     Marked,
+    /// Clips being imported from Steam or Medal (see `clipimport`).
+    Import,
 }
 
 struct CapNote {
@@ -315,22 +320,34 @@ enum Hot {
     AppMute(usize),
     AppBar(usize),
     /// The Wi-Fi list (Controls): the chevron on the Wi-Fi tile that opens
-    /// it, its back button, a network, and the ways on to Windows' own.
+    /// it, its back button, a network and its details chevron, Hidden
+    /// network, and Cascade's Wi-Fi settings.
     WifiMore,
     WifiBack,
     WifiNet(usize),
+    WifiInfo(usize),
+    WifiHidden,
     WifiSettings,
     /// Opens Windows' own network list, where Phone Link's Instant Hotspot (your
     /// phone's hotspot, with its Connect button) shows; Windows has no way for
     /// another program to start that connection.
     WifiHotspot,
-    WifiQuick,
     /// The Bluetooth list (Controls): the chevron on the Bluetooth tile, its
-    /// back button, a device, and Windows' Bluetooth settings.
+    /// back button, a device and its details chevron, Add device (and a
+    /// device found nearby), and Cascade's Bluetooth settings.
     BtMore,
     BtBack,
     BtDev(usize),
+    BtInfo(usize),
+    BtAdd,
+    BtFound(usize),
     BtSettings,
+    /// A page of either list (see `netlists`): a text box, the eye that shows
+    /// a password, and the page's main and other buttons.
+    Field(usize),
+    Reveal,
+    Go,
+    Alt,
     /// Media: switch to the next app (or phone) with media.
     MediaSource,
     /// The battery's level (Home and Media): click to swap it for the time left.
@@ -473,8 +490,13 @@ struct App {
     wifi: wifi::Report,
     wifi_open: bool,
     /// The paired Bluetooth devices, shown in Controls' Bluetooth list while it's open.
-    bt_tx: Sender<bt::Cmd>,
     bt: bt::Report,
+    /// The page of the Wi-Fi and Bluetooth lists showing, their text boxes,
+    /// and a Remove or Forget clicked once (see `netlists`).
+    wifi_page: WifiPage,
+    bt_page: BtPage,
+    field: Option<Field>,
+    armed: bool,
     bt_open: bool,
     pomo: Pomodoro,
     /// The widgets panel's quick timer, while one is set.
@@ -598,6 +620,10 @@ struct App {
     /// whether that pop-up may show over a fullscreen game (or with the notch off).
     capture: crate::capture::Watch,
     cap_note: Option<CapNote>,
+    /// Host packages running now (see `packages::host`).
+    hosts: crate::packages::host::Hosts,
+    /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
+    pkg_from: Option<String>,
     cap_peek: bool,
     /// Files being dragged over a taskbar app: (taskbar, app, since when,
     /// whether its window was brought up).
@@ -945,6 +971,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if let Some(r) = crate::run::on_copydata(cds) {
                 return r;
             }
+            // The Import clips window's progress and results (see `clipimport::note`).
+            if let Some((kind, text, path, ms)) = crate::clipimport::read_note(cds) {
+                with_app(|a| a.on_import_note(kind, text, path, ms));
+                return LRESULT(1);
+            }
             if cds.dwData == crate::run::COPY_PIN {
                 let path = crate::run::copied_text(cds);
                 let done = with_app(|a| a.dock.set_pinned(&path, true)).is_some();
@@ -1028,25 +1059,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(path) = crate::startlinks::pick_remove(owner) {
                         with_app(|a| a.dock.set_pinned(&path, false));
                     }
-                } else if key == "clips_add_game" {
-                    // A program open now, added to game clips' games.
-                    if let Some(exe) = crate::capture::pick_running(owner) {
-                        with_app(|a| {
-                            let mut list = a.cfg.clips.games.trim().trim_end_matches(',').to_string();
-                            if !crate::capture::settings::names(&list).contains(&exe) {
-                                if !list.is_empty() {
-                                    list += ", ";
-                                }
-                                list += &exe;
-                                Config::set("clips_games", &list);
-                                a.reload_config();
-                                let cfg = &a.cfg;
-                                if let Some(s) = &mut a.settings {
-                                    s.sync_edits(&|k: &str| setting_value(cfg, k));
-                                }
-                            }
-                        });
-                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
@@ -1118,6 +1130,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let b = Box::from_raw(lp.0 as *mut (crate::capture::Event, String));
             let (e, game) = *b;
             with_app(move |a| a.on_capture(e, game));
+            return LRESULT(0);
+        }
+        msg::PACKAGES => {
+            let let_go = wp.0 == crate::packages::install::LET_GO;
+            with_app(move |a| a.on_packages(let_go));
+            return LRESULT(0);
+        }
+        msg::PACKAGE_SAID => {
+            let b = Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said));
+            let (id, said) = *b;
+            with_app(move |a| a.on_package_said(id, said));
             return LRESULT(0);
         }
         msg::NOTE => {
@@ -1276,6 +1299,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let report = Box::from_raw(lp.0 as *mut wifi::Report);
             with_app(move |a| {
                 a.wifi = *report;
+                a.on_wifi_report();
                 if a.wifi_open {
                     a.retarget();
                     a.dirty = true;
@@ -1284,12 +1308,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::BLUETOOTH => {
-            let report = Box::from_raw(lp.0 as *mut bt::Report);
-            with_app(move |a| {
-                a.bt = *report;
+            with_app(|a| {
+                a.bt = bt::report();
+                a.on_bt_report();
                 a.dirty = true;
                 if a.bt_open {
                     a.retarget();
+                }
+                if let Some(s) = &mut a.settings {
+                    s.devices_changed();
                 }
             });
             return LRESULT(0);
@@ -1617,9 +1644,15 @@ impl App {
             wifi_tx: wifi::spawn(),
             wifi: wifi::Report::default(),
             wifi_open: false,
-            bt_tx: bt::spawn(),
-            bt: bt::Report::default(),
+            bt: {
+                bt::start();
+                bt::Report::default()
+            },
             bt_open: false,
+            wifi_page: WifiPage::List,
+            bt_page: BtPage::List,
+            field: None,
+            armed: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
             quick_timer: None,
             panel_info: crate::panelinfo::Info::default(),
@@ -1682,6 +1715,8 @@ impl App {
             device: None,
             capture: crate::capture::Watch::new(hwnd),
             cap_note: None,
+            hosts: Default::default(),
+            pkg_from: None,
             cap_peek: false,
             drag: None,
             desks: desktops::read(),
@@ -1731,6 +1766,7 @@ impl App {
         shell::ensure_shortcuts();
         crate::winset::start();
         self.capture.configure(&self.cfg.clips);
+        self.hosts.sync();
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -2814,6 +2850,9 @@ impl App {
             View::Peek if matches!(self.peek, Some(PeekKind::Message | PeekKind::Power)) => {
                 (iw + 190.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
+            View::Peek if self.peek == Some(PeekKind::Capture) && self.cap_two_lines() => {
+                (iw + 250.0, ih + 30.0, (ih + 12.0) * 0.4)
+            }
             View::Peek if matches!(self.peek, Some(PeekKind::Device | PeekKind::Capture)) => {
                 (iw + 250.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
@@ -2822,8 +2861,7 @@ impl App {
             View::Expanded => match self.mode {
                 Mode::Media if self.media.is_some() => (420.0, 148.0 + TAB_BAR, 30.0),
                 Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
-                Mode::Controls if self.wifi_open => (420.0, self.wifi_layout().total + TAB_BAR, 30.0),
-                Mode::Controls if self.bt_open => (420.0, self.bt_layout().total + TAB_BAR, 30.0),
+                Mode::Controls if self.wifi_open || self.bt_open => (420.0, self.list_h() + TAB_BAR, 30.0),
                 Mode::Controls => (420.0, CONTROLS_H + self.quick2_h() + TAB_BAR + self.mixer_h(), 30.0),
             },
         };
@@ -2839,6 +2877,9 @@ impl App {
     fn retarget(&mut self) {
         // The Wi-Fi and Bluetooth lists close with the notch.
         if !self.expanded {
+            if self.wifi_open || self.bt_open {
+                self.close_pages();
+            }
             self.wifi_open = false;
             self.bt_open = false;
         }
@@ -3172,6 +3213,21 @@ impl App {
 
     fn handle_notch(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
+            // A text box on a Wi-Fi or Bluetooth page has the keys (see `netlists`).
+            WM_CHAR if self.field.is_some() => {
+                if let Some(c) = char::from_u32(wp.0 as u32) {
+                    self.net_char(c);
+                }
+            }
+            WM_KEYDOWN if self.field.is_some() => {
+                if !self.net_key(wp.0 as u16) {
+                    return None;
+                }
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 && self.field.is_some() => {
+                self.on_keys_lost();
+                return None;
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = lparam_xy(lp);
                 self.on_mouse_move(x, y);
@@ -3322,7 +3378,7 @@ impl App {
                 self.radios = Radios::unpack(wp.0);
                 // Bluetooth came on with its list open: the devices can connect now.
                 if self.bt_open && self.radios.bluetooth == Some(true) && bt_was != Some(true) {
-                    let _ = self.bt_tx.send(bt::Cmd::List);
+                    bt::send(bt::Cmd::List);
                 }
                 // Wi-Fi just came on with the list open: see what's there.
                 if self.wifi_open && self.radios.wifi == Some(true) && was != Some(true) {
@@ -3631,10 +3687,11 @@ impl App {
             Event::Marked if popups == "all" || popups == "clips" => {
                 CapNote { kind: CapKind::Marked, text: "Bookmark added".into(), path: None, hot: false, ms: 1800 }
             }
-            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 6000 },
+            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 8000 },
             _ => return,
         };
         self.cap_note = Some(note);
+        self.pkg_from = None;
         self.cap_peek = true;
         self.retarget();
         if self.fullscreen {
@@ -3672,6 +3729,7 @@ impl App {
             This::Nothing => (CapKind::Problem, "Bring a game's window to the front, then press it again".to_string()),
         };
         self.cap_note = Some(CapNote { kind, text, path: None, hot: false, ms: 3000 });
+        self.pkg_from = None;
         self.cap_peek = true;
         self.retarget();
         if self.fullscreen {
@@ -3683,16 +3741,112 @@ impl App {
         self.show_peek(PeekKind::Capture);
     }
 
+    /// The Import clips window says how it's going: shown as game capture's
+    /// pop-ups are (it was asked for, so Quiet hours don't hold it).
+    fn on_import_note(
+        &mut self,
+        kind: crate::clipimport::Note,
+        text: String,
+        path: Option<std::path::PathBuf>,
+        ms: u32,
+    ) {
+        use crate::clipimport::Note;
+        if self.cfg.clips.popups == "none" && kind != Note::Problem {
+            return;
+        }
+        let kind = match kind {
+            Note::Busy => CapKind::Import,
+            Note::Done => CapKind::Saved,
+            Note::Problem => CapKind::Problem,
+        };
+        // A problem's chip opens the Import window again, not Settings.
+        let path = path.or_else(|| (kind == CapKind::Problem).then(|| std::path::PathBuf::from("--clips-import")));
+        self.cap_note = Some(CapNote { kind, text, path, hot: false, ms });
+        self.pkg_from = None;
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ =
+                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
+    /// Packages changed (see `packages::changed`): read them again, start or
+    /// stop host packages. `let_go`: one's being updated or removed, so stop
+    /// what runs from packages until the next change says it's done.
+    fn on_packages(&mut self, let_go: bool) {
+        crate::packages::reload();
+        crate::tools::refresh();
+        if let_go {
+            self.hosts.let_go();
+            if crate::packages::role_package("clips").is_some() {
+                self.capture.stop();
+            }
+            return;
+        }
+        // A role package's switch is a setting (Clips: `clips`).
+        self.reload_config();
+        self.hosts.sync();
+    }
+
+    /// A host package said something: a pop-up in the notch, in Clips'
+    /// frame, held during Quiet hours unless it's a result or a problem.
+    fn on_package_said(&mut self, id: String, said: crate::packages::host::Said) {
+        use crate::packages::host::Said;
+        let (kind, text, file) = match said {
+            Said::Ended(n) => {
+                self.hosts.ended(&id, n);
+                return;
+            }
+            Said::Popup { kind, text, file } => (kind, text, file),
+        };
+        let kind = match kind.as_str() {
+            "done" => CapKind::Saved,
+            "problem" => CapKind::Problem,
+            "recording" => CapKind::Recording,
+            _ => CapKind::Marked,
+        };
+        if matches!(kind, CapKind::Recording | CapKind::Marked) && self.quiet() {
+            self.hold_line(text);
+            return;
+        }
+        let ms = if kind == CapKind::Problem { 6000 } else { 4000 };
+        self.cap_note = Some(CapNote { kind, text, path: file, hot: false, ms });
+        self.pkg_from = Some(id);
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ =
+                    SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
     /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
     fn open_capture_note(&mut self, n: &CapNote) {
+        // A package's pop-up: its file, else the package (the Packages window for a problem).
+        if let Some(id) = self.pkg_from.take() {
+            match (&n.path, n.kind) {
+                (Some(path), _) => crate::shell::open(&path.to_string_lossy()),
+                (None, CapKind::Problem) => crate::packages::open_window(&id),
+                _ => crate::packages::open_entry(&id, 0),
+            }
+            return;
+        }
         match (n.kind, &n.path) {
+            (CapKind::Import, _) => crate::clipimport::open_window(),
+            (CapKind::Problem, Some(p)) if p.as_os_str() == "--clips-import" => crate::clipimport::open_window(),
             (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
             (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
-            _ => {
-                if let Some(page) = crate::settings::tree::by_key("pg_clips") {
-                    msg::post(msg::OPEN_SETTINGS_AT, page + 1, 0);
-                }
-            }
+            // A problem: game clips' settings, in Clips.
+            _ => crate::settings::open_in_clips(None),
         }
     }
 
@@ -3867,7 +4021,8 @@ impl App {
         self.hovered = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_EXPAND);
-            if self.expanded {
+            // A page being typed into stays until it's done or clicked away from.
+            if self.expanded && self.field.is_none() {
                 SetTimer(Some(self.hwnd), TIMER_COLLAPSE, self.cfg.collapse_delay_ms.max(1), None);
             }
         }
@@ -3908,7 +4063,7 @@ impl App {
         self.mixer = if self.cfg.controls_mixer { Mixer::read() } else { Mixer::default() };
         // And the Bluetooth tile names what's connected.
         if self.radios.bluetooth == Some(true) {
-            let _ = self.bt_tx.send(bt::Cmd::List);
+            bt::send(bt::Cmd::List);
         }
     }
 
@@ -4011,6 +4166,10 @@ impl App {
             return;
         }
         let Some(hot) = self.hit(x, y) else { return };
+        if self.net_click(hot) {
+            self.retarget();
+            return;
+        }
         match hot {
             Hot::Tab(i) => self.set_mode(MODES[i]),
             Hot::Previous => {
@@ -4066,53 +4225,6 @@ impl App {
                 self.battery_eta = !self.battery_eta;
                 self.dirty = true;
             }
-            Hot::WifiMore => {
-                self.wifi_open = true;
-                self.wifi.note = None;
-                let _ = self.wifi_tx.send(wifi::Cmd::Scan);
-            }
-            Hot::WifiBack => self.wifi_open = false,
-            Hot::BtMore => {
-                self.bt_open = true;
-                self.bt.note = None;
-                let _ = self.bt_tx.send(bt::Cmd::List);
-            }
-            Hot::BtBack => self.bt_open = false,
-            Hot::BtDev(i) => match self.bt.devices.get(i) {
-                Some(d) if d.audio && self.radios.bluetooth != Some(false) => {
-                    let _ = self.bt_tx.send(bt::Cmd::Set(d.name.clone(), !d.connected));
-                }
-                // Mice, keyboards and the like connect by themselves.
-                Some(_) => {
-                    shell::open("ms-settings:bluetooth");
-                    self.expanded = false;
-                }
-                None => {}
-            },
-            Hot::BtSettings => {
-                shell::open("ms-settings:bluetooth");
-                self.expanded = false;
-            }
-            Hot::WifiNet(i) => {
-                if let Some(n) = self.wifi.nets.get(i).filter(|n| !n.connected) {
-                    self.wifi.note = Some(format!("Joining {}\u{2026}", n.ssid));
-                    let _ = self.wifi_tx.send(wifi::Cmd::Connect(n.clone()));
-                }
-            }
-            Hot::WifiSettings => {
-                shell::open("ms-settings:network-wifi");
-                self.expanded = false;
-            }
-            Hot::WifiHotspot => {
-                shell::open("ms-availablenetworks:");
-                self.expanded = false;
-            }
-            Hot::WifiQuick => {
-                // Windows' own quick settings, for anything Controls doesn't do
-                // (Cascade lets an injected Win+A through even when it takes the key).
-                shell::win_combo(b'A' as u16);
-                self.expanded = false;
-            }
             Hot::Quick(i) => {
                 let (_, key) = QUICK[i];
                 if key == "ducker" {
@@ -4131,6 +4243,25 @@ impl App {
                 crate::winset::quick::pick(key, self.hwnd);
             }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
+            // The Wi-Fi and Bluetooth lists' own (taken by `net_click`).
+            Hot::WifiMore
+            | Hot::WifiBack
+            | Hot::WifiNet(_)
+            | Hot::WifiInfo(_)
+            | Hot::WifiHidden
+            | Hot::WifiSettings
+            | Hot::WifiHotspot
+            | Hot::BtMore
+            | Hot::BtBack
+            | Hot::BtDev(_)
+            | Hot::BtInfo(_)
+            | Hot::BtAdd
+            | Hot::BtFound(_)
+            | Hot::BtSettings
+            | Hot::Field(_)
+            | Hot::Reveal
+            | Hot::Go
+            | Hot::Alt => {}
         }
         self.retarget();
     }
@@ -4329,6 +4460,13 @@ impl App {
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
             self.capture.on_foreground(hwnd);
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            }
+            if pid != 0 && pid != std::process::id() {
+                self.hosts.on_foreground(pid);
+            }
         }
         // A window began moving: in shell mode, it can be snapped by dragging it to an edge.
         if event == EVENT_SYSTEM_MOVESIZESTART {
@@ -4882,6 +5020,8 @@ impl App {
                     Some((page.parse::<usize>().ok()?, key.to_string()))
                 });
                 match at {
+                    // Game clips' settings are in Clips.
+                    Some((_, key)) if crate::settings::in_clips(&key) => crate::settings::open_in_clips(Some(&key)),
                     Some((page, key)) => {
                         self.open_settings();
                         let cfg = &self.cfg;
@@ -5037,16 +5177,6 @@ impl App {
                     }
                 }
             }
-            // Game clips' Advanced picture settings: changing one makes Quality Custom.
-            Change::Set(key @ ("clips_quality" | "clips_fps" | "clips_resolution"), v) => {
-                if self.cfg.get(key) != v {
-                    Config::set(key, &v);
-                    if self.cfg.clips.preset != "custom" {
-                        Config::set("clips_preset", "custom");
-                    }
-                    self.reload_config();
-                }
-            }
             Change::Set(key, v) => {
                 if self.cfg.get(key) != v {
                     Config::set(key, &v);
@@ -5094,6 +5224,11 @@ impl App {
             }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
+            Change::Action("packages_open") => crate::packages::open_window(""),
+            Change::Action("packages_folder") => {
+                let _ = std::fs::create_dir_all(crate::packages::dir());
+                crate::appwin::launch(&["--files", &crate::packages::dir().to_string_lossy()]);
+            }
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
             Change::Action("defender_exclude") => {
                 std::thread::spawn(|| {
@@ -5105,7 +5240,6 @@ impl App {
             Change::Action("start_add_shortcut") => crate::startlinks::open(),
             // A menu waits for an answer: run outside the settings window's handler.
             Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
-            Change::Action("clips_add_game") => crate::winset::queue("clips_add_game"),
             Change::Action("run_open") => crate::run::open(),
             Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}
@@ -5151,9 +5285,7 @@ impl App {
                 None
             }
             WM_LBUTTONDOWN => {
-                // Clicking anywhere commits text boxes and takes focus from them
-                // (and a shortcut box stops waiting, unless it's clicked again).
-                s.cancel_capture();
+                // Clicking anywhere commits text boxes and takes focus from them.
                 let pending = s.commit_all();
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(s.hwnd));
@@ -5173,18 +5305,19 @@ impl App {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
             }
+            // A Bluetooth pairing's PIN, typed into the Bluetooth list.
+            WM_CHAR if s.typing_pin() => {
+                s.pin_key(char::from_u32(wp.0 as u32), 0);
+                return Some(LRESULT(0));
+            }
+            WM_KEYDOWN if s.typing_pin() && matches!(wp.0, 0x08 | 0x0D | 0x1B) => {
+                s.pin_key(None, wp.0 as u32);
+                return Some(LRESULT(0));
+            }
             // Back, as in Windows' Settings: the mouse's back button,
             // Alt+Left, or Backspace (when no text box has the keys).
-            // A shortcut box waiting for keys takes them all (Alt and F10
-            // included, which would otherwise open the window's menu).
-            WM_KEYDOWN | WM_SYSKEYDOWN if s.capturing() => s.capture_key(wp.0 as u32, &get),
-            WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR if s.capturing() => return Some(LRESULT(0)),
-            // Alt let go just after a shortcut was taken: not the menu.
+            // Alt let go (after Alt+Left): not the menu.
             WM_SYSKEYUP if wp.0 == 0x12 => return Some(LRESULT(0)),
-            WM_KILLFOCUS | WM_ACTIVATE if s.capturing() && (m == WM_KILLFOCUS || wp.0 & 0xFFFF == 0) => {
-                s.cancel_capture();
-                return None;
-            }
             WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
                 s.back(&get);
                 return Some(LRESULT(1));
@@ -6133,7 +6266,14 @@ impl App {
         let notifications = self.cfg.widgets_notifications;
         let (panel, columns) = (&self.cfg.widgets_panel, self.cfg.widgets_columns);
         let clocks = &self.cfg.world_clocks;
+        self.widgets.set_motion(self.cfg.animations && crate::snapanim::windows_animates());
         self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, anchor, max_h, k);
+        self.feed_widgets(notifications);
+    }
+
+    /// Starts reading what the widgets panel's cards show: when it opens,
+    /// and again when a card is added in edit mode.
+    fn feed_widgets(&mut self, notifications: bool) {
         // Only what the cards shown need, once, on a thread of its own.
         crate::panelinfo::read(self.widgets.needs());
         if self.widgets.ticks() {
@@ -6166,8 +6306,9 @@ impl App {
             }
             WM_KEYDOWN => {
                 let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
-                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B {
-                    // Escape with nothing being typed closes the panel.
+                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B && !self.widgets.on_escape() {
+                    // Escape with nothing being typed, and no edit mode or
+                    // Add widget sheet to back out of, closes the panel.
                     self.widgets.hide();
                 }
             }
@@ -6225,6 +6366,20 @@ impl App {
                 match self.widgets.on_click(x, y) {
                     Some(widgets::Action::Style(style)) => {
                         self.apply_change(Change::Many(vec![("widgets_style", style)]));
+                    }
+                    Some(widgets::Action::Cards(order, notifications)) => {
+                        // Added or removed in edit mode: kept, and what a new
+                        // card shows starts being read.
+                        let mut values = vec![("widgets_panel", order)];
+                        if let Some(on) = notifications {
+                            values.push(("widgets_notifications", on.to_string()));
+                        }
+                        self.apply_change(Change::Many(values));
+                        if let Some(s) = &mut self.settings {
+                            let cfg = &self.cfg;
+                            s.sync_edits(&|k: &str| setting_value(cfg, k));
+                        }
+                        self.feed_widgets(self.cfg.widgets_notifications);
                     }
                     Some(widgets::Action::Previous) => {
                         let _ = self.media_tx.send(MediaCmd::Previous);
@@ -7334,29 +7489,7 @@ impl App {
                     out.push((Hot::Battery, tw - 50.0 - 82.0, 76.0, 114.0, 22.0));
                 }
             }
-            Mode::Controls if self.bt_open => {
-                let l = self.bt_layout();
-                out.push((Hot::BtBack, 14.0, 14.0, 36.0, 34.0));
-                out.push((Hot::Bluetooth, tw - 18.0 - WIFI_SWITCH_W, 17.0, WIFI_SWITCH_W, 28.0));
-                for i in 0..l.rows {
-                    out.push((Hot::BtDev(i), 14.0, l.top + i as f32 * WIFI_ROW, tw - 28.0, WIFI_ROW));
-                }
-                let bw = (tw - 36.0 - 8.0) / 2.0;
-                out.push((Hot::BtSettings, 18.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiQuick, 18.0 + bw + 8.0, l.foot, bw, WIFI_BTN_H));
-            }
-            Mode::Controls if self.wifi_open => {
-                let l = self.wifi_layout();
-                out.push((Hot::WifiBack, 14.0, 14.0, 36.0, 34.0));
-                out.push((Hot::Wifi, tw - 18.0 - WIFI_SWITCH_W, 17.0, WIFI_SWITCH_W, 28.0));
-                for i in 0..l.rows {
-                    out.push((Hot::WifiNet(i), 14.0, l.top + i as f32 * WIFI_ROW, tw - 28.0, WIFI_ROW));
-                }
-                let bw = (tw - 36.0 - 16.0) / 3.0;
-                out.push((Hot::WifiSettings, 18.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiHotspot, 18.0 + bw + 8.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiQuick, 18.0 + 2.0 * (bw + 8.0), l.foot, bw, WIFI_BTN_H));
-            }
+            Mode::Controls if self.bt_open || self.wifi_open => self.net_hotspots(tw, &mut out),
             Mode::Controls => {
                 let tile_w = (tw - 36.0 - 16.0) / 3.0;
                 // The Wi-Fi tile's chevron (opens the list) before the tile itself.
@@ -7573,6 +7706,16 @@ impl App {
     /// clicking opens; or that it was unplugged.
     /// Game clips: a red dot while recording, a tick for a saved clip, a
     /// warning for a problem; the line; and Play or Settings to click.
+    /// A problem too long for one line of the clips pop-up gets two, so its
+    /// reason can be read whole (the pop-up is as wide as it is either way).
+    fn cap_two_lines(&self) -> bool {
+        let Some(n) = self.cap_note.as_ref().filter(|n| n.kind == CapKind::Problem) else { return false };
+        let fonts = &self.gfx.fonts;
+        let chip_w = self.gfx.measure("Settings", &fonts.small) + 22.0;
+        let text_w = self.cfg.idle_width + 250.0 - 34.0 - 14.0 - chip_w - 8.0;
+        self.gfx.measure(&n.text, &fonts.label) > text_w
+    }
+
     fn draw_capture_peek(&self, p: &Painter, alpha: f32) {
         let Some(n) = &self.cap_note else { return };
         let (tw, th, _) = self.size_of(View::Peek);
@@ -7595,6 +7738,23 @@ impl App {
                 p.stroke_circle(x, cy, 8.0, Color(1.0, 0.27, 0.23, alpha), 1.6);
                 p.circle(x, cy, 4.5, Color(1.0, 0.27, 0.23, alpha));
             }
+            // An arrow down into a tray: coming in.
+            CapKind::Import => {
+                let c = theme::accent().alpha(alpha);
+                fluent(p, &self.gfx.fonts, 0xE896, x, cy, 16.0, c, || {
+                    p.line(x, cy - 7.0, x, cy + 3.0, c, 1.8);
+                    p.line(x - 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
+                    p.line(x + 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
+                    p.line(x - 7.0, cy + 7.0, x + 7.0, cy + 7.0, c, 1.8);
+                });
+            }
+            // A package's own news: its glyph.
+            CapKind::Marked if self.pkg_from.is_some() => {
+                let g =
+                    self.pkg_from.as_deref().and_then(crate::packages::get).map_or(crate::packages::BOX, |p| p.glyph());
+                let c = theme::accent().alpha(alpha);
+                fluent(p, &self.gfx.fonts, g, x, cy, 16.0, c, || p.circle(x, cy, 5.0, c));
+            }
             CapKind::Marked => {
                 let amber = Color(1.0, 0.76, 0.2, alpha);
                 fluent(p, &self.gfx.fonts, 0xE7C1, x, cy, 16.0, amber, || {
@@ -7606,12 +7766,18 @@ impl App {
         let fonts = &self.gfx.fonts;
         let action = match n.kind {
             CapKind::Saved if n.path.is_some() => Some("Open"),
+            CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
             CapKind::Problem => Some("Settings"),
             _ => None,
         };
         let chip_w = action.map_or(0.0, |a| self.gfx.measure(a, &fonts.small) + 22.0);
         let text_w = tw - 34.0 - 14.0 - if chip_w > 0.0 { chip_w + 8.0 } else { 0.0 };
-        p.text(&n.text, &fonts.label, ox + 36.0, 0.0, text_w, th, Align::Left, Color::white(0.95 * alpha));
+        if self.cap_two_lines() {
+            let lines = 34.0;
+            p.text_wrap(&n.text, &fonts.label, ox + 36.0, cy - lines / 2.0, text_w, lines, Color::white(0.95 * alpha));
+        } else {
+            p.text(&n.text, &fonts.label, ox + 36.0, 0.0, text_w, th, Align::Left, Color::white(0.95 * alpha));
+        }
         if let Some(a) = action {
             let (cx, ch) = (ox + tw - 14.0 - chip_w, 24.0);
             let bg = if n.hot { theme::accent_hover() } else { theme::accent() };
@@ -7875,220 +8041,9 @@ impl App {
         }
     }
 
-    /// Where the Wi-Fi list's parts are (content-relative y).
-    fn wifi_layout(&self) -> WifiLayout {
-        let top = 60.0;
-        let rows = self.wifi.nets.len().min(WIFI_ROWS);
-        let note = top + rows as f32 * WIFI_ROW + 4.0;
-        // A line for what's going on: scanning, nothing found, a pick's result.
-        let note_h = if self.wifi_note().is_some() { 24.0 } else { 0.0 };
-        let foot = note + note_h + 6.0;
-        WifiLayout { top, rows, note, foot, total: foot + WIFI_BTN_H + 14.0 }
-    }
-
-    /// The line under the Wi-Fi list, if there's something to say.
-    fn wifi_note(&self) -> Option<String> {
-        if self.radios.wifi == Some(false) {
-            return Some("Wi-Fi is off.".into());
-        }
-        if self.wifi.missing {
-            return Some("No Wi-Fi adapter found.".into());
-        }
-        if let Some(n) = &self.wifi.note {
-            return Some(n.clone());
-        }
-        if self.wifi.scanning {
-            return Some("Looking for networks\u{2026}".into());
-        }
-        self.wifi.nets.is_empty().then(|| "No networks in range.".into())
-    }
-
-    /// Controls' Wi-Fi list: back, the Wi-Fi switch, the networks in range
-    /// (the one you're on first), then Windows' own Wi-Fi settings and quick
-    /// settings for anything this doesn't do.
-    fn draw_wifi(&self, p: &Painter, alpha: f32) {
-        let ox = self.origin;
-        let tw = self.content_w;
-        let fonts = &self.gfx.fonts;
-        let white = Color::white(0.95 * alpha);
-        let dim = Color::white(0.55 * alpha);
-        let l = self.wifi_layout();
-        // Header: a back chevron, the title, the switch.
-        if self.hovered == Some(Hot::WifiBack) {
-            p.rrect(ox + 14.0, 14.0, 36.0, 34.0, 10.0, Color::white(0.08 * alpha));
-        }
-        let (bx, by) = (ox + 34.0, 31.0);
-        p.line(bx + 3.0, by - 7.0, bx - 4.0, by, white, 1.8);
-        p.line(bx - 4.0, by, bx + 3.0, by + 7.0, white, 1.8);
-        p.text("Wi-Fi", &fonts.title, ox + 58.0, 14.0, tw - 160.0, 34.0, Align::Left, white);
-        let on = self.radios.wifi == Some(true);
-        let (sx, sy) = (ox + tw - 18.0 - WIFI_SWITCH_W, 21.0);
-        p.rrect(
-            sx,
-            sy,
-            WIFI_SWITCH_W,
-            20.0,
-            10.0,
-            if on { theme::accent().alpha(alpha) } else { Color::white(0.18 * alpha) },
-        );
-        let knob = if on { sx + WIFI_SWITCH_W - 10.0 } else { sx + 10.0 };
-        p.circle(knob, sy + 10.0, 7.0, white);
-        // The networks.
-        for (i, n) in self.wifi.nets.iter().take(l.rows).enumerate() {
-            let y = l.top + i as f32 * WIFI_ROW;
-            if self.hovered == Some(Hot::WifiNet(i)) && !n.connected {
-                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, WIFI_ROW - 2.0, 9.0, Color::white(0.07 * alpha));
-            }
-            let cy = y + WIFI_ROW / 2.0;
-            signal_bars(
-                p,
-                ox + 30.0,
-                cy,
-                wifi::bars(n.signal),
-                if n.connected { theme::accent().alpha(alpha) } else { white },
-                alpha,
-            );
-            let name_w = tw - 150.0;
-            p.text(&n.ssid, &fonts.label, ox + 52.0, y, name_w, WIFI_ROW, Align::Left, white);
-            let mut right = ox + tw - 26.0;
-            if n.secure {
-                padlock(p, right - 5.0, cy, dim);
-                right -= 20.0;
-            }
-            let status = if n.connected {
-                "Connected"
-            } else if n.profile.is_some() {
-                "Saved"
-            } else {
-                ""
-            };
-            if !status.is_empty() {
-                let c = if n.connected { theme::accent().alpha(alpha) } else { dim };
-                p.text(status, &fonts.small, right - 80.0, y, 76.0, WIFI_ROW, Align::Right, c);
-            }
-        }
-        if let Some(note) = self.wifi_note() {
-            p.text(&note, &fonts.small, ox + 20.0, l.note, tw - 40.0, 22.0, Align::Left, dim);
-        }
-        // Ways on to Windows' own.
-        let bw = (tw - 36.0 - 16.0) / 3.0;
-        for (i, (hot, label)) in [
-            (Hot::WifiSettings, "Wi-Fi settings"),
-            (Hot::WifiHotspot, "Phone hotspot"),
-            (Hot::WifiQuick, "Quick settings"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = ox + 18.0 + i as f32 * (bw + 8.0);
-            let fill = if self.hovered == Some(hot) { 0.13 } else { 0.08 };
-            p.rrect(x, l.foot, bw, WIFI_BTN_H, 10.0, Color::white(fill * alpha));
-            p.text(label, &fonts.small, x, l.foot, bw, WIFI_BTN_H, Align::Center, white);
-        }
-    }
-
-    /// Where the Bluetooth list's parts are (content-relative y), laid out
-    /// like the Wi-Fi list.
-    fn bt_layout(&self) -> WifiLayout {
-        let top = 60.0;
-        let rows = self.bt.devices.len().min(WIFI_ROWS);
-        let note = top + rows as f32 * WIFI_ROW + 4.0;
-        let note_h = if self.bt_note().is_some() { 24.0 } else { 0.0 };
-        let foot = note + note_h + 6.0;
-        WifiLayout { top, rows, note, foot, total: foot + WIFI_BTN_H + 14.0 }
-    }
-
-    /// The line under the Bluetooth list, if there's something to say.
-    fn bt_note(&self) -> Option<String> {
-        if self.radios.bluetooth == Some(false) {
-            return Some("Bluetooth is off.".into());
-        }
-        if let Some(n) = &self.bt.note {
-            return Some(n.clone());
-        }
-        if self.bt.loading && self.bt.devices.is_empty() {
-            return Some("Looking for your devices\u{2026}".into());
-        }
-        self.bt.devices.is_empty().then(|| "Nothing paired yet: add devices in Bluetooth settings.".into())
-    }
-
-    /// The name of the first connected Bluetooth device, for its tile.
-    fn bt_connected(&self) -> Option<&str> {
-        self.bt.devices.iter().find(|d| d.connected).map(|d| d.name.as_str())
-    }
-
-    /// Controls' Bluetooth list: back, the Bluetooth switch, your paired
-    /// devices (connected first; click one that plays sound to connect or
-    /// disconnect it), then Windows' own settings.
-    fn draw_bt(&self, p: &Painter, alpha: f32) {
-        let ox = self.origin;
-        let tw = self.content_w;
-        let fonts = &self.gfx.fonts;
-        let white = Color::white(0.95 * alpha);
-        let dim = Color::white(0.55 * alpha);
-        let l = self.bt_layout();
-        if self.hovered == Some(Hot::BtBack) {
-            p.rrect(ox + 14.0, 14.0, 36.0, 34.0, 10.0, Color::white(0.08 * alpha));
-        }
-        let (bx, by) = (ox + 34.0, 31.0);
-        p.line(bx + 3.0, by - 7.0, bx - 4.0, by, white, 1.8);
-        p.line(bx - 4.0, by, bx + 3.0, by + 7.0, white, 1.8);
-        p.text("Bluetooth", &fonts.title, ox + 58.0, 14.0, tw - 160.0, 34.0, Align::Left, white);
-        let on = self.radios.bluetooth == Some(true);
-        let (sx, sy) = (ox + tw - 18.0 - WIFI_SWITCH_W, 21.0);
-        p.rrect(
-            sx,
-            sy,
-            WIFI_SWITCH_W,
-            20.0,
-            10.0,
-            if on { theme::accent().alpha(alpha) } else { Color::white(0.18 * alpha) },
-        );
-        let knob = if on { sx + WIFI_SWITCH_W - 10.0 } else { sx + 10.0 };
-        p.circle(knob, sy + 10.0, 7.0, white);
-        for (i, d) in self.bt.devices.iter().take(l.rows).enumerate() {
-            let y = l.top + i as f32 * WIFI_ROW;
-            if self.hovered == Some(Hot::BtDev(i)) {
-                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, WIFI_ROW - 2.0, 9.0, Color::white(0.07 * alpha));
-            }
-            let cy = y + WIFI_ROW / 2.0;
-            let c = if d.connected { theme::accent().alpha(alpha) } else { white };
-            device_glyph(p, fonts, ox + 32.0, cy, d.kind, c);
-            p.text(&d.name, &fonts.label, ox + 52.0, y, tw - 170.0, WIFI_ROW, Align::Left, white);
-            let hovered = self.hovered == Some(Hot::BtDev(i));
-            let status = match (d.connected, d.audio && hovered && on) {
-                (true, true) => "Disconnect",
-                (false, true) => "Connect",
-                (true, false) => "Connected",
-                (false, false) => "",
-            };
-            if !status.is_empty() {
-                let c = if d.connected && !hovered { theme::accent().alpha(alpha) } else { dim };
-                p.text(status, &fonts.small, ox + tw - 26.0 - 96.0, y, 96.0, WIFI_ROW, Align::Right, c);
-            }
-        }
-        if let Some(note) = self.bt_note() {
-            p.text(&note, &fonts.small, ox + 20.0, l.note, tw - 40.0, 22.0, Align::Left, dim);
-        }
-        let bw = (tw - 36.0 - 8.0) / 2.0;
-        for (i, (hot, label)) in
-            [(Hot::BtSettings, "More Bluetooth settings"), (Hot::WifiQuick, "Windows quick settings")]
-                .into_iter()
-                .enumerate()
-        {
-            let x = ox + 18.0 + i as f32 * (bw + 8.0);
-            let fill = if self.hovered == Some(hot) { 0.13 } else { 0.08 };
-            p.rrect(x, l.foot, bw, WIFI_BTN_H, 10.0, Color::white(fill * alpha));
-            p.text(label, &fonts.small, x, l.foot, bw, WIFI_BTN_H, Align::Center, white);
-        }
-    }
-
     fn draw_controls(&self, p: &Painter, alpha: f32) {
-        if self.wifi_open {
-            return self.draw_wifi(p, alpha);
-        }
-        if self.bt_open {
-            return self.draw_bt(p, alpha);
+        if self.wifi_open || self.bt_open {
+            return self.draw_net(p, alpha);
         }
         let ox = self.origin;
         let tw = self.content_w;
@@ -8353,15 +8308,6 @@ const WIFI_ROWS: usize = 6;
 const WIFI_BTN_H: f32 = 32.0;
 const WIFI_SWITCH_W: f32 = 40.0;
 const WIFI_MORE_W: f32 = 26.0;
-
-/// Where the parts of Controls' Wi-Fi list are (see `App::wifi_layout`).
-struct WifiLayout {
-    top: f32,
-    rows: usize,
-    note: f32,
-    foot: f32,
-    total: f32,
-}
 
 const MIX_TOP: f32 = 176.0;
 const MIX_GAP: f32 = 10.0;
@@ -8641,7 +8587,16 @@ fn hms(secs: u32) -> String {
     }
 }
 
-fn fluent(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, size: f32, c: Color, fallback: impl FnOnce()) {
+pub(crate) fn fluent(
+    p: &Painter,
+    f: &Fonts,
+    code: u32,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    c: Color,
+    fallback: impl FnOnce(),
+) {
     match (&f.icons, char::from_u32(code)) {
         (Some(font), Some(ch)) => {
             let k = size / 16.0;
@@ -8803,7 +8758,7 @@ fn bluetooth(p: &Painter, cx: f32, cy: f32, c: Color) {
 
 /// A small picture of a Bluetooth device's kind: headphones, a mouse, a phone,
 /// or the Bluetooth mark.
-fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+pub(crate) fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
     let code = match kind {
         bt::Kind::Audio => 0xE7F6,
         bt::Kind::Input => 0xE962,

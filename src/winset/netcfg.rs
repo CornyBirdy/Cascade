@@ -426,6 +426,11 @@ fn wifi_now() -> Option<(String, String)> {
     }
 }
 
+/// The Wi-Fi connection's properties in a line (for the notch's network details).
+pub(crate) fn wifi_line() -> Option<String> {
+    wifi_now().map(|(_, line)| line)
+}
+
 static WIFI: super::Slow<Option<(String, String)>> = super::Slow::new();
 static METERED: super::Slow<Option<bool>> = super::Slow::new();
 static PROXY: super::Slow<Proxy> = super::Slow::new();

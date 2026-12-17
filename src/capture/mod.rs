@@ -337,8 +337,16 @@ impl Watch {
     }
 
     fn start(&mut self, pid: u32, hwnd: HWND, name: &str) {
-        let Ok(exe) = std::env::current_exe() else { return };
+        // The Clips package's exe when one is installed (see `packages`), else Cascade's own.
+        let exe = match crate::packages::role_package("clips").and_then(|p| p.exe()) {
+            Some(e) => e,
+            None => match std::env::current_exe() {
+                Ok(e) => e,
+                Err(_) => return,
+            },
+        };
         let mut cmd = Command::new(exe);
+        cmd.env(crate::packages::GUARD, "clips");
         cmd.arg("--capture").arg(pid.to_string()).arg((hwnd.0 as isize).to_string()).arg(name);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         {

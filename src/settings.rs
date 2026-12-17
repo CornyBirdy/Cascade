@@ -364,9 +364,10 @@ fn aliases(key: &str) -> &'static str {
         "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
         "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
-        "clips_preset" | "pg_clips_advanced" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
-        "clips_gallery" => "gallery editor trim cut clips videos recordings watch",
+        "clips_preset" | "clips_quality" | "clips_codec" | "clips_fps" | "clips_resolution" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
+        "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
         "clips_timeline" | "clips_timeline_seconds" | "clips_timeline_gb" => "timeline background recording disk storage steam rewind hours",
+        "pg_packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -421,6 +422,7 @@ fn search(query: &str) {
             let name = tree::trail(s);
             let hits: Vec<Row> = searchable(s)
                 .into_iter()
+                .chain(clips_rows(s))
                 .filter(|r| {
                     let extra = match r.ctl {
                         Ctl::Chips(chips) => chips.iter().map(|(_, l)| *l).collect::<Vec<_>>().join(" "),
@@ -468,6 +470,13 @@ fn searchable(s: usize) -> Vec<Row> {
     for r in rows(s) {
         match r.ctl {
             Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Looks(_) | Ctl::Links(_) => {}
+            // The Bluetooth list is found as a link to its page.
+            Ctl::Devices => out.push(row(
+                r.key,
+                "Add or remove Bluetooth devices",
+                "Pair, connect, disconnect or remove headphones, mice, controllers and phones.",
+                Ctl::Open(tree::BLUETOOTH),
+            )),
             Ctl::Cards(Shelf::Motion) => {
                 out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
             }
@@ -476,6 +485,35 @@ fn searchable(s: usize) -> Vec<Row> {
         }
     }
     out
+}
+
+/// Game clips' settings, which are set in Clips (see `apps::clipset`): found
+/// by search on the Game clips page, each a button that opens Clips at it.
+fn clips_rows(s: usize) -> Vec<Row> {
+    if tree::get(s).is_none_or(|g| g.key != "pg_clips") {
+        return Vec::new();
+    }
+    crate::apps::clipset::ROWS
+        .iter()
+        .filter(|r| in_clips(r.key))
+        .map(|r| row(r.key, r.title, r.desc, Ctl::Button("Open in Clips")))
+        .collect()
+}
+
+/// Whether `key` is one of game clips' settings that live in Clips.
+pub fn in_clips(key: &str) -> bool {
+    crate::apps::clipset::has(key) && tree::home_of(key).is_none()
+}
+
+/// Opens Clips on its settings (at setting `key`, if any).
+pub fn open_in_clips(key: Option<&str>) {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    match key {
+        Some(k) => crate::appwin::launch(&["--clips", "--settings", k]),
+        None => crate::appwin::launch(&["--clips", "--settings"]),
+    }
 }
 
 /// Settings whose name holds every word of `query`, for the Start menu's
@@ -489,7 +527,7 @@ pub fn find(query: &str) -> Vec<(String, &'static str, usize, &'static str)> {
     for s in tree::TREE..tree::TREE + tree::PAGES.len() {
         let name = tree::trail(s);
         let last = tree::PAGES[s - tree::TREE].title;
-        for r in searchable(s) {
+        for r in searchable(s).into_iter().chain(clips_rows(s)) {
             // A row that opens a page is found by that page's name alone.
             if matches!(r.ctl, Ctl::Open(_)) {
                 continue;
@@ -520,8 +558,6 @@ enum Unit {
     Count,
     Seconds,
     Db,
-    Mb,
-    Gb,
 }
 
 #[derive(Clone)]
@@ -535,14 +571,6 @@ enum Ctl {
     },
     Text {
         secret: bool,
-    },
-    /// A shortcut: click the box, then press the keys (see `capture::keys`).
-    Keys,
-    /// A length typed in a box, in seconds ("90", "2 min", "1:30"), kept
-    /// between `min` and `max` (see `capture::settings::read_secs`).
-    Secs {
-        min: u32,
-        max: u32,
     },
     /// Segmented buttons: (config value, label).
     Choice(&'static [(&'static str, &'static str)]),
@@ -585,6 +613,9 @@ enum Ctl {
     /// Opens another page (see `tree`): the whole card is the button, with
     /// the page's icon before its name and a chevron after.
     Open(usize),
+    /// Bluetooth: Add device (looking nearby, pairing with Cascade's own
+    /// prompts) and the paired devices, to connect, disconnect or remove.
+    Devices,
 }
 
 /// Which cards a `Ctl::Cards` row shows.
@@ -629,7 +660,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) => 200.0,
+        Ctl::Preview(_) | Ctl::Devices => 200.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -1962,8 +1993,7 @@ fn rows(section: usize) -> Vec<Row> {
         page::DEVICES => vec![
             heading("h_bt", "Bluetooth"),
             row("win_bt", "Bluetooth", "", Toggle),
-            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
-            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
+            row("win_bt_list", "", "", Devices),
             row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
             heading("h_mouse", "Mouse"),
             row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
@@ -2230,7 +2260,8 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_gpu_windowed", "Optimisations for windowed games", "Lower latency for games in a window or borderless.", Toggle),
             row("win_gpu_vrr", "Variable refresh rate", "G-Sync / FreeSync for games that don't turn it on themselves.", Toggle),
             row("win_gpu_autohdr", "Auto HDR", "Brighter colour for older games on an HDR screen.", Toggle),
-            // Cascade's game clips (see `capture`), on a page of their own in the tree.
+            // Cascade's game clips (see `capture`): the switch here; everything else
+            // about them is set in Clips (see `apps::clipset`).
             heading("h_clips", "Game clips"),
             row(
                 "clips",
@@ -2239,100 +2270,10 @@ fn rows(section: usize) -> Vec<Row> {
                 Toggle,
             ),
             row(
-                "clips_mode",
-                "Record",
-                "In the background: the last moments are always kept, ready to save. By hand: only recordings you start.",
-                Choice(&[("background", "In the background"), ("manual", "By hand")]),
-            ),
-            row("clips_key", "Save a clip", "Saves the last moments. Click the box, then press the keys.", Keys),
-            row("clips_record_key", "Start or stop a recording", "Records until you press it again, as long as you like.", Keys),
-            row("clips_mark_key", "Add a bookmark", "Marks the moment on the timeline; it shows in the clip in Clips.", Keys),
-            row(
-                "clips_this_key",
-                "Record this window",
-                "A game that isn't found by itself: press it with the game in front and it's recorded now, and from then on.",
-                Keys,
-            ),
-            row(
-                "clips_target",
-                "What to record",
-                "Games: the ones found by themselves and those you add. Fullscreen apps: those, and any app that fills its screen. Everything: your whole main screen, all the time, the desktop included.",
-                Choice(&[("games", "Games"), ("fullscreen", "Fullscreen apps"), ("everything", "Everything")]),
-            ),
-            row(
-                "clips_seconds",
-                "Clip length",
-                "How much is kept, ready to save. Type seconds or minutes (90, 2 min, 1:30), up to 30 min; long ones need a bigger memory limit (Advanced).",
-                Secs { min: crate::capture::settings::MIN_SECONDS, max: crate::capture::settings::MAX_SECONDS },
-            ),
-            row(
-                "clips_timeline",
-                "Keep a timeline on disk",
-                "As Steam does: the whole time you play is also kept on disk, so you can go back to any moment in Clips and save it.",
-                Toggle,
-            ),
-            row(
-                "clips_timeline_seconds",
-                "Timeline length",
-                "How far back it goes: type minutes or hours (30 min, 2 h). The oldest minutes go first.",
-                Secs { min: crate::capture::settings::MIN_TIMELINE, max: crate::capture::settings::MAX_TIMELINE },
-            ),
-            row(
-                "clips_timeline_gb",
-                "Timeline space",
-                "The most disk it may take (an hour at Balanced is about 9 GB).",
-                slider(2.0, 500.0, 1.0, Unit::Gb),
-            ),
-            row("clips_timeline_clear", "Delete the timeline", "Clips you saved stay.", Button("Delete")),
-            row(
-                "clips_preset",
-                "Quality",
-                "Low: 720p at 30 fps, small files. Balanced: 1080p at 60. High: the game's own size at 60. Ultra: the game's size at 120 fps, the most detail. Custom: set in Advanced.",
-                Choice(&[("low", "Low"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra"), ("custom", "Custom")]),
-            ),
-            row("clips_adv_note", "Changing any of these sets Quality to Custom", "", Note),
-            row(
-                "clips_quality",
-                "Bitrate",
-                "How much detail each frame keeps: higher looks better and makes bigger files.",
-                Choice(&[("small", "Small"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra")]),
-            ),
-            row(
-                "clips_codec",
-                "Video format",
-                "HEVC makes smaller files than H.264; AV1 smaller still (newer graphics cards). Falls back if the card can't.",
-                Choice(&[("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1")]),
-            ),
-            row("clips_fps", "Frame rate", "", Choice(&[("30", "30"), ("60", "60"), ("120", "120")])),
-            row(
-                "clips_resolution",
-                "Resolution",
-                "The game's own, or smaller (kept in proportion).",
-                Choice(&[("game", "Game's"), ("1440", "1440p"), ("1080", "1080p"), ("720", "720p")]),
-            ),
-            row("clips_ram_mb", "Memory limit", "The most the kept moments may take (60 s at 1080p is about 200 MB).", slider(256.0, 16384.0, 256.0, Unit::Mb)),
-            row("clips_cursor", "Show the pointer", "Draw the mouse pointer into clips.", Toggle),
-            row(
-                "clips_audio",
-                "Record sound from",
-                "Every app gets a track of its own (keep or mute each one later), or only the game and your microphone, or only apps you pick.",
-                Choice(&[("all", "Every app"), ("game_mic", "Game and mic"), ("picked", "Picked apps")]),
-            ),
-            row("clips_mic", "Microphone", "Your default microphone, as a track of its own.", Toggle),
-            row("clips_audio_include", "Apps to record", "App or program names, separated by commas (Discord, Spotify).", Text { secret: false }),
-            row("clips_audio_exclude", "Never record", "App or program names, separated by commas.", Text { secret: false }),
-            row("clips_launchers", "Find games by themselves", "Games installed by Steam, Epic, GOG, EA, Ubisoft and the Xbox app, and games Windows knows.", Toggle),
-            row("clips_games", "More games", "Programs to treat as games (exe names, separated by commas).", Text { secret: false }),
-            row("clips_add_game", "Add a game that's running", "Pick it from the apps open now.", Button("Pick\u{2026}")),
-            row("clips_blocked", "Never record these", "Programs never to record, even if they look like games.", Text { secret: false }),
-            row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips (a folder per game).", Text { secret: false }),
-            row("clips_open", "Clips folder", "", Button("Open")),
-            row("clips_gallery", "Clips", "Your clips and recordings: watch, cut, bookmark, rename and delete them.", Button("Open Clips")),
-            row(
-                "clips_popups",
-                "Notch pop-ups",
-                "Recording started, clips and recordings saved, bookmarks and problems; or only what you did and problems.",
-                Choice(&[("all", "All"), ("clips", "Clips only"), ("none", "None")]),
+                "clips_app",
+                "Cascade Clips",
+                "Clip length, shortcuts, quality, sound, games and where clips are saved are all set in Clips, beside your clips.",
+                Button("Open Clips"),
             ),
         ],
         page::POWER => vec![
@@ -2481,6 +2422,14 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_cascade_files", "Cascade's files"),
             row("open_config", "Config file", "Every setting, as plain text.", Button("Open")),
             row("open_folder", "Data folder", "Config, pinned apps and logs.", Button("Open")),
+            // Packages (see `packages`): their own window does the work.
+            row("packages_open", "Packages", "", Button("Open Packages")),
+            row(
+                "packages_folder",
+                "Packages folder",
+                "Where installed packages live, a folder each. One that's off doesn't run at all.",
+                Button("Open"),
+            ),
             row(
                 "defender_exclude",
                 "Stop Windows Security deleting Cascade",
@@ -2560,18 +2509,8 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     }
     match (section, key) {
         (page::MOTION, "motion_cards") => on("animations"),
-        (page::GAMING, "clips_audio_include") => on("clips") && get("clips_audio") == "picked",
-        (page::GAMING, "clips_audio_exclude") => on("clips") && get("clips_audio") != "game_mic",
-        // Everything's recorded: no window to pick, no games to find.
-        (page::GAMING, "clips_this_key" | "clips_launchers" | "clips_games" | "clips_add_game" | "clips_blocked") => {
-            on("clips") && get("clips_target") != "everything"
-        }
-        // By hand, nothing is kept to save: no clip key, no length.
-        (page::GAMING, "clips_key" | "clips_seconds" | "clips_timeline") => on("clips") && get("clips_mode") != "manual",
-        (page::GAMING, "clips_timeline_seconds" | "clips_timeline_gb") => {
-            on("clips") && get("clips_mode") != "manual" && on("clips_timeline")
-        }
-        (page::GAMING, k) if k.starts_with("clips_") => on("clips"),
+        // Turned on, the button to Clips (where its settings are) comes in under the switch.
+        (page::GAMING, "clips_app") => on("clips"),
         (page::MOTION, "login_look" | "login_unlock" | "login_try") => on("animations") && on("login_animation"),
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
@@ -2767,8 +2706,6 @@ fn fmt(v: f32, unit: Unit) -> String {
         Unit::Count => format!("{v:.0}"),
         Unit::Seconds => format!("{v:.0} s"),
         Unit::Db => format!("{v:.0} dB"),
-        Unit::Mb => format!("{v:.0} MB"),
-        Unit::Gb => format!("{v:.0} GB"),
     }
 }
 
@@ -2871,6 +2808,131 @@ enum Hit {
     SetupBack,
     SetupSkip,
     SetupNext,
+    /// A button in the Bluetooth list: row, which.
+    Dev(usize, DevPart),
+}
+
+/// The buttons of the Bluetooth list (`Ctl::Devices`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DevPart {
+    /// Add device, or Stop looking.
+    Search,
+    /// Pair a device found nearby.
+    Pair(usize),
+    /// The pairing question's Pair and Cancel.
+    Yes,
+    No,
+    /// A paired device's Connect or Disconnect, and Remove.
+    Connect(usize),
+    Remove(usize),
+}
+
+/// A part of the Bluetooth list, top to bottom.
+#[derive(Clone, Copy, PartialEq)]
+enum DevBlock {
+    Add,
+    Label(&'static str),
+    Looking,
+    Found(usize),
+    Prompt,
+    Note,
+    Paired(usize),
+    NonePaired,
+}
+
+impl DevBlock {
+    fn h(self) -> f32 {
+        match self {
+            DevBlock::Add | DevBlock::Paired(_) => 68.0,
+            DevBlock::Label(_) => 36.0,
+            DevBlock::Looking | DevBlock::NonePaired => 52.0,
+            DevBlock::Found(_) => 60.0,
+            DevBlock::Prompt => 112.0,
+            DevBlock::Note => 30.0,
+        }
+    }
+}
+
+/// A button of the Bluetooth list: what it does, where (x, y, w, h), its label.
+type DevButton = (DevPart, (f32, f32, f32, f32), String);
+
+/// The gap between the Bluetooth list's cards.
+const DEV_GAP: f32 = 4.0;
+
+/// What the Bluetooth list shows, in order.
+fn dev_blocks(r: &crate::bt::Report) -> Vec<DevBlock> {
+    let mut out = vec![DevBlock::Add];
+    if r.prompt.is_some() {
+        out.push(DevBlock::Prompt);
+    }
+    if r.note.is_some() {
+        out.push(DevBlock::Note);
+    }
+    if r.searching || !r.found.is_empty() {
+        out.push(DevBlock::Label("Nearby"));
+        out.extend((0..r.found.len()).map(DevBlock::Found));
+        if r.searching {
+            out.push(DevBlock::Looking);
+        }
+    }
+    out.push(DevBlock::Label("Your devices"));
+    if r.devices.is_empty() {
+        out.push(DevBlock::NonePaired);
+    }
+    out.extend((0..r.devices.len()).map(DevBlock::Paired));
+    out
+}
+
+/// The buttons of a block that's at (x, y), `w` wide: what, where, and its label.
+fn dev_buttons(
+    b: DevBlock,
+    r: &crate::bt::Report,
+    remove_armed: Option<&str>,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> Vec<DevButton> {
+    let h = b.h();
+    let bw = 120.0;
+    let right = |k: f32| (x + w - 16.0 - (k + 1.0) * bw - k * 8.0, y + (h - 32.0) / 2.0, bw, 32.0);
+    match b {
+        DevBlock::Add => {
+            let label = if r.searching { "Stop looking" } else { "Add device" };
+            vec![(DevPart::Search, right(0.0), label.into())]
+        }
+        DevBlock::Found(k) => {
+            let label = match &r.pairing {
+                Some(id) if r.found.get(k).is_some_and(|f| &f.id == id) => "Pairing\u{2026}",
+                _ => "Pair",
+            };
+            vec![(DevPart::Pair(k), right(0.0), label.into())]
+        }
+        DevBlock::Prompt => {
+            let y = y + h - 48.0;
+            let at = |k: f32| (x + w - 16.0 - (k + 1.0) * bw - k * 8.0, y, bw, 32.0);
+            let yes = match r.prompt.as_ref().map(|p| &p.ask) {
+                Some(crate::bt::Ask::TypeThere(_)) => None,
+                Some(crate::bt::Ask::Compare(_)) => Some("They match"),
+                _ => Some("Pair"),
+            };
+            let mut out = vec![(DevPart::No, at(0.0), "Cancel".to_string())];
+            if let Some(yes) = yes {
+                out.push((DevPart::Yes, at(1.0), yes.to_string()));
+            }
+            out
+        }
+        DevBlock::Paired(k) => {
+            let Some(d) = r.devices.get(k) else { return Vec::new() };
+            let armed = remove_armed == Some(d.id.as_str());
+            let mut out = vec![(DevPart::Remove(k), right(0.0), if armed { "Remove?" } else { "Remove" }.to_string())];
+            if d.audio {
+                let label = if d.connected { "Disconnect" } else { "Connect" };
+                out.push((DevPart::Connect(k), right(1.0), label.into()));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 thread_local! {
@@ -2887,14 +2949,6 @@ fn default_of(key: &str) -> Option<String> {
     (!d.is_empty() || matches!(key, "weather_location" | "weather_url")).then_some(d)
 }
 
-/// What a text box shows for a value: a length as "90 s" or "2 min".
-fn shown_text(ctl: &Ctl, value: &str) -> String {
-    match (ctl, value.parse::<u32>()) {
-        (Ctl::Secs { .. }, Ok(n)) => crate::capture::settings::show_secs(n),
-        _ => value.to_string(),
-    }
-}
-
 /// Whether `value` differs from the default (sliders compare as numbers).
 fn changed(r: &Row, value: &str) -> Option<String> {
     let d = default_of(r.key)?;
@@ -2903,50 +2957,11 @@ fn changed(r: &Row, value: &str) -> Option<String> {
             (Ok(a), Ok(b)) => (a - b).abs() > step / 2.0,
             _ => value != d,
         },
-        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } | Ctl::Keys => value != d,
-        Ctl::Secs { .. } => value.parse::<u32>().ok() != d.parse::<u32>().ok(),
+        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } => value != d,
         _ => false,
     };
     differs.then_some(d)
 }
-
-/// A shortcut box that was clicked and is waiting for keys.
-struct KeyCapture {
-    key: &'static str,
-    /// The modifiers held now (shown as they're pressed).
-    mods: u32,
-    /// Why the last keys weren't taken.
-    note: Option<String>,
-}
-
-/// The modifiers held now, as `capture::keys` counts them.
-fn mods_held() -> u32 {
-    use crate::capture::keys::{ALT, CTRL, SHIFT, WIN};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
-    let down = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    let mut m = 0;
-    if down(VK_CONTROL) {
-        m |= CTRL;
-    }
-    if down(VK_MENU) {
-        m |= ALT;
-    }
-    if down(VK_SHIFT) {
-        m |= SHIFT;
-    }
-    if down(VK_LWIN) || down(VK_RWIN) {
-        m |= WIN;
-    }
-    m
-}
-
-/// The other shortcut rows of game clips, to warn about one used twice.
-const CLIP_KEYS: [(&str, &str); 4] = [
-    ("clips_key", "Save a clip"),
-    ("clips_record_key", "Start or stop a recording"),
-    ("clips_mark_key", "Add a bookmark"),
-    ("clips_this_key", "Record this window"),
-];
 
 pub enum Change {
     Set(&'static str, String),
@@ -3066,8 +3081,10 @@ pub struct Settings {
     slides: RefCell<HashMap<&'static str, (f32, f32)>>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
-    /// A shortcut box waiting for its keys (see `Ctl::Keys`).
-    capture: Option<KeyCapture>,
+    /// The PIN being typed for a Bluetooth pairing that asks for one.
+    bt_pin: String,
+    /// The paired device whose Remove was clicked once (a second click removes it).
+    bt_remove: Option<String>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
@@ -3161,9 +3178,224 @@ impl Settings {
         }
     }
 
+    /// Bluetooth's devices changed: the Bluetooth page's list is laid out again.
+    pub fn devices_changed(&mut self) {
+        if self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            if self.typing_pin() {
+                // The PIN is typed straight into the list: keys come here, not to a text box
+                // (unless the pairing was started from the notch, which then has them).
+                unsafe {
+                    if GetForegroundWindow() == self.hwnd {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+                    }
+                }
+            } else {
+                self.bt_pin.clear();
+            }
+            self.fit.borrow_mut().section = None;
+            self.invalidate();
+        }
+    }
+
+    /// A button in the Bluetooth list was pressed.
+    fn dev_press(&mut self, part: DevPart) {
+        use crate::bt::{send, Cmd};
+        let rep = crate::bt::report();
+        if !matches!(part, DevPart::Remove(_)) {
+            self.bt_remove = None;
+        }
+        match part {
+            DevPart::Search => send(Cmd::Search(!rep.searching)),
+            DevPart::Pair(k) => {
+                if let (Some(f), None) = (rep.found.get(k), &rep.pairing) {
+                    self.bt_pin.clear();
+                    send(Cmd::Pair(f.id.clone()));
+                }
+            }
+            DevPart::Yes => {
+                let pin = match rep.prompt.as_ref().map(|p| &p.ask) {
+                    Some(crate::bt::Ask::TypeHere) if self.bt_pin.is_empty() => return,
+                    Some(crate::bt::Ask::TypeHere) => self.bt_pin.clone(),
+                    _ => String::new(),
+                };
+                send(Cmd::Answer(Some(pin)));
+            }
+            DevPart::No => send(Cmd::Answer(None)),
+            DevPart::Connect(k) => {
+                if let Some(d) = rep.devices.get(k) {
+                    send(Cmd::Set(d.name.clone(), !d.connected));
+                }
+            }
+            DevPart::Remove(k) => {
+                if let Some(d) = rep.devices.get(k) {
+                    if self.bt_remove.as_deref() == Some(d.id.as_str()) {
+                        self.bt_remove = None;
+                        send(Cmd::Remove(d.id.clone()));
+                    } else {
+                        self.bt_remove = Some(d.id.clone());
+                    }
+                }
+            }
+        }
+        self.fit.borrow_mut().section = None;
+        self.invalidate();
+    }
+
+    /// A Bluetooth pairing wants a PIN typed here (keys go to it, not Back).
+    pub fn typing_pin(&self) -> bool {
+        self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices))
+            && matches!(crate::bt::report().prompt.map(|p| p.ask), Some(crate::bt::Ask::TypeHere))
+    }
+
+    /// A key for the PIN: a letter or digit, Backspace, Enter (pair) or Escape (cancel).
+    pub fn pin_key(&mut self, ch: Option<char>, vk: u32) {
+        match (ch, vk) {
+            (Some(c), _) if c.is_ascii_alphanumeric() && self.bt_pin.len() < 16 => self.bt_pin.push(c),
+            (None, 0x08) => {
+                self.bt_pin.pop();
+            }
+            (None, 0x0D) => self.dev_press(DevPart::Yes),
+            (None, 0x1B) => self.dev_press(DevPart::No),
+            _ => return,
+        }
+        self.invalidate();
+    }
+
+    /// Draws the Bluetooth list in `area`.
+    fn paint_devices(&self, p: &Painter, f: &Fonts, i: usize, area: (f32, f32, f32, f32)) {
+        use crate::bt::Ask;
+        crate::bt::refresh();
+        let rep = crate::bt::report();
+        let (x, w) = (area.0, area.2);
+        let mut y = area.1;
+        let white = Color::white(0.95);
+        let dim = Color::white(0.6);
+        let accent = theme::accent();
+        for b in dev_blocks(&rep) {
+            let h = b.h();
+            let lit = |part: DevPart| self.glow(Hit::Dev(i, part));
+            match b {
+                DevBlock::Label(t) => {
+                    p.text(t, &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                DevBlock::Note => {
+                    let note = rep.note.as_deref().unwrap_or("");
+                    p.text(note, &f.small, x + 4.0, y, w - 8.0, h, Align::Left, dim);
+                }
+                _ => {
+                    self.card(p, x, y, w, h, 6.0, 0.0);
+                    if !theme::layers() {
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+                    }
+                }
+            }
+            let text_w = w - 18.0 - 52.0 - 2.0 * 128.0 - 16.0;
+            let line2 = |p: &Painter, title: &str, sub: &str, c: Color| {
+                p.text(title, &f.body, x + 56.0, y + 14.0, text_w, 20.0, Align::Left, white);
+                p.text(sub, &f.small, x + 56.0, y + 35.0, text_w, 18.0, Align::Left, c);
+            };
+            match b {
+                DevBlock::Add => {
+                    crate::ui::fluent(p, f, 0xE710, x + 30.0, y + h / 2.0, 16.0, white, || {
+                        p.line(x + 22.0, y + h / 2.0, x + 38.0, y + h / 2.0, white, 1.5);
+                        p.line(x + 30.0, y + h / 2.0 - 8.0, x + 30.0, y + h / 2.0 + 8.0, white, 1.5);
+                    });
+                    let sub = if rep.searching {
+                        "Looking nearby. Put the device in pairing mode, then pick it below."
+                    } else {
+                        "Headphones, speakers, mice, keyboards, controllers and phones."
+                    };
+                    line2(p, "Add a device", sub, dim);
+                }
+                DevBlock::Looking => {
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0.0, |d| d.as_secs_f32() % 60.0);
+                    // Three dots, one lit after another: still looking.
+                    for k in 0..3 {
+                        let on = ((t * 2.5) as usize % 3) == k;
+                        p.circle(x + 22.0 + k as f32 * 9.0, y + h / 2.0, 3.0, Color::white(if on { 0.9 } else { 0.3 }));
+                    }
+                    let text = if rep.found.is_empty() {
+                        "Looking for devices\u{2026} Make sure yours is in pairing mode."
+                    } else {
+                        "Still looking\u{2026}"
+                    };
+                    p.text(text, &f.body, x + 56.0, y, w - 72.0, h, Align::Left, dim);
+                }
+                DevBlock::Found(k) => {
+                    if let Some(d) = rep.found.get(k) {
+                        crate::ui::device_glyph(p, f, x + 30.0, y + h / 2.0, d.kind, white);
+                        p.text(&d.name, &f.body, x + 56.0, y + 10.0, text_w, 20.0, Align::Left, white);
+                        p.text(d.kind.label(), &f.small, x + 56.0, y + 31.0, text_w, 18.0, Align::Left, dim);
+                    }
+                }
+                DevBlock::Prompt => {
+                    if let Some(pr) = &rep.prompt {
+                        crate::ui::fluent(p, f, 0xE702, x + 30.0, y + 30.0, 16.0, accent, || {});
+                        let title = format!("Pair with {}", pr.name);
+                        p.text(&title, &f.body, x + 56.0, y + 14.0, w - 72.0, 20.0, Align::Left, white);
+                        let body = match &pr.ask {
+                            Ask::Compare(pin) => format!("Does {} show {pin}? Pair only if it does.", pr.name),
+                            Ask::TypeThere(pin) => format!("Type {pin} on {}, then press Enter on it.", pr.name),
+                            Ask::TypeHere => format!("Type the PIN for {} (often 0000, or shown on it).", pr.name),
+                        };
+                        p.text(&body, &f.small, x + 56.0, y + 36.0, w - 72.0, 18.0, Align::Left, dim);
+                        if matches!(pr.ask, Ask::TypeHere) {
+                            // The PIN as typed, in a box, with a caret.
+                            let (bx, by, bw) = (x + 56.0, y + h - 48.0, 180.0);
+                            p.rrect(bx, by, bw, 32.0, 5.0, Color::white(0.06));
+                            p.rrect(bx + 1.0, by + 30.0, bw - 2.0, 2.0, 1.0, accent);
+                            p.text(&self.bt_pin, &f.body, bx + 10.0, by, bw - 20.0, 32.0, Align::Left, white);
+                            let tw = self.measure.as_ref().map_or(0.0, |m| m.width(&self.bt_pin, &m.body));
+                            p.line(bx + 11.0 + tw, by + 8.0, bx + 11.0 + tw, by + 24.0, white, 1.0);
+                        } else if let Ask::Compare(pin) | Ask::TypeThere(pin) = &pr.ask {
+                            p.text(pin, &f.title, x + 56.0, y + h - 50.0, 200.0, 36.0, Align::Left, white);
+                        }
+                    }
+                }
+                DevBlock::Paired(k) => {
+                    if let Some(d) = rep.devices.get(k) {
+                        let c = if d.connected { accent } else { white };
+                        crate::ui::device_glyph(p, f, x + 30.0, y + h / 2.0, d.kind, c);
+                        let mut sub = if d.connected { "Connected".to_string() } else { "Paired".to_string() };
+                        if let Some(b) = d.battery {
+                            sub.push_str(&format!(" \u{b7} {b}% battery"));
+                        }
+                        line2(p, &d.name, &sub, if d.connected { accent } else { dim });
+                    }
+                }
+                DevBlock::NonePaired => {
+                    let text = if rep.loading { "Reading your devices\u{2026}" } else { "Nothing is paired yet." };
+                    p.text(text, &f.body, x + 20.0, y, w - 40.0, h, Align::Left, dim);
+                }
+                _ => {}
+            }
+            for (part, (bx, by, bw, bh), label) in dev_buttons(b, &rep, self.bt_remove.as_deref(), x, y, w) {
+                let held = self.pressed == Some(Hit::Dev(i, part));
+                let primary = matches!(part, DevPart::Yes)
+                    || (matches!(part, DevPart::Search) && !rep.searching)
+                    || matches!(part, DevPart::Remove(k) if rep.devices.get(k).is_some_and(|d| self.bt_remove.as_deref() == Some(d.id.as_str())));
+                let fill = if primary {
+                    accent.alpha(if held { 0.8 } else { 0.9 + 0.1 * lit(part) })
+                } else {
+                    Color::white(if held { 0.035 } else { 0.06 + 0.035 * lit(part) })
+                };
+                p.rrect(bx, by, bw, bh, 5.0, fill);
+                p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.08), 1.0);
+                p.text(&label, &f.body, bx, by, bw, bh, Align::Center, white);
+            }
+            y += h + DEV_GAP;
+        }
+    }
+
     /// Shows setting `key` where it lives (page `section` if it isn't
     /// found), scrolled to and lit up for a moment.
     pub fn show_setting(&mut self, section: usize, key: &str, get: &dyn Fn(&str) -> String) {
+        if in_clips(key) {
+            open_in_clips(Some(key));
+            return;
+        }
         match tree::home_of(key).filter(|_| !key.is_empty()) {
             Some(page) => self.jump(page, key, get),
             None => {
@@ -3372,6 +3604,7 @@ impl Settings {
             "screens_info" => Some(crate::mouseedge::info()),
             "resources" => Some(crate::usage::summary()),
             "start_remove_shortcut" => Some(crate::startlinks::summary()),
+            "packages_open" => Some(crate::packages::summary()),
             k if k.starts_with("win_") => crate::winset::desc(k),
             _ => None,
         };
@@ -3763,7 +3996,8 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 pressed: None,
-                capture: None,
+                bt_pin: String::new(),
+                bt_remove: None,
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
@@ -4093,7 +4327,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4121,7 +4355,11 @@ impl Settings {
             }
         } else if r.key == "about" && build > 0 {
             format!("{} Build {build}.", r.desc)
-        } else if r.key == "screens_info" || r.key == "resources" || r.key == "start_remove_shortcut" {
+        } else if r.key == "screens_info"
+            || r.key == "resources"
+            || r.key == "start_remove_shortcut"
+            || r.key == "packages_open"
+        {
             self.slow_desc(r.key).unwrap_or_default()
         } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
             text
@@ -4222,7 +4460,13 @@ impl Settings {
                 let base = row_h(r);
                 if matches!(
                     r.ctl,
-                    Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_)
+                    Ctl::Tiles(_)
+                        | Ctl::Chips(_)
+                        | Ctl::Looks(_)
+                        | Ctl::Cards(_)
+                        | Ctl::Links(_)
+                        | Ctl::Preview(_)
+                        | Ctl::Devices
                 ) {
                     return self.visual_row_h(r, get);
                 }
@@ -4295,8 +4539,6 @@ impl Settings {
             Ctl::Toggle => (x1 - 40.0, y + (h - 20.0) / 2.0, 40.0, 20.0),
             Ctl::Slider { .. } => (x1 - 170.0, y + 14.0, 170.0, h - 28.0),
             Ctl::Text { .. } => (x1 - 250.0, y + (h - 30.0) / 2.0, 250.0, 30.0),
-            Ctl::Keys => (x1 - 200.0, y + (h - 32.0) / 2.0, 200.0, 32.0),
-            Ctl::Secs { .. } => (x1 - 160.0, y + (h - 30.0) / 2.0, 160.0, 30.0),
             Ctl::Choice(opts) => {
                 let w = opts.len() as f32 * self.seg_w(i);
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
@@ -4334,7 +4576,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4368,16 +4610,12 @@ impl Settings {
             // One for every text row, shown or not, so a row coming back
             // finds its box; `place_edits` puts them on their rows.
             for (i, r) in rows(self.section).iter().enumerate() {
-                let secret = match r.ctl {
-                    Ctl::Text { secret } => secret,
-                    Ctl::Secs { .. } => false,
-                    _ => continue,
-                };
+                let Ctl::Text { secret } = r.ctl else { continue };
                 let mut style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
                 if secret {
                     style |= WINDOW_STYLE(0x20); // ES_PASSWORD
                 }
-                let loaded = shown_text(&r.ctl, &get(r.key));
+                let loaded = get(r.key);
                 let Ok(e) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     w!("EDIT"),
@@ -4433,69 +4671,6 @@ impl Settings {
         if text == loaded.trim() {
             return None;
         }
-        // A length: read in seconds or minutes, kept in range, and shown as it's kept.
-        if let Some(Ctl::Secs { min, max }) = rows(self.section).iter().find(|r| r.key == *key).map(|r| r.ctl.clone()) {
-            let secs = crate::capture::settings::read_secs(&text).map(|n| n.clamp(min, max));
-            let shown = secs.map_or(loaded.clone(), crate::capture::settings::show_secs);
-            unsafe {
-                let _ = SetWindowTextW(edit, &windows::core::HSTRING::from(shown.as_str()));
-            }
-            return secs.map(|n| Change::Set(key, n.to_string()));
-        }
-        Some(Change::Set(key, text))
-    }
-
-    /// A shortcut box is waiting for keys.
-    pub fn capturing(&self) -> bool {
-        self.capture.is_some()
-    }
-
-    /// Stops waiting for keys (clicked elsewhere, or the window lost focus).
-    pub fn cancel_capture(&mut self) {
-        if self.capture.take().is_some() {
-            self.invalidate();
-        }
-    }
-
-    /// A key went down while a shortcut box waits: the shortcut, once it's
-    /// a whole one. Esc cancels; Backspace or Delete alone clears it.
-    pub fn capture_key(&mut self, vk: u32, get: &dyn Fn(&str) -> String) -> Option<Change> {
-        use crate::capture::keys;
-        self.capture.as_ref()?;
-        self.invalidate();
-        let cap = self.capture.as_mut()?;
-        let mods = mods_held();
-        // Only modifiers so far: show them, and wait.
-        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
-            cap.mods = mods;
-            cap.note = None;
-            return None;
-        }
-        if mods == 0 && vk == 0x1B {
-            self.capture = None;
-            return None;
-        }
-        if mods == 0 && matches!(vk, 0x08 | 0x2E) {
-            let key = cap.key;
-            self.capture = None;
-            return Some(Change::Set(key, String::new()));
-        }
-        let Some(text) = keys::text(mods & !keys::WIN, vk) else {
-            cap.mods = 0;
-            cap.note = Some(if keys::key_name(vk).is_some() {
-                "Add Ctrl, Alt or Shift to that key".into()
-            } else {
-                "That key can't be used; try an F key".into()
-            });
-            return None;
-        };
-        if let Some((_, what)) = CLIP_KEYS.iter().find(|(k, _)| *k != cap.key && keys::same(&get(k), &text)) {
-            cap.mods = 0;
-            cap.note = Some(format!("{text} is {what}"));
-            return None;
-        }
-        let key = cap.key;
-        self.capture = None;
         Some(Change::Set(key, text))
     }
 
@@ -4538,7 +4713,10 @@ impl Settings {
             }
         }
         for (i, r) in self.rows().iter().enumerate() {
-            if matches!(r.ctl, Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_)) {
+            if matches!(
+                r.ctl,
+                Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Devices
+            ) {
                 if ly < TOP - 8.0 {
                     continue;
                 }
@@ -4716,15 +4894,16 @@ impl Settings {
             | Hit::Undo
             | Hit::SetupBack
             | Hit::SetupSkip
-            | Hit::SetupNext => self.visual_down(hit, get),
+            | Hit::SetupNext
+            | Hit::Dev(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let d = changed(&r, &get(r.key))?;
                 self.hovered = None;
-                if matches!(r.ctl, Ctl::Text { .. } | Ctl::Secs { .. }) {
+                if matches!(r.ctl, Ctl::Text { .. }) {
                     // Show the default in the text box straight away.
-                    let shown = shown_text(&r.ctl, &d);
+                    let shown = d.clone();
                     if let Some((h, _, loaded)) = self.edits.iter_mut().find(|(_, key, _)| *key == r.key) {
                         unsafe {
                             let _ = SetWindowTextW(*h, &windows::core::HSTRING::from(shown.as_str()));
@@ -4792,6 +4971,10 @@ impl Settings {
             }
             Hit::Jump(i) => {
                 let r = self.rows().into_iter().nth(i)?;
+                if in_clips(r.key) {
+                    open_in_clips(Some(r.key));
+                    return None;
+                }
                 let page = FOUND.with(|f| f.borrow().from.iter().find(|(k, _)| *k == r.key).map(|&(_, s)| s))?;
                 self.jump(page, r.key, get);
                 None
@@ -4831,12 +5014,6 @@ impl Settings {
                         let j = ((x as f32 / self.k - cx) / self.seg_w(i)).floor().clamp(0.0, opts.len() as f32 - 1.0);
                         let value = opts[j as usize].0;
                         (get(r.key) != value).then(|| Change::Set(r.key, value.to_string()))
-                    }
-                    // Waits for the keys (pressed in this window; see `capture_key`).
-                    Ctl::Keys => {
-                        self.capture = Some(KeyCapture { key: r.key, mods: 0, note: None });
-                        self.invalidate();
-                        None
                     }
                     Ctl::Button(_) => match self.own_button(r.key, get) {
                         Some(done) => done,
@@ -5288,46 +5465,9 @@ impl Settings {
                 p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
-            Ctl::Text { .. } | Ctl::Secs { .. } => {
+            Ctl::Text { .. } => {
                 p.rrect(cx, cy, cwid, ch, 6.0, Color(0.17, 0.17, 0.17, 1.0));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.12), 1.0);
-            }
-            // The shortcut as keycaps; waiting, the keys held so far (or why the last weren't taken).
-            Ctl::Keys => {
-                let waiting = self.capture.as_ref().filter(|c| c.key == r.key);
-                let hot = self.hovered == Some(Hit::Row(i));
-                p.rrect(cx, cy, cwid, ch, 6.0, Color::white(if hot || waiting.is_some() { 0.09 } else { 0.06 }));
-                let edge = if waiting.is_some() { theme::accent() } else { Color::white(0.12) };
-                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, edge, if waiting.is_some() { 1.5 } else { 1.0 });
-                match waiting {
-                    Some(c) => {
-                        let (text, dim) = match (&c.note, c.mods) {
-                            (Some(n), _) => (n.clone(), 0.85),
-                            (None, 0) => ("Press the keys\u{2026}".to_string(), 0.6),
-                            (None, m) => (format!("{}\u{2026}", crate::capture::keys::mods_text(m)), 0.9),
-                        };
-                        p.text(&text, &f.small, cx + 10.0, cy, cwid - 20.0, ch, Align::Left, Color::white(dim));
-                    }
-                    None => {
-                        let value = get(r.key);
-                        if value.trim().is_empty() {
-                            p.text("None", &f.body, cx + 12.0, cy, cwid - 24.0, ch, Align::Left, Color::white(0.5));
-                        } else {
-                            // Each key a cap, as Windows' own shortcut boxes show them.
-                            let mut x = cx + 8.0;
-                            for part in value.split('+').map(str::trim).filter(|s| !s.is_empty()) {
-                                let w = p.measure(part, &f.small) + 16.0;
-                                if x + w > cx + cwid - 6.0 {
-                                    break;
-                                }
-                                p.rrect(x, cy + 5.0, w, ch - 10.0, 4.0, Color::white(0.10));
-                                p.stroke_rrect(x + 0.5, cy + 5.5, w - 1.0, ch - 11.0, 4.0, Color::white(0.16), 1.0);
-                                p.text(part, &f.small, x, cy + 5.0, w, ch - 10.0, Align::Center, Color::white(0.92));
-                                x += w + 6.0;
-                            }
-                        }
-                    }
-                }
             }
             Ctl::Choice(opts) => {
                 let current = get(r.key);
@@ -5762,7 +5902,13 @@ impl Settings {
                 p.line(vx - 2.5, vy - 5.0, vx + 2.5, vy, c, 1.5);
                 p.line(vx + 2.5, vy, vx - 2.5, vy + 5.0, c, 1.5);
             }
-            Ctl::Note | Ctl::Heading | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {}
+            Ctl::Note
+            | Ctl::Heading
+            | Ctl::Looks(_)
+            | Ctl::Cards(_)
+            | Ctl::Links(_)
+            | Ctl::Preview(_)
+            | Ctl::Devices => {}
         }
         let value = match self.drag {
             Some((d, v)) if d == i => format!("{v}"),
@@ -5788,7 +5934,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_))
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6244,6 +6390,10 @@ impl Settings {
                 let w = self.ctl_w(&r.ctl);
                 return if start { (w * 0.34).clamp(150.0, 300.0) } else { (w * 0.28).clamp(130.0, 260.0) };
             }
+            Ctl::Devices => {
+                let blocks = dev_blocks(&crate::bt::report());
+                return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
+            }
             _ => return 0.0,
         };
         let (cols, _, h) = self.grid(r, get);
@@ -6269,6 +6419,21 @@ impl Settings {
         let area = self.ctl_rect(i, &r.ctl);
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
+            Ctl::Devices => {
+                let rep = crate::bt::report();
+                let mut y = area.1;
+                for b in dev_blocks(&rep) {
+                    for (part, (bx, by, bw, bh), _) in
+                        dev_buttons(b, &rep, self.bt_remove.as_deref(), area.0, y, area.2)
+                    {
+                        if inside(bx, by, bw, bh) {
+                            return Some(Hit::Dev(i, part));
+                        }
+                    }
+                    y += b.h() + DEV_GAP;
+                }
+                None
+            }
             Ctl::Chips(c) => {
                 let labels: Vec<&str> = self.chips(c, get).iter().map(|(_, l)| *l).collect();
                 let pills = self.pills(&labels, area.0, area.1, area.2);
@@ -6413,6 +6578,10 @@ impl Settings {
                     None => Some(Change::Action(c.key)),
                 }
             }
+            Hit::Dev(_, part) => {
+                self.dev_press(part);
+                None
+            }
             Hit::ApplyPart(p) => {
                 if let Some(b) = &mut self.apply {
                     b.parts[p] = !b.parts[p];
@@ -6542,24 +6711,13 @@ impl Settings {
                 crate::intro::play_now(&get("login_style"));
                 Some(None)
             }
-            "clips_open" => {
-                let s = crate::capture::settings::Settings { folder: get("clips_folder"), ..Default::default() };
-                crate::shell::open(&s.folder().to_string_lossy());
+            // Game clips' settings are in Clips: the button, and those found by search.
+            "clips_app" => {
+                open_in_clips(None);
                 Some(None)
             }
-            "clips_timeline_clear" => {
-                let s = crate::capture::settings::Settings { folder: get("clips_folder"), ..Default::default() };
-                let root = crate::clips::timeline_root(&s.folder());
-                // Pieces being written now stay (the game's still playing); the rest go.
-                std::thread::spawn(move || {
-                    for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-                        let _ = std::fs::remove_dir_all(e.path());
-                    }
-                });
-                Some(None)
-            }
-            "clips_gallery" => {
-                crate::appwin::launch(&["--clips"]);
+            k if in_clips(k) => {
+                open_in_clips(Some(k));
                 Some(None)
             }
             "lock_try" => {
@@ -6658,6 +6816,10 @@ impl Settings {
 
     /// Whether a card's picture is playing (the window keeps drawing then).
     fn playing(&self, get: &dyn Fn(&str) -> String) -> bool {
+        // The Bluetooth list's dots while it looks for devices.
+        if crate::bt::report().searching && self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            return true;
+        }
         if let Some(Hit::Pick(i, _)) = self.hovered {
             return matches!(self.rows().get(i).map(|r| r.ctl.clone()), Some(Ctl::Tiles(p)) if p.moves());
         }
@@ -6981,6 +7143,7 @@ impl Settings {
                     }
                 }
             }
+            Ctl::Devices => self.paint_devices(p, f, i, area),
             _ => {}
         }
     }
@@ -7403,6 +7566,19 @@ mod tests {
         assert!(found.iter().any(|(t, ..)| t == "Mouse acceleration"));
         // The Start menu's answer opens the Mouse page, at the setting.
         assert!(found.iter().any(|&(_, _, p, k)| p == tree::MOUSE && k == "win_mouse_precision"));
+    }
+
+    #[test]
+    fn search_finds_clips_settings_in_clips() {
+        // Game clips' settings are set in Clips: search still finds them, as buttons that open it there.
+        search("bitrate");
+        let found = rows(SEARCH);
+        let r = found.iter().find(|r| r.key == "clips_quality").expect("bitrate finds clips' bitrate");
+        assert!(matches!(r.ctl, Ctl::Button(_)) && in_clips(r.key));
+        assert!(shown(SEARCH, "clips_quality", &|k: &str| Config::default().get(k)));
+        assert!(find("clip length").iter().any(|&(_, _, _, k)| k == "clips_seconds"));
+        // The switch itself stays in Settings.
+        assert!(!in_clips("clips") && tree::home_of("clips").is_some());
     }
 
     #[test]

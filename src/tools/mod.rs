@@ -26,10 +26,13 @@ pub enum Cat {
     Audio,
     Video,
     Pc,
+    /// Packages that are on, by their Start entries (see `packages`), and the Packages window.
+    Packages,
 }
 
 impl Cat {
-    pub const ALL: [Cat; 7] = [Cat::Pictures, Cat::Text, Cat::Developer, Cat::Files, Cat::Audio, Cat::Video, Cat::Pc];
+    pub const ALL: [Cat; 8] =
+        [Cat::Pictures, Cat::Text, Cat::Developer, Cat::Files, Cat::Audio, Cat::Video, Cat::Pc, Cat::Packages];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -40,6 +43,7 @@ impl Cat {
             Cat::Audio => "Audio",
             Cat::Video => "Video",
             Cat::Pc => "PC",
+            Cat::Packages => "Packages",
         }
     }
 }
@@ -54,6 +58,7 @@ pub enum Kind {
     Open(&'static str),
 }
 
+#[derive(Clone, Copy)]
 pub struct Tool {
     pub id: &'static str,
     pub name: &'static str,
@@ -557,10 +562,67 @@ pub const TOOLS: &[Tool] = &[
         Open("ms-settings:appsfeatures"),
         "",
     ),
+    // Packages: the window that adds and removes them (theirs join this group, see `all`).
+    t(
+        "packages",
+        "Packages",
+        Packages,
+        0xE7B8,
+        &["packages", "package", "add-ons", "addons", "plugins", "extensions", "install", "store"],
+        "Add, update and remove parts of Cascade",
+        Open("package:"),
+        "",
+    ),
 ];
 
+/// Packages changed since `all` was built (see `refresh`).
+static STALE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Every tool: `TOOLS`, then each Start entry of the packages that are on
+/// (opened as `package:<id>:<n>`), then the Packages card. Built once and
+/// again after `refresh`; what a package names is kept for good (a few
+/// bytes each time packages change).
+pub fn all() -> &'static [Tool] {
+    use std::sync::atomic::Ordering;
+    static ALL: std::sync::Mutex<Option<&'static [Tool]>> = std::sync::Mutex::new(None);
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    if STALE.swap(false, Ordering::AcqRel) || all.is_none() {
+        let mut list = TOOLS.to_vec();
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        for p in crate::packages::all().into_iter().filter(|p| p.usable() && p.on()) {
+            for (n, e) in p.m.start.iter().enumerate() {
+                let words = vec![leak(e.name.to_lowercase()), leak(p.m.name.to_lowercase()), leak(p.m.id.clone())];
+                let blurb = if p.m.description.is_empty() { p.m.name.clone() } else { p.m.description.clone() };
+                let target = leak(format!("package:{}:{n}", p.m.id));
+                list.push(Tool {
+                    id: target,
+                    name: leak(e.name.clone()),
+                    cat: Packages,
+                    icon: crate::packages::glyph(if e.icon.is_empty() { &p.m.icon } else { &e.icon }),
+                    words: Box::leak(words.into_boxed_slice()),
+                    blurb: leak(blurb),
+                    kind: Open(target),
+                    hint: "",
+                });
+            }
+        }
+        // The Packages card last in its group.
+        if let Some(i) = list.iter().position(|t| t.id == "packages") {
+            let card = list.remove(i);
+            list.push(card);
+        }
+        *all = Some(Box::leak(list.into_boxed_slice()));
+    }
+    all.unwrap_or(TOOLS)
+}
+
+/// Packages changed: `all` lists them again next time.
+pub fn refresh() {
+    STALE.store(true, std::sync::atomic::Ordering::Release);
+}
+
 pub fn get(id: &str) -> Option<&'static Tool> {
-    TOOLS.iter().find(|t| t.id == id)
+    all().iter().find(|t| t.id == id)
 }
 
 /// How well `tool` matches `query` (lower is better; None for no match):
@@ -587,7 +649,7 @@ fn score(tool: &Tool, query: &str) -> Option<u32> {
 /// The tools that match `query`, best first.
 pub fn find(query: &str) -> Vec<&'static Tool> {
     let mut hits: Vec<(u32, usize, &'static Tool)> =
-        TOOLS.iter().enumerate().filter_map(|(i, t)| score(t, query).map(|s| (s, i, t))).collect();
+        all().iter().enumerate().filter_map(|(i, t)| score(t, query).map(|s| (s, i, t))).collect();
     hits.sort_by_key(|h| (h.0, h.1));
     hits.into_iter().map(|h| h.2).collect()
 }
@@ -599,7 +661,7 @@ pub fn with_input(query: &str) -> Option<(&'static Tool, String)> {
     let (first, rest) = q.split_once(' ')?;
     let first = first.to_lowercase();
     let tool =
-        TOOLS.iter().filter(|t| t.kind == Kind::Inline).find(|t| t.id == first || t.words.contains(&first.as_str()))?;
+        all().iter().filter(|t| t.kind == Kind::Inline).find(|t| t.id == first || t.words.contains(&first.as_str()))?;
     Some((tool, rest.trim().to_string()))
 }
 

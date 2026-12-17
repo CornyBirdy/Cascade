@@ -639,6 +639,7 @@ fn cat_colour(c: tools::Cat) -> Color {
         tools::Cat::Audio => Color(0.93, 0.38, 0.6, 1.0),
         tools::Cat::Video => Color(0.93, 0.33, 0.3, 1.0),
         tools::Cat::Pc => Color(0.35, 0.75, 0.4, 1.0),
+        tools::Cat::Packages => Color(0.55, 0.55, 0.62, 1.0),
     }
 }
 
@@ -700,6 +701,8 @@ pub enum Target {
     Place(usize),
     Profile,
     Settings,
+    /// The Clips button in the footer (only while game clips are on).
+    Clips,
     Power,
     /// A letter heading in All apps (opens the go-to-letter grid).
     Header(char),
@@ -722,7 +725,7 @@ pub enum Target {
     ToolBack,
     /// A category on the Tools page (scrolls to it).
     ToolChip(usize),
-    /// A tool, by its place in `tools::TOOLS`: a tile, or a row while searching tools.
+    /// A tool, by its place in `tools::all()`: a tile, or a row while searching tools.
     Tool(usize),
     /// A row of the open tool's answers.
     ToolRow(usize),
@@ -748,6 +751,7 @@ enum Glyph {
     Video,
     Globe,
     Power,
+    Clips,
     Menu,
 }
 
@@ -774,6 +778,7 @@ struct Geo {
     show_pinned: bool,
     show_profile: bool,
     show_cascade: bool,
+    show_clips: bool,
     places: [bool; 8],
     show_all: bool,
     show_tools: bool,
@@ -848,6 +853,7 @@ impl Geo {
             show_pinned: cfg.start_show_pinned,
             show_profile: cfg.start_show_profile,
             show_cascade: cfg.start_show_cascade,
+            show_clips: cfg.clips.on,
             places: cfg.start_places,
             show_all,
             show_tools: cfg.start_show_tools,
@@ -934,7 +940,7 @@ pub struct Launcher {
     tool_qr: Option<(usize, Vec<bool>)>,
     /// Bumped each time a tool opens, so a late answer from a thread is dropped.
     tool_gen: u32,
-    /// The tools that match the search on the Tools page (places in `tools::TOOLS`).
+    /// The tools that match the search on the Tools page (places in `tools::all()`).
     tool_hits: Vec<usize>,
     /// The Tools section in the left column: how far it's scrolled (and
     /// where that's easing to), and where it was last drawn (layout units),
@@ -1221,7 +1227,7 @@ impl Launcher {
             } else {
                 self.tool_hits = tools::find(&self.query)
                     .into_iter()
-                    .filter_map(|t| tools::TOOLS.iter().position(|x| x.id == t.id))
+                    .filter_map(|t| tools::all().iter().position(|x| x.id == t.id))
                     .collect();
             }
             self.selected = 0;
@@ -1488,7 +1494,7 @@ impl Launcher {
         let mut y = 0.0;
         let mut cats = Vec::new();
         for c in tools::Cat::ALL {
-            let n = tools::TOOLS.iter().filter(|t| t.cat == c).count();
+            let n = tools::all().iter().filter(|t| t.cat == c).count();
             cats.push((c, y));
             y += CAT_ROW + n.div_ceil(cols) as f32 * TILE_H + 8.0;
         }
@@ -1502,7 +1508,7 @@ impl Launcher {
         let mut y = 0.0;
         let mut cats = Vec::new();
         for c in tools::Cat::ALL {
-            let n = tools::TOOLS.iter().filter(|t| t.cat == c).count();
+            let n = tools::all().iter().filter(|t| t.cat == c).count();
             cats.push((c, y));
             y += COL_CAT + n.div_ceil(cols) as f32 * COL_TILE_H + 4.0;
         }
@@ -1789,6 +1795,13 @@ impl Launcher {
     fn launch(&self, target: String) -> Action {
         if target == SETTINGS_TARGET {
             Action::Settings
+        } else if let Some(rest) = target.strip_prefix("package:") {
+            // A package's Start entry ("package:<id>:<n>"), or the Packages window ("package:").
+            match rest.rsplit_once(':') {
+                Some((id, n)) => crate::packages::open_entry(id, n.parse().unwrap_or(0)),
+                None => crate::packages::open_window(rest),
+            }
+            Action::Close
         } else if let Some((_, _, flag)) = OWN_APPS.iter().find(|a| a.1 == target) {
             record_launch(&target);
             record_pick(&self.query, &target);
@@ -1888,7 +1901,7 @@ impl Launcher {
             TAB if self.geo.show_tools && self.tool.is_none() => self.open_tools(!self.tools_page),
             ENTER if self.tool.is_some() => return self.tool_row_action(self.selected),
             ENTER if self.tools_page => {
-                let id = self.tool_hits.get(self.selected).and_then(|&i| tools::TOOLS.get(i)).map(|t| t.id)?;
+                let id = self.tool_hits.get(self.selected).and_then(|&i| tools::all().get(i)).map(|t| t.id)?;
                 return self.open_tool(id, None);
             }
             ESC if self.searching() => {
@@ -2021,7 +2034,7 @@ impl Launcher {
         if !matches!(t, Target::PowerItem(_) | Target::Power) && self.power_open {
             self.open_power(false);
         }
-        if matches!(t, Target::Place(_) | Target::Settings | Target::Profile) {
+        if matches!(t, Target::Place(_) | Target::Settings | Target::Clips | Target::Profile) {
             self.open_side(false);
         }
         match t {
@@ -2070,7 +2083,7 @@ impl Launcher {
                 None
             }
             Target::Tool(i) => {
-                let id = tools::TOOLS.get(i)?.id;
+                let id = tools::all().get(i)?.id;
                 let from_column = !self.tools_page;
                 let action = self.open_tool(id, None);
                 // (Only an in-Start tool stays open to come back from.)
@@ -2082,6 +2095,10 @@ impl Launcher {
             Target::Place(i) => Some(Action::Launch(PLACES[i].1.to_string())),
             Target::Profile => Some(Action::Launch("ms-settings:yourinfo".into())),
             Target::Settings => Some(Action::Settings),
+            Target::Clips => {
+                crate::appwin::launch(&["--clips"]);
+                Some(Action::Close)
+            }
         }
     }
 
@@ -2742,10 +2759,16 @@ impl Launcher {
                 for (slot, (i, (label, _, glyph))) in shown.enumerate() {
                     side_item(&mut side_hits, Target::Place(i), label, *glyph, top + slot as f32 * SIDE_ROW);
                 }
-                let rule_y = if g.show_cascade { g.h - PAD - SIDE_ROW * 2.0 - 6.0 } else { g.h - PAD - SIDE_ROW - 6.0 };
+                let extra = g.show_cascade as usize + g.show_clips as usize;
+                let rule_y = g.h - PAD - SIDE_ROW * (extra + 1) as f32 - 6.0;
                 p.line(18.0, rule_y, sw - 18.0, rule_y, Color::white(0.08), 1.0);
+                let mut row = extra + 1;
+                if g.show_clips {
+                    side_item(&mut side_hits, Target::Clips, "Clips", Glyph::Clips, g.h - PAD - SIDE_ROW * row as f32);
+                    row -= 1;
+                }
                 if g.show_cascade {
-                    side_item(&mut side_hits, Target::Settings, "Cascade", Glyph::Gear, g.h - PAD - SIDE_ROW * 2.0);
+                    side_item(&mut side_hits, Target::Settings, "Cascade", Glyph::Gear, g.h - PAD - SIDE_ROW * row as f32);
                 }
                 side_item(&mut side_hits, Target::Power, "Power", Glyph::Power, g.h - PAD - SIDE_ROW);
                 p.unclip();
@@ -2755,8 +2778,12 @@ impl Launcher {
                 power_pos = (10.0, g.h - PAD - SIDE_ROW - 4.0);
             } else {
                 // No sidebar: just Cascade settings and power, bottom left.
-                let buttons = [(Target::Settings, Glyph::Gear), (Target::Power, Glyph::Power)];
-                let shown = buttons.iter().filter(|(t, _)| g.show_cascade || *t != Target::Settings);
+                let buttons = [(Target::Clips, Glyph::Clips), (Target::Settings, Glyph::Gear), (Target::Power, Glyph::Power)];
+                let shown = buttons.iter().filter(|(t, _)| match t {
+                    Target::Settings => g.show_cascade,
+                    Target::Clips => g.show_clips,
+                    _ => true,
+                });
                 for (n, &(t, glyph)) in shown.enumerate() {
                     let cx = g.mx + 14.0 + n as f32 * 40.0;
                     let cy = g.h - PAD - 16.0;
@@ -2888,7 +2915,7 @@ impl Launcher {
             if y0 + COL_CAT > top && y0 < bottom {
                 p.text(c.name(), &f.small, g.mx + 4.0, y0, w, COL_CAT - 4.0, Align::Left, Color::white(0.55));
             }
-            for (k, (i, tool)) in tools::TOOLS.iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
+            for (k, (i, tool)) in tools::all().iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
                 let (col, row) = (k % cols, k / cols);
                 let (tx, ty) = (g.mx + col as f32 * CELL_W, y0 + COL_CAT + row as f32 * COL_TILE_H);
                 if ty + COL_TILE_H < top || ty > bottom {
@@ -3097,7 +3124,7 @@ impl Launcher {
             let w = cw + 6.0;
             p.clip(g.mx - 6.0, top, w, bottom - top);
             for (n, &i) in self.tool_hits.iter().enumerate() {
-                let Some(tool) = tools::TOOLS.get(i) else { continue };
+                let Some(tool) = tools::all().get(i) else { continue };
                 let e = ease(n);
                 let y = row_at(n, e);
                 if y + RESULT_ROW < top || y > bottom {
@@ -3175,7 +3202,7 @@ impl Launcher {
             if y0 + CAT_ROW > top && y0 < bottom {
                 p.text(c.name(), &f.label, g.mx + 4.0, y0, 200.0, CAT_ROW - 6.0, Align::Left, Color::white(0.9));
             }
-            for (k, (i, tool)) in tools::TOOLS.iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
+            for (k, (i, tool)) in tools::all().iter().enumerate().filter(|(_, t)| t.cat == *c).enumerate() {
                 let (col, row) = (k % cols, k / cols);
                 let (tx, ty) = (g.mx + col as f32 * tw, y0 + CAT_ROW + row as f32 * TILE_H);
                 if ty + TILE_H < top || ty > bottom {
@@ -3331,6 +3358,11 @@ fn draw_glyph(p: &Painter, g: Glyph, cx: f32, cy: f32, c: Color) {
             for dy in [-5.0, 0.0, 5.0] {
                 p.line(cx - 7.0, cy + dy, cx + 7.0, cy + dy, c, w + 0.2);
             }
+        }
+        Glyph::Clips => {
+            // A clapperboard-less film frame with a record dot.
+            p.stroke_rrect(cx - 8.0, cy - 6.0, 16.0, 12.0, 2.5, c, w);
+            p.circle(cx, cy, 2.8, c);
         }
         Glyph::Power => {
             p.arc(cx, cy + 0.5, 7.0, -1.05, 4.19, c, w + 0.3);
