@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-17
+
+**Added**
+- **Clips button in Start's footer**: a Clips button sits beside the Cascade (gear) and Power buttons, in the sidebar and in the no-sidebar row, and opens the Clips app. It's hidden while Game clips is off (untested on Windows).
+
 ## 2026-12-15
 
 **Added**

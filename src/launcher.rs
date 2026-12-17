@@ -700,6 +700,8 @@ pub enum Target {
     Place(usize),
     Profile,
     Settings,
+    /// The Clips button in the footer (only while game clips are on).
+    Clips,
     Power,
     /// A letter heading in All apps (opens the go-to-letter grid).
     Header(char),
@@ -748,6 +750,7 @@ enum Glyph {
     Video,
     Globe,
     Power,
+    Clips,
     Menu,
 }
 
@@ -774,6 +777,7 @@ struct Geo {
     show_pinned: bool,
     show_profile: bool,
     show_cascade: bool,
+    show_clips: bool,
     places: [bool; 8],
     show_all: bool,
     show_tools: bool,
@@ -848,6 +852,7 @@ impl Geo {
             show_pinned: cfg.start_show_pinned,
             show_profile: cfg.start_show_profile,
             show_cascade: cfg.start_show_cascade,
+            show_clips: cfg.clips.on,
             places: cfg.start_places,
             show_all,
             show_tools: cfg.start_show_tools,
@@ -2021,7 +2026,7 @@ impl Launcher {
         if !matches!(t, Target::PowerItem(_) | Target::Power) && self.power_open {
             self.open_power(false);
         }
-        if matches!(t, Target::Place(_) | Target::Settings | Target::Profile) {
+        if matches!(t, Target::Place(_) | Target::Settings | Target::Clips | Target::Profile) {
             self.open_side(false);
         }
         match t {
@@ -2082,6 +2087,10 @@ impl Launcher {
             Target::Place(i) => Some(Action::Launch(PLACES[i].1.to_string())),
             Target::Profile => Some(Action::Launch("ms-settings:yourinfo".into())),
             Target::Settings => Some(Action::Settings),
+            Target::Clips => {
+                crate::appwin::launch(&["--clips"]);
+                Some(Action::Close)
+            }
         }
     }
 
@@ -2742,10 +2751,16 @@ impl Launcher {
                 for (slot, (i, (label, _, glyph))) in shown.enumerate() {
                     side_item(&mut side_hits, Target::Place(i), label, *glyph, top + slot as f32 * SIDE_ROW);
                 }
-                let rule_y = if g.show_cascade { g.h - PAD - SIDE_ROW * 2.0 - 6.0 } else { g.h - PAD - SIDE_ROW - 6.0 };
+                let extra = g.show_cascade as usize + g.show_clips as usize;
+                let rule_y = g.h - PAD - SIDE_ROW * (extra + 1) as f32 - 6.0;
                 p.line(18.0, rule_y, sw - 18.0, rule_y, Color::white(0.08), 1.0);
+                let mut row = extra + 1;
+                if g.show_clips {
+                    side_item(&mut side_hits, Target::Clips, "Clips", Glyph::Clips, g.h - PAD - SIDE_ROW * row as f32);
+                    row -= 1;
+                }
                 if g.show_cascade {
-                    side_item(&mut side_hits, Target::Settings, "Cascade", Glyph::Gear, g.h - PAD - SIDE_ROW * 2.0);
+                    side_item(&mut side_hits, Target::Settings, "Cascade", Glyph::Gear, g.h - PAD - SIDE_ROW * row as f32);
                 }
                 side_item(&mut side_hits, Target::Power, "Power", Glyph::Power, g.h - PAD - SIDE_ROW);
                 p.unclip();
@@ -2755,8 +2770,12 @@ impl Launcher {
                 power_pos = (10.0, g.h - PAD - SIDE_ROW - 4.0);
             } else {
                 // No sidebar: just Cascade settings and power, bottom left.
-                let buttons = [(Target::Settings, Glyph::Gear), (Target::Power, Glyph::Power)];
-                let shown = buttons.iter().filter(|(t, _)| g.show_cascade || *t != Target::Settings);
+                let buttons = [(Target::Clips, Glyph::Clips), (Target::Settings, Glyph::Gear), (Target::Power, Glyph::Power)];
+                let shown = buttons.iter().filter(|(t, _)| match t {
+                    Target::Settings => g.show_cascade,
+                    Target::Clips => g.show_clips,
+                    _ => true,
+                });
                 for (n, &(t, glyph)) in shown.enumerate() {
                     let cx = g.mx + 14.0 + n as f32 * 40.0;
                     let cy = g.h - PAD - 16.0;
@@ -3331,6 +3350,11 @@ fn draw_glyph(p: &Painter, g: Glyph, cx: f32, cy: f32, c: Color) {
             for dy in [-5.0, 0.0, 5.0] {
                 p.line(cx - 7.0, cy + dy, cx + 7.0, cy + dy, c, w + 0.2);
             }
+        }
+        Glyph::Clips => {
+            // A clapperboard-less film frame with a record dot.
+            p.stroke_rrect(cx - 8.0, cy - 6.0, 16.0, 12.0, 2.5, c, w);
+            p.circle(cx, cy, 2.8, c);
         }
         Glyph::Power => {
             p.arc(cx, cy + 0.5, 7.0, -1.05, 4.19, c, w + 0.3);
