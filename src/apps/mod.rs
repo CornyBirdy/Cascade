@@ -11,6 +11,7 @@
 pub mod calc;
 pub mod camera;
 pub mod clips;
+pub mod clipset;
 pub mod clock;
 pub mod notepad;
 pub mod paint;
@@ -114,6 +115,11 @@ pub trait App {
     /// The apps' look changed while the window was open (Settings, or
     /// Windows' light or dark mode): native controls to recolour.
     fn restyled(&mut self, ctx: &Ctx) {}
+    /// A shortcut box is reading keys: every key goes to `key`, Alt and F10
+    /// included, and their key-ups and characters go nowhere.
+    fn capturing(&self) -> bool {
+        false
+    }
 }
 
 /// A native text box's (text, background) as 0x00BBGGRR, in the apps' look:
@@ -323,7 +329,7 @@ fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 }
 
 fn paint(hwnd: HWND) {
-    with(|host| {
+    let painted = with(|host| {
         let Some(mut gfx) = host.gfx.take() else { return };
         host.kit.hits.clear();
         unsafe {
@@ -358,6 +364,16 @@ fn paint(hwnd: HWND) {
             host.timer = want;
         }
     });
+    // The app is busy in a box or menu that waits for an answer (its own
+    // message loop paints this window meanwhile): the window keeps what it
+    // shows, rather than asking to be painted again and again.
+    if painted.is_none() {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+        }
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -455,6 +471,15 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             if with(|h| h.app.wheel(d, &c)) == Some(true) {
                 appwin::redraw(hwnd);
             }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN if with(|h| h.app.capturing()) == Some(true) => {
+            if with(|h| h.app.key(wp.0 as u16, &c)) == Some(true) {
+                appwin::redraw(hwnd);
+                return LRESULT(0);
+            }
+        }
+        WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR if with(|h| h.app.capturing()) == Some(true) => {
             return LRESULT(0);
         }
         WM_KEYDOWN => {

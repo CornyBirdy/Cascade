@@ -4,6 +4,15 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-17
+
+**Changed**
+- **Game clips' settings live in Clips** (untested on Windows): everything about game clips is now set in Clips itself, beside your clips, so there's no going back and forth between two apps. The gear at the top right of Clips opens **Clips settings**: what to record, background or by hand, clip length, the timeline, the four shortcuts (click a box, press the keys), quality with bitrate, video format, frame rate, resolution, memory and the pointer under it (no Advanced sub-page any more), sound, games (with Pick… for one that's running), where clips are saved and the notch pop-ups. Rows that do nothing as things are set step out of the way, as before. Each change is saved at once and the running Cascade picks it up straight away, so a new shortcut or quality works without closing Clips. Esc or the back arrow goes back to the gallery.
+  - **Cascade Settings** > Apps & gaming > Game clips keeps only the **Game clips** switch. Turn it on and an **Open Clips** button comes in under it.
+  - **Searching Settings or Start still finds every clips setting** ("bitrate", "clip length", "Alt+F10"...): the result opens Clips on its settings, scrolled to that setting and outlined for a moment.
+  - A clips problem pop-up on the notch (no encoder, a capture that failed) now opens Clips' settings instead of Cascade Settings.
+  - Nothing is lost: the settings are the same `clips_*` lines of config.ini as before.
+
 ## 2026-12-15
 
 **Added**
