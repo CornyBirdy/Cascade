@@ -3646,6 +3646,10 @@ impl App {
     fn on_capture(&mut self, e: crate::capture::Event, game: String) {
         use crate::capture::Event;
         self.capture.on_event(&e);
+        // A sound, if they're on: heard even when pop-ups are off.
+        if self.cfg.clips.sounds {
+            crate::capture::cues::event(&e, self.cfg.clips.sounds_volume);
+        }
         let popups = self.cfg.clips.popups.clone();
         if popups == "none" {
             return;

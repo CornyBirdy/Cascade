@@ -70,6 +70,8 @@ const TAB_CLIPS: u32 = 20;
 const TAB_TIMELINE: u32 = 21;
 /// Opens the Import clips window (Steam, Medal: see `clipimport`).
 const IMPORT: u32 = 22;
+/// The editor's sound menu: which track to hear, how loud, which to keep.
+const SOUND: u32 = 23;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
 const SESSION: u32 = 5000;
@@ -328,6 +330,13 @@ struct Clips {
     resume: bool,
     /// Game clips' settings, open over the gallery (the gear).
     settings: Option<super::clipset::View>,
+    /// The editor's sound: the track heard (by its place among the clip's
+    /// sound tracks; the first is the Mix), how loud, muted, and which
+    /// tracks a saved or cut clip keeps.
+    listen: usize,
+    volume: f32,
+    muted: bool,
+    keep: Vec<bool>,
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -347,6 +356,29 @@ unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, m, wp, lp),
+    }
+}
+
+/// Has `item` play only sound track `listen` (by its place among its sound
+/// tracks; the first if there's no such track). Its picture stays on.
+unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) {
+    let n = item.GetNumberOfStreams().unwrap_or(0);
+    // Which streams are sound (MFPlay gives each stream's major type).
+    let mut audio: Vec<u32> = (0..n)
+        .filter(|&i| {
+            item.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)
+                .ok()
+                .and_then(|v| windows::Win32::System::Com::StructuredStorage::PropVariantToGUID(&v).ok())
+                .is_some_and(|g| g == MFMediaType_Audio)
+        })
+        .collect();
+    // Not told: Clips' files have the picture first, then the sound tracks.
+    if audio.is_empty() && n > 1 {
+        audio = (1..n).collect();
+    }
+    let pick = if listen < audio.len() { listen } else { 0 };
+    for (k, i) in audio.into_iter().enumerate() {
+        let _ = item.SetStreamSelection(i, k == pick);
     }
 }
 
@@ -548,7 +580,12 @@ impl Clips {
                 self.say("Couldn't play this clip");
                 return;
             }
+            if let Some(item) = &item {
+                choose_sound(item, self.listen);
+            }
             let _ = mf.SetMediaItem(item.as_ref());
+            let _ = mf.SetVolume(self.volume);
+            let _ = mf.SetMute(self.muted);
             if at > 0.0 {
                 let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((at * 1e7) as i64));
             }
@@ -563,6 +600,8 @@ impl Clips {
 
     fn edit(&mut self, clip: Clip) {
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
+        self.listen = 0;
+        self.keep = vec![true; clip.side.audio_tracks.len()];
         self.pieces = vec![(clip.path.clone(), 0.0)];
         self.session = None;
         self.open = Some(clip);
@@ -594,6 +633,8 @@ impl Clips {
             bytes: s.bytes(),
         });
         self.session = Some((dir, s, first));
+        self.listen = 0;
+        self.keep = vec![true];
         self.pos = 0.0;
         self.sel = (0.0, None);
         self.renaming = None;
@@ -629,6 +670,114 @@ impl Clips {
             }
         }
         self.playing = !self.playing;
+    }
+
+    /// The clip's sound tracks' names (as many as it has; "Sound" for one with no names kept).
+    fn track_names(&self) -> Vec<String> {
+        let names = self.open.as_ref().map(|c| c.side.audio_tracks.clone()).unwrap_or_default();
+        if names.is_empty() {
+            vec!["Sound".into()]
+        } else {
+            names
+        }
+    }
+
+    /// Plays on from where it is with the sound chosen now (a track is picked
+    /// when the clip is loaded).
+    fn reload(&mut self) {
+        let (was, at) = (self.playing, self.pos);
+        self.load(at);
+        if !was && self.playing {
+            self.toggle();
+        }
+        self.pos = at;
+    }
+
+    /// The Sound menu: the track to hear, how loud, and which tracks a saved
+    /// or cut clip keeps (the Mix is made again from those kept).
+    fn sound_menu(&mut self) {
+        use crate::menu::{check, item, sub, Entry};
+        let names = self.track_names();
+        if self.keep.len() != names.len() {
+            self.keep = vec![true; names.len()];
+        }
+        const HEAR: usize = 1;
+        const MUTE: usize = 100;
+        const VOL: usize = 200;
+        const KEEP: usize = 300;
+        let mut entries = vec![Entry::Header("Listen to".into())];
+        for (i, n) in names.iter().enumerate() {
+            entries.push(check(HEAR + i, n.as_str(), self.listen == i));
+        }
+        entries.push(Entry::Separator);
+        let levels = [100, 75, 50, 25];
+        let now = (self.volume * 100.0).round() as u32;
+        entries.push(sub(
+            format!("Volume \u{00B7} {now}%"),
+            levels.iter().enumerate().map(|(k, v)| check(VOL + k, format!("{v}%"), now == *v)).collect(),
+        ));
+        entries.push(check(MUTE, "Mute", self.muted));
+        // A timeline's one track (the Mix) is always kept.
+        if self.session.is_none() && names.len() > 1 {
+            entries.push(Entry::Separator);
+            entries.push(Entry::Header("Keep when saving or cutting".into()));
+            for (i, n) in names.iter().enumerate() {
+                entries.push(check(KEEP + i, n.as_str(), self.keep[i]));
+            }
+            if self.keep.iter().any(|k| !*k) {
+                entries.push(item(KEEP + 99, "Keep them all"));
+            }
+        }
+        let picked = crate::menu::show(self.hwnd, entries, crate::menu::Place::Cursor);
+        match picked {
+            0 => {}
+            MUTE => {
+                self.muted = !self.muted;
+                if let Some(mf) = &self.mf {
+                    unsafe {
+                        let _ = mf.SetMute(self.muted);
+                    }
+                }
+            }
+            p if p >= KEEP + 99 => {
+                self.keep.iter_mut().for_each(|k| *k = true);
+                self.say("Every sound track is kept");
+            }
+            p if p >= KEEP => {
+                let i = p - KEEP;
+                if let Some(k) = self.keep.get_mut(i) {
+                    *k = !*k;
+                    let what = if *k { "kept" } else { "left out" };
+                    let mix = if !*k && crate::clips::remix(&names, &self.keep) {
+                        " (the Mix is made again without it)"
+                    } else {
+                        ""
+                    };
+                    self.say(format!("{} {what} when saving{mix}", names[i]));
+                }
+            }
+            p if p >= VOL => {
+                if let Some(v) = levels.get(p - VOL) {
+                    self.volume = *v as f32 / 100.0;
+                    self.muted = false;
+                    if let Some(mf) = &self.mf {
+                        unsafe {
+                            let _ = mf.SetVolume(self.volume);
+                            let _ = mf.SetMute(false);
+                        }
+                    }
+                }
+            }
+            p if p >= HEAR => {
+                let i = p - HEAR;
+                if i != self.listen && i < names.len() {
+                    self.listen = i;
+                    self.reload();
+                    self.say(format!("Listening to {}", names[i]));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn seek(&mut self, secs: f64) {
@@ -735,8 +884,10 @@ impl Clips {
             self.say("Pick at least a second to keep");
             return;
         }
-        if !in_place && self.session.is_none() && from <= 0.5 && to >= self.len - 0.5 {
-            self.say("That's the whole clip: move the start or end first");
+        // The whole clip again is only worth it with some of its sound left out.
+        let all_sound = self.keep.iter().all(|k| *k);
+        if !in_place && self.session.is_none() && all_sound && from <= 0.5 && to >= self.len - 0.5 {
+            self.say("That's the whole clip: move the start or end, or leave out a sound track");
             return;
         }
         if in_place && self.session.is_some() {
@@ -749,6 +900,7 @@ impl Clips {
         // From a timeline: a new clip in the game's folder, joined from its pieces.
         let from_session = self.session.as_ref().map(|(_, s, _)| (s.clone(), self.pieces.clone()));
         let root = self.root.clone();
+        let keep = self.keep.clone();
         self.say(if in_place { "Cutting\u{2026}" } else { "Saving\u{2026}" });
         let hwnd = self.hwnd.0 as isize;
         crate::named("clips cut", move || {
@@ -761,7 +913,7 @@ impl Clips {
             let owner = HWND(hwnd as *mut _);
             let done: Done = if let Some((s, pieces)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
-                match crate::clips::join(&pieces, &dst, from, to) {
+                match crate::clips::join(&pieces, &dst, from, to, &[], &[]) {
                     Ok((real, len)) => {
                         let side = Side {
                             game: s.game.clone(),
@@ -779,12 +931,12 @@ impl Clips {
                     }
                 }
             } else if in_place {
-                crate::clips::trim_in_place(owner, &clip.path, from, to)
+                crate::clips::trim_in_place(owner, &clip.path, from, to, &keep)
                     .map(|len| (clip.path.clone(), len, true))
                     .map_err(|e| e.message())
             } else {
                 let dst = crate::clips::beside(&clip.path, "cut");
-                match crate::clips::cut(&clip.path, &dst, from, to) {
+                match crate::clips::cut(&clip.path, &dst, from, to, &keep) {
                     Ok((_, len)) => Ok((dst, len, false)),
                     Err(e) => {
                         let _ = std::fs::remove_file(&dst);
@@ -1236,6 +1388,13 @@ impl Clips {
                 let tracks = clip.side.audio_tracks.len();
                 if tracks > 1 {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
+                    let out = self.keep.iter().filter(|k| !**k).count();
+                    if out > 0 {
+                        sub = format!("{sub}, {out} left out when saving");
+                    }
+                    if let Some(n) = clip.side.audio_tracks.get(self.listen).filter(|_| self.listen > 0) {
+                        sub = format!("{sub} \u{00B7} hearing {n}");
+                    }
                 }
                 p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
             }
@@ -1354,6 +1513,10 @@ impl Clips {
         kit.round(p, f, x + 16.0, by + 16.0, 16.0, 0xE76B, Look::Plain, PREV_MARK);
         kit.round(p, f, x + 52.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
         x += 80.0;
+        // The sound: which track, how loud, which to keep.
+        let speaker = if self.muted { 0xE74F } else { 0xE767 };
+        kit.button(p, f, x, by, 104.0, 32.0, "Sound", Some(speaker), Look::Soft, SOUND);
+        x += 112.0;
         let save_x = w - 24.0 - 2.0 * 150.0 - 8.0;
         if self.session.is_none() {
             kit.button(p, f, save_x, by, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
@@ -1428,6 +1591,7 @@ impl App for Clips {
             REFRESH => self.refresh(),
             IMPORT => crate::clipimport::open_window(),
             PLAY => self.toggle(),
+            SOUND => self.sound_menu(),
             SET_START => self.sel.0 = self.pos.min(self.sel_end() - 1.0).max(0.0),
             SET_END => self.sel.1 = Some(self.pos.max(self.sel.0 + 1.0).min(self.len)),
             WHOLE => self.sel = (0.0, None),
@@ -1856,6 +2020,10 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
             anim: Anim::new(),
             hover_h: None,
+            listen: 0,
+            volume: 1.0,
+            muted: false,
+            keep: Vec::new(),
             scrub: None,
             last_seek: Instant::now(),
             resume: false,

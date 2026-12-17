@@ -73,6 +73,9 @@ pub enum Kind {
         unit: &'static str,
     },
     Text,
+    /// A microphone, picked by name from those Windows has (the value is its
+    /// device id; empty for Windows' default).
+    Mic,
     Button(&'static str),
     /// A line to read.
     Note,
@@ -191,9 +194,27 @@ pub const ROWS: &[Row] = &[
         "Every app gets a track of its own (keep or mute each one later), or only the game and your microphone, or only apps you pick.",
         Kind::Choice(&[("all", "Every app"), ("game_mic", "Game and mic"), ("picked", "Picked apps")]),
     ),
-    row("clips_mic", "Microphone", "Your default microphone, as a track of its own.", Kind::Toggle),
+    row("clips_mic", "Microphone", "Your microphone, as a track of its own.", Kind::Toggle),
+    row(
+        "clips_mic_device",
+        "Which microphone",
+        "Windows' default, or one you pick (a headset, a USB mic). If the one picked isn't plugged in, the default is used.",
+        Kind::Mic,
+    ),
     row("clips_audio_include", "Apps to record", "App or program names, separated by commas (Discord, Spotify).", Kind::Text),
     row("clips_audio_exclude", "Never record", "App or program names, separated by commas.", Kind::Text),
+    row(
+        "clips_sounds",
+        "Sound cues",
+        "A short sound when a clip is saved, a recording starts or stops, a bookmark is added or something goes wrong, so you know without looking away from the game.",
+        Kind::Toggle,
+    ),
+    row(
+        "clips_sounds_volume",
+        "Sound cue volume",
+        "Let go of the slider to hear it.",
+        Kind::Slider { min: 5.0, max: 100.0, step: 5.0, unit: "%" },
+    ),
     head("h_clips_games", "Games"),
     row(
         "clips_launchers",
@@ -230,6 +251,8 @@ pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
     match key {
         "clips_audio_include" => get("clips_audio") == "picked",
         "clips_audio_exclude" => get("clips_audio") != "game_mic",
+        "clips_mic_device" => get("clips_mic") == "true",
+        "clips_sounds_volume" => get("clips_sounds") == "true",
         // Everything's recorded: no window to pick, no games to find.
         "clips_this_key" | "clips_launchers" | "clips_games" | "clips_add_game" | "clips_blocked" => {
             get("clips_target") != "everything"
@@ -286,6 +309,9 @@ fn amount(v: f32, unit: &str) -> String {
     if unit == "MB" && v >= 1024.0 {
         let gb = v / 1024.0;
         return if (gb - gb.round()).abs() < 0.05 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") };
+    }
+    if unit == "%" {
+        return format!("{v:.0}%");
     }
     format!("{v:.0} {unit}")
 }
@@ -361,6 +387,8 @@ pub struct View {
     flash: Option<(usize, Instant)>,
     /// Each toggle's knob, sliding (by row).
     knobs: Vec<(usize, Spring)>,
+    /// The picked microphone's (id, name), so it's looked up once.
+    mic_name: Option<(String, String)>,
 }
 
 impl View {
@@ -395,6 +423,7 @@ impl View {
             pending: None,
             flash: None,
             knobs: Vec::new(),
+            mic_name: None,
         };
         v.folder = v.vals.folder().display().to_string();
         v.restyled();
@@ -698,6 +727,10 @@ impl View {
             Kind::Toggle => {
                 let on = self.get(r.key) == "true";
                 self.set(r.key, if on { "false" } else { "true" });
+                // Turned on: what they sound like.
+                if r.key == "clips_sounds" && !on {
+                    crate::capture::cues::play(crate::capture::cues::Cue::Saved, self.vals.sounds_volume);
+                }
             }
             Kind::Choice(opts) if part >= 1 => {
                 if let Some((v, _)) = opts.get(part as usize - 1) {
@@ -709,10 +742,42 @@ impl View {
                 self.last = Instant::now();
             }
             Kind::Button(_) => self.button(r.key),
+            Kind::Mic => self.pick_mic(r.key),
             _ => {}
         }
         appwin_redraw(self.hwnd);
         true
+    }
+
+    /// The microphone, picked by name from those Windows has now.
+    fn pick_mic(&mut self, key: &'static str) {
+        let mics = crate::winset::audio::devices(true);
+        let mut labels = vec!["Windows' default".to_string()];
+        labels.extend(mics.iter().map(|(_, n)| n.clone()));
+        let now = self.get(key);
+        let cur = if now.is_empty() { Some(0) } else { mics.iter().position(|(id, _)| *id == now).map(|i| i + 1) };
+        let Some(i) = crate::winset::pick(self.hwnd, &labels, cur) else { return };
+        let id = if i == 0 { String::new() } else { mics[i - 1].0.clone() };
+        self.mic_name = None;
+        self.set(key, &id);
+    }
+
+    /// What the microphone box shows: the picked one's name, found once per pick.
+    fn mic_label(&mut self, id: &str) -> String {
+        if id.is_empty() {
+            return "Windows' default".into();
+        }
+        if let Some((at, name)) = &self.mic_name {
+            if at == id {
+                return name.clone();
+            }
+        }
+        let name = crate::winset::audio::devices(true)
+            .into_iter()
+            .find(|(d, _)| d == id)
+            .map_or_else(|| "Not plugged in (the default is used)".to_string(), |(_, n)| n);
+        self.mic_name = Some((id.to_string(), name.clone()));
+        name
     }
 
     fn button(&mut self, key: &str) {
@@ -781,6 +846,9 @@ impl View {
             Mouse::Up => {
                 let Some((i, v)) = self.drag.take() else { return false };
                 self.set(ROWS[i].key, &format!("{v:.0}"));
+                if ROWS[i].key == "clips_sounds_volume" {
+                    crate::capture::cues::play(crate::capture::cues::Cue::Saved, self.vals.sounds_volume);
+                }
                 true
             }
             _ => false,
@@ -877,7 +945,7 @@ impl View {
             Kind::Keys => 200.0,
             Kind::Secs { .. } => 170.0,
             Kind::Text if r.key == "clips_folder" => 320.0,
-            Kind::Text => 260.0,
+            Kind::Text | Kind::Mic => 260.0,
             Kind::Slider { .. } => 280.0,
             Kind::Button(label) => (p.measure(label, &f.body) + 40.0).max(110.0),
             Kind::Head | Kind::Note => 0.0,
@@ -1195,6 +1263,34 @@ impl View {
                 p.circle(tx + tw * t, ty, if held { 4.0 } else { 5.0 }, st.accent);
                 if clickable {
                     self.tracks.push((i, (tx, ty, tw)));
+                }
+            }
+            Kind::Mic => {
+                // A drop-down: the microphone's name and a chevron; a click lists them.
+                let (hot, down) = kit.lit(id);
+                let rad = st.r(h, 6.0);
+                p.rrect(
+                    x,
+                    y,
+                    w,
+                    h,
+                    rad,
+                    st.wash(if down {
+                        0.03
+                    } else if hot {
+                        0.09
+                    } else {
+                        0.05
+                    }),
+                );
+                p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, rad, st.line(), 1.0);
+                let label = self.mic_label(&value);
+                p.text(&label, &f.body, x + 10.0, y, w - 40.0, h, Align::Left, st.ink(0.9));
+                if let (Some(font), Some(c)) = (&f.icons, char::from_u32(0xE70D)) {
+                    p.text(&c.to_string(), font, x + w - 28.0, y, 16.0, h, Align::Center, st.ink(0.7));
+                }
+                if clickable {
+                    kit.hit(x, y, w, h, id);
                 }
             }
             Kind::Button(label) => {

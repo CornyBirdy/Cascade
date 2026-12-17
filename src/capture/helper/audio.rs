@@ -142,6 +142,7 @@ unsafe fn listen(shared: &Shared) {
     let mut heard: HashMap<u32, ()> = HashMap::new();
     heard.insert(shared.game_pid, ());
     let mut last_scan = Instant::now() - Duration::from_secs(10);
+    let own = std::env::current_exe().map(|p| stem(&p.to_string_lossy())).unwrap_or_default();
 
     while !shared.stop.load(Ordering::Acquire) {
         if others && last_scan.elapsed() > Duration::from_secs(2) {
@@ -155,6 +156,10 @@ unsafe fn listen(shared: &Shared) {
                 heard.insert(top, ());
                 let Some(path) = crate::dock::process_path(top) else { continue };
                 let (name, exe) = (app_name(&path), stem(&path));
+                // Cascade itself (its sound cues for clips, its sounds) isn't an app to record.
+                if exe == own {
+                    continue;
+                }
                 let lname = name.to_ascii_lowercase();
                 let listed = |l: &[String]| l.iter().any(|n| *n == exe || *n == lname);
                 if listed(&exclude) || (s.audio == "picked" && !listed(&include)) {
