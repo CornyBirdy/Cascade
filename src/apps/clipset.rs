@@ -213,13 +213,35 @@ pub const ROWS: &[Row] = &[
         "Recording started, clips and recordings saved, bookmarks and problems; or only what you did and problems.",
         Kind::Choice(&[("all", "All"), ("clips", "Clips only"), ("none", "None")]),
     ),
+    // Only in Cascade Clips on its own (Cascade updates itself in its own Settings).
+    head("h_clips_updates", "Updates"),
+    row(
+        "clips_update_auto",
+        "Look for updates by itself",
+        "Once a day. A pop-up says when a new build is out; nothing installs until you click it.",
+        Kind::Toggle,
+    ),
+    row(
+        "clips_update",
+        "Update Cascade Clips",
+        "Downloads the newest build and starts it again. Your settings and clips stay.",
+        Kind::Button("Update now"),
+    ),
 ];
+
+/// The rows only Cascade Clips on its own has.
+fn standalone_only(key: &str) -> bool {
+    key.starts_with("clips_update")
+}
 
 /// The shortcut rows, to warn about one used twice.
 const KEYS: [&str; 4] = ["clips_key", "clips_record_key", "clips_mark_key", "clips_this_key"];
 
 /// Whether `key` is one of the settings shown here.
 pub fn has(key: &str) -> bool {
+    if standalone_only(key) && !cfg!(feature = "clips-only") {
+        return false;
+    }
     ROWS.iter().any(|r| r.key == key && !matches!(r.kind, Kind::Head | Kind::Note))
 }
 
@@ -228,6 +250,7 @@ pub fn has(key: &str) -> bool {
 pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
     let manual = get("clips_mode") == "manual";
     match key {
+        k if standalone_only(k) => cfg!(feature = "clips-only"),
         "clips_audio_include" => get("clips_audio") == "picked",
         "clips_audio_exclude" => get("clips_audio") != "game_mic",
         // Everything's recorded: no window to pick, no games to find.
@@ -718,6 +741,8 @@ impl View {
     fn button(&mut self, key: &str) {
         match key {
             "clips_open" => crate::shell::open_file(&self.vals.folder()),
+            // The background copy downloads it and starts again (see `clipshost`).
+            "clips_update" => crate::appwin::launch(&["--update"]),
             "clips_timeline_clear" => {
                 if !crate::winset::confirm(self.hwnd, "Delete the timeline? Clips you saved stay.") {
                     return;
@@ -1256,6 +1281,11 @@ mod tests {
         // Every clips line of the config file is set here (nothing was lost moving them out of Settings).
         for line in crate::config::DEFAULT.lines().filter(|l| l.starts_with("clips")) {
             let key = line.split_once('=').unwrap().0.trim();
+            if standalone_only(key) && !cfg!(feature = "clips-only") {
+                // Shown only in Cascade Clips on its own.
+                assert!(ROWS.iter().any(|r| r.key == key), "{key} has no row in Clips' settings");
+                continue;
+            }
             assert!(has(key), "{key} has no row in Clips' settings");
         }
         // Keys are unique.

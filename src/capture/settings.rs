@@ -62,6 +62,8 @@ pub struct Settings {
     pub popups: String,
     /// `clips_cursor`: draw the pointer into the video.
     pub cursor: bool,
+    /// `clips_update_auto`: Cascade Clips on its own looks for a newer build once a day.
+    pub update_auto: bool,
 }
 
 impl Default for Settings {
@@ -94,6 +96,7 @@ impl Default for Settings {
             folder: String::new(),
             popups: "all".into(),
             cursor: false,
+            update_auto: true,
         }
     }
 }
@@ -152,6 +155,7 @@ impl Settings {
             "clips_folder" => self.folder = v.to_string(),
             "clips_popups" => self.popups = one_of(&["all", "clips", "none"]).unwrap_or(self.popups.clone()),
             "clips_cursor" => self.cursor = parse_bool(v).unwrap_or(self.cursor),
+            "clips_update_auto" => self.update_auto = parse_bool(v).unwrap_or(self.update_auto),
             _ => {}
         }
     }
@@ -186,6 +190,7 @@ impl Settings {
             "clips_folder" => self.folder.clone(),
             "clips_popups" => self.popups.clone(),
             "clips_cursor" => self.cursor.to_string(),
+            "clips_update_auto" => self.update_auto.to_string(),
             _ => String::new(),
         }
     }

@@ -11,6 +11,11 @@
 //! (`--clips`), the settings (`--clips --settings`), the helper and the
 //! `clips_*` lines of config.ini in %APPDATA%\Cascade. With Cascade running,
 //! Cascade records, so this just opens Clips.
+//!
+//! It updates itself from its branch's pre-release (`update`): once a day it
+//! looks for a newer build and says so in a pop-up; clicking that, the tray's
+//! item or Update now in Clips' settings (`--update`) downloads it, swaps the
+//! exe and starts the new one (`--updated`), which waits for this one to go.
 
 use std::time::Instant;
 
@@ -26,6 +31,7 @@ use crate::capture::{self, settings::Action, Event, This, Watch};
 use crate::config::Config;
 use crate::gfx::{Align, Color, Gfx, Layer};
 use crate::msg;
+use crate::update;
 
 /// The background window's class (also how a second start finds the first,
 /// and how Clips' settings tell it to read the config again).
@@ -35,6 +41,8 @@ const POP_CLASS: PCWSTR = w!("CascadeClipsPop");
 /// The tray icon's messages, and a window that came to the front.
 const TRAY: u32 = WM_APP + 100;
 const FRONT: u32 = WM_APP + 101;
+/// Update now (Clips' settings start `cascade-clips.exe --update`, which tells the one running).
+const UPDATE_NOW: u32 = WM_APP + 102;
 
 /// The tray menu's items.
 const OPEN: usize = 1;
@@ -42,6 +50,8 @@ const SETTINGS: usize = 2;
 const ON: usize = 3;
 const AUTOSTART: usize = 4;
 const QUIT: usize = 5;
+const CHECK: usize = 6;
+const INSTALL: usize = 7;
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE: &str = "Cascade Clips";
@@ -56,6 +66,8 @@ enum Then {
     Clip(std::path::PathBuf),
     Gallery,
     Settings,
+    Update,
+    Nothing,
 }
 
 /// The pop-up at the top middle of the main screen: a line about what just
@@ -113,9 +125,30 @@ fn set_autostart(on: bool) {
 /// `cascade-clips.exe` with no arguments: game clips in the background, with
 /// an icon in the tray.
 pub fn run() {
+    let args: Vec<String> = std::env::args().collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let (updated, update_now) = (flag("--updated"), flag("--update"));
     unsafe {
-        // Already running, or Cascade is (it records itself): just Clips.
-        if FindWindowW(CLASS, PCWSTR::null()).is_ok() || crate::helper::main_window().is_some() {
+        // Just updated: the old copy is still letting go of the game and the tray.
+        if updated {
+            for _ in 0..75 {
+                if FindWindowW(CLASS, PCWSTR::null()).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        // Already running: it updates, or opens Clips.
+        if let Ok(host) = FindWindowW(CLASS, PCWSTR::null()) {
+            if update_now {
+                let _ = PostMessageW(Some(host), UPDATE_NOW, WPARAM(0), LPARAM(0));
+            } else {
+                crate::appwin::launch(&["--clips"]);
+            }
+            return;
+        }
+        // Cascade is running (it records itself): just Clips.
+        if crate::helper::main_window().is_some() {
             crate::appwin::launch(&["--clips"]);
             return;
         }
@@ -130,6 +163,8 @@ pub fn run() {
         set_autostart(true);
         cfg = Config::load();
     }
+    update::cleanup();
+    update::configure(&update::clips_channel(), &cfg.github_token);
     let instance = crate::appwin::instance();
     unsafe {
         let wc = WNDCLASSEXW {
@@ -212,7 +247,17 @@ pub fn run() {
         HOST.with(|h| *h.borrow_mut() = Some(host));
         if first {
             say("Cascade Clips is on: it's in the tray, and Alt+F10 saves a clip in a game", Then::Settings, 6000);
+        } else if updated {
+            let text = match update::current() {
+                0 => "Cascade Clips is updated".to_string(),
+                n => format!("Cascade Clips is updated to build {n}"),
+            };
+            say(&text, Then::Nothing, 4000);
         }
+        if update_now {
+            install();
+        }
+        spawn_update_check();
         // A game already in front.
         let _ = PostMessageW(Some(hwnd), FRONT, WPARAM(GetForegroundWindow().0 as usize), LPARAM(0));
         let mut m = MSG::default();
@@ -229,6 +274,81 @@ pub fn run() {
             drop(h);
         }
     }
+}
+
+/// When the last automatic look for an update was: this file's time.
+fn checked_file() -> std::path::PathBuf {
+    crate::config::path().with_file_name("clips-update-check")
+}
+
+/// Whether a day has gone by since the last automatic look.
+fn check_due() -> bool {
+    let age = std::fs::metadata(checked_file()).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    age.is_none_or(|a| a >= std::time::Duration::from_secs(23 * 3600))
+}
+
+/// Looks for a newer build once a day (soon after starting, then as each day
+/// passes while it runs), unless that's turned off; a pop-up says what it found.
+fn spawn_update_check() {
+    crate::named("clips update check", || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        if Config::load().clips.update_auto && check_due() {
+            let _ = std::fs::write(checked_file(), b"");
+            if let Some(build) = update::newer() {
+                msg::post(msg::UPDATE, update::AVAILABLE, build as isize);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    });
+}
+
+/// An update going now (clicked twice, it still downloads once).
+static INSTALLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn install() {
+    if !INSTALLING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        update::spawn_install();
+    }
+}
+
+/// What the updater said (`msg::UPDATE`), in a pop-up.
+fn on_update(hwnd: HWND, what: usize, n: isize) {
+    let (blue, green, amber) = (Color(0.3, 0.6, 1.0, 1.0), Color(0.42, 0.84, 0.52, 1.0), Color(1.0, 0.76, 0.2, 1.0));
+    let (text, dot, then, ms) = match what {
+        update::AVAILABLE => {
+            update::set_available(n as u32);
+            (format!("Cascade Clips build {n} is out \u{2014} click to update"), blue, Then::Update, 10_000)
+        }
+        update::CHECKED | update::UP_TO_DATE => {
+            let text = match n {
+                0 => "Cascade Clips is up to date".to_string(),
+                n => format!("Cascade Clips is up to date (build {n})"),
+            };
+            (text, green, Then::Nothing, 3000)
+        }
+        update::INSTALLING => (format!("Updating Cascade Clips to build {n}\u{2026}"), blue, Then::Nothing, 60_000),
+        // The new copy has started and waits for this one to go.
+        update::INSTALLED => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        }
+        update::NO_ACCESS => (
+            "Couldn't reach Cascade Clips' downloads \u{2014} click to try again".to_string(),
+            amber,
+            Then::Update,
+            6000,
+        ),
+        update::FAILED => {
+            ("Couldn't update Cascade Clips \u{2014} click to try again".to_string(), amber, Then::Update, 6000)
+        }
+        _ => return,
+    };
+    if what != update::INSTALLING {
+        INSTALLING.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    with(|h| show(h, text, dot, then, ms));
 }
 
 /// The tray icon's tooltip.
@@ -349,7 +469,8 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -
                 Some(Then::Clip(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
                 Some(Then::Settings) => crate::appwin::launch(&["--clips", "--settings"]),
                 Some(Then::Gallery) => crate::appwin::launch(&["--clips"]),
-                None => {}
+                Some(Then::Update) => install(),
+                Some(Then::Nothing) | None => {}
             }
             LRESULT(0)
         }
@@ -431,6 +552,12 @@ fn reload(h: &mut Host) {
 /// The tray icon's menu.
 fn menu(hwnd: HWND) {
     let on = with(|h| h.cfg.clips.on).unwrap_or(false);
+    let newer = update::available();
+    let update_item = if newer > update::current() {
+        crate::menu::item(INSTALL, format!("Update to build {newer}"))
+    } else {
+        crate::menu::item(CHECK, "Check for updates")
+    };
     let entries = vec![
         crate::menu::item(OPEN, "Open Clips"),
         crate::menu::item(SETTINGS, "Settings"),
@@ -438,6 +565,7 @@ fn menu(hwnd: HWND) {
         crate::menu::check(ON, "Game clips on", on),
         crate::menu::check(AUTOSTART, "Start with Windows", autostart()),
         crate::menu::Entry::Separator,
+        update_item,
         crate::menu::item(QUIT, "Quit Cascade Clips"),
     ];
     unsafe {
@@ -451,6 +579,8 @@ fn menu(hwnd: HWND) {
             with(reload);
         }
         AUTOSTART => set_autostart(!autostart()),
+        CHECK => update::spawn_check(),
+        INSTALL => install(),
         QUIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -486,6 +616,14 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         msg::RELOAD => {
             with(reload);
+            LRESULT(0)
+        }
+        msg::UPDATE => {
+            on_update(hwnd, wp.0, lp.0);
+            LRESULT(0)
+        }
+        UPDATE_NOW => {
+            install();
             LRESULT(0)
         }
         TRAY => {

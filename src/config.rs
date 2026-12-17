@@ -510,6 +510,8 @@ clips_folder =
 # Notch pop-ups: all, clips (clips and problems only) or none.
 clips_popups = all
 clips_cursor = false
+# Cascade Clips on its own: look for a newer build once a day.
+clips_update_auto = true
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).

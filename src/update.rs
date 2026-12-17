@@ -10,6 +10,10 @@
 //! the branch (`update_branch`; empty for the default branch's releases), and
 //! picking one only keeps the choice: the next update (Update now) installs that
 //! branch's newest build, even when its number is lower.
+//!
+//! Cascade Clips on its own (the `clips-only` build) updates the same way
+//! from its branch's pre-release, taking `cascade-clips.exe` from it; see
+//! `apps::clipshost`.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -20,6 +24,18 @@ use crate::http;
 use crate::msg;
 
 const REPO: &str = "CornyBirdy/Cascade";
+
+/// The file a release carries for this build.
+const EXE: &str = if cfg!(feature = "clips-only") { "cascade-clips.exe" } else { "cascade.exe" };
+
+/// Where Cascade Clips on its own updates from: the branch it was built on
+/// (`cascade-clips` for a local build).
+pub fn clips_channel() -> String {
+    match running_channel() {
+        "" => "cascade-clips".into(),
+        b => b.into(),
+    }
+}
 
 /// This build's number; 0 for local builds.
 pub fn current() -> u32 {
@@ -122,6 +138,14 @@ pub fn spawn_check() {
         };
     });
 }
+
+/// A newer build's number, if there's one, asked now and waited for (for a
+/// check in the background that says nothing when there isn't).
+pub fn newer() -> Option<u32> {
+    let (channel, token) = setup();
+    latest(&channel, &token).ok().filter(|r| wanted(r, &channel)).map(|r| r.build)
+}
+
 /// With FAILED, in lparam: the step that failed (0: reading the release).
 pub const FAIL_DOWNLOAD: isize = 1;
 pub const FAIL_REPLACE: isize = 2;
@@ -240,9 +264,14 @@ pub fn pick_channel(owner: HWND) {
 
 /// The API url of the asset named `cascade.exe` (a release may carry other
 /// files too, like the installer), or the first asset's when none has that name.
+/// Cascade Clips on its own takes `cascade-clips.exe` and nothing else.
 fn exe_asset_url(assets: &str) -> Option<String> {
-    let first = || http::string_after(assets, "\"url\":");
-    let Some(name_at) = assets.find("\"name\":\"cascade.exe\"") else { return first() };
+    asset_url(assets, EXE, !cfg!(feature = "clips-only"))
+}
+
+fn asset_url(assets: &str, exe: &str, or_first: bool) -> Option<String> {
+    let first = || if or_first { http::string_after(assets, "\"url\":") } else { None };
+    let Some(name_at) = assets.find(&format!("\"name\":\"{exe}\"")) else { return first() };
     // An asset lists its own url before its name.
     match assets[..name_at].rfind("\"url\":") {
         Some(url_at) => http::string_after(&assets[url_at..], "\"url\":"),
@@ -289,9 +318,12 @@ fn download(asset_url: &str, token: &str) -> Result<Vec<u8>, String> {
     Err(last)
 }
 
+/// The running exe, and beside it `<name>.new.exe` and `<name>.old.exe`
+/// (`cascade.new.exe` for cascade.exe).
 fn exe_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
     let exe = std::env::current_exe().ok()?;
-    Some((exe.clone(), exe.with_file_name("cascade.new.exe"), exe.with_file_name("cascade.old.exe")))
+    let stem = exe.file_stem()?.to_string_lossy().into_owned();
+    Some((exe.clone(), exe.with_file_name(format!("{stem}.new.exe")), exe.with_file_name(format!("{stem}.old.exe"))))
 }
 
 /// Removes the previous exes left behind by updates (those still running,
@@ -300,10 +332,11 @@ pub fn cleanup() {
     let Some((exe, new, _)) = exe_paths() else { return };
     let _ = std::fs::remove_file(new);
     let Some(dir) = exe.parent() else { return };
+    let old = format!("{}.old", exe.file_stem().unwrap_or_default().to_string_lossy().to_ascii_lowercase());
     let Ok(list) = std::fs::read_dir(dir) else { return };
     for e in list.flatten() {
         let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with("cascade.old") && name.ends_with(".exe") {
+        if name.starts_with(&old) && name.ends_with(".exe") {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -316,11 +349,12 @@ fn old_slot(old: &std::path::Path) -> PathBuf {
         return old.to_path_buf();
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    old.with_file_name(format!("cascade.old-{stamp}.exe"))
+    let stem = old.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    old.with_file_name(format!("{stem}-{stamp}.exe"))
 }
 
 fn swap_and_relaunch(bytes: &[u8]) -> Result<(), String> {
-    let Some((exe, new, old)) = exe_paths() else { return Err("can't tell where cascade.exe is".into()) };
+    let Some((exe, new, old)) = exe_paths() else { return Err(format!("can't tell where {EXE} is")) };
     std::fs::write(&new, bytes).map_err(|e| format!("writing {}: {e}", new.display()))?;
     let old = old_slot(&old);
     if let Err(e) = std::fs::rename(&exe, &old) {
@@ -331,8 +365,11 @@ fn swap_and_relaunch(bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::rename(&old, &exe);
         return Err(format!("putting the new exe in place: {e}"));
     }
-    // The new copy waits for this one to exit (single-instance lock).
-    crate::shellmode::set_intent(crate::shellmode::Intent::Restart);
+    // The new copy waits for this one to exit (single-instance lock; Cascade
+    // Clips' waits for this one's background window to go).
+    if !cfg!(feature = "clips-only") {
+        crate::shellmode::set_intent(crate::shellmode::Intent::Restart);
+    }
     std::process::Command::new(&exe)
         .arg("--updated")
         .spawn()
@@ -405,7 +442,12 @@ mod tests {
         let only = r#""assets":[{"url":"https://api/assets/9","id":9,"name":"cascade.exe"}]"#;
         assert_eq!(exe_asset_url(only), Some("https://api/assets/9".into()));
         let other = r#""assets":[{"url":"https://api/assets/5","id":5,"name":"other.exe"}]"#;
-        assert_eq!(exe_asset_url(other), Some("https://api/assets/5".into()));
+        assert_eq!(asset_url(other, "cascade.exe", true), Some("https://api/assets/5".into()));
+        // Cascade Clips on its own never takes Cascade.
+        let both = r#""assets":[{"url":"https://api/assets/1","name":"cascade-clips.exe"},{"url":"https://api/assets/2","name":"cascade.exe"}]"#;
+        assert_eq!(asset_url(both, "cascade-clips.exe", false), Some("https://api/assets/1".into()));
+        assert_eq!(asset_url(both, "cascade.exe", true), Some("https://api/assets/2".into()));
+        assert_eq!(asset_url(other, "cascade-clips.exe", false), None);
     }
 
     #[test]
