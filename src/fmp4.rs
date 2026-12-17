@@ -638,7 +638,8 @@ pub fn join(parts: &[Part], dst: &Path, progress: &mut dyn FnMut(f64) -> bool) -
         let (Some(p_first), Some(p_end)) =
             (firsts.iter().copied().reduce(f64::min), lasts.iter().copied().reduce(f64::max))
         else {
-            continue; // nothing kept of this part
+            index.push(per); // nothing kept of this part (kept in line with `parts`)
+            continue;
         };
         if end_secs.is_none() {
             start_secs = p_first;
@@ -681,7 +682,8 @@ pub fn join(parts: &[Part], dst: &Path, progress: &mut dyn FnMut(f64) -> bool) -
         for k in 0..n {
             for (si, pieces) in per.iter().enumerate() {
                 let Some(list) = pieces.get(k).filter(|l| !l.is_empty()) else { continue };
-                let data = std::fs::read(&part.streams[si].chunks[k])?;
+                let Some(file) = part.streams[si].chunks.get(k) else { continue };
+                let data = std::fs::read(file)?;
                 let o = &mut outs[si];
                 o.chunks.push((o.samples.len(), list.len(), pos));
                 for x in list {
