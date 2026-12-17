@@ -976,7 +976,7 @@ pub fn ensure_shortcuts() {
 pub fn signal_running_instance() {
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
-        if let Ok(h) = FindWindowW(w!("CascadeWindow"), w!("Cascade")) {
+        if let Some(h) = crate::helper::main_window() {
             let _ = PostMessageW(Some(h), msg::OPEN_SETTINGS, WPARAM(0), LPARAM(0));
         }
     }

@@ -32,9 +32,35 @@ const MOVE: u32 = WM_APP + 4;
 /// Restore the window in wParam from maximised.
 const RESTORE: u32 = WM_APP + 5;
 
-/// The main Cascade window, if Cascade is running.
+/// Set on the main Cascade window (the notch's), so it can be told from the
+/// others: the taskbar, Start, Controls and the rest share its class and title.
+const MAIN_PROP: PCWSTR = w!("CascadeMain");
+
+/// Marks `hwnd` as the main Cascade window (see `main_window`).
+pub fn mark_main(hwnd: HWND) {
+    unsafe {
+        let _ = SetPropW(hwnd, MAIN_PROP, Some(HANDLE(1 as _)));
+    }
+}
+
+/// The main Cascade window, if Cascade is running. Every Cascade window is
+/// a "CascadeWindow" called "Cascade", and Windows hands back whichever is
+/// in front, often Start or Controls, which ignore messages meant for the
+/// main one (settings changed in Clips never reached Cascade); so it's
+/// picked by its mark. A Cascade from before the mark: the first found.
 pub fn main_window() -> Option<HWND> {
-    unsafe { FindWindowW(w!("CascadeWindow"), w!("Cascade")).ok() }
+    unsafe {
+        let mut first = None;
+        let mut after = None;
+        while let Ok(h) = FindWindowExW(None, after, w!("CascadeWindow"), w!("Cascade")) {
+            if !GetPropW(h, MAIN_PROP).is_invalid() {
+                return Some(h);
+            }
+            first.get_or_insert(h);
+            after = Some(h);
+        }
+        first
+    }
 }
 
 fn helper_window() -> Option<HWND> {

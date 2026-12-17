@@ -684,6 +684,7 @@ pub fn run() -> Result<()> {
         let preview_hwnd = create_window(class, instance, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)?;
         let launcher_hwnd = create_window(class, instance, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)?;
         msg::set_target(hwnd);
+        crate::helper::mark_main(hwnd);
         backdrop::register(instance);
         mouseedge::register(instance);
         // Blur panels: up to three taskbar islands, plus the launcher.
@@ -3687,7 +3688,9 @@ impl App {
             Event::Marked if popups == "all" || popups == "clips" => {
                 CapNote { kind: CapKind::Marked, text: "Bookmark added".into(), path: None, hot: false, ms: 1800 }
             }
-            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 8000 },
+            Event::Problem(text) | Event::Notice(text) => {
+                CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 8000 }
+            }
             _ => return,
         };
         self.cap_note = Some(note);
