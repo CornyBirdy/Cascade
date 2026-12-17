@@ -4,6 +4,15 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-17
+
+**Added**
+- **Import clips from Steam and Medal** (untested on Windows): Clips has an **Import** button that opens a window listing the clips other apps saved, newest first, by where they're from (All, Steam, Medal, Folders). New clips are ticked to start with; tick or untick any, then **Import**. Copies go to your clips folder, in a folder per game, dated when they were played; the originals stay where they are, and clips already imported say so (and aren't ticked again).
+  - **Steam's game recording** keeps clips as pieces (a few seconds each) rather than one video. Cascade joins a clip's pieces into one MP4 as they are, nothing re-encoded, so it's quick and loses no quality. It starts on the picture's keyframe at or before the clip's start (up to 3 seconds early, as Steam only has a keyframe every 3 seconds) and ends where the clip ends. The game's name comes from the clip, the game's install or Steam's store (once, then remembered), and Steam's timeline markers in the clip (screenshots, achievements, your own markers) become bookmarks. Steam's whole **background recordings** are listed too (not ticked to start with, as they can be hours long).
+  - **Medal's** clips are ordinary videos, copied as they are, from C:\Medal (or Medal on any drive, in your Videos or wherever Medal's settings point), its game folders naming the games.
+  - **Add a folder** looks in any other folder of clips (one folder per game, or videos on their own).
+  - The notch says how it's going ("Importing 2 of 5, Apex Legends") and when it's done ("Imported 5 clips", with **Open** to play the first), or what went wrong, as game capture's pop-ups do.
+
 ## 2026-12-15
 
 **Added**
