@@ -119,8 +119,21 @@ unsafe fn open_loopback() -> Option<Loopback> {
 
 /// The PC's sound as it plays, or (`mic`) the default microphone.
 pub(crate) unsafe fn open_sound(mic: bool) -> Option<Loopback> {
+    open_sound_on(mic, "")
+}
+
+/// As `open_sound`, with the microphone `device` (a Windows endpoint id; empty,
+/// or one that isn't there now: the default).
+pub(crate) unsafe fn open_sound_on(mic: bool, device: &str) -> Option<Loopback> {
     let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-    let dev = e.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole).ok()?;
+    let picked = (mic && !device.is_empty()).then(|| e.GetDevice(&HSTRING::from(device)).ok()).flatten();
+    if mic && !device.is_empty() && picked.is_none() {
+        crate::config::log("capture: the chosen microphone isn't there, using the default one");
+    }
+    let dev = match picked {
+        Some(d) => d,
+        None => e.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole).ok()?,
+    };
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
     let fmt = client.GetMixFormat().ok()?;
     let f = *fmt;

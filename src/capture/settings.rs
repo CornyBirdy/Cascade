@@ -50,6 +50,16 @@ pub struct Settings {
     pub exclude: String,
     /// `clips_mic`: the microphone as a track of its own.
     pub mic: bool,
+    /// `clips_mic_device`: which microphone, by its Windows endpoint id
+    /// (empty: whichever is the default; one that's gone falls back to it).
+    pub mic_device: String,
+    /// `clips_mic_gain`: the microphone's loudness in the clip, in percent (100: as it is).
+    pub mic_gain: u32,
+    /// `clips_cues`: short sounds for what clips do (saved, recording
+    /// started or stopped, bookmark, problem). Played by Cascade, not recorded.
+    pub cues: bool,
+    /// `clips_cue_volume`: how loud they are, 0 to 100.
+    pub cue_volume: u32,
     /// `clips_launchers`: games installed by Steam, Epic and the like count as games.
     pub launchers: bool,
     /// `clips_games`: more programs to treat as games (exe names, comma-separated).
@@ -88,6 +98,10 @@ impl Default for Settings {
             include: String::new(),
             exclude: String::new(),
             mic: false,
+            mic_device: String::new(),
+            mic_gain: 100,
+            cues: true,
+            cue_volume: 60,
             launchers: true,
             games: String::new(),
             blocked: String::new(),
@@ -146,6 +160,10 @@ impl Settings {
             "clips_audio_include" => self.include = v.to_string(),
             "clips_audio_exclude" => self.exclude = v.to_string(),
             "clips_mic" => self.mic = parse_bool(v).unwrap_or(self.mic),
+            "clips_mic_device" => self.mic_device = v.to_string(),
+            "clips_mic_gain" => self.mic_gain = num(MIN_GAIN as f32, MAX_GAIN as f32).unwrap_or(self.mic_gain),
+            "clips_cues" => self.cues = parse_bool(v).unwrap_or(self.cues),
+            "clips_cue_volume" => self.cue_volume = num(0.0, 100.0).unwrap_or(self.cue_volume),
             "clips_launchers" => self.launchers = parse_bool(v).unwrap_or(self.launchers),
             "clips_games" => self.games = v.to_string(),
             "clips_blocked" => self.blocked = v.to_string(),
@@ -180,6 +198,10 @@ impl Settings {
             "clips_audio_include" => self.include.clone(),
             "clips_audio_exclude" => self.exclude.clone(),
             "clips_mic" => self.mic.to_string(),
+            "clips_mic_device" => self.mic_device.clone(),
+            "clips_mic_gain" => self.mic_gain.to_string(),
+            "clips_cues" => self.cues.to_string(),
+            "clips_cue_volume" => self.cue_volume.to_string(),
             "clips_launchers" => self.launchers.to_string(),
             "clips_games" => self.games.clone(),
             "clips_blocked" => self.blocked.clone(),
@@ -252,6 +274,9 @@ impl Settings {
 /// memory, so long ones also need `clips_ram_mb`).
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 1800;
+/// Quietest and loudest `clips_mic_gain`, in percent.
+pub const MIN_GAIN: u32 = 25;
+pub const MAX_GAIN: u32 = 400;
 /// Shortest and longest `clips_timeline_seconds` (5 minutes to a day).
 pub const MIN_TIMELINE: u32 = 300;
 pub const MAX_TIMELINE: u32 = 86_400;

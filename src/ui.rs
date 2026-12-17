@@ -3646,6 +3646,11 @@ impl App {
     fn on_capture(&mut self, e: crate::capture::Event, game: String) {
         use crate::capture::Event;
         self.capture.on_event(&e);
+        // The sound cue, whatever the pop-ups are set to (a problem none asked
+        // for waits for Quiet hours to end, as its pop-up would).
+        if let Some(cue) = crate::capture::cue::of(&e).filter(|&c| c != crate::capture::cue::Cue::Problem || !self.quiet()) {
+            self.cue(cue);
+        }
         let popups = self.cfg.clips.popups.clone();
         if popups == "none" {
             return;
@@ -3703,6 +3708,13 @@ impl App {
         self.show_peek(PeekKind::Capture);
     }
 
+    /// Plays a game clips sound cue, if they're on.
+    fn cue(&self, cue: crate::capture::cue::Cue) {
+        if self.cfg.clips.cues {
+            crate::capture::cue::play(cue, self.cfg.clips.cue_volume);
+        }
+    }
+
     /// The "record this window" key: the window in front is recorded from now
     /// on and, if it wasn't found as a game, added to the games list.
     fn record_this_window(&mut self) {
@@ -3728,6 +3740,11 @@ impl App {
             This::Already(name) => (CapKind::Recording, format!("Already recording {name}")),
             This::Nothing => (CapKind::Problem, "Bring a game's window to the front, then press it again".to_string()),
         };
+        match kind {
+            CapKind::Problem => self.cue(crate::capture::cue::Cue::Problem),
+            _ if text.starts_with("Already") => {}
+            _ => self.cue(crate::capture::cue::Cue::RecordStart),
+        }
         self.cap_note = Some(CapNote { kind, text, path: None, hot: false, ms: 3000 });
         self.pkg_from = None;
         self.cap_peek = true;

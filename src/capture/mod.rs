@@ -10,6 +10,7 @@
 //! into notch pop-ups. The helper does the heavy work in its own process, so
 //! a driver problem there can't take the taskbar down with it.
 
+pub mod cue;
 pub mod games;
 pub mod helper;
 pub mod keys;
@@ -228,7 +229,14 @@ impl Watch {
         }
         // Only the game lists changed (a game added with the key or from Settings):
         // read them again, but leave what's recording now as it is.
-        let lists_only = Settings { games: s.games.clone(), blocked: s.blocked.clone(), ..old.clone() } == *s;
+        // The sound cues are Cascade's, not the helper's: changing them leaves it alone too.
+        let lists_only = Settings {
+            games: s.games.clone(),
+            blocked: s.blocked.clone(),
+            cues: s.cues,
+            cue_volume: s.cue_volume,
+            ..old.clone()
+        } == *s;
         if !(lists_only && loaded) {
             // New settings take effect from the next game (or this one, the next
             // time it comes to the front).

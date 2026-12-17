@@ -32,6 +32,8 @@ const HEAD_H: f32 = 44.0;
 /// A control's height, and the gap above one that sits under its text.
 const CTL_H: f32 = 32.0;
 const UNDER: f32 = 10.0;
+/// The Browse button beside the folder box.
+const BROWSE_W: f32 = 90.0;
 /// A row's way in from the edges of its card, and its text's line height.
 const PAD: f32 = 16.0;
 const LINE: f32 = 17.0;
@@ -73,6 +75,8 @@ pub enum Kind {
         unit: &'static str,
     },
     Text,
+    /// A device chosen from a list (the microphone): a button with its name.
+    Pick,
     Button(&'static str),
     /// A line to read.
     Note,
@@ -191,7 +195,27 @@ pub const ROWS: &[Row] = &[
         "Every app gets a track of its own (keep or mute each one later), or only the game and your microphone, or only apps you pick.",
         Kind::Choice(&[("all", "Every app"), ("game_mic", "Game and mic"), ("picked", "Picked apps")]),
     ),
-    row("clips_mic", "Microphone", "Your default microphone, as a track of its own.", Kind::Toggle),
+    row("clips_mic", "Microphone", "Your microphone, as a track of its own.", Kind::Toggle),
+    row(
+        "clips_mic_device",
+        "Which microphone",
+        "The default one is whatever Windows uses. Pick another to always use that one; if it's unplugged, the default is used.",
+        Kind::Pick,
+    ),
+    row(
+        "clips_mic_gain",
+        "Microphone loudness",
+        "How loud your voice is in clips: 100% is as the microphone gives it.",
+        Kind::Slider { min: cs::MIN_GAIN as f32, max: cs::MAX_GAIN as f32, step: 5.0, unit: "%" },
+    ),
+    row(
+        "clips_cues",
+        "Sound cues",
+        "A short sound when a clip is saved, a recording starts or stops, a bookmark is added or something goes wrong. They aren't recorded into clips.",
+        Kind::Toggle,
+    ),
+    row("clips_cue_volume", "Cue volume", "", Kind::Slider { min: 0.0, max: 100.0, step: 5.0, unit: "%" }),
+    row("clips_cue_test", "Try the cues", "Plays a saved clip's sound, then a problem's.", Kind::Button("Play")),
     row("clips_audio_include", "Apps to record", "App or program names, separated by commas (Discord, Spotify).", Kind::Text),
     row("clips_audio_exclude", "Never record", "App or program names, separated by commas.", Kind::Text),
     head("h_clips_games", "Games"),
@@ -207,6 +231,12 @@ pub const ROWS: &[Row] = &[
     head("h_clips_saving", "Saving and pop-ups"),
     row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips (a folder per game).", Kind::Text),
     row("clips_open", "Clips folder", "", Kind::Button("Open")),
+    row(
+        "clips_import",
+        "Import clips",
+        "Bring in clips from Steam's game recording, Medal or any folder. The originals stay where they are.",
+        Kind::Button("Import\u{2026}"),
+    ),
     row(
         "clips_popups",
         "Notch pop-ups",
@@ -228,6 +258,8 @@ pub fn has(key: &str) -> bool {
 pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
     let manual = get("clips_mode") == "manual";
     match key {
+        "clips_mic_device" | "clips_mic_gain" => get("clips_mic") == "true",
+        "clips_cue_volume" | "clips_cue_test" => get("clips_cues") == "true",
         "clips_audio_include" => get("clips_audio") == "picked",
         "clips_audio_exclude" => get("clips_audio") != "game_mic",
         // Everything's recorded: no window to pick, no games to find.
@@ -286,6 +318,9 @@ fn amount(v: f32, unit: &str) -> String {
     if unit == "MB" && v >= 1024.0 {
         let gb = v / 1024.0;
         return if (gb - gb.round()).abs() < 0.05 { format!("{gb:.0} GB") } else { format!("{gb:.1} GB") };
+    }
+    if unit == "%" {
+        return format!("{v:.0}%");
     }
     format!("{v:.0} {unit}")
 }
@@ -361,6 +396,8 @@ pub struct View {
     flash: Option<(usize, Instant)>,
     /// Each toggle's knob, sliding (by row).
     knobs: Vec<(usize, Spring)>,
+    /// The microphones Windows has: (endpoint id, name).
+    mics: Vec<(String, String)>,
 }
 
 impl View {
@@ -395,6 +432,7 @@ impl View {
             pending: None,
             flash: None,
             knobs: Vec::new(),
+            mics: crate::winset::audio::devices(true),
         };
         v.folder = v.vals.folder().display().to_string();
         v.restyled();
@@ -709,15 +747,67 @@ impl View {
                 self.last = Instant::now();
             }
             Kind::Button(_) => self.button(r.key),
+            Kind::Pick => self.pick_mic(),
+            Kind::Text if part == 1 && r.key == "clips_folder" => self.browse(),
             _ => {}
         }
         appwin_redraw(self.hwnd);
         true
     }
 
+    /// The microphone's name for its button.
+    fn mic_label(&self) -> String {
+        let id = &self.vals.mic_device;
+        if id.is_empty() {
+            return "Default microphone".into();
+        }
+        match self.mics.iter().find(|(d, _)| d == id) {
+            Some((_, name)) => name.clone(),
+            None => "Not plugged in".into(),
+        }
+    }
+
+    /// Lists the microphones and has one picked (the first entry is the default).
+    fn pick_mic(&mut self) {
+        self.mics = crate::winset::audio::devices(true);
+        let mut names = vec!["Default microphone".to_string()];
+        names.extend(self.mics.iter().map(|(_, n)| n.clone()));
+        let cur = match self.mics.iter().position(|(d, _)| *d == self.vals.mic_device) {
+            Some(i) => i + 1,
+            None => 0,
+        };
+        let Some(i) = crate::winset::pick(self.hwnd, &names, Some(cur)) else { return };
+        let id = if i == 0 { String::new() } else { self.mics[i - 1].0.clone() };
+        self.set("clips_mic_device", &id);
+    }
+
+    /// Windows' folder picker, for where clips are saved.
+    fn browse(&mut self) {
+        let Some(dir) = pick_folder(&self.vals.folder()) else { return };
+        let text = dir.to_string_lossy().to_string();
+        self.set("clips_folder", &text);
+        if let Some(e) = self.edits.iter_mut().find(|e| ROWS[e.row].key == "clips_folder") {
+            unsafe {
+                let _ = SetWindowTextW(e.hwnd, &HSTRING::from(text.as_str()));
+            }
+            e.loaded = text;
+        }
+    }
+
     fn button(&mut self, key: &str) {
         match key {
             "clips_open" => crate::shell::open_file(&self.vals.folder()),
+            "clips_import" => crate::clipimport::open_window(),
+            "clips_cue_test" => {
+                use crate::capture::cue::{play, Cue};
+                // Both, one after the other (each is a sound of its own).
+                let volume = self.vals.cue_volume;
+                crate::named("clip cue test", move || {
+                    play(Cue::Saved, volume);
+                    std::thread::sleep(std::time::Duration::from_millis(900));
+                    play(Cue::Problem, volume);
+                });
+            }
             "clips_timeline_clear" => {
                 if !crate::winset::confirm(self.hwnd, "Delete the timeline? Clips you saved stay.") {
                     return;
@@ -876,9 +966,10 @@ impl View {
             Kind::Choice(opts) => opts.iter().map(|(_, l)| (p.measure(l, &f.body) + 28.0).max(64.0)).sum(),
             Kind::Keys => 200.0,
             Kind::Secs { .. } => 170.0,
-            Kind::Text if r.key == "clips_folder" => 320.0,
+            Kind::Text if r.key == "clips_folder" => 320.0 + BROWSE_W + 8.0,
             Kind::Text => 260.0,
             Kind::Slider { .. } => 280.0,
+            Kind::Pick => 300.0,
             Kind::Button(label) => (p.measure(label, &f.body) + 40.0).max(110.0),
             Kind::Head | Kind::Note => 0.0,
         };
@@ -1162,6 +1253,12 @@ impl View {
                 }
             }
             Kind::Secs { .. } | Kind::Text => {
+                // A folder's box leaves room for Browse beside it.
+                let browse = r.key == "clips_folder";
+                let (bx, w) = if browse { (x + w - BROWSE_W, w - BROWSE_W - 8.0) } else { (x, w) };
+                if browse && clickable {
+                    kit.button(p, f, bx, y, BROWSE_W, h, "Browse\u{2026}", None, Look::Soft, id + 1);
+                }
                 // The field the native box sits in (see `place_edits`), in its colour.
                 let (_, back) = super::edit_colours();
                 let fill = Color(
@@ -1197,6 +1294,12 @@ impl View {
                     self.tracks.push((i, (tx, ty, tw)));
                 }
             }
+            Kind::Pick => {
+                let name = self.mic_label();
+                if clickable {
+                    kit.button(p, f, x, y, w, h, &name, None, Look::Soft, id);
+                }
+            }
             Kind::Button(label) => {
                 let look = if r.key == "clips_timeline_clear" { Look::Danger } else { Look::Soft };
                 if clickable {
@@ -1206,6 +1309,32 @@ impl View {
             Kind::Head | Kind::Note => {}
         }
     }
+}
+
+/// Windows' folder picker, opened at `start`.
+fn pick_folder(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    let start = start.to_path_buf();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        let _ = dlg.SetTitle(w!("Where to save clips"));
+        if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+            let _ = dlg.SetFolder(&item);
+        }
+        dlg.Show(None).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let s = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = s.to_string().ok();
+        CoTaskMemFree(Some(s.0 as *const _));
+        path.map(std::path::PathBuf::from)
+    })
+    .join()
+    .ok()
+    .flatten()
 }
 
 /// Clips' window, drawn again.

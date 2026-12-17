@@ -30,6 +30,14 @@ enum Kind {
 struct Source {
     track: usize,
     kind: Kind,
+    /// How much louder (1.0: as it is): the microphone's setting.
+    gain: f32,
+}
+
+/// The process that started this one.
+fn parent_pid() -> u32 {
+    let me = std::process::id();
+    crate::audio::processes().iter().find(|p| p.0 == me).map_or(0, |p| p.1)
 }
 
 /// What to call the app at `path`.
@@ -112,6 +120,7 @@ pub fn run(shared: &Shared) {
 
 unsafe fn listen(shared: &Shared) {
     let s = &shared.settings;
+    let parent = parent_pid();
     let include = names(&s.include);
     let exclude = names(&s.exclude);
     let mut sources: Vec<Source> = Vec::new();
@@ -119,20 +128,29 @@ unsafe fn listen(shared: &Shared) {
     if shared.game_pid != 0 {
         let game_track = shared.add_track("Game");
         if let Some(k) = open_app(shared.game_pid) {
-            sources.push(Source { track: game_track, kind: k });
+            sources.push(Source { track: game_track, kind: k, gain: 1.0 });
         }
     } else if s.audio == "game_mic" {
-        // The whole screen, with no one game: everything the PC plays, as one track.
-        if let Some(lb) = crate::recorder::open_sound(false) {
-            if lb.client.Start().is_ok() {
-                sources.push(Source { track: shared.add_track("PC sound"), kind: Kind::Mic(lb) });
-            }
+        // The whole screen, with no one game: everything the PC plays, as one
+        // track, but not Cascade's own sound cues.
+        let track = shared.add_track("PC sound");
+        let kind = match crate::audio::all_but_client(parent) {
+            Ok((client, _fmt, ready)) => client.GetService::<IAudioCaptureClient>().ok().and_then(|capture| {
+                client.Start().ok()?;
+                Some(Kind::App { client, capture, _ready: ready })
+            }),
+            Err(_) => None,
+        }
+        .or_else(|| crate::recorder::open_sound(false).filter(|lb| lb.client.Start().is_ok()).map(Kind::Mic));
+        if let Some(kind) = kind {
+            sources.push(Source { track, kind, gain: 1.0 });
         }
     }
     if s.mic {
-        if let Some(lb) = crate::recorder::open_sound(true) {
+        if let Some(lb) = crate::recorder::open_sound_on(true, &s.mic_device) {
             if lb.client.Start().is_ok() {
-                sources.push(Source { track: shared.add_track("Microphone"), kind: Kind::Mic(lb) });
+                let gain = s.mic_gain as f32 / 100.0;
+                sources.push(Source { track: shared.add_track("Microphone"), kind: Kind::Mic(lb), gain });
             }
         }
     }
@@ -140,6 +158,9 @@ unsafe fn listen(shared: &Shared) {
     // Apps already listened to, by the top of their tree.
     let mut heard: HashMap<u32, ()> = HashMap::new();
     heard.insert(shared.game_pid, ());
+    // Whatever started this helper (Cascade, or Clips on its own) plays the
+    // sound cues: they aren't recorded.
+    heard.insert(parent, ());
     let mut last_scan = Instant::now() - Duration::from_secs(10);
 
     while !shared.stop.load(Ordering::Acquire) {
@@ -160,7 +181,7 @@ unsafe fn listen(shared: &Shared) {
                     continue;
                 }
                 if let Some(k) = open_app(top) {
-                    sources.push(Source { track: shared.add_track(&name), kind: k });
+                    sources.push(Source { track: shared.add_track(&name), kind: k, gain: 1.0 });
                 }
             }
         }
@@ -206,6 +227,7 @@ unsafe fn drain(shared: &Shared, src: &Source) {
             }
         };
         let _ = capture.ReleaseBuffer(frames);
+        let pcm = if src.gain == 1.0 { pcm } else { louder(&pcm, src.gain) };
         let rate = match &src.kind {
             Kind::App { .. } => RATE,
             Kind::Mic(lb) => lb.rate,
@@ -214,6 +236,11 @@ unsafe fn drain(shared: &Shared, src: &Source) {
         let time = if qpc_pos != 0 { qpc_pos as i64 } else { now() - frames as i64 * SECOND / rate as i64 };
         shared.push_sound(src.track, Chunk { time, pcm: Arc::from(pcm) });
     }
+}
+
+/// Samples times `gain`, kept from clipping.
+fn louder(pcm: &[i16], gain: f32) -> Vec<i16> {
+    pcm.iter().map(|&x| (x as f32 * gain).clamp(-32768.0, 32767.0) as i16).collect()
 }
 
 /// Stereo samples at `rate` as 48 kHz (straight lines between samples: fine for a voice).
@@ -246,6 +273,12 @@ mod tests {
         let out = resample(&one_sec, 44_100);
         assert_eq!(out.len(), 48_000 * 2);
         assert!(out.iter().all(|&s| s == 100));
+    }
+
+    #[test]
+    fn gain_scales_and_clips() {
+        assert_eq!(louder(&[1000, -1000, 30000, -30000], 2.0), vec![2000, -2000, 32767, -32768]);
+        assert_eq!(louder(&[1000], 0.5), vec![500]);
     }
 
     #[test]

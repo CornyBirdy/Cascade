@@ -68,8 +68,6 @@ const WHOLE: u32 = 15;
 const SETTINGS: u32 = 16;
 const TAB_CLIPS: u32 = 20;
 const TAB_TIMELINE: u32 = 21;
-/// Opens the Import clips window (Steam, Medal: see `clipimport`).
-const IMPORT: u32 = 22;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
 const SESSION: u32 = 5000;
@@ -951,8 +949,7 @@ impl Clips {
         kit.round(p, f, w - 68.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Game clips' settings.
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE713, Look::Plain, SETTINGS);
-        kit.button(p, f, w - 224.0 - 112.0, 16.0, 104.0, 32.0, "Import", Some(0xE896), Look::Soft, IMPORT);
-        let tabs = w - 224.0 - 112.0 - 16.0 - 2.0 * 104.0 - 6.0;
+        let tabs = w - 224.0 - 16.0 - 2.0 * 104.0 - 6.0;
         for (k, (label, id, on)) in
             [("Clips", TAB_CLIPS, !self.timeline_tab), ("Timeline", TAB_TIMELINE, self.timeline_tab)]
                 .into_iter()
@@ -1384,7 +1381,6 @@ impl App for Clips {
             BACK => self.close_editor(),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             REFRESH => self.refresh(),
-            IMPORT => crate::clipimport::open_window(),
             PLAY => self.toggle(),
             SET_START => self.sel.0 = self.pos.min(self.sel_end() - 1.0).max(0.0),
             SET_END => self.sel.1 = Some(self.pos.max(self.sel.0 + 1.0).min(self.len)),
