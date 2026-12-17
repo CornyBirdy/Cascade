@@ -500,13 +500,6 @@ clips_audio = all
 clips_audio_include =
 clips_audio_exclude =
 clips_mic = false
-# Which microphone: its Windows device id (Clips' settings pick it by name).
-# Empty: Windows' default microphone.
-clips_mic_device =
-# A short sound when a clip is saved, a recording starts or stops, a bookmark
-# is added or something goes wrong; and how loud (5 to 100).
-clips_sounds = true
-clips_sounds_volume = 60
 # Games installed by Steam, Epic, GOG, EA, Ubisoft and Battle.net count as games.
 clips_launchers = true
 # More programs to treat as games, and programs never to record (exe names).

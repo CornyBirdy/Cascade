@@ -119,22 +119,8 @@ unsafe fn open_loopback() -> Option<Loopback> {
 
 /// The PC's sound as it plays, or (`mic`) the default microphone.
 pub(crate) unsafe fn open_sound(mic: bool) -> Option<Loopback> {
-    open_device(mic, "")
-}
-
-/// As `open_sound`, from the device with Windows' id `id` (a microphone
-/// picked in Clips' settings), or the default one when `id` is empty or
-/// that device isn't there now (unplugged, turned off).
-pub(crate) unsafe fn open_device(mic: bool, id: &str) -> Option<Loopback> {
     let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-    let picked = (!id.is_empty())
-        .then(|| e.GetDevice(&windows::core::HSTRING::from(id)).ok())
-        .flatten()
-        .filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE));
-    let dev = match picked {
-        Some(d) => d,
-        None => e.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole).ok()?,
-    };
+    let dev = e.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole).ok()?;
     let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
     let fmt = client.GetMixFormat().ok()?;
     let f = *fmt;

@@ -10,7 +10,6 @@
 //! into notch pop-ups. The helper does the heavy work in its own process, so
 //! a driver problem there can't take the taskbar down with it.
 
-pub mod cues;
 pub mod games;
 pub mod helper;
 pub mod keys;
