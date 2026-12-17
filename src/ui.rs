@@ -6136,7 +6136,14 @@ impl App {
         let notifications = self.cfg.widgets_notifications;
         let (panel, columns) = (&self.cfg.widgets_panel, self.cfg.widgets_columns);
         let clocks = &self.cfg.world_clocks;
+        self.widgets.set_motion(self.cfg.animations && crate::snapanim::windows_animates());
         self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, anchor, max_h, k);
+        self.feed_widgets(notifications);
+    }
+
+    /// Starts reading what the widgets panel's cards show: when it opens,
+    /// and again when a card is added in edit mode.
+    fn feed_widgets(&mut self, notifications: bool) {
         // Only what the cards shown need, once, on a thread of its own.
         crate::panelinfo::read(self.widgets.needs());
         if self.widgets.ticks() {
@@ -6169,8 +6176,9 @@ impl App {
             }
             WM_KEYDOWN => {
                 let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
-                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B {
-                    // Escape with nothing being typed closes the panel.
+                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B && !self.widgets.on_escape() {
+                    // Escape with nothing being typed, and no edit mode or
+                    // Add widget sheet to back out of, closes the panel.
                     self.widgets.hide();
                 }
             }
@@ -6228,6 +6236,20 @@ impl App {
                 match self.widgets.on_click(x, y) {
                     Some(widgets::Action::Style(style)) => {
                         self.apply_change(Change::Many(vec![("widgets_style", style)]));
+                    }
+                    Some(widgets::Action::Cards(order, notifications)) => {
+                        // Added or removed in edit mode: kept, and what a new
+                        // card shows starts being read.
+                        let mut values = vec![("widgets_panel", order)];
+                        if let Some(on) = notifications {
+                            values.push(("widgets_notifications", on.to_string()));
+                        }
+                        self.apply_change(Change::Many(values));
+                        if let Some(s) = &mut self.settings {
+                            let cfg = &self.cfg;
+                            s.sync_edits(&|k: &str| setting_value(cfg, k));
+                        }
+                        self.feed_widgets(self.cfg.widgets_notifications);
                     }
                     Some(widgets::Action::Previous) => {
                         let _ = self.media_tx.send(MediaCmd::Previous);
