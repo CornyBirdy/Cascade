@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::record::{fresh, newest_key, Writer, SOUND_LAG};
-use super::{now, Shared, SECOND};
+use super::{Shared, SECOND};
 use crate::clips::{Piece, Session};
 use crate::config;
 
@@ -92,7 +92,7 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
             }
         }
         // The sound comes a moment late: a piece closes once its sound is in.
-        let at = now() - SOUND_LAG;
+        let at = shared.clock() - SOUND_LAG;
         let close = match closing {
             Some(k) => at >= k || stopping,
             None => stopping,

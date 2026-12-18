@@ -9,6 +9,14 @@
 //! game, registers the clip key while it runs, and turns the helper's lines
 //! into notch pop-ups. The helper does the heavy work in its own process, so
 //! a driver problem there can't take the taskbar down with it.
+//!
+//! Two games open at once: the one in front records. When another game comes
+//! to the front, the one that was recording is put on hold (its helper stops
+//! taking the picture and sound but keeps its last minute) and a helper starts
+//! for the new one; switching back lets the held one carry on, so its clip
+//! still has what came before. The two share the memory limit, only one is
+//! ever held (a third game ends the oldest), and a held one ends by itself
+//! after a while. The clip key always saves the game that was last in front.
 
 pub mod cue;
 pub mod games;
@@ -73,6 +81,8 @@ pub enum Event {
     Notice(String),
     /// The helper (`Running::id`) ended.
     Stopped(u32),
+    /// The game on hold came back to the front and carries on; the one put on hold instead.
+    Back { held: Option<String> },
 }
 
 /// One line of the helper's output.
@@ -161,6 +171,11 @@ pub struct Watch {
     running: Option<Running>,
     /// The shortcuts registered now.
     keys: Vec<i32>,
+    /// A game that was recording before another came to the front: on hold,
+    /// its last minute kept (see the top of this file).
+    held: Option<Running>,
+    /// The game names of `running` and `held`, for pop-ups.
+    names: (String, String),
     /// A recording (the record key) is running.
     pub recording: bool,
     /// The game that last failed to record, so a broken one isn't retried at every alt-tab.
@@ -201,6 +216,8 @@ impl Watch {
             settings: Settings::default(),
             games: Arc::new(Mutex::new(None)),
             running: None,
+            held: None,
+            names: (String::new(), String::new()),
             keys: Vec::new(),
             recording: false,
             failed: None,
@@ -283,11 +300,24 @@ impl Watch {
             self.follow_front(hwnd, pid);
             return;
         }
-        if let Some(r) = &mut self.running {
-            match r.child.try_wait() {
-                Ok(None) => return, // still recording (this game or the last one, for a moment)
-                _ => self.stop(),
-            }
+        if self.running.as_mut().is_some_and(|r| !matches!(r.child.try_wait(), Ok(None))) {
+            self.stop_running();
+        }
+        if self.held.as_mut().is_some_and(|r| !matches!(r.child.try_wait(), Ok(None))) {
+            self.held = None;
+        }
+        if self.running.as_ref().is_some_and(|r| r.pid == pid) {
+            return; // this game's recording already
+        }
+        // A recording by hand isn't cut off by another game coming to the front
+        // (once it's stopped, the game in front then is looked at again).
+        if self.recording {
+            return;
+        }
+        // The game on hold came back: it carries on, and the other goes on hold.
+        if self.held.as_ref().is_some_and(|r| r.pid == pid) {
+            self.swap();
+            return;
         }
         if self.failed.is_some_and(|(p, t)| p == pid && t.elapsed().as_secs() < 300) {
             return;
@@ -302,9 +332,53 @@ impl Watch {
         // Any fullscreen app, if asked for (not the desktop, and not one blocked).
         let fullscreen = self.settings.target == "fullscreen" && !blocked && !is_shell(hwnd) && is_fullscreen(hwnd);
         if !(is_game || fullscreen) || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !is_big(hwnd) {
-            return;
+            return; // not a game: the one recording (if any) carries on
         }
+        // Another game came to the front: the one recording goes on hold.
+        self.hold_running();
         self.start(pid, hwnd, &app_name(&path));
+    }
+
+    /// The game recording goes on hold (and the one held before it ends: only one is kept).
+    fn hold_running(&mut self) {
+        let Some(mut r) = self.running.take() else { return };
+        if let Some(old) = self.held.take() {
+            end(old);
+        }
+        let _ = writeln!(r.input, "hold");
+        let _ = r.input.flush();
+        self.held = Some(r);
+        self.names.1 = std::mem::take(&mut self.names.0);
+    }
+
+    /// The game on hold carries on, and the one recording goes on hold. Says so on the notch.
+    fn swap(&mut self) {
+        std::mem::swap(&mut self.running, &mut self.held);
+        std::mem::swap(&mut self.names.0, &mut self.names.1);
+        for (r, line) in [(&mut self.held, "hold"), (&mut self.running, "go")] {
+            if let Some(r) = r {
+                let _ = writeln!(r.input, "{line}");
+                let _ = r.input.flush();
+            }
+        }
+        self.share_memory();
+        self.register_keys();
+        post(Event::Back { held: self.held.is_some().then(|| self.names.1.clone()) }, &self.names.0);
+    }
+
+    /// Two games kept share the memory limit (each gets half); one alone has it all.
+    fn share_memory(&mut self) {
+        let n = self.running.is_some() as u32 + self.held.is_some() as u32;
+        let mb = self.settings.ram_mb / n.max(1);
+        for r in [&mut self.running, &mut self.held].into_iter().flatten() {
+            let _ = writeln!(r.input, "cap {mb}");
+            let _ = r.input.flush();
+        }
+    }
+
+    /// The game on hold, if one is (for pop-ups: which game a clip is of).
+    pub fn held_game(&self) -> Option<&str> {
+        self.held.as_ref().map(|_| self.names.1.as_str())
     }
 
     /// Recording the whole screen: tells the helper which app is in front, so
@@ -349,7 +423,16 @@ impl Watch {
         if self.running.as_mut().is_some_and(|r| r.pid == pid && matches!(r.child.try_wait(), Ok(None))) {
             return This::Already(name);
         }
-        self.stop();
+        if self.held.as_ref().is_some_and(|r| r.pid == pid) && !self.recording {
+            self.swap();
+            return This::Started { name, add: None };
+        }
+        // A recording by hand is finished off; otherwise the game recording goes on hold.
+        if self.recording {
+            self.stop_running();
+        } else {
+            self.hold_running();
+        }
         self.failed = None;
         self.start(pid, hwnd, &name);
         let known = self.games.lock().ok().and_then(|g| g.as_ref().map(|g| g.is_game(&path))).unwrap_or(false);
@@ -400,8 +483,10 @@ impl Watch {
             post(Event::Stopped(id), &game);
         });
         self.running = Some(Running { child, input, pid, since: Instant::now(), id });
+        self.names.0 = name.to_string();
         self.recording = false;
         self.told.clear();
+        self.share_memory();
         self.register_keys();
     }
 
@@ -472,7 +557,14 @@ impl Watch {
                 }
                 self.recording = false;
                 if !self.everything() {
-                    self.unregister_keys();
+                    // The game on hold, if it's the one in front now, carries on.
+                    if self.held.is_some() {
+                        self.look_again();
+                    }
+                    if self.running.is_none() {
+                        self.unregister_keys();
+                    }
+                    self.share_memory();
                     return;
                 }
                 // The whole screen is meant to record all the time: an end
@@ -491,8 +583,21 @@ impl Watch {
                     }
                 }
             }
+            // The held game closed (or was held too long).
+            Event::Stopped(id) if self.held.as_ref().is_some_and(|r| r.id == *id) => {
+                if let Some(mut r) = self.held.take() {
+                    let _ = r.child.wait();
+                }
+                self.share_memory();
+            }
             Event::Recording => self.recording = true,
-            Event::Recorded { .. } => self.recording = false,
+            Event::Recorded { .. } => {
+                self.recording = false;
+                // Another game may have come to the front while it recorded.
+                if !self.everything() {
+                    self.look_again();
+                }
+            }
             Event::Problem(text) => {
                 if let Some(r) = &self.running {
                     // A game that can't be recorded at all isn't tried again for a while.
@@ -506,23 +611,26 @@ impl Watch {
         }
     }
 
-    /// Stops recording (turned off, or settings changed): the helper is told, then ended.
+    /// The window in front is looked at again (as if it had just come to the front).
+    fn look_again(&mut self) {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !fg.0.is_null() {
+            self.on_foreground(fg);
+        }
+    }
+
+    /// Stops recording (turned off, or settings changed): the helpers are told, then ended.
     pub fn stop(&mut self) {
-        if let Some(mut r) = self.running.take() {
-            let _ = writeln!(r.input, "quit");
-            let _ = r.input.flush();
-            drop(r.input);
-            crate::named("clips stop", move || {
-                // Up to 9 s: long enough for a recording running to be finished off.
-                for _ in 0..90 {
-                    if matches!(r.child.try_wait(), Ok(Some(_))) {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                let _ = r.child.kill();
-                let _ = r.child.wait();
-            });
+        if let Some(r) = self.held.take() {
+            end(r);
+        }
+        self.stop_running();
+    }
+
+    /// Ends the game recording now (not the one on hold).
+    fn stop_running(&mut self) {
+        if let Some(r) = self.running.take() {
+            end(r);
         }
         self.recording = false;
         self.unregister_keys();
@@ -588,8 +696,31 @@ impl Watch {
     }
 }
 
+/// Tells a helper to stop, and ends it if it doesn't.
+fn end(mut r: Running) {
+    let _ = writeln!(r.input, "quit");
+    let _ = r.input.flush();
+    drop(r.input);
+    crate::named("clips stop", move || {
+        // Up to 9 s: long enough for a recording running to be finished off.
+        for _ in 0..90 {
+            if matches!(r.child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = r.child.kill();
+        let _ = r.child.wait();
+    });
+}
+
 impl Drop for Watch {
     fn drop(&mut self) {
+        if let Some(mut r) = self.held.take() {
+            let _ = writeln!(r.input, "quit");
+            let _ = r.input.flush();
+            let _ = r.child.kill();
+        }
         if let Some(mut r) = self.running.take() {
             let _ = writeln!(r.input, "quit");
             let _ = r.input.flush();

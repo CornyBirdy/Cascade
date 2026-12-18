@@ -7,7 +7,10 @@
 //!
 //! It talks to Cascade over its standard input and output, one line each way:
 //! in, `clip`, `record` (start, or stop the recording running), `mark`,
-//! `app <name>` (recording the whole screen: the app in front now) and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
+//! `app <name>` (recording the whole screen: the app in front now), `hold`
+//! and `go` (another game is in front: stop taking the picture and sound but
+//! keep what's kept, then carry on), `cap <MB>` (the memory it may keep) and
+//! `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
 //! `recording`, `recorded <secs> <path>`, `marked` and `error <text>`.
 
 mod audio;
@@ -19,7 +22,7 @@ mod video;
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +36,9 @@ use crate::config;
 
 /// 100 ns units a second (Media Foundation's clock).
 pub(crate) const SECOND: i64 = 10_000_000;
+/// How long a game in the background is kept on hold (its clip still there
+/// if it comes back to the front) before its helper ends.
+const HOLD_MAX: Duration = Duration::from_secs(10 * 60);
 /// Sound is kept as 48 kHz 16-bit stereo.
 pub(crate) const RATE: u32 = 48_000;
 
@@ -101,7 +107,10 @@ pub(crate) struct Shared {
     pub settings: Settings,
     /// How long the ring keeps, with a little over for the keyframe before it.
     pub keep: i64,
-    pub cap: usize,
+    /// The memory the ring may keep (`cap <MB>` changes it: two games kept share it).
+    pub cap: AtomicUsize,
+    /// On hold: the time spent on hold so far, and when this hold began (see `clock`).
+    pub hold: Mutex<(i64, Option<i64>)>,
     /// The game's process, or 0 for the whole screen.
     pub game_pid: u32,
     pub game_name: String,
@@ -120,16 +129,59 @@ impl Shared {
         }
     }
 
+    /// The clock the ring is timed on: `now`, less the time spent on hold, so
+    /// it stands still on hold and a clip that spans one cuts straight from
+    /// before it to after it (no minutes of a still picture).
+    pub fn clock(&self) -> i64 {
+        self.on_clock(now())
+    }
+
+    /// A time on `now`'s clock, on the ring's (see `clock`).
+    pub fn on_clock(&self, t: i64) -> i64 {
+        let (held, since) = *self.hold.lock().unwrap_or_else(|e| e.into_inner());
+        match since {
+            Some(s) => t.min(s) - held,
+            None => t - held,
+        }
+    }
+
+    /// Another game is in front: nothing new is taken until it's let go.
+    pub fn held(&self) -> bool {
+        self.hold.lock().is_ok_and(|h| h.1.is_some())
+    }
+
+    pub fn set_held(&self, on: bool) {
+        let mut h = self.hold.lock().unwrap_or_else(|e| e.into_inner());
+        match (on, h.1) {
+            (true, None) => h.1 = Some(now()),
+            (false, Some(s)) => *h = (h.0 + now() - s, None),
+            _ => {}
+        }
+    }
+
+    /// A new memory limit: what's over it goes now (it may be on hold, with nothing new to push).
+    pub fn set_cap(&self, bytes: usize) {
+        self.cap.store(bytes, Ordering::Release);
+        let mut v = self.video.lock().unwrap_or_else(|e| e.into_inner());
+        let newest = v.packets.back().map_or(0, |p| p.time);
+        self.trim(&mut v, newest);
+    }
+
     /// Adds a packet and lets the oldest go: past `keep`, or over the memory limit.
     pub fn push_video(&self, p: Packet) {
-        let audio = self.tracks.lock().map(|t| t.iter().map(|t| t.bytes).sum::<usize>()).unwrap_or(0);
         let mut v = self.video.lock().unwrap_or_else(|e| e.into_inner());
         v.bytes += p.data.len();
         let newest = p.time;
         v.packets.push_back(p);
+        self.trim(&mut v, newest);
+    }
+
+    fn trim(&self, v: &mut VideoRing, newest: i64) {
+        let audio = self.tracks.lock().map(|t| t.iter().map(|t| t.bytes).sum::<usize>()).unwrap_or(0);
+        let cap = self.cap.load(Ordering::Acquire);
         loop {
             let too_old = v.packets.front().is_some_and(|f| newest - f.time > self.keep);
-            let too_big = v.bytes + audio > self.cap && v.packets.len() > 1;
+            let too_big = v.bytes + audio > cap && v.packets.len() > 1;
             if !(too_old || too_big) {
                 break;
             }
@@ -198,7 +250,8 @@ pub fn run(args: &[String]) {
         stop: AtomicBool::new(false),
         marks: Mutex::new(Vec::new()),
         keep: (kept + 3) * SECOND,
-        cap: settings.ram_mb as usize * 1024 * 1024,
+        cap: AtomicUsize::new(settings.ram_mb as usize * 1024 * 1024),
+        hold: Mutex::new((0, None)),
         settings,
         game_pid: pid,
         game_name: name,
@@ -231,6 +284,8 @@ pub fn run(args: &[String]) {
 
     let game = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).ok() };
     let mut gone: Option<Instant> = None;
+    // On hold since (another game in front): after a while, what's kept is let go.
+    let mut held_since: Option<Instant> = None;
     let mut writing: Option<std::thread::JoinHandle<()>> = None;
     // The recording running (the record key), and how to stop it.
     let mut recording: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
@@ -255,13 +310,32 @@ pub fn run(args: &[String]) {
                     recording = Some((stop, std::thread::spawn(move || record::run(&s, &st))));
                 }
             },
+            Ok(cmd) if cmd == "hold" => {
+                if !shared.held() {
+                    config::log(&format!("capture: {} on hold (another game in front)", shared.game_name));
+                }
+                shared.set_held(true);
+                held_since.get_or_insert_with(Instant::now);
+            }
+            Ok(cmd) if cmd == "go" => {
+                if shared.held() {
+                    config::log(&format!("capture: {} carries on", shared.game_name));
+                }
+                shared.set_held(false);
+                held_since = None;
+            }
+            Ok(cmd) if cmd.starts_with("cap ") => {
+                if let Ok(mb) = cmd[4..].trim().parse::<usize>() {
+                    shared.set_cap(mb.max(64) * 1024 * 1024);
+                }
+            }
             Ok(cmd) if cmd.starts_with("app ") => {
                 *shared.app.lock().unwrap_or_else(|e| e.into_inner()) = cmd[4..].trim().to_string();
             }
             Ok(cmd) if cmd == "mark" => {
                 let mut m = shared.marks.lock().unwrap_or_else(|e| e.into_inner());
                 // Not two for one press (a key held, or pressed twice by mistake).
-                let t = now();
+                let t = shared.clock();
                 if m.last().is_none_or(|&l| t - l > SECOND) {
                     m.push(t);
                     if m.len() > 1000 {
@@ -283,6 +357,10 @@ pub fn run(args: &[String]) {
             gone = Some(Instant::now());
         }
         if gone.is_some_and(|t| t.elapsed() > Duration::from_secs(15)) {
+            break;
+        }
+        if held_since.is_some_and(|t| t.elapsed() > HOLD_MAX) {
+            config::log(&format!("capture: {} was on hold too long, stopped", shared.game_name));
             break;
         }
     }
