@@ -22,7 +22,7 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, Ctx, Kit, Look, Mouse};
+use super::{App, Ctx, Kit, Look, Mouse, FRAME};
 use crate::clips::{Clip, Session, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::spring::Spring;
@@ -68,6 +68,8 @@ const WHOLE: u32 = 15;
 const SETTINGS: u32 = 16;
 const TAB_CLIPS: u32 = 20;
 const TAB_TIMELINE: u32 = 21;
+/// The editor's sound menu: which track to hear, how loud, which to keep.
+const SOUND: u32 = 23;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
 const SESSION: u32 = 5000;
@@ -88,6 +90,13 @@ const FADE_IN: f32 = 0.25;
 const POP: f32 = 0.35;
 /// Cards come in one after another, this far apart (the first dozen).
 const STAGGER: f32 = 0.03;
+/// How long the playhead glides to where a jump sent it, before it keeps
+/// step with the picture again.
+const HEAD_GLIDE: f32 = 0.3;
+/// While dragging along the timeline, the picture is asked for a new place
+/// at most this often: Windows' player works through every seek it's given,
+/// one after another, so one per mouse move left the picture seconds behind.
+const SCRUB_GAP: Duration = Duration::from_millis(70);
 
 /// Fast at first, settling gently (cubic ease-out).
 fn ease_out(t: f32) -> f32 {
@@ -134,6 +143,10 @@ struct Anim {
     b: Spring,
     /// The timeline's marks should be where they go now, not glide there.
     track_fresh: bool,
+    /// When the playhead was sent somewhere new (a seek): it glides there
+    /// for a moment; otherwise, while playing, it's drawn exactly where the
+    /// picture is (a spring would trail behind it).
+    head_jump: Option<Instant>,
     /// The status line coming in (the editor's) and the toast (the gallery's).
     say: Spring,
     toast: Spring,
@@ -158,6 +171,7 @@ impl Anim {
             a: px(),
             b: px(),
             track_fresh: true,
+            head_jump: None,
             say: Spring::reveal(1.0),
             toast: Spring::reveal(0.0),
             toast_text: String::new(),
@@ -212,7 +226,9 @@ impl Anim {
     /// something is still moving.
     fn step(&mut self) -> bool {
         let now = Instant::now();
-        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(1.0 / 30.0);
+        // A late frame moves things on by its real time, up to a limit (a
+        // long stall shouldn't jump everything to the end).
+        let dt = now.saturating_duration_since(self.last).as_secs_f32().min(1.0 / 20.0);
         self.last = now;
         for s in [
             &mut self.scene,
@@ -305,8 +321,20 @@ struct Clips {
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
+    /// Dragging along the timeline: where the picture should go next (see
+    /// `SCRUB_GAP`), when the last seek was, and whether to play on after.
+    scrub: Option<f64>,
+    last_seek: Instant,
+    resume: bool,
     /// Game clips' settings, open over the gallery (the gear).
     settings: Option<super::clipset::View>,
+    /// The editor's sound: the track heard (by its place among the clip's
+    /// sound tracks; the first is the Mix), how loud, muted, and which
+    /// tracks a saved or cut clip keeps.
+    listen: usize,
+    volume: f32,
+    muted: bool,
+    keep: Vec<bool>,
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -326,6 +354,29 @@ unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, m, wp, lp),
+    }
+}
+
+/// Has `item` play only sound track `listen` (by its place among its sound
+/// tracks; the first if there's no such track). Its picture stays on.
+unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) {
+    let n = item.GetNumberOfStreams().unwrap_or(0);
+    // Which streams are sound (MFPlay gives each stream's major type).
+    let mut audio: Vec<u32> = (0..n)
+        .filter(|&i| {
+            item.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)
+                .ok()
+                .and_then(|v| windows::Win32::System::Com::StructuredStorage::PropVariantToGUID(&v).ok())
+                .is_some_and(|g| g == MFMediaType_Audio)
+        })
+        .collect();
+    // Not told: Clips' files have the picture first, then the sound tracks.
+    if audio.is_empty() && n > 1 {
+        audio = (1..n).collect();
+    }
+    let pick = if listen < audio.len() { listen } else { 0 };
+    for (k, i) in audio.into_iter().enumerate() {
+        let _ = item.SetStreamSelection(i, k == pick);
     }
 }
 
@@ -527,7 +578,12 @@ impl Clips {
                 self.say("Couldn't play this clip");
                 return;
             }
+            if let Some(item) = &item {
+                choose_sound(item, self.listen);
+            }
             let _ = mf.SetMediaItem(item.as_ref());
+            let _ = mf.SetVolume(self.volume);
+            let _ = mf.SetMute(self.muted);
             if at > 0.0 {
                 let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((at * 1e7) as i64));
             }
@@ -542,6 +598,8 @@ impl Clips {
 
     fn edit(&mut self, clip: Clip) {
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
+        self.listen = 0;
+        self.keep = vec![true; clip.side.audio_tracks.len()];
         self.pieces = vec![(clip.path.clone(), 0.0)];
         self.session = None;
         self.open = Some(clip);
@@ -573,6 +631,8 @@ impl Clips {
             bytes: s.bytes(),
         });
         self.session = Some((dir, s, first));
+        self.listen = 0;
+        self.keep = vec![true];
         self.pos = 0.0;
         self.sel = (0.0, None);
         self.renaming = None;
@@ -610,8 +670,120 @@ impl Clips {
         self.playing = !self.playing;
     }
 
+    /// The clip's sound tracks' names (as many as it has; "Sound" for one with no names kept).
+    fn track_names(&self) -> Vec<String> {
+        let names = self.open.as_ref().map(|c| c.side.audio_tracks.clone()).unwrap_or_default();
+        if names.is_empty() {
+            vec!["Sound".into()]
+        } else {
+            names
+        }
+    }
+
+    /// Plays on from where it is with the sound chosen now (a track is picked
+    /// when the clip is loaded).
+    fn reload(&mut self) {
+        let (was, at) = (self.playing, self.pos);
+        self.load(at);
+        if !was && self.playing {
+            self.toggle();
+        }
+        self.pos = at;
+    }
+
+    /// The Sound menu: the track to hear, how loud, and which tracks a saved
+    /// or cut clip keeps (the Mix is made again from those kept).
+    fn sound_menu(&mut self) {
+        use crate::menu::{check, item, sub, Entry};
+        let names = self.track_names();
+        if self.keep.len() != names.len() {
+            self.keep = vec![true; names.len()];
+        }
+        const HEAR: usize = 1;
+        const MUTE: usize = 100;
+        const VOL: usize = 200;
+        const KEEP: usize = 300;
+        let mut entries = vec![Entry::Header("Listen to".into())];
+        for (i, n) in names.iter().enumerate() {
+            entries.push(check(HEAR + i, n.as_str(), self.listen == i));
+        }
+        entries.push(Entry::Separator);
+        let levels = [100, 75, 50, 25];
+        let now = (self.volume * 100.0).round() as u32;
+        entries.push(sub(
+            format!("Volume \u{00B7} {now}%"),
+            levels.iter().enumerate().map(|(k, v)| check(VOL + k, format!("{v}%"), now == *v)).collect(),
+        ));
+        entries.push(check(MUTE, "Mute", self.muted));
+        // A timeline's one track (the Mix) is always kept.
+        if self.session.is_none() && names.len() > 1 {
+            entries.push(Entry::Separator);
+            entries.push(Entry::Header("Keep when saving or cutting".into()));
+            for (i, n) in names.iter().enumerate() {
+                entries.push(check(KEEP + i, n.as_str(), self.keep[i]));
+            }
+            if self.keep.iter().any(|k| !*k) {
+                entries.push(item(KEEP + 99, "Keep them all"));
+            }
+        }
+        let picked = crate::menu::show(self.hwnd, entries, crate::menu::Place::Cursor);
+        match picked {
+            0 => {}
+            MUTE => {
+                self.muted = !self.muted;
+                if let Some(mf) = &self.mf {
+                    unsafe {
+                        let _ = mf.SetMute(self.muted);
+                    }
+                }
+            }
+            p if p >= KEEP + 99 => {
+                self.keep.iter_mut().for_each(|k| *k = true);
+                self.say("Every sound track is kept");
+            }
+            p if p >= KEEP => {
+                let i = p - KEEP;
+                if let Some(k) = self.keep.get_mut(i) {
+                    *k = !*k;
+                    let what = if *k { "kept" } else { "left out" };
+                    let mix = if !*k && crate::clips::remix(&names, &self.keep) {
+                        " (the Mix is made again without it)"
+                    } else {
+                        ""
+                    };
+                    self.say(format!("{} {what} when saving{mix}", names[i]));
+                }
+            }
+            p if p >= VOL => {
+                if let Some(v) = levels.get(p - VOL) {
+                    self.volume = *v as f32 / 100.0;
+                    self.muted = false;
+                    if let Some(mf) = &self.mf {
+                        unsafe {
+                            let _ = mf.SetVolume(self.volume);
+                            let _ = mf.SetMute(false);
+                        }
+                    }
+                }
+            }
+            p if p >= HEAR => {
+                let i = p - HEAR;
+                if i != self.listen && i < names.len() {
+                    self.listen = i;
+                    self.reload();
+                    self.say(format!("Listening to {}", names[i]));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn seek(&mut self, secs: f64) {
         let s = secs.clamp(0.0, self.len.max(0.0));
+        self.last_seek = Instant::now();
+        if self.drag.is_none() {
+            self.anim.head_jump = Some(Instant::now());
+        }
         let i = self.pieces.iter().rposition(|(_, st)| *st <= s + 0.001).unwrap_or(0);
         // Another piece of a timeline: that one, played or paused as this was.
         if i != self.piece || self.mf.is_none() {
@@ -629,6 +801,19 @@ impl Clips {
             let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(((s - start) * 1e7) as i64));
         }
         self.pos = s;
+    }
+
+    /// Dragging along the timeline: the playhead follows the pointer at once,
+    /// the picture as fast as the player can keep up (see `SCRUB_GAP`).
+    fn scrub_to(&mut self, secs: f64) {
+        let s = secs.clamp(0.0, self.len.max(0.0));
+        self.pos = s;
+        if self.last_seek.elapsed() >= SCRUB_GAP {
+            self.scrub = None;
+            self.seek(s);
+        } else {
+            self.scrub = Some(s);
+        }
     }
 
     /// The bookmarks were changed in the editor: kept with the clip, or the session.
@@ -697,8 +882,10 @@ impl Clips {
             self.say("Pick at least a second to keep");
             return;
         }
-        if !in_place && self.session.is_none() && from <= 0.5 && to >= self.len - 0.5 {
-            self.say("That's the whole clip: move the start or end first");
+        // The whole clip again is only worth it with some of its sound left out.
+        let all_sound = self.keep.iter().all(|k| *k);
+        if !in_place && self.session.is_none() && all_sound && from <= 0.5 && to >= self.len - 0.5 {
+            self.say("That's the whole clip: move the start or end, or leave out a sound track");
             return;
         }
         if in_place && self.session.is_some() {
@@ -711,6 +898,7 @@ impl Clips {
         // From a timeline: a new clip in the game's folder, joined from its pieces.
         let from_session = self.session.as_ref().map(|(_, s, _)| (s.clone(), self.pieces.clone()));
         let root = self.root.clone();
+        let keep = self.keep.clone();
         self.say(if in_place { "Cutting\u{2026}" } else { "Saving\u{2026}" });
         let hwnd = self.hwnd.0 as isize;
         crate::named("clips cut", move || {
@@ -723,7 +911,7 @@ impl Clips {
             let owner = HWND(hwnd as *mut _);
             let done: Done = if let Some((s, pieces)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
-                match crate::clips::join(&pieces, &dst, from, to) {
+                match crate::clips::join(&pieces, &dst, from, to, &[], &[]) {
                     Ok((real, len)) => {
                         let side = Side {
                             game: s.game.clone(),
@@ -741,12 +929,12 @@ impl Clips {
                     }
                 }
             } else if in_place {
-                crate::clips::trim_in_place(owner, &clip.path, from, to)
+                crate::clips::trim_in_place(owner, &clip.path, from, to, &keep)
                     .map(|len| (clip.path.clone(), len, true))
                     .map_err(|e| e.message())
             } else {
                 let dst = crate::clips::beside(&clip.path, "cut");
-                match crate::clips::cut(&clip.path, &dst, from, to) {
+                match crate::clips::cut(&clip.path, &dst, from, to, &keep) {
                     Ok((_, len)) => Ok((dst, len, false)),
                     Err(e) => {
                         let _ = std::fs::remove_file(&dst);
@@ -1197,6 +1385,13 @@ impl Clips {
                 let tracks = clip.side.audio_tracks.len();
                 if tracks > 1 {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
+                    let out = self.keep.iter().filter(|k| !**k).count();
+                    if out > 0 {
+                        sub = format!("{sub}, {out} left out when saving");
+                    }
+                    if let Some(n) = clip.side.audio_tracks.get(self.listen).filter(|_| self.listen > 0) {
+                        sub = format!("{sub} \u{00B7} hearing {n}");
+                    }
                 }
                 p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
             }
@@ -1246,7 +1441,13 @@ impl Clips {
         };
         follow(&mut an.a, to_a, drag == Some(Drag::Start));
         follow(&mut an.b, to_b, drag == Some(Drag::End));
-        follow(&mut an.head, to_head, drag.is_some());
+        // Playing, the playhead keeps step with the picture; it only glides
+        // for a moment after a jump.
+        if an.head_jump.is_some_and(|t| t.elapsed().as_secs_f32() >= HEAD_GLIDE) {
+            an.head_jump = None;
+        }
+        let live = self.playing && an.head_jump.is_none();
+        follow(&mut an.head, to_head, drag.is_some() || live);
         let (a, b, hx) = (an.a.value, an.b.value, an.head.value);
         p.rrect(tx, ty, tw, th, 6.0, st.wash(0.10));
         p.rrect(a, ty, (b - a).max(0.0), th, 6.0, st.accent.alpha(0.32));
@@ -1309,6 +1510,10 @@ impl Clips {
         kit.round(p, f, x + 16.0, by + 16.0, 16.0, 0xE76B, Look::Plain, PREV_MARK);
         kit.round(p, f, x + 52.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
         x += 80.0;
+        // The sound: which track, how loud, which to keep.
+        let speaker = if self.muted { 0xE74F } else { 0xE767 };
+        kit.button(p, f, x, by, 104.0, 32.0, "Sound", Some(speaker), Look::Soft, SOUND);
+        x += 112.0;
         let save_x = w - 24.0 - 2.0 * 150.0 - 8.0;
         if self.session.is_none() {
             kit.button(p, f, save_x, by, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
@@ -1382,6 +1587,7 @@ impl App for Clips {
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             REFRESH => self.refresh(),
             PLAY => self.toggle(),
+            SOUND => self.sound_menu(),
             SET_START => self.sel.0 = self.pos.min(self.sel_end() - 1.0).max(0.0),
             SET_END => self.sel.1 = Some(self.pos.max(self.sel.0 + 1.0).min(self.len)),
             WHOLE => self.sel = (0.0, None),
@@ -1449,6 +1655,13 @@ impl App for Clips {
                 } else {
                     Drag::Head
                 });
+                // Held still while it's dragged, so each place shows at once;
+                // it plays on when let go.
+                self.resume = self.playing;
+                if self.playing {
+                    self.toggle();
+                }
+                self.last_seek = Instant::now() - SCRUB_GAP;
                 self.mouse(Mouse::Move, x, y, ctx);
                 true
             }
@@ -1474,10 +1687,22 @@ impl App for Clips {
                     Drag::Head => {}
                 }
                 // The picture follows (a handle shows the frame it's on).
-                self.seek(t);
+                self.scrub_to(t);
                 true
             }
-            Mouse::Up => self.drag.take().is_some(),
+            Mouse::Up => {
+                if self.drag.take().is_none() {
+                    return false;
+                }
+                // The last place it was dragged to, then on playing if it was.
+                if let Some(t) = self.scrub.take() {
+                    self.seek(t);
+                }
+                if std::mem::take(&mut self.resume) && !self.playing {
+                    self.toggle();
+                }
+                true
+            }
             // Right-click on a bookmark takes it away.
             Mouse::RightDown if on_track => {
                 let near = self.marks().into_iter().find(|&m| (x_of(m) - x).abs() <= 6.0);
@@ -1510,15 +1735,25 @@ impl App for Clips {
         self.hover_h.take().is_some()
     }
 
+    fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+        // In the editor, once it has come in, only the panel under the
+        // picture moves (the playhead, the handles, what just happened).
+        if self.settings.is_some() || self.open.is_none() || !self.anim.scene.settled() {
+            return None;
+        }
+        Some((0.0, h - PANEL - 8.0, w, PANEL + 8.0))
+    }
+
     fn tick_ms(&self) -> u32 {
         if let Some(s) = &self.settings {
-            return if s.busy() { 16 } else { 0 };
+            return if s.busy() { FRAME } else { 0 };
         }
-        // Frames while something moves; otherwise only what the page needs.
-        if self.anim.busy() {
-            16
+        // Every frame while something moves (the playhead too, while it
+        // plays); otherwise only what the page needs.
+        if self.anim.busy() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+            FRAME
         } else if self.open.is_some() {
-            80
+            250
         } else if self.status.is_some() {
             500
         } else {
@@ -1538,6 +1773,13 @@ impl App for Clips {
         if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 6) && !self.busy {
             self.status = None;
             return true;
+        }
+        // The picture catches up with a drag along the timeline.
+        if let Some(t) = self.scrub {
+            if self.last_seek.elapsed() >= SCRUB_GAP {
+                self.scrub = None;
+                self.seek(t);
+            }
         }
         let Some(mf) = self.mf.clone() else { return animated || self.status.is_some() };
         let before = (self.len, self.pos);
@@ -1774,6 +2016,13 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
             anim: Anim::new(),
             hover_h: None,
+            listen: 0,
+            volume: 1.0,
+            muted: false,
+            keep: Vec::new(),
+            scrub: None,
+            last_seek: Instant::now(),
+            resume: false,
             settings: None,
         };
         app.refresh();

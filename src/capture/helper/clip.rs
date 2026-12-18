@@ -119,7 +119,7 @@ pub(super) unsafe fn video_type(f: &Format) -> Result<IMFMediaType> {
     Ok(t)
 }
 
-pub(super) unsafe fn audio_types() -> Result<(IMFMediaType, IMFMediaType)> {
+pub(crate) unsafe fn audio_types() -> Result<(IMFMediaType, IMFMediaType)> {
     let out = MFCreateMediaType()?;
     out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
