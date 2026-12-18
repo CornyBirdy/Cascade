@@ -274,12 +274,26 @@ impl Drop for Event {
 /// What process `pid` and the ones it started play, whatever the output
 /// (Windows 10 2004 and later). Asked for as 48 kHz stereo floats.
 pub(crate) unsafe fn app_client(pid: u32) -> Result<(IAudioClient, Format, Event)> {
+    process_client(pid, false)
+}
+
+/// Everything the PC plays except process `pid` and what it started (what
+/// `app_client` hears of it, left out instead).
+pub(crate) unsafe fn all_but_client(pid: u32) -> Result<(IAudioClient, Format, Event)> {
+    process_client(pid, true)
+}
+
+unsafe fn process_client(pid: u32, exclude: bool) -> Result<(IAudioClient, Format, Event)> {
     let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
         Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
             ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                 TargetProcessId: pid,
-                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                ProcessLoopbackMode: if exclude {
+                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+                } else {
+                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+                },
             },
         },
     };

@@ -684,6 +684,7 @@ pub fn run() -> Result<()> {
         let preview_hwnd = create_window(class, instance, WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)?;
         let launcher_hwnd = create_window(class, instance, WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)?;
         msg::set_target(hwnd);
+        crate::helper::mark_main(hwnd);
         backdrop::register(instance);
         mouseedge::register(instance);
         // Blur panels: up to three taskbar islands, plus the launcher.
@@ -3646,15 +3647,29 @@ impl App {
     fn on_capture(&mut self, e: crate::capture::Event, game: String) {
         use crate::capture::Event;
         self.capture.on_event(&e);
+        // The sound cue, whatever the pop-ups are set to (a problem none asked
+        // for waits for Quiet hours to end, as its pop-up would).
+        if let Some(cue) = crate::capture::cue::of(&e).filter(|&c| c != crate::capture::cue::Cue::Problem || !self.quiet()) {
+            self.cue(cue);
+        }
         let popups = self.cfg.clips.popups.clone();
         if popups == "none" {
             return;
         }
+        // Two games open: which one a clip is of, and which is on hold.
+        let held = self.capture.held_game().map(str::to_string);
+        let of = |what: &str| match &held {
+            Some(_) => format!("{what} of {game}"),
+            None => what.to_string(),
+        };
         let note = match e {
             Event::Started { .. } if popups == "all" && self.cfg.clips.background() => {
                 let ready = crate::capture::settings::show_secs(self.cfg.clips.seconds);
                 let what = if self.cfg.clips.target == "everything" { "your screen".to_string() } else { game.clone() };
-                let text = format!("Recording {what} \u{2014} {ready} ready to save");
+                let text = match &held {
+                    Some(h) => format!("Recording {what} \u{2014} {h} on hold"),
+                    None => format!("Recording {what} \u{2014} {ready} ready to save"),
+                };
                 // Not something just asked for: it waits for Quiet hours to end.
                 if self.quiet() {
                     self.hold_line(format!("Recording {game}"));
@@ -3671,7 +3686,19 @@ impl App {
                 CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
             }
             Event::Saved { secs, path } => {
-                CapNote { kind: CapKind::Saved, text: format!("Clip saved \u{2014} {}", hms(secs)), path: Some(path), hot: false, ms: 4000 }
+                CapNote { kind: CapKind::Saved, text: format!("{} saved \u{2014} {}", of("Clip"), hms(secs)), path: Some(path), hot: false, ms: 4000 }
+            }
+            // The game on hold came back to the front (two games open).
+            Event::Back { held } if popups == "all" => {
+                let text = match held {
+                    Some(h) => format!("Recording {game} again \u{2014} {h} on hold"),
+                    None => format!("Recording {game} again"),
+                };
+                if self.quiet() {
+                    self.hold_line(format!("Recording {game}"));
+                    return;
+                }
+                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
             }
             Event::Recording => {
                 let text = format!("Recording \u{2014} {} again to stop", self.cfg.clips.record_key);
@@ -3679,7 +3706,7 @@ impl App {
             }
             Event::Recorded { secs, path } => CapNote {
                 kind: CapKind::Saved,
-                text: format!("Recording saved \u{2014} {}", hms(secs)),
+                text: format!("{} saved \u{2014} {}", of("Recording"), hms(secs)),
                 path: Some(path),
                 hot: false,
                 ms: 4500,
@@ -3687,7 +3714,9 @@ impl App {
             Event::Marked if popups == "all" || popups == "clips" => {
                 CapNote { kind: CapKind::Marked, text: "Bookmark added".into(), path: None, hot: false, ms: 1800 }
             }
-            Event::Problem(text) => CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 8000 },
+            Event::Problem(text) | Event::Notice(text) => {
+                CapNote { kind: CapKind::Problem, text, path: None, hot: false, ms: 8000 }
+            }
             _ => return,
         };
         self.cap_note = Some(note);
@@ -3701,6 +3730,13 @@ impl App {
             self.notch_backdrop.restack(self.hwnd);
         }
         self.show_peek(PeekKind::Capture);
+    }
+
+    /// Plays a game clips sound cue, if they're on.
+    fn cue(&self, cue: crate::capture::cue::Cue) {
+        if self.cfg.clips.cues {
+            crate::capture::cue::play(cue, self.cfg.clips.cue_volume);
+        }
     }
 
     /// The "record this window" key: the window in front is recorded from now
@@ -3728,6 +3764,11 @@ impl App {
             This::Already(name) => (CapKind::Recording, format!("Already recording {name}")),
             This::Nothing => (CapKind::Problem, "Bring a game's window to the front, then press it again".to_string()),
         };
+        match kind {
+            CapKind::Problem => self.cue(crate::capture::cue::Cue::Problem),
+            _ if text.starts_with("Already") => {}
+            _ => self.cue(crate::capture::cue::Cue::RecordStart),
+        }
         self.cap_note = Some(CapNote { kind, text, path: None, hot: false, ms: 3000 });
         self.pkg_from = None;
         self.cap_peek = true;

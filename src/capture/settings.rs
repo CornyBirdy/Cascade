@@ -50,6 +50,16 @@ pub struct Settings {
     pub exclude: String,
     /// `clips_mic`: the microphone as a track of its own.
     pub mic: bool,
+    /// `clips_mic_device`: which microphone, by its Windows endpoint id
+    /// (empty: whichever is the default; one that's gone falls back to it).
+    pub mic_device: String,
+    /// `clips_mic_gain`: the microphone's loudness in the clip, in percent (100: as it is).
+    pub mic_gain: u32,
+    /// `clips_cues`: short sounds for what clips do (saved, recording
+    /// started or stopped, bookmark, problem). Played by Cascade, not recorded.
+    pub cues: bool,
+    /// `clips_cue_volume`: how loud they are, 0 to 100.
+    pub cue_volume: u32,
     /// `clips_launchers`: games installed by Steam, Epic and the like count as games.
     pub launchers: bool,
     /// `clips_games`: more programs to treat as games (exe names, comma-separated).
@@ -88,6 +98,10 @@ impl Default for Settings {
             include: String::new(),
             exclude: String::new(),
             mic: false,
+            mic_device: String::new(),
+            mic_gain: 100,
+            cues: true,
+            cue_volume: 60,
             launchers: true,
             games: String::new(),
             blocked: String::new(),
@@ -146,6 +160,10 @@ impl Settings {
             "clips_audio_include" => self.include = v.to_string(),
             "clips_audio_exclude" => self.exclude = v.to_string(),
             "clips_mic" => self.mic = parse_bool(v).unwrap_or(self.mic),
+            "clips_mic_device" => self.mic_device = v.to_string(),
+            "clips_mic_gain" => self.mic_gain = num(MIN_GAIN as f32, MAX_GAIN as f32).unwrap_or(self.mic_gain),
+            "clips_cues" => self.cues = parse_bool(v).unwrap_or(self.cues),
+            "clips_cue_volume" => self.cue_volume = num(0.0, 100.0).unwrap_or(self.cue_volume),
             "clips_launchers" => self.launchers = parse_bool(v).unwrap_or(self.launchers),
             "clips_games" => self.games = v.to_string(),
             "clips_blocked" => self.blocked = v.to_string(),
@@ -180,6 +198,10 @@ impl Settings {
             "clips_audio_include" => self.include.clone(),
             "clips_audio_exclude" => self.exclude.clone(),
             "clips_mic" => self.mic.to_string(),
+            "clips_mic_device" => self.mic_device.clone(),
+            "clips_mic_gain" => self.mic_gain.to_string(),
+            "clips_cues" => self.cues.to_string(),
+            "clips_cue_volume" => self.cue_volume.to_string(),
             "clips_launchers" => self.launchers.to_string(),
             "clips_games" => self.games.clone(),
             "clips_blocked" => self.blocked.clone(),
@@ -248,10 +270,83 @@ impl Settings {
     }
 }
 
+/// What the memory buffer takes a second for each sound track: 48 kHz, 16-bit stereo.
+const PCM_BYTES: f64 = 48_000.0 * 4.0;
+/// What a second of the timeline's sound takes on disk (AAC at 192 kbit/s).
+const AAC_BYTES: f64 = 24_000.0;
+
+impl Settings {
+    /// The picture as it'll be recorded from a `sw`×`sh` screen: (width,
+    /// height, fps, bytes a second of video), for the quality set now.
+    pub fn picture(&self, sw: u32, sh: u32) -> (u32, u32, u32, f64) {
+        let e = self.effective();
+        let (w, h) = crate::capture::helper::out_size(sw, sh, &e.resolution);
+        (w, h, e.fps.clamp(24, 144), e.bitrate(w, h, &e.codec) as f64 / 8.0)
+    }
+
+    /// How the quality reads in a sentence: "Balanced (1920\u{00D7}1080 at 60 fps)".
+    pub fn picture_label(&self, sw: u32, sh: u32) -> String {
+        let (w, h, fps, _) = self.picture(sw, sh);
+        let name = match self.preset.as_str() {
+            "low" => "Low",
+            "balanced" => "Balanced",
+            "high" => "High",
+            "ultra" => "Ultra",
+            _ => "your custom quality",
+        };
+        format!("{name} ({w}\u{00D7}{h} at {fps} fps)")
+    }
+
+    /// How many sound tracks are likely kept at once (the game, the
+    /// microphone, and the other apps heard; a guess to size the memory by).
+    fn tracks(&self) -> f64 {
+        1.0 + if self.mic { 1.0 } else { 0.0 } + if self.audio == "all" { 1.0 } else { 0.0 }
+    }
+
+    /// About how many seconds `ram_mb` of memory keeps (the picture and the sound).
+    pub fn memory_holds(&self, sw: u32, sh: u32) -> f64 {
+        let per_s = self.picture(sw, sh).3 + self.tracks() * PCM_BYTES;
+        self.ram_mb as f64 * 1024.0 * 1024.0 / per_s
+    }
+
+    /// About how many seconds `timeline_gb` of disk keeps.
+    pub fn disk_holds(&self, sw: u32, sh: u32) -> f64 {
+        let per_s = self.picture(sw, sh).3 + AAC_BYTES;
+        self.timeline_gb as f64 * 1024.0 * 1024.0 * 1024.0 / per_s
+    }
+
+    /// About how many bytes `secs` of timeline take on disk.
+    pub fn disk_for(&self, secs: f64, sw: u32, sh: u32) -> f64 {
+        (self.picture(sw, sh).3 + AAC_BYTES) * secs
+    }
+}
+
+/// A length for an estimate: "45 s", "13 min", "2 h 5 min", "3 days".
+pub fn about_len(secs: f64) -> String {
+    let secs = secs.max(0.0);
+    if secs < 120.0 {
+        return format!("{} s", ((secs / 5.0).round() as u32 * 5).max(5));
+    }
+    if secs < 3600.0 {
+        return format!("{} min", (secs / 60.0).round() as u32);
+    }
+    if secs < 2.0 * 86_400.0 {
+        let m = (secs / 300.0).round() as u32 * 5;
+        return match (m / 60, m % 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        };
+    }
+    format!("{} days", (secs / 86_400.0).round() as u32)
+}
+
 /// Shortest and longest `clips_seconds` (the replay buffer is kept in
 /// memory, so long ones also need `clips_ram_mb`).
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 1800;
+/// Quietest and loudest `clips_mic_gain`, in percent.
+pub const MIN_GAIN: u32 = 25;
+pub const MAX_GAIN: u32 = 400;
 /// Shortest and longest `clips_timeline_seconds` (5 minutes to a day).
 pub const MIN_TIMELINE: u32 = 300;
 pub const MAX_TIMELINE: u32 = 86_400;
@@ -381,6 +476,33 @@ mod tests {
         // 1080p60 balanced HEVC: about 21 Mbps; H.264 about 30.
         assert_eq!(s.bitrate(1920, 1080, "h264") / 1_000_000, 29);
         assert!(s.bitrate(1920, 1080, "hevc") < s.bitrate(1920, 1080, "h264"));
+    }
+
+    #[test]
+    fn spaces_hold_a_length() {
+        let s = Settings::default();
+        // Balanced 1080p60 HEVC: about 2.6 MB/s of video, so 1 GB of memory
+        // (with two sound tracks at 0.19 MB/s each) holds about 6 minutes.
+        let m = s.memory_holds(1920, 1080);
+        assert!((300.0..420.0).contains(&m), "{m}");
+        // 20 GB of disk at the same: about 2 h 15 min.
+        let d = s.disk_holds(1920, 1080);
+        assert!((7500.0..8500.0).contains(&d), "{d}");
+        // A better picture holds less; double the space holds twice as much.
+        let hi = Settings { preset: "ultra".into(), ..Default::default() };
+        assert!(hi.memory_holds(2560, 1440) < m);
+        let big = Settings { ram_mb: 2048, ..Default::default() };
+        assert!((big.memory_holds(1920, 1080) / m - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn lengths_read_plainly() {
+        assert_eq!(about_len(3.0), "5 s");
+        assert_eq!(about_len(47.0), "45 s");
+        assert_eq!(about_len(400.0), "7 min");
+        assert_eq!(about_len(7600.0), "2 h 5 min");
+        assert_eq!(about_len(7200.0), "2 h");
+        assert_eq!(about_len(400_000.0), "5 days");
     }
 
     #[test]

@@ -19,7 +19,7 @@ use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::MediaFoundation::*;
 
 use super::clip::{audio_types, bytes_of, clip_path, lay_out, mix, side_file, video_type};
-use super::{now, say, Chunk, Format, Packet, Shared, RATE, SECOND};
+use super::{say, Chunk, Format, Packet, Shared, RATE, SECOND};
 use crate::config;
 
 /// How far behind now the sound is written (it arrives a little late).
@@ -209,7 +209,7 @@ fn write(shared: &Shared, stop: &AtomicBool) -> Result<(PathBuf, f32)> {
     loop {
         let last = stop.load(Ordering::Acquire) || shared.stop.load(Ordering::Acquire);
         w.video(&fresh(shared, w.written))?;
-        let upto = if last { w.end } else { now() - SOUND_LAG };
+        let upto = if last { w.end } else { shared.clock() - SOUND_LAG };
         w.sound(shared, upto, last)?;
         if last {
             break;

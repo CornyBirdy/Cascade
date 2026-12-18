@@ -13,7 +13,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use crate::gfx::{Color, Fonts, Gfx, Painter};
@@ -146,6 +146,14 @@ fn styled() -> bool {
 type MicaPic = (RECT, bool, u32, u32, Vec<u8>);
 static MICA: Mutex<Option<MicaPic>> = Mutex::new(None);
 static MICA_BUSY: AtomicBool = AtomicBool::new(false);
+/// Bumped with each new picture in `MICA`.
+static MICA_VER: AtomicU32 = AtomicU32::new(0);
+/// `MICA`'s picture as a bitmap, and what it was made for: (render target,
+/// its generation, `MICA_VER`).
+type MicaBitmap = ((usize, u32, u32), windows::Win32::Graphics::Direct2D::ID2D1Bitmap);
+thread_local! {
+    static MICA_BMP: std::cell::RefCell<Option<MicaBitmap>> = const { std::cell::RefCell::new(None) };
+}
 
 /// The wallpaper of `screen`, a sixteenth of its size, blurred, and mostly
 /// grey as Mica is (less so for Liquid Glass).
@@ -213,7 +221,21 @@ pub fn backdrop(p: &Painter, hwnd: HWND, w: f32, h: f32) {
     let mica = MICA.lock().unwrap_or_else(|e| e.into_inner());
     match mica.as_ref() {
         Some((at, glass, bw, bh, px)) if *at == screen && *glass == s.glass => {
-            if let Some(bmp) = p.bitmap(*bw, *bh, px) {
+            // The picture's bitmap is made once (per picture and render
+            // target), not every frame.
+            let made = (p.target_id(), p.generation(), MICA_VER.load(Ordering::Acquire));
+            let bmp = MICA_BMP.with(|c| {
+                let mut c = c.borrow_mut();
+                match c.as_ref() {
+                    Some((at, b)) if *at == made => Some(b.clone()),
+                    _ => {
+                        let b = p.bitmap(*bw, *bh, px)?;
+                        *c = Some((made, b.clone()));
+                        Some(b)
+                    }
+                }
+            });
+            if let Some(bmp) = bmp {
                 let mut origin = POINT::default();
                 unsafe {
                     let _ = ClientToScreen(hwnd, &mut origin);
@@ -236,6 +258,7 @@ pub fn backdrop(p: &Painter, hwnd: HWND, w: f32, h: f32) {
                 std::thread::spawn(move || {
                     let made = mica_picture(screen, glass);
                     *MICA.lock().unwrap_or_else(|e| e.into_inner()) = made;
+                    MICA_VER.fetch_add(1, Ordering::AcqRel);
                     MICA_BUSY.store(false, Ordering::Release);
                     unsafe {
                         let _ = InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
