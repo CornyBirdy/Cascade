@@ -68,6 +68,9 @@ pub enum Event {
     Marked,
     /// Something went wrong (said as a sentence).
     Problem(String),
+    /// Cascade's own word on why nothing happened (said like a problem, but
+    /// not one of the helper's: it doesn't count against the run).
+    Notice(String),
     /// The helper (`Running::id`) ended.
     Stopped(u32),
 }
@@ -168,6 +171,9 @@ pub struct Watch {
     runs: u32,
     /// The app in front last told to a whole-screen helper.
     told: String,
+    /// The last problem the helper said, and the run that said it, so the
+    /// clip key can say why nothing's recording (whole screen).
+    problem: Option<(u32, String)>,
 }
 
 /// The window covers most of its screen (a game's own launcher or settings
@@ -201,6 +207,7 @@ impl Watch {
             this_key: false,
             runs: 0,
             told: String::new(),
+            problem: None,
         }
     }
 
@@ -241,9 +248,16 @@ impl Watch {
             // New settings take effect from the next game (or this one, the next
             // time it comes to the front).
             self.stop();
+            self.failed = None;
+            self.problem = None;
             if self.everything() {
                 self.start(0, HWND::default(), "Desktop");
             }
+        }
+        // The whole screen: the keys are taken for as long as clips are on,
+        // so one pressed while the helper isn't running says why, not nothing.
+        if self.everything() {
+            self.register_keys();
         }
         let (games, s) = (self.games.clone(), s.clone());
         crate::named("clips games", move || {
@@ -400,6 +414,14 @@ impl Watch {
 
     /// A shortcut was pressed.
     pub fn on_hotkey(&mut self, a: Action) {
+        if a != Action::This && !self.alive() {
+            // Taken while nothing records only for the whole screen; otherwise
+            // the helper has just ended and the key is about to be let go of.
+            if self.everything() {
+                self.not_recording(a);
+            }
+            return;
+        }
         match a {
             Action::Clip => self.tell("clip"),
             Action::Record => self.tell("record"),
@@ -410,6 +432,36 @@ impl Watch {
     }
 
 
+    /// The helper is running now.
+    fn alive(&mut self) -> bool {
+        self.running.as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None)))
+    }
+
+    /// A clip, recording or bookmark key pressed with nothing recording (whole
+    /// screen only: otherwise the keys are let go of when the helper ends).
+    /// Says so in the notch, with why, and tries again unless it just failed.
+    fn not_recording(&mut self, a: Action) {
+        let what = match a {
+            Action::Clip => "No clip saved",
+            Action::Record => "Recording didn't start",
+            _ => "No bookmark added",
+        };
+        let failed_lately = self.failed.is_some_and(|(p, t)| p == 0 && t.elapsed().as_secs() < 300);
+        let why = self.problem.as_ref().map(|(_, p)| p.clone());
+        let text = match (why, failed_lately) {
+            (Some(why), true) => format!("{what}. {why}"),
+            (None, true) => format!("{what}: your screen isn't being recorded"),
+            (_, false) => format!("{what}: your screen wasn't being recorded. Starting again"),
+        };
+        config::log(&format!("capture: {a:?} key pressed with nothing recording"));
+        post(Event::Notice(text), "");
+        if !failed_lately {
+            self.stop();
+            self.start(0, HWND::default(), "Desktop");
+            self.register_keys();
+        }
+    }
+
     /// The helper ended or said something.
     pub fn on_event(&mut self, e: &Event) {
         match e {
@@ -419,16 +471,35 @@ impl Watch {
                     let _ = r.child.wait();
                 }
                 self.recording = false;
-                self.unregister_keys();
+                if !self.everything() {
+                    self.unregister_keys();
+                    return;
+                }
+                // The whole screen is meant to record all the time: an end
+                // nobody asked for (no problem said: it crashed) is told, and
+                // it starts again, unless it's failing over and over.
+                let said = self.problem.as_ref().is_some_and(|(run, _)| run == id);
+                if !said {
+                    config::log("capture: the whole-screen helper ended by itself");
+                    self.problem = Some((*id, "the recorder stopped by itself".into()));
+                    let again = !self.failed.is_some_and(|(p, t)| p == 0 && t.elapsed().as_secs() < 300);
+                    if again {
+                        self.failed = Some((0, Instant::now()));
+                        self.start(0, HWND::default(), "Desktop");
+                    } else {
+                        post(Event::Notice("Clips stopped recording your screen".into()), "");
+                    }
+                }
             }
             Event::Recording => self.recording = true,
             Event::Recorded { .. } => self.recording = false,
-            Event::Problem(_) => {
+            Event::Problem(text) => {
                 if let Some(r) = &self.running {
                     // A game that can't be recorded at all isn't tried again for a while.
                     if r.since.elapsed().as_secs() < 15 {
                         self.failed = Some((r.pid, Instant::now()));
                     }
+                    self.problem = Some((r.id, text.clone()));
                 }
             }
             _ => {}
