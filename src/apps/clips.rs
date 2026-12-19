@@ -1384,7 +1384,7 @@ impl Clips {
     fn draw_header(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
         let st = super::style();
         p.text("Clips", &f.title, 24.0, 10.0, 300.0, 30.0, Align::Left, st.ink(0.95));
-        kit.button(p, f, w - 224.0, 16.0, 136.0, 32.0, "Open folder", Some(0xE838), Look::Soft, OPEN_FOLDER);
+        kit.button(p, f, w - 224.0, 16.0, 136.0, 32.0, "Open folder", Some(0xE838), Look::Key, OPEN_FOLDER);
         kit.round(p, f, w - 68.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Game clips' settings.
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE713, Look::Plain, SETTINGS);
@@ -1793,7 +1793,7 @@ impl Clips {
             }
         }
         let label = if self.renaming.is_some() { "Save name" } else { "Rename" };
-        kit.button(p, f, w - 24.0 - 3.0 * 128.0 - 16.0, 16.0, 128.0, 32.0, label, Some(0xE8AC), Look::Soft, RENAME);
+        kit.button(p, f, w - 24.0 - 3.0 * 128.0 - 16.0, 16.0, 128.0, 32.0, label, Some(0xE8AC), Look::Key, RENAME);
         kit.button(
             p,
             f,
@@ -1803,7 +1803,7 @@ impl Clips {
             32.0,
             "Show in folder",
             Some(0xE838),
-            Look::Soft,
+            Look::Key,
             SHOW,
         );
         kit.button(p, f, w - 24.0 - 128.0, 16.0, 128.0, 32.0, "Delete", Some(0xE74D), Look::Danger, DELETE);
