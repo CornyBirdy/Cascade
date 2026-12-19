@@ -6,6 +6,9 @@ Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-19
 
+**Changed**
+- **Clips opens a clip to watch, with an Edit button** (untested on Windows): clicking a clip or a timeline session now opens a simple viewer: the picture, the same timeline with its bookmarks, play, jump between bookmarks, and the volume. Its **Edit** button (or E) brings in the editing tools: the panel grows, the start and end handles fade in on the timeline, and **Start here**, **End here**, **All**, **Bookmark**, **Cut this clip** and **Save as new clip** take over the row, so you can trim the clip or save as many parts of it as you like as new clips. A second row shows the clip's **sound tracks** as chips: click a track's speaker to hear it, click the rest of the chip to keep it or leave it out of what you save (the Mix is made again from the tracks kept). **Done**, the back arrow or Esc goes back to watching. The shortcuts still work: Space, the arrows, M and , . in both; I and O bring in the editing tools and set the start or end; Home goes to the start of the part picked while editing, or the start of the clip while watching.
+
 **Fixed**
 - **Clips' editor lost its controls**: about a second after opening a clip, the bar under the picture (the timeline, Start here, End here, Bookmark, Sound, Save as new clip) went blank, with a second copy of the title and Delete button drawn where it had been. Since apps started painting only the part of the window that changes, anything that slid into place (the editor's header and bar, the gallery's toast) was drawn in the wrong place on those partial frames. They now land where they belong. Clicking where the timeline was still worked, which is why the picture could jump to another moment.
 

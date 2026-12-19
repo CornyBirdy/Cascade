@@ -157,6 +157,8 @@ pub struct Kit {
     hits: Vec<(f32, f32, f32, f32, u32)>,
     pub hover: Option<u32>,
     pub pressed: Option<u32>,
+    /// What's drawn while this is on takes no clicks (a row fading out).
+    quiet: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -178,7 +180,15 @@ pub enum Look {
 
 impl Kit {
     pub fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, id: u32) {
-        self.hits.push((x, y, w, h, id));
+        if !self.quiet {
+            self.hits.push((x, y, w, h, id));
+        }
+    }
+
+    /// While on, the buttons drawn are only pictures: they take no clicks
+    /// (one row fading out as another comes in over it).
+    pub fn quiet(&mut self, on: bool) {
+        self.quiet = on;
     }
 
     pub fn at(&self, x: f32, y: f32) -> Option<u32> {
@@ -347,6 +357,7 @@ fn paint(hwnd: HWND) {
     let painted = with(|host| {
         let Some(mut gfx) = host.gfx.take() else { return };
         host.kit.hits.clear();
+        host.kit.quiet = false;
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
