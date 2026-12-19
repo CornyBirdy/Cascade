@@ -508,6 +508,7 @@ impl Session {
     }
 
     /// From its first piece to its last's end, in seconds.
+    #[cfg(test)]
     pub fn span(&self) -> (f64, f64) {
         match (self.pieces.first(), self.pieces.last()) {
             (Some(a), Some(b)) => (a.start, b.start + b.len),
