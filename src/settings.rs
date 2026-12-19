@@ -366,7 +366,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_preset" | "clips_quality" | "clips_codec" | "clips_fps" | "clips_resolution" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
-        "clips_timeline" | "clips_timeline_seconds" | "clips_timeline_gb" => "timeline background recording disk storage steam rewind hours",
+        "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage steam rewind hours",
         "pg_packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",

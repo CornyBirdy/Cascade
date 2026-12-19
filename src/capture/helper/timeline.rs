@@ -2,13 +2,16 @@
 //! recording: while a game plays, everything is also written to disk, a
 //! minute at a time, in a session folder of the clips folder's `.timeline`
 //! (see `crate::clips::Session`). The oldest minutes are let go once the
-//! timeline is longer than `clips_timeline_seconds` or bigger than
-//! `clips_timeline_gb`. Clips shows each session to scrub and save from.
+//! timeline is longer than `clips_timeline_seconds`: the length picked is
+//! what's kept, whatever it takes on disk (`clips_timeline_gb` is no longer
+//! a limit). Only if the drive gets nearly full (`ROOM`) do the oldest
+//! minutes go sooner, said once in the notch. Clips shows each session to
+//! scrub and save from.
 //!
 //! The pieces hold the picture as the encoder made it and the sound mixed
 //! (one track, so pieces always line up when a part is saved across them).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -19,6 +22,18 @@ use crate::config;
 
 /// How long each piece is (it ends on the first keyframe after this).
 const PIECE: i64 = 60 * SECOND;
+/// The free space the timeline always leaves on its drive: 10 GB, or a
+/// twentieth of a drive smaller than 200 GB.
+const ROOM: u64 = 10 * 1024 * 1024 * 1024;
+
+/// How many bytes short of `ROOM` the drive `dir` is on (0 when there's room,
+/// or its free space can't be read).
+fn room_short(dir: &Path) -> u64 {
+    match crate::clips::drive_space(dir) {
+        Some((free, total)) => ROOM.min(total / 20).saturating_sub(free),
+        None => 0,
+    }
+}
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -63,7 +78,8 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
     let dir = session_dir(shared);
     let clips = shared.settings.folder();
     let keep = shared.settings.timeline_seconds as f64;
-    let cap = shared.settings.timeline_gb as u64 * 1024 * 1024 * 1024;
+    // Said once a session: the drive filled up, so the timeline is shorter.
+    let mut told_room = false;
     let mut session = Session {
         game: shared.game_name.clone(),
         started: unix_now(),
@@ -106,7 +122,17 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
             session.pieces.push(Piece { file, start, len, bytes });
             save_marks(shared, &mut session, t0);
             session.save(&dir);
-            crate::clips::prune(&clips, keep, cap);
+            let for_room = crate::clips::prune(&clips, keep, room_short(&clips));
+            if for_room > 0 {
+                config::log(&format!(
+                    "capture: drive nearly full, the timeline let {} MB go early",
+                    for_room / (1024 * 1024)
+                ));
+                if !told_room {
+                    told_room = true;
+                    super::say("notice Your drive is nearly full, so the timeline is keeping less than you set");
+                }
+            }
             // What pruning left (all of it gone, with a tiny limit: the folder's made again).
             match Session::load(&dir) {
                 Some(s) => session.pieces = s.pieces,

@@ -317,7 +317,7 @@ struct Clips {
     pieces: Vec<(PathBuf, f64)>,
     piece: usize,
     /// The timeline's limits, for the Timeline tab's line.
-    timeline: (bool, u32, u32),
+    timeline: (bool, u32),
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
@@ -477,7 +477,7 @@ impl Clips {
     fn settings_closed(&mut self) {
         let s = crate::config::Config::load().clips;
         self.keys = (s.key.clone(), s.record_key.clone());
-        self.timeline = (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb);
+        self.timeline = (s.timeline && s.background(), s.timeline_seconds);
         let root = s.folder();
         if root != self.root {
             self.root = root;
@@ -1150,10 +1150,10 @@ impl Clips {
         let y = TOP;
         if self.timeline_tab {
             // What the timeline is, and its limits.
-            let (on, secs, gb) = self.timeline;
+            let (on, secs) = self.timeline;
             let line = if on {
                 format!(
-                    "Everything you play is kept here for {} (at most {gb} GB), the oldest first to go. Open a session to go back to any moment and save it as a clip.",
+                    "Everything you play is kept here for {}, the oldest first to go. Open a session to go back to any moment and save it as a clip.",
                     crate::capture::settings::show_secs(secs)
                 )
             } else {
@@ -2013,7 +2013,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             session: None,
             pieces: Vec::new(),
             piece: 0,
-            timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
+            timeline: (s.timeline && s.background(), s.timeline_seconds),
             anim: Anim::new(),
             hover_h: None,
             listen: 0,

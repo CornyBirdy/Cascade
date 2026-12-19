@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-19
+
+**Fixed**
+- **The Clips timeline keeps the whole length you set** (untested on Windows): with **Timeline length** at 1 hour, the timeline could still hold only about 13 minutes, because **Timeline space** (at 2 GB) was full and the oldest minutes were deleted to stay under it. The length you pick now always wins: **Timeline space** is gone, and **Timeline length** shows how much disk it takes at your quality (an hour at Balanced 1080p60 is about 9 GB). The oldest minutes only go early if the drive gets nearly full (less than 10 GB free, or a twentieth of a small drive); the notch says so once, and the line under Timeline length turns amber when the drive can't fit it.
+
 ## 2026-12-18
 
 **Added**

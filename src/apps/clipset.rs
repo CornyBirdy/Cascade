@@ -136,14 +136,8 @@ pub const ROWS: &[Row] = &[
     row(
         "clips_timeline_seconds",
         "Timeline length",
-        "How far back it goes: type minutes or hours (30 min, 2 h). The oldest minutes go first.",
+        "How far back it goes: type minutes or hours (30 min, 2 h). All of it is kept, whatever it takes on disk; the oldest minutes go first.",
         Kind::Secs { min: MIN_TIMELINE, max: MAX_TIMELINE },
-    ),
-    row(
-        "clips_timeline_gb",
-        "Timeline space",
-        "The most disk the timeline may take. When it's full the oldest minutes go first; the quality you pick decides how far back that is.",
-        Kind::Slider { min: 2.0, max: 500.0, step: 1.0, unit: "GB" },
     ),
     row("clips_timeline_clear", "Delete the timeline", "Clips you saved stay.", Kind::Button("Delete")),
     head("h_clips_keys", "Shortcuts"),
@@ -270,7 +264,7 @@ pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
         }
         // By hand, nothing is kept to save: no clip key, no length, no timeline.
         "clips_key" | "clips_seconds" | "clips_timeline" | "clips_timeline_clear" => !manual,
-        "clips_timeline_seconds" | "clips_timeline_gb" => !manual && get("clips_timeline") == "true",
+        "clips_timeline_seconds" => !manual && get("clips_timeline") == "true",
         _ => true,
     }
 }
@@ -346,6 +340,30 @@ fn screen_size() -> (u32, u32) {
     }
 }
 
+/// The disk the timeline could have in `clips`: the drive's free space plus
+/// what the timeline already takes. Read at most every few seconds (notes
+/// are made on every paint).
+fn timeline_room(clips: &std::path::Path) -> Option<f64> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: RefCell<Option<(std::path::PathBuf, Instant, Option<f64>)>> = const { RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((dir, at, room)) = last.as_ref() {
+            if dir == clips && at.elapsed() < Duration::from_secs(5) {
+                return *room;
+            }
+        }
+        let room = crate::clips::drive_space(clips).map(|(free, _)| {
+            free as f64 + crate::clips::sessions(clips).iter().map(|(_, t)| t.bytes()).sum::<u64>() as f64
+        });
+        *last = Some((clips.to_path_buf(), Instant::now(), room));
+        room
+    })
+}
+
 /// The note under row `key` for settings `s`, if it has one.
 fn live(key: &str, s: &cs::Settings, (sw, sh): (u32, u32)) -> Option<Live> {
     if !s.background() {
@@ -382,36 +400,20 @@ fn live(key: &str, s: &cs::Settings, (sw, sh): (u32, u32)) -> Option<Live> {
                 warn: true,
             })
         }
-        "clips_timeline_gb" if s.timeline => {
-            let held = s.disk_holds(sw, sh);
-            let (limit, asked) = (amount(s.timeline_gb as f32, "GB"), cs::show_secs(s.timeline_seconds));
-            Some(if held < s.timeline_seconds as f64 {
-                Live {
+        "clips_timeline_seconds" if s.timeline => {
+            let asked = cs::show_secs(s.timeline_seconds);
+            let needs = s.disk_for(s.timeline_seconds as f64, sw, sh);
+            let room = timeline_room(&s.folder());
+            Some(match room {
+                Some(room) if room < needs => Live {
                     text: format!(
-                        "At {label}, {limit} keeps only about {}: less than your {asked} timeline length. The oldest minutes go first.",
-                        cs::about_len(held)
+                        "At {label}, {asked} takes about {}, but the drive only has about {} for it, so the timeline will keep less until there's room.",
+                        size(needs),
+                        size(room)
                     ),
                     warn: true,
-                }
-            } else {
-                Live {
-                    text: format!(
-                        "At {label}, {limit} would keep about {}. Your {asked} timeline length comes first, so it takes about {}.",
-                        cs::about_len(held),
-                        size(s.disk_for(s.timeline_seconds as f64, sw, sh))
-                    ),
-                    warn: false,
-                }
-            })
-        }
-        "clips_timeline_seconds" if s.timeline => {
-            let held = s.disk_holds(sw, sh);
-            (held < s.timeline_seconds as f64).then(|| Live {
-                text: format!(
-                    "The space limit only holds about {} at {label}, so the timeline won't go back this far. Raise Timeline space or lower the quality.",
-                    cs::about_len(held)
-                ),
-                warn: true,
+                },
+                _ => Live { text: format!("At {label}, {asked} takes about {} on disk.", size(needs)), warn: false },
             })
         }
         _ => None,
@@ -1515,7 +1517,7 @@ mod tests {
     fn rows_follow_other_settings() {
         let keys = |g: &dyn Fn(&str) -> String| visible(g).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
         let normal = keys(&with(&[]));
-        assert!(normal.contains(&"clips_key") && normal.contains(&"clips_timeline_gb"));
+        assert!(normal.contains(&"clips_key") && normal.contains(&"clips_timeline_seconds"));
         assert!(!normal.contains(&"clips_audio_include"));
         // By hand: no clip key, length or timeline, and the Timeline heading goes with them.
         let manual = keys(&with(&[("clips_mode", "manual")]));
