@@ -344,6 +344,17 @@ struct Host {
     /// When the app was last ticked (the timer stands aside while `pump` ticks it).
     last_tick: Instant,
     last_click: Option<(u32, Instant)>,
+    /// How long painting took, for the log when the window closes.
+    frames: Frames,
+}
+
+/// Paint times: how many, how many missed a 60 Hz frame, the slowest, and the total (ms).
+#[derive(Default)]
+struct Frames {
+    count: u32,
+    slow: u32,
+    worst: f32,
+    total: f32,
 }
 
 thread_local! {
@@ -361,6 +372,7 @@ fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 fn paint(hwnd: HWND) {
     let painted = with(|host| {
         let Some(mut gfx) = host.gfx.take() else { return };
+        let began_at = Instant::now();
         host.kit.hits.clear();
         host.kit.quiet = false;
         unsafe {
@@ -398,6 +410,12 @@ fn paint(hwnd: HWND) {
             let _ = EndPaint(hwnd, &ps);
         }
         host.gfx = Some(gfx);
+        let ms = began_at.elapsed().as_secs_f32() * 1000.0;
+        let fr = &mut host.frames;
+        fr.count += 1;
+        fr.slow += (ms > 16.0) as u32;
+        fr.worst = fr.worst.max(ms);
+        fr.total += ms;
         // The app's own pace for its timer.
         let want = host.app.tick_ms();
         if want != host.timer {
@@ -625,11 +643,24 @@ pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl F
             timer: 0,
             last_tick: Instant::now(),
             last_click: None,
+            frames: Frames::default(),
         })
     });
     appwin::redraw(hwnd);
     pump(hwnd);
-    HOST.with(|h| h.borrow_mut().take());
+    // How smooth it was: a frame over 16 ms is one a 60 Hz screen missed.
+    if let Some(host) = HOST.with(|h| h.borrow_mut().take()) {
+        let f = host.frames;
+        if f.count > 0 {
+            crate::config::log(&format!(
+                "apps: {title} painted {} frames, {} over 16 ms, slowest {:.1} ms, average {:.1} ms",
+                f.count,
+                f.slow,
+                f.worst,
+                f.total / f.count as f32
+            ));
+        }
+    }
 }
 
 /// Paints `part` of the window again (x, y, w, h in logical pixels), or all of it.

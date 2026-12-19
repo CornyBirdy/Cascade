@@ -1091,48 +1091,47 @@ impl Clips {
         self.close_editor();
     }
 
-    /// The cards the gallery shows now: clips (of the game picked), or the timeline's sessions.
-    fn cards(&self) -> Vec<Card> {
+    /// What the gallery shows now, one entry a card: clips (of the game
+    /// picked, by place in `clips`) or the timeline's sessions (by place in `sessions`).
+    fn cards(&self) -> Vec<usize> {
         if self.timeline_tab {
-            return self
-                .sessions
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (dir, s))| {
-                    let first = s.pieces.first()?;
-                    let (a, b) = s.span();
-                    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.started);
-                    Some(Card {
-                        id: SESSION + i as u32,
-                        thumb: dir.join(&first.file),
-                        title: s.game.clone(),
-                        line: format!("{} \u{00B7} {}", when(started), crate::appwin::size_text(s.bytes())),
-                        secs: Some(b - a),
-                        recording: false,
-                        marks: s.bookmarks.iter().filter(|m| **m >= a && **m <= b).count(),
-                    })
-                })
-                .collect();
+            return (0..self.sessions.len()).filter(|&i| !self.sessions[i].1.pieces.is_empty()).collect();
         }
         self.shown()
-            .into_iter()
-            .map(|i| {
-                let c = &self.clips[i];
-                let mut line = when(c.modified);
-                if self.filter.is_none() && !c.game.is_empty() {
-                    line = format!("{} \u{00B7} {line}", c.game);
-                }
-                Card {
-                    id: CARD + i as u32,
-                    thumb: c.path.clone(),
-                    title: c.name(),
-                    line: format!("{line} \u{00B7} {}", crate::appwin::size_text(c.bytes)),
-                    secs: None,
-                    recording: c.is_recording(),
-                    marks: c.side.bookmarks.len(),
-                }
-            })
-            .collect()
+    }
+
+    /// Card `i` of `cards`, made only for the cards in view (its lines are
+    /// worked out each frame it's drawn).
+    fn card(&self, i: usize) -> Card {
+        if self.timeline_tab {
+            let (dir, s) = &self.sessions[i];
+            let first = &s.pieces[0];
+            let (a, b) = s.span();
+            let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.started);
+            return Card {
+                id: SESSION + i as u32,
+                thumb: dir.join(&first.file),
+                title: s.game.clone(),
+                line: format!("{} \u{00B7} {}", when(started), crate::appwin::size_text(s.bytes())),
+                secs: Some(b - a),
+                recording: false,
+                marks: s.bookmarks.iter().filter(|m| **m >= a && **m <= b).count(),
+            };
+        }
+        let c = &self.clips[i];
+        let mut line = when(c.modified);
+        if self.filter.is_none() && !c.game.is_empty() {
+            line = format!("{} \u{00B7} {line}", c.game);
+        }
+        Card {
+            id: CARD + i as u32,
+            thumb: c.path.clone(),
+            title: c.name(),
+            line: format!("{line} \u{00B7} {}", crate::appwin::size_text(c.bytes)),
+            secs: None,
+            recording: c.is_recording(),
+            marks: c.side.bookmarks.len(),
+        }
     }
 
     /// One of a set (a tab, a game): its plate and the bar under the one
@@ -1278,7 +1277,10 @@ impl Clips {
         if self.anim.scroll.target > self.max_scroll {
             aim(&mut self.anim.scroll, self.max_scroll, self.anim.motion);
         }
-        self.scroll = self.anim.scroll.value.clamp(0.0, self.max_scroll);
+        // On whole pixels, so the cards' text (drawn on whole pixels) and
+        // their plates move together, and a card scrolled is the same picture.
+        let k = crate::appwin::scale(self.hwnd).max(0.5);
+        self.scroll = (self.anim.scroll.value.clamp(0.0, self.max_scroll) * k).round() / k;
         p.clip(0.0, y0, w, h - y0);
         let gen = p.generation();
         let loaded = self.loaded.clone();
@@ -1286,13 +1288,14 @@ impl Clips {
         let now = Instant::now();
         // Cards seen for the first time come in one after another.
         let mut fresh = 0u32;
-        for (n, card) in cards.iter().enumerate() {
+        for (n, &ci) in cards.iter().enumerate() {
             let (col, row) = (n % cols, n / cols);
             let cx = 24.0 + col as f32 * (cw + GAP);
             let cy = y0 + 4.0 + row as f32 * (ch + GAP) - self.scroll;
             if cy + ch < y0 || cy > h {
                 continue;
             }
+            let card = self.card(ci);
             let (hot, down) = kit.lit(card.id);
             let hv = self.anim.glow(card.id, hot as u32 as f32).min(1.0);
             let pv = self.anim.glow(PRESSED | card.id, down as u32 as f32).min(1.0);
@@ -1321,8 +1324,8 @@ impl Clips {
                 0.0
             };
             let r = st.r(ch, 10.0);
-            p.faded(came, cx - 8.0, cy - 8.0, cw + 16.0, ch + 24.0, || {
-                p.translate(0.0, (1.0 - came) * 18.0);
+            let secs = card.secs.or_else(|| thumb.and_then(|t| t.secs));
+            let paint = |p: &Painter| {
                 // It lifts a little under the pointer and presses in when clicked.
                 p.scaled(1.0 + 0.012 * hv - 0.016 * pv, cx + cw / 2.0, cy + ch / 2.0, || {
                     st.surface(p, cx, cy, cw, ch, r, Depth::Raised);
@@ -1343,7 +1346,7 @@ impl Clips {
                     p.rrect(tx, ty, tw, tth, (r - 4.0).max(0.0), Color(0.0, 0.0, 0.0, 0.55));
                     match &bmp {
                         Some(b) => {
-                            p.clip(tx, ty.max(y0), tw, (ty + tth - ty.max(y0)).max(0.0));
+                            p.clip(tx, ty, tw, tth);
                             // The picture swells a little under the pointer.
                             let big = tw * (1.0 + 0.05 * hv);
                             p.image(b, tx + tw / 2.0 - big / 2.0, ty + tth / 2.0 - big / 2.0, big, big, shown);
@@ -1395,8 +1398,28 @@ impl Clips {
                         st.ink(0.58),
                     );
                 });
-                p.translate(0.0, 0.0);
-            });
+            };
+            if came >= 0.999 {
+                // A card at rest is painted once and drawn from a picture of
+                // it while the page scrolls: every plate, line and label
+                // costs a frame its time, a picture is one copy.
+                use std::hash::{Hash, Hasher};
+                let mut key = std::collections::hash_map::DefaultHasher::new();
+                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks)
+                    .hash(&mut key);
+                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), gen, cw.to_bits(), ch.to_bits())
+                    .hash(&mut key);
+                (st.dark, st.glass, st.layers, st.radius.to_bits(), st.accent.0.to_bits(), st.accent.1.to_bits())
+                    .hash(&mut key);
+                (st.accent.2.to_bits(), st.raised.3.to_bits(), st.text.0.to_bits()).hash(&mut key);
+                p.cached(key.finish(), cx - 8.0, cy - 8.0, cw + 16.0, ch + 24.0, 1.0, |p, _, _, _| paint(p));
+            } else {
+                p.faded(came, cx - 8.0, cy - 8.0, cw + 16.0, ch + 24.0, || {
+                    p.translate(0.0, (1.0 - came) * 18.0);
+                    paint(p);
+                    p.translate(0.0, 0.0);
+                });
+            }
             if cy >= y0 - ch {
                 // Only the part that's in view takes clicks.
                 let top = cy.max(y0);

@@ -129,7 +129,12 @@ pub const ROWS: &[Row] = &[
         "Go back to any moment you played on the Timeline tab, as Steam does.",
         Kind::Toggle,
     ),
-    row("clips_timeline_seconds", "Timeline length", "", Kind::Calc { min: MIN_TIMELINE, max: MAX_TIMELINE, disk: true }),
+    row(
+        "clips_timeline_seconds",
+        "Timeline length",
+        "",
+        Kind::Calc { min: MIN_TIMELINE, max: MAX_TIMELINE, disk: true },
+    ),
     row("clips_timeline_clear", "Delete the timeline", "Clips you saved stay.", Kind::Button("Delete")),
     head("h_clips_keys", "Shortcuts"),
     row("clips_key", "Save a clip", "", Kind::Keys),
@@ -141,7 +146,13 @@ pub const ROWS: &[Row] = &[
         "clips_preset",
         "Quality preset",
         "",
-        Kind::Choice(&[("low", "Low"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra"), ("custom", "Custom")]),
+        Kind::Choice(&[
+            ("low", "Low"),
+            ("balanced", "Balanced"),
+            ("high", "High"),
+            ("ultra", "Ultra"),
+            ("custom", "Custom"),
+        ]),
     ),
     row("clips_cursor", "Show the pointer", "", Kind::Toggle),
     row("clips_advanced", "Advanced settings", "", Kind::Expand),
@@ -214,7 +225,8 @@ pub const ROWS: &[Row] = &[
 ];
 
 /// The rows under Advanced settings (hidden until it's opened).
-const ADVANCED: [&str; 6] = ["clips_quality", "clips_codec", "clips_fps", "clips_resolution", "clips_limits", "clips_ram_mb"];
+const ADVANCED: [&str; 6] =
+    ["clips_quality", "clips_codec", "clips_fps", "clips_resolution", "clips_limits", "clips_ram_mb"];
 
 fn advanced(key: &str) -> bool {
     ADVANCED.contains(&key)
@@ -383,11 +395,8 @@ fn live(key: &str, s: &cs::Settings, (sw, sh): (u32, u32)) -> Option<Live> {
 
 /// A calculator row's answer: about how much memory (or disk) its length takes at the quality set.
 fn calc_answer(s: &cs::Settings, disk: bool, (sw, sh): (u32, u32)) -> String {
-    let bytes = if disk {
-        s.disk_for(s.timeline_seconds as f64, sw, sh)
-    } else {
-        s.memory_for(s.seconds as f64, sw, sh)
-    };
+    let bytes =
+        if disk { s.disk_for(s.timeline_seconds as f64, sw, sh) } else { s.memory_for(s.seconds as f64, sw, sh) };
     format!("about {}", cs::about_size(bytes))
 }
 
@@ -447,6 +456,8 @@ pub struct View {
     /// Where clips are saved, as the header says it (read once per change).
     folder: String,
     stamp: Option<SystemTime>,
+    /// When the config file's time was last looked at (not every frame).
+    looked: Instant,
     /// Comes in (0 to 1) and goes out again (see `close`).
     reveal: Spring,
     closing: bool,
@@ -495,6 +506,7 @@ impl View {
             vals: Config::load().clips,
             folder: String::new(),
             stamp: stamp(),
+            looked: Instant::now(),
             reveal,
             closing: false,
             motion,
@@ -623,6 +635,10 @@ impl View {
     /// The config file changed elsewhere (Cascade Settings' switch): read it
     /// again, and boxes not being typed in show the new values.
     fn reread(&mut self) {
+        if self.looked.elapsed().as_millis() < 500 {
+            return;
+        }
+        self.looked = Instant::now();
         let now = stamp();
         if now == self.stamp {
             return;
@@ -1201,7 +1217,19 @@ impl View {
                     for m in n..end {
                         let rh = heights[m];
                         if ry + rh >= top && ry <= bottom {
-                            self.draw_row(p, f, kit, rows[m], x0, ry, card_w, rh, h, drawn[m].as_ref(), sized[m].as_ref());
+                            self.draw_row(
+                                p,
+                                f,
+                                kit,
+                                rows[m],
+                                x0,
+                                ry,
+                                card_w,
+                                rh,
+                                h,
+                                drawn[m].as_ref(),
+                                sized[m].as_ref(),
+                            );
                         }
                         ry += rh + ROW_GAP;
                     }
@@ -1660,8 +1688,11 @@ mod tests {
     fn rows_follow_other_settings() {
         let keys = |g: &dyn Fn(&str) -> String| visible(g, false).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
         let normal = keys(&with(&[]));
-        assert!(normal.contains(&"clips_key") && normal.contains(&"clips_seconds")
-            && normal.contains(&"clips_timeline_seconds"));
+        assert!(
+            normal.contains(&"clips_key")
+                && normal.contains(&"clips_seconds")
+                && normal.contains(&"clips_timeline_seconds")
+        );
         // Advanced settings hide their rows until opened; limits set by hand show theirs.
         assert!(!normal.contains(&"clips_quality") && normal.contains(&"clips_advanced"));
         let open = |g: &dyn Fn(&str) -> String| visible(g, true).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
