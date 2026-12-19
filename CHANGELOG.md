@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-19
+
+**Fixed**
+- **Clips' editor lost its controls**: about a second after opening a clip, the bar under the picture (the timeline, Start here, End here, Bookmark, Sound, Save as new clip) went blank, with a second copy of the title and Delete button drawn where it had been. Since apps started painting only the part of the window that changes, anything that slid into place (the editor's header and bar, the gallery's toast) was drawn in the wrong place on those partial frames. They now land where they belong. Clicking where the timeline was still worked, which is why the picture could jump to another moment.
+
 ## 2026-12-18
 
 **Added**

@@ -136,6 +136,10 @@ pub struct Gfx {
     pub generation: u32,
     /// Pixels per layout unit of the frame being drawn.
     scale: std::cell::Cell<f32>,
+    /// Where the frame's (0, 0) lands on the render target: off its corner
+    /// when only part of a frame is drawn (`begin_part`, `begin_dc_part`).
+    /// `Painter::translate` moves from here, not from the target's corner.
+    origin: std::cell::Cell<(f32, f32)>,
     /// Panels painted once and drawn from a bitmap since (see `Painter::cached`).
     cache: std::cell::RefCell<PanelCache>,
     /// Laid-out text by (text, font, box, alignment) hash, with the text to
@@ -357,6 +361,7 @@ impl Gfx {
                 fonts,
                 generation: 0,
                 scale: std::cell::Cell::new(1.0),
+                origin: std::cell::Cell::new((0.0, 0.0)),
                 cache: Default::default(),
                 layouts: Default::default(),
             })
@@ -410,6 +415,7 @@ impl Gfx {
             self.rt.SetDpi(96.0 * scale, 96.0 * scale);
             self.scale.set(scale);
             self.rt.BeginDraw();
+            self.origin.set((0.0, 0.0));
             self.rt.SetTransform(&windows_numerics::Matrix3x2::identity());
             self.rt.Clear(Some(&clear.d2d()));
         }
@@ -426,6 +432,7 @@ impl Gfx {
             self.scale.set(scale);
             self.rt.BeginDraw();
             let (dx, dy) = (-part.left as f32 / scale, -part.top as f32 / scale);
+            self.origin.set((dx, dy));
             self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(dx, dy));
             self.rt.Clear(Some(&clear.d2d()));
         }
@@ -446,6 +453,7 @@ impl Gfx {
             // The target starts at the part's corner: a whole number of pixels,
             // so everything lands on the same pixels as in a full frame.
             let (dx, dy) = (-part.left as f32 / scale, -part.top as f32 / scale);
+            self.origin.set((dx, dy));
             self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(dx, dy));
             self.rt.Clear(Some(&Color(0.0, 0.0, 0.0, 0.0).d2d()));
         }
@@ -458,7 +466,7 @@ impl Gfx {
     }
 
     pub fn painter(&self) -> Painter<'_> {
-        Painter { gfx: self, rt: &self.rt }
+        Painter { gfx: self, rt: &self.rt, origin: self.origin.get() }
     }
 
     /// Forgets the cached panels (see `Painter::cached`), e.g. after the
@@ -592,6 +600,8 @@ pub struct Painter<'a> {
     gfx: &'a Gfx,
     /// What it draws on: the frame, or a cached panel's bitmap (see `cached`).
     rt: &'a ID2D1RenderTarget,
+    /// Where the frame's (0, 0) is on `rt` (see `Gfx::origin`).
+    origin: (f32, f32),
 }
 
 impl Painter<'_> {
@@ -1170,9 +1180,10 @@ impl Painter<'_> {
                 )
                 .ok()?;
             target.BeginDraw();
-            target.SetTransform(&windows_numerics::Matrix3x2::translation(-px / k, -py / k));
+            let origin = (-px / k, -py / k);
+            target.SetTransform(&windows_numerics::Matrix3x2::translation(origin.0, origin.1));
             target.Clear(Some(&Color(0.0, 0.0, 0.0, 0.0).d2d()));
-            draw(&Painter { gfx: self.gfx, rt: &target });
+            draw(&Painter { gfx: self.gfx, rt: &target, origin });
             target.EndDraw(None, None).ok()?;
             target.GetBitmap().ok()
         }
@@ -1236,8 +1247,12 @@ impl Painter<'_> {
     }
 
     /// Moves everything drawn after it by (x, y); `translate(0.0, 0.0)` undoes it.
+    /// It moves from the frame's own corner, which isn't the target's when only
+    /// part of the frame is drawn (from the target's, that part's drawing landed
+    /// outside it and the part stayed blank).
     pub fn translate(&self, x: f32, y: f32) {
-        unsafe { self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y)) };
+        let (ox, oy) = self.origin;
+        unsafe { self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(ox + x, oy + y)) };
     }
 }
 
