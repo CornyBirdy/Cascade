@@ -1103,6 +1103,8 @@ impl View {
                 "Game clips is off: nothing records until you turn it on".to_string()
             };
             p.text(&sub, &f.small, 60.0, 38.0, w - 84.0, 18.0, Align::Left, st.ink(0.6));
+            // The rows sit on a layer a step forward of the header (as Windows 11's apps lay out).
+            st.content(p, 0.0, TOP - 4.0, w, h - TOP + 4.0 + lift);
 
             // The rows, in a column (centred in a wide window), scrolled.
             let card_w = (w - 48.0).min(MOST_W);

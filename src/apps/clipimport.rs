@@ -17,7 +17,7 @@ use windows::Win32::Media::MediaFoundation::{MFStartup, MFSTARTUP_FULL, MF_VERSI
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::{App, Ctx, Kit, Look};
+use super::{empty_state, spinner, App, Ctx, Kit, Look, FRAME};
 use crate::clipimport::{Found, Note, Source, State};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
@@ -69,6 +69,8 @@ struct Import {
     status: Option<(String, Instant)>,
     /// The last import's first new clip (to open in Clips).
     last: Option<PathBuf>,
+    /// When the window opened (the progress ring turns from it).
+    born: Instant,
 }
 
 fn hms(s: f64) -> String {
@@ -254,8 +256,9 @@ impl Import {
             } else {
                 "Nothing here".to_string()
             };
-            glyph(p, f, 0xE896, w / 2.0 - 20.0, y0 + 50.0, 40.0, st.ink(0.35));
-            p.text_wrap(&msg, &f.body, w / 2.0 - 240.0, y0 + 106.0, 480.0, 80.0, st.ink(0.65));
+            // Centred in the list's space; a progress ring while it looks.
+            let spin = self.scanning.then(|| self.born.elapsed().as_secs_f32());
+            empty_state(p, f, w / 2.0, y0 + (bottom - y0) * 0.3, 0xE896, &msg, spin);
             self.max_scroll = 0.0;
             return;
         }
@@ -329,8 +332,9 @@ impl Import {
     fn draw_footer(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         let st = super::style();
         let y = h - FOOT;
-        p.rrect(0.0, y, w, 1.0, 0.0, st.line());
-        let cy = y + FOOT / 2.0;
+        // A bar standing out from the list, as Clips' panel under the picture.
+        st.surface(p, 8.0, y + 4.0, w - 16.0, FOOT - 12.0, st.r(FOOT, 12.0), Depth::Overlay);
+        let cy = y + FOOT / 2.0 - 2.0;
         if let Some((prog, _)) = &self.job {
             // How far: the clip it's on, and a bar.
             let (line, frac) = {
@@ -390,7 +394,7 @@ impl App for Import {
             Align::Left,
             st.ink(0.6),
         );
-        kit.button(p, f, w - 196.0, 16.0, 148.0, 32.0, "Add a folder", Some(0xE8F4), Look::Soft, ADD_FOLDER);
+        kit.button(p, f, w - 196.0, 16.0, 148.0, 32.0, "Add a folder", Some(0xE8F4), Look::Key, ADD_FOLDER);
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Where they're from, to show one at a time.
         let mut x = 24.0;
@@ -408,8 +412,12 @@ impl App for Import {
             x += cw + 8.0;
         }
         if self.scanning && !self.found.is_empty() {
-            p.text("Looking again\u{2026}", &f.small, x + 8.0, TOP, 200.0, 30.0, Align::Left, st.ink(0.55));
+            spinner(p, x + 18.0, TOP + 15.0, 7.0, self.born.elapsed().as_secs_f32(), st.accent);
+            p.text("Looking again\u{2026}", &f.small, x + 32.0, TOP, 200.0, 30.0, Align::Left, st.ink(0.55));
         }
+        // The list sits on a layer a step forward of the header (as Windows 11's apps lay out).
+        let y0 = TOP + CHIPS;
+        st.content(p, 0.0, y0 - 4.0, w, h - y0 + 4.0);
         self.draw_list(p, f, w, h, kit);
         self.draw_footer(p, f, w, h, kit);
         if let Some((s, t)) = &self.status {
@@ -504,7 +512,10 @@ impl App for Import {
     }
 
     fn tick_ms(&self) -> u32 {
-        if self.status.is_some() {
+        if self.scanning {
+            // The progress ring turns.
+            FRAME
+        } else if self.status.is_some() {
             500
         } else {
             0
@@ -516,7 +527,7 @@ impl App for Import {
             self.status = None;
             return true;
         }
-        false
+        self.scanning
     }
 
     fn message(&mut self, m: u32, _: WPARAM, lp: LPARAM, _: &Ctx) -> bool {
@@ -594,6 +605,7 @@ pub fn run() {
             found: Vec::new(),
             picked: HashSet::new(),
             scanning: false,
+            born: Instant::now(),
             filter: None,
             scroll: 0.0,
             max_scroll: 0.0,

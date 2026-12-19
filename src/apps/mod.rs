@@ -331,6 +331,36 @@ impl Kit {
     }
 }
 
+/// Windows 11's progress ring: an arc in the accent that turns and grows
+/// and shrinks as it goes, `t` seconds in, round (cx, cy).
+pub fn spinner(p: &Painter, cx: f32, cy: f32, r: f32, t: f32, c: Color) {
+    use std::f32::consts::{PI, TAU};
+    let st = style();
+    p.stroke_circle(cx, cy, r, st.wash(0.08), 3.0);
+    // The head goes round once a second and a bit; the tail lags behind
+    // it, then catches up, so the arc opens and closes.
+    let head = t * TAU * 0.8 - PI / 2.0;
+    let len = 0.25 + 0.6 * (0.5 - 0.5 * (t * TAU * 0.5).cos());
+    p.arc(cx, cy, r, head, head + len * PI * 1.6, c, 3.0);
+}
+
+/// An empty page's message: an icon (or, `spin` seconds in, a progress
+/// ring while something's still being looked for) centred over the text,
+/// itself centred in a column, the pair centred on `cx` from `y`.
+pub fn empty_state(p: &Painter, f: &Fonts, cx: f32, y: f32, icon: u32, msg: &str, spin: Option<f32>) {
+    let st = style();
+    match spin {
+        Some(t) => spinner(p, cx, y + 20.0, 16.0, t, st.accent),
+        None => {
+            if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(icon)) {
+                p.text(&ch.to_string(), font, cx - 22.0, y, 44.0, 44.0, Align::Center, st.ink(0.4));
+            }
+        }
+    }
+    let cw = 460.0;
+    p.text_wrap_centered(msg, &f.body, cx - cw / 2.0, y + 60.0, cw, 80.0, st.ink(0.68));
+}
+
 struct Host {
     app: Box<dyn App>,
     kit: Kit,
