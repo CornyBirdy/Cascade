@@ -27,9 +27,10 @@ pub struct Settings {
     /// `clips_timeline`: in the background, the whole session is also kept
     /// on disk (as Steam's background recording), to go back to in Clips.
     pub timeline: bool,
-    /// `clips_timeline_seconds` / `clips_timeline_gb`: the most the timeline keeps.
+    /// `clips_timeline_seconds`: how far back the timeline goes. It's kept
+    /// whatever it takes on disk (only a nearly full drive cuts it short);
+    /// an old config's `clips_timeline_gb` is no longer read.
     pub timeline_seconds: u32,
-    pub timeline_gb: u32,
     /// `clips_ram_mb`: the most memory the buffer may hold (video and sound),
     /// when `limits` is manual.
     pub ram_mb: u32,
@@ -91,7 +92,6 @@ impl Default for Settings {
             seconds: 60,
             timeline: true,
             timeline_seconds: 3600,
-            timeline_gb: 20,
             ram_mb: 1024,
             limits: "auto".into(),
             preset: "balanced".into(),
@@ -150,7 +150,6 @@ impl Settings {
                 self.timeline_seconds =
                     num(MIN_TIMELINE as f32, MAX_TIMELINE as f32).unwrap_or(self.timeline_seconds)
             }
-            "clips_timeline_gb" => self.timeline_gb = num(1.0, 2000.0).unwrap_or(self.timeline_gb),
             "clips_preset" => {
                 self.preset = one_of(&["low", "balanced", "high", "ultra", "custom"]).unwrap_or(self.preset.clone())
             }
@@ -195,7 +194,6 @@ impl Settings {
             "clips_limits" => self.limits.clone(),
             "clips_timeline" => self.timeline.to_string(),
             "clips_timeline_seconds" => self.timeline_seconds.to_string(),
-            "clips_timeline_gb" => self.timeline_gb.to_string(),
             "clips_preset" => self.preset.clone(),
             "clips_quality" => self.quality.clone(),
             "clips_codec" => self.codec.clone(),
@@ -291,19 +289,6 @@ impl Settings {
         (w, h, e.fps.clamp(24, 144), e.bitrate(w, h, &e.codec) as f64 / 8.0)
     }
 
-    /// How the quality reads in a sentence: "Balanced (1920\u{00D7}1080 at 60 fps)".
-    pub fn picture_label(&self, sw: u32, sh: u32) -> String {
-        let (w, h, fps, _) = self.picture(sw, sh);
-        let name = match self.preset.as_str() {
-            "low" => "Low",
-            "balanced" => "Balanced",
-            "high" => "High",
-            "ultra" => "Ultra",
-            _ => "your custom quality",
-        };
-        format!("{name} ({w}\u{00D7}{h} at {fps} fps)")
-    }
-
     /// How many sound tracks are likely kept at once (the game, the
     /// microphone, and the other apps heard; a guess to size the memory by).
     fn tracks(&self) -> f64 {
@@ -336,12 +321,6 @@ impl Settings {
     pub fn memory_holds(&self, sw: u32, sh: u32) -> f64 {
         let per_s = self.picture(sw, sh).3 + self.tracks() * PCM_BYTES;
         self.ram_cap_mb() as f64 * 1024.0 * 1024.0 / per_s
-    }
-
-    /// About how many seconds `timeline_gb` of disk keeps.
-    pub fn disk_holds(&self, sw: u32, sh: u32) -> f64 {
-        let per_s = self.picture(sw, sh).3 + AAC_BYTES;
-        self.timeline_gb as f64 * 1024.0 * 1024.0 * 1024.0 / per_s
     }
 
     /// About how many bytes `secs` of timeline take on disk.
@@ -541,9 +520,9 @@ mod tests {
         // (with two sound tracks at 0.19 MB/s each) holds about 6 minutes.
         let m = s.memory_holds(1920, 1080);
         assert!((300.0..420.0).contains(&m), "{m}");
-        // 20 GB of disk at the same: about 2 h 15 min.
-        let d = s.disk_holds(1920, 1080);
-        assert!((7500.0..8500.0).contains(&d), "{d}");
+        // An hour of timeline on disk at the same: about 9 GB.
+        let d = s.disk_for(3600.0, 1920, 1080) / (1024.0 * 1024.0 * 1024.0);
+        assert!((8.5..10.5).contains(&d), "{d}");
         // A better picture holds less; double the space holds twice as much.
         let hi = Settings { preset: "ultra".into(), limits: "manual".into(), ..Default::default() };
         assert!(hi.memory_holds(2560, 1440) < m);

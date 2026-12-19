@@ -313,6 +313,30 @@ struct Live {
     warn: bool,
 }
 
+/// The disk the timeline could have in `clips`: the drive's free space plus
+/// what the timeline already takes. Read at most every few seconds (notes
+/// are made on every paint).
+fn timeline_room(clips: &std::path::Path) -> Option<f64> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: RefCell<Option<(std::path::PathBuf, Instant, Option<f64>)>> = const { RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((dir, at, room)) = last.as_ref() {
+            if dir == clips && at.elapsed() < Duration::from_secs(5) {
+                return *room;
+            }
+        }
+        let room = crate::clips::drive_space(clips).map(|(free, _)| {
+            free as f64 + crate::clips::sessions(clips).iter().map(|(_, t)| t.bytes()).sum::<u64>() as f64
+        });
+        *last = Some((clips.to_path_buf(), Instant::now(), room));
+        room
+    })
+}
+
 /// The note under row `key` for settings `s`, if it has one.
 fn live(key: &str, s: &cs::Settings, (sw, sh): (u32, u32)) -> Option<Live> {
     // What the preset records: the picture, plainly.
@@ -1636,7 +1660,8 @@ mod tests {
     fn rows_follow_other_settings() {
         let keys = |g: &dyn Fn(&str) -> String| visible(g, false).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
         let normal = keys(&with(&[]));
-        assert!(normal.contains(&"clips_key") && normal.contains(&"clips_seconds"));
+        assert!(normal.contains(&"clips_key") && normal.contains(&"clips_seconds")
+            && normal.contains(&"clips_timeline_seconds"));
         // Advanced settings hide their rows until opened; limits set by hand show theirs.
         assert!(!normal.contains(&"clips_quality") && normal.contains(&"clips_advanced"));
         let open = |g: &dyn Fn(&str) -> String| visible(g, true).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();

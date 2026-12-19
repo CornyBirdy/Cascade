@@ -107,6 +107,8 @@ pub fn parse(line: &str) -> Option<Event> {
         }
         "marked" => Some(Event::Marked),
         "error" => Some(Event::Problem(rest.to_string())),
+        // A word from the helper that isn't a failure (the drive nearly full).
+        "notice" => Some(Event::Notice(rest.to_string())),
         _ => None,
     }
 }
@@ -804,6 +806,7 @@ mod tests {
         assert_eq!(parse("error No encoder"), Some(Event::Problem("No encoder".into())));
         assert_eq!(parse("recording"), Some(Event::Recording));
         assert_eq!(parse("marked"), Some(Event::Marked));
+        assert_eq!(parse("notice Drive full"), Some(Event::Notice("Drive full".into())));
         assert_eq!(
             parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
             Some(Event::Recorded { secs: 125, path: "C:\\Clips\\Game\\Game Recording.mp4".into() })
