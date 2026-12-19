@@ -455,9 +455,18 @@ pub fn timeline_root(clips: &Path) -> PathBuf {
     clips.join(".timeline")
 }
 
+/// (free, total) bytes of the drive `dir` is on, if they can be read.
+pub fn drive_space(dir: &Path) -> Option<(u64, u64)> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let (mut free, mut total) = (0u64, 0u64);
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    (total > 0).then_some((free, total))
+}
+
 /// One play session of the background timeline (`session.json` in its folder):
 /// the game kept on disk a minute at a time, oldest pieces let go as the
-/// length or space limit is reached.
+/// length is reached (or sooner, only if the drive is nearly full).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]
@@ -525,19 +534,25 @@ pub fn sessions(clips: &Path) -> Vec<(PathBuf, Session)> {
 }
 
 /// Lets the oldest pieces go (from the oldest session on) until the timeline
-/// is within `keep` seconds and `cap` bytes; a session left empty goes too.
-pub fn prune(clips: &Path, keep: f64, cap: u64) {
+/// is within `keep` seconds and at least `free` bytes have gone (to make room
+/// on a nearly full drive); a session left empty goes too. Returns the bytes
+/// let go for room (beyond what `keep` let go anyway).
+pub fn prune(clips: &Path, keep: f64, free: u64) -> u64 {
     let mut all = sessions(clips);
     all.reverse(); // oldest first
     let mut len: f64 = all.iter().map(|(_, s)| s.pieces.iter().map(|p| p.len).sum::<f64>()).sum();
-    let mut bytes: u64 = all.iter().map(|(_, s)| s.bytes()).sum();
+    let mut freed = 0u64;
+    let mut for_room = 0u64;
     for (dir, s) in &mut all {
         let mut changed = false;
-        while (len > keep || bytes > cap) && !s.pieces.is_empty() {
+        while (len > keep || freed < free) && !s.pieces.is_empty() {
             let p = s.pieces.remove(0);
             let _ = std::fs::remove_file(dir.join(&p.file));
+            if len <= keep {
+                for_room += p.bytes;
+            }
             len -= p.len;
-            bytes = bytes.saturating_sub(p.bytes);
+            freed += p.bytes;
             changed = true;
         }
         if s.pieces.is_empty() {
@@ -545,10 +560,11 @@ pub fn prune(clips: &Path, keep: f64, cap: u64) {
         } else if changed {
             s.save(dir);
         }
-        if len <= keep && bytes <= cap {
+        if len <= keep && freed >= free {
             break;
         }
     }
+    for_room
 }
 
 /// `cut`, then the cut copy takes the original's place (the original goes to

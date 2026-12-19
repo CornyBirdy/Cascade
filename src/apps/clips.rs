@@ -1,9 +1,10 @@
 //! Clips (`cascade.exe --clips [clip]`): the game clips and recordings that
 //! game capture saved (see `capture`), as a gallery of thumbnails a game at a
-//! time, and an editor for one: play it, move along its timeline (with the
-//! bookmarks set while playing on it), pick a part and save it as a clip of
-//! its own or cut the clip down to it, bookmark more, rename it, show it in
-//! its folder or send it to the Recycle Bin.
+//! time. A clip (or a timeline session) opens in a viewer: play it, move along
+//! its timeline (with the bookmarks set while playing on it), rename it, show
+//! it in its folder or send it to the Recycle Bin. Its Edit button brings in
+//! the editing tools: pick a part and save it as a clip of its own or cut the
+//! clip down to it, bookmark more, and choose which sound tracks to keep.
 //!
 //! Cutting copies the picture and sound as they are (see `crate::clips::cut`),
 //! from the keyframe at or before the start (one comes every second).
@@ -28,10 +29,16 @@ use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::spring::Spring;
 use crate::theme::Depth;
 
-/// The header, the game filter's row, and the editor's panel under the picture.
+/// The header, the game filter's row, and the panel under the picture: for
+/// watching (the timeline and its one row of buttons), and taller for editing
+/// (a second row: the sound tracks).
 const TOP: f32 = 64.0;
 const CHIPS: f32 = 44.0;
-const PANEL: f32 = 156.0;
+const PANEL: f32 = 128.0;
+const PANEL_EDIT: f32 = 176.0;
+/// Where the panel's rows of buttons are, from its top.
+const ROW: f32 = 72.0;
+const ROW2: f32 = 116.0;
 /// The gallery's cards: their least width and the gaps between them.
 const CARD_MIN: f32 = 250.0;
 const GAP: f32 = 16.0;
@@ -68,8 +75,17 @@ const WHOLE: u32 = 15;
 const SETTINGS: u32 = 16;
 const TAB_CLIPS: u32 = 20;
 const TAB_TIMELINE: u32 = 21;
-/// The editor's sound menu: which track to hear, how loud, which to keep.
-const SOUND: u32 = 23;
+/// Into editing, and back to watching.
+const EDIT: u32 = 24;
+const DONE: u32 = 25;
+/// How loud, muted, and which track to hear (the speaker button).
+const VOLUME: u32 = 26;
+/// A sound track's chip in editing: its speaker (hear it) and the rest of it
+/// (keep it or leave it out), by the track's place; the chip for the tracks
+/// that don't fit opens the Sound menu.
+const TRACK_HEAR: u32 = 40;
+const TRACK_KEEP: u32 = 70;
+const TRACK_MORE: u32 = 99;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
 const SESSION: u32 = 5000;
@@ -135,6 +151,9 @@ struct Anim {
     thumbs: HashMap<PathBuf, Instant>,
     /// The view coming in (0 to 1): the editor, or the gallery's empty page.
     scene: Spring,
+    /// From watching (0) to editing (1): the panel grows, the editing tools
+    /// come in over the viewer's, the part picked and its handles fade in.
+    edit: Spring,
     /// The gallery's scroll, in pixels.
     scroll: Spring,
     /// The playhead, and the picked part's start and end, in pixels.
@@ -166,6 +185,7 @@ impl Anim {
             born: HashMap::new(),
             thumbs: HashMap::new(),
             scene: Spring::reveal(1.0),
+            edit: Spring::reveal(0.0),
             scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
             head: px(),
             a: px(),
@@ -218,7 +238,7 @@ impl Anim {
     }
 
     fn busy(&self) -> bool {
-        let springs = [&self.scene, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+        let springs = [&self.scene, &self.edit, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
         springs.iter().any(|s| !s.settled()) || self.glow.values().any(|s| !s.settled()) || self.timed()
     }
 
@@ -232,6 +252,7 @@ impl Anim {
         self.last = now;
         for s in [
             &mut self.scene,
+            &mut self.edit,
             &mut self.scroll,
             &mut self.head,
             &mut self.a,
@@ -293,8 +314,10 @@ struct Clips {
     loaded: Loaded,
     asked: std::collections::HashSet<PathBuf>,
     bitmaps: HashMap<PathBuf, (u32, ID2D1Bitmap)>,
-    /// The clip open in the editor.
+    /// The clip open in the viewer.
     open: Option<Clip>,
+    /// Its editing tools are in (Edit), rather than just watching it.
+    editing: bool,
     mf: Option<IMFPMediaPlayer>,
     pos: f64,
     len: f64,
@@ -317,7 +340,7 @@ struct Clips {
     pieces: Vec<(PathBuf, f64)>,
     piece: usize,
     /// The timeline's limits, for the Timeline tab's line.
-    timeline: (bool, u32, u32),
+    timeline: (bool, u32),
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
@@ -416,6 +439,39 @@ fn when(t: std::time::SystemTime) -> String {
     crate::filesio::date_text(unix + 116_444_736_000_000_000)
 }
 
+/// From `a` towards `b`, `t` of the way.
+fn blend(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
+}
+
+/// How far in from the window's sides the viewer's picture sits, and its
+/// room above the panel; its frame is `STAGE_RIM` round it.
+const STAGE_IN: f32 = 14.0;
+const STAGE_GAP: f32 = 6.0;
+const STAGE_RIM: f32 = 5.0;
+
+/// The viewer's picture stands in a raised frame, so it reads as a screen
+/// on the page rather than a hole in it. The picture itself is a window of
+/// its own (Windows' player), placed inside by `Clips::place`.
+fn stage(p: &Painter, w: f32, h: f32, panel: f32) {
+    let st = super::style();
+    let (x, y) = (STAGE_IN - STAGE_RIM, TOP - STAGE_RIM);
+    let (sw, sh) = (w - 2.0 * x, h - panel - STAGE_GAP - TOP + 2.0 * STAGE_RIM);
+    if sw > 0.0 && sh > 0.0 {
+        st.surface(p, x, y, sw, sh, st.radius.min(10.0), Depth::Raised);
+        // Black under the picture, for the moment before it's drawn.
+        p.rrect(STAGE_IN, TOP, w - 2.0 * STAGE_IN, sh - 2.0 * STAGE_RIM, 2.0, Color(0.0, 0.0, 0.0, 1.0));
+    }
+}
+
+/// The gallery's body layer (x, y, w, h) in a window `w` by `h`: under the
+/// chips (or the timeline's line), a little in from the sides and the foot.
+fn sheet(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let y = TOP + CHIPS - 4.0;
+    (12.0, y, w - 24.0, (h - 12.0 - y).max(0.0))
+}
+
 fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color) {
     if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(code)) {
         p.text(&ch.to_string(), font, x, y, size, size, Align::Center, c);
@@ -477,7 +533,7 @@ impl Clips {
     fn settings_closed(&mut self) {
         let s = crate::config::Config::load().clips;
         self.keys = (s.key.clone(), s.record_key.clone());
-        self.timeline = (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb);
+        self.timeline = (s.timeline && s.background(), s.timeline_seconds);
         let root = s.folder();
         if root != self.root {
             self.root = root;
@@ -510,6 +566,26 @@ impl Clips {
         self.anim.track_fresh = true;
         self.anim.marks_seen.clear();
         self.hover_h = None;
+        // Each one opens to watch; Edit brings in the tools.
+        self.editing = false;
+        self.anim.edit.snap(0.0);
+    }
+
+    /// Into editing (the part picked, the sound tracks, saving) or back to watching.
+    fn set_editing(&mut self, on: bool) {
+        if self.open.is_none() || self.editing == on {
+            return;
+        }
+        self.editing = on;
+        self.drag = None;
+        self.hover_h = None;
+        aim(&mut self.anim.edit, on as u32 as f32, self.anim.motion);
+        self.place();
+    }
+
+    /// How tall the panel under the picture is now (it grows into editing).
+    fn panel_h(&self) -> f32 {
+        PANEL + (PANEL_EDIT - PANEL) * self.anim.edit.value.clamp(0.0, 1.0)
     }
 
     fn secs_of(&self, path: &Path) -> Option<f64> {
@@ -525,8 +601,22 @@ impl Clips {
             let mut r = RECT::default();
             let _ = GetClientRect(self.hwnd, &mut r);
             let k = crate::appwin::scale(self.hwnd);
-            let (top, panel) = ((TOP * k) as i32, (PANEL * k) as i32);
-            let _ = MoveWindow(self.video, 0, top, r.right, (r.bottom - top - panel).max(1), true);
+            let (top, panel) = ((TOP * k) as i32, (self.panel_h() * k).round() as i32);
+            // In from the sides and off the panel: the picture sits in its
+            // frame (see `stage`).
+            let (side, gap) = ((STAGE_IN * k).round() as i32, (STAGE_GAP * k).round() as i32);
+            // While the panel grows or shrinks, the picture is moved every
+            // frame: Windows' player draws it again (UpdateVideo) rather than
+            // the window flashing black first.
+            let still = self.anim.edit.settled();
+            let _ = MoveWindow(
+                self.video,
+                side,
+                top,
+                (r.right - 2 * side).max(1),
+                (r.bottom - top - panel - gap).max(1),
+                still,
+            );
             let _ = ShowWindow(self.video, SW_SHOWNA);
             if let Some(mf) = &self.mf {
                 let _ = mf.UpdateVideo();
@@ -645,6 +735,7 @@ impl Clips {
         self.session = None;
         self.pieces.clear();
         self.open = None;
+        self.editing = false;
         self.renaming = None;
         self.drag = None;
         self.hover_h = None;
@@ -691,9 +782,39 @@ impl Clips {
         self.pos = at;
     }
 
-    /// The Sound menu: the track to hear, how loud, and which tracks a saved
-    /// or cut clip keeps (the Mix is made again from those kept).
-    fn sound_menu(&mut self) {
+    /// Hears sound track `i` (by its place; the first is the Mix).
+    fn hear(&mut self, i: usize) {
+        let names = self.track_names();
+        if i != self.listen && i < names.len() {
+            self.listen = i;
+            self.reload();
+            self.say(format!("Listening to {}", names[i]));
+        }
+    }
+
+    /// Keeps sound track `i` in a saved or cut clip, or leaves it out.
+    fn toggle_keep(&mut self, i: usize) {
+        // A timeline's one track (the Mix) is always kept.
+        if self.session.is_some() {
+            return;
+        }
+        let names = self.track_names();
+        if self.keep.len() != names.len() {
+            self.keep = vec![true; names.len()];
+        }
+        if let Some(k) = self.keep.get_mut(i) {
+            *k = !*k;
+            let what = if *k { "kept" } else { "left out" };
+            let mix =
+                if !*k && crate::clips::remix(&names, &self.keep) { " (the Mix is made again without it)" } else { "" };
+            self.say(format!("{} {what} when saving{mix}", names[i]));
+        }
+    }
+
+    /// The Sound menu: the track to hear, how loud, and (`with_keep`, while
+    /// editing) which tracks a saved or cut clip keeps (the Mix is made again
+    /// from those kept).
+    fn sound_menu(&mut self, with_keep: bool) {
         use crate::menu::{check, item, sub, Entry};
         let names = self.track_names();
         if self.keep.len() != names.len() {
@@ -716,7 +837,7 @@ impl Clips {
         ));
         entries.push(check(MUTE, "Mute", self.muted));
         // A timeline's one track (the Mix) is always kept.
-        if self.session.is_none() && names.len() > 1 {
+        if with_keep && self.session.is_none() && names.len() > 1 {
             entries.push(Entry::Separator);
             entries.push(Entry::Header("Keep when saving or cutting".into()));
             for (i, n) in names.iter().enumerate() {
@@ -741,19 +862,7 @@ impl Clips {
                 self.keep.iter_mut().for_each(|k| *k = true);
                 self.say("Every sound track is kept");
             }
-            p if p >= KEEP => {
-                let i = p - KEEP;
-                if let Some(k) = self.keep.get_mut(i) {
-                    *k = !*k;
-                    let what = if *k { "kept" } else { "left out" };
-                    let mix = if !*k && crate::clips::remix(&names, &self.keep) {
-                        " (the Mix is made again without it)"
-                    } else {
-                        ""
-                    };
-                    self.say(format!("{} {what} when saving{mix}", names[i]));
-                }
-            }
+            p if p >= KEEP => self.toggle_keep(p - KEEP),
             p if p >= VOL => {
                 if let Some(v) = levels.get(p - VOL) {
                     self.volume = *v as f32 / 100.0;
@@ -766,14 +875,7 @@ impl Clips {
                     }
                 }
             }
-            p if p >= HEAR => {
-                let i = p - HEAR;
-                if i != self.listen && i < names.len() {
-                    self.listen = i;
-                    self.reload();
-                    self.say(format!("Listening to {}", names[i]));
-                }
-            }
+            p if p >= HEAR => self.hear(p - HEAR),
             _ => {}
         }
     }
@@ -839,13 +941,14 @@ impl Clips {
         self.open.as_ref().map(|c| c.side.bookmarks.clone()).unwrap_or_default()
     }
 
-    /// The timeline's rect (x, y, w, h) in a window `w` by `h`.
-    fn timeline(w: f32, h: f32) -> (f32, f32, f32, f32) {
-        (88.0, h - PANEL + 30.0, (w - 176.0).max(40.0), 30.0)
+    /// The timeline's rect (x, y, w, h) in a window `w` by `h` (it rides
+    /// up with the panel as it grows into editing).
+    fn timeline(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        (88.0, h - self.panel_h() + 26.0, (w - 176.0).max(40.0), 30.0)
     }
 
     fn time_at(&self, x: f32, w: f32, h: f32) -> f64 {
-        let (tx, _, tw, _) = Self::timeline(w, h);
+        let (tx, _, tw, _) = self.timeline(w, h);
         (((x - tx) / tw).clamp(0.0, 1.0) as f64) * self.len
     }
 
@@ -1025,48 +1128,47 @@ impl Clips {
         self.close_editor();
     }
 
-    /// The cards the gallery shows now: clips (of the game picked), or the timeline's sessions.
-    fn cards(&self) -> Vec<Card> {
+    /// What the gallery shows now, one entry a card: clips (of the game
+    /// picked, by place in `clips`) or the timeline's sessions (by place in `sessions`).
+    fn cards(&self) -> Vec<usize> {
         if self.timeline_tab {
-            return self
-                .sessions
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (dir, s))| {
-                    let first = s.pieces.first()?;
-                    let (a, b) = s.span();
-                    let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.started);
-                    Some(Card {
-                        id: SESSION + i as u32,
-                        thumb: dir.join(&first.file),
-                        title: s.game.clone(),
-                        line: format!("{} \u{00B7} {}", when(started), crate::appwin::size_text(s.bytes())),
-                        secs: Some(b - a),
-                        recording: false,
-                        marks: s.bookmarks.iter().filter(|m| **m >= a && **m <= b).count(),
-                    })
-                })
-                .collect();
+            return (0..self.sessions.len()).filter(|&i| !self.sessions[i].1.pieces.is_empty()).collect();
         }
         self.shown()
-            .into_iter()
-            .map(|i| {
-                let c = &self.clips[i];
-                let mut line = when(c.modified);
-                if self.filter.is_none() && !c.game.is_empty() {
-                    line = format!("{} \u{00B7} {line}", c.game);
-                }
-                Card {
-                    id: CARD + i as u32,
-                    thumb: c.path.clone(),
-                    title: c.name(),
-                    line: format!("{line} \u{00B7} {}", crate::appwin::size_text(c.bytes)),
-                    secs: None,
-                    recording: c.is_recording(),
-                    marks: c.side.bookmarks.len(),
-                }
-            })
-            .collect()
+    }
+
+    /// Card `i` of `cards`, made only for the cards in view (its lines are
+    /// worked out each frame it's drawn).
+    fn card(&self, i: usize) -> Card {
+        if self.timeline_tab {
+            let (dir, s) = &self.sessions[i];
+            let first = &s.pieces[0];
+            let (a, b) = s.span();
+            let started = std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.started);
+            return Card {
+                id: SESSION + i as u32,
+                thumb: dir.join(&first.file),
+                title: s.game.clone(),
+                line: format!("{} \u{00B7} {}", when(started), crate::appwin::size_text(s.bytes())),
+                secs: Some(b - a),
+                recording: false,
+                marks: s.bookmarks.iter().filter(|m| **m >= a && **m <= b).count(),
+            };
+        }
+        let c = &self.clips[i];
+        let mut line = when(c.modified);
+        if self.filter.is_none() && !c.game.is_empty() {
+            line = format!("{} \u{00B7} {line}", c.game);
+        }
+        Card {
+            id: CARD + i as u32,
+            thumb: c.path.clone(),
+            title: c.name(),
+            line: format!("{line} \u{00B7} {}", crate::appwin::size_text(c.bytes)),
+            secs: None,
+            recording: c.is_recording(),
+            marks: c.side.bookmarks.len(),
+        }
     }
 
     /// One of a set (a tab, a game): its plate and the bar under the one
@@ -1150,10 +1252,10 @@ impl Clips {
         let y = TOP;
         if self.timeline_tab {
             // What the timeline is, and its limits.
-            let (on, secs, gb) = self.timeline;
+            let (on, secs) = self.timeline;
             let line = if on {
                 format!(
-                    "Everything you play is kept here for {} (at most {gb} GB), the oldest first to go. Open a session to go back to any moment and save it as a clip.",
+                    "Everything you play is kept here for {}, the oldest first to go. Open a session to go back to any moment and save it as a clip.",
                     crate::capture::settings::show_secs(secs)
                 )
             } else {
@@ -1178,22 +1280,28 @@ impl Clips {
         }
 
         let y0 = TOP + CHIPS;
+        // The body: one layer over the window, the cards on it.
+        let (sx, sy, sw, sh) = sheet(w, h);
+        st.sheet(p, sx, sy, sw, sh);
         if cards.is_empty() {
-            let msg = if self.timeline_tab {
-                "Nothing on the timeline yet: it fills while you play.".to_string()
+            let (icon, title, msg) = if self.timeline_tab {
+                (0xE81C, "Nothing on the timeline yet".to_string(), "It fills while you play.".to_string())
             } else if self.clips.is_empty() {
-                format!(
-                    "No clips yet. In a game, {} saves the last moments and {} starts a recording.",
-                    self.keys.0, self.keys.1
+                (
+                    0xE714,
+                    "No clips yet".to_string(),
+                    format!(
+                        "In a game, {} saves the last moments and {} starts a recording.",
+                        self.keys.0, self.keys.1
+                    ),
                 )
             } else {
-                "No clips of this game".to_string()
+                (0xE714, "No clips of this game".to_string(), String::new())
             };
             let e = self.anim.scene.value;
-            p.faded(e, 0.0, y0, w, h - y0, || {
+            p.faded(e, sx, sy, sw, sh, || {
                 p.translate(0.0, (1.0 - e) * 12.0);
-                glyph(p, f, 0xE714, w / 2.0 - 20.0, y0 + 60.0, 40.0, st.ink(0.35));
-                p.text_wrap(&msg, &f.body, w / 2.0 - 220.0, y0 + 116.0, 440.0, 60.0, st.ink(0.65));
+                super::empty_state(p, f, sx, sy, sw, sh, icon, &title, &msg, false);
                 p.translate(0.0, 0.0);
             });
             self.max_scroll = 0.0;
@@ -1208,25 +1316,29 @@ impl Clips {
         let ch = th + 60.0;
         let rows = cards.len().div_ceil(cols);
         let total = rows as f32 * (ch + GAP);
-        self.max_scroll = (total - (h - y0 - 8.0)).max(0.0);
+        self.max_scroll = (total - (sy + sh - y0 - 8.0)).max(0.0);
         if self.anim.scroll.target > self.max_scroll {
             aim(&mut self.anim.scroll, self.max_scroll, self.anim.motion);
         }
-        self.scroll = self.anim.scroll.value.clamp(0.0, self.max_scroll);
-        p.clip(0.0, y0, w, h - y0);
+        // On whole pixels, so the cards' text (drawn on whole pixels) and
+        // their plates move together, and a card scrolled is the same picture.
+        let k = crate::appwin::scale(self.hwnd).max(0.5);
+        self.scroll = (self.anim.scroll.value.clamp(0.0, self.max_scroll) * k).round() / k;
+        p.clip(sx, sy + 1.0, sw, sh - 2.0);
         let gen = p.generation();
         let loaded = self.loaded.clone();
         let loaded = loaded.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         // Cards seen for the first time come in one after another.
         let mut fresh = 0u32;
-        for (n, card) in cards.iter().enumerate() {
+        for (n, &ci) in cards.iter().enumerate() {
             let (col, row) = (n % cols, n / cols);
             let cx = 24.0 + col as f32 * (cw + GAP);
             let cy = y0 + 4.0 + row as f32 * (ch + GAP) - self.scroll;
             if cy + ch < y0 || cy > h {
                 continue;
             }
+            let card = self.card(ci);
             let (hot, down) = kit.lit(card.id);
             let hv = self.anim.glow(card.id, hot as u32 as f32).min(1.0);
             let pv = self.anim.glow(PRESSED | card.id, down as u32 as f32).min(1.0);
@@ -1255,8 +1367,8 @@ impl Clips {
                 0.0
             };
             let r = st.r(ch, 10.0);
-            p.faded(came, cx - 8.0, cy - 8.0, cw + 16.0, ch + 24.0, || {
-                p.translate(0.0, (1.0 - came) * 18.0);
+            let secs = card.secs.or_else(|| thumb.and_then(|t| t.secs));
+            let paint = |p: &Painter| {
                 // It lifts a little under the pointer and presses in when clicked.
                 p.scaled(1.0 + 0.012 * hv - 0.016 * pv, cx + cw / 2.0, cy + ch / 2.0, || {
                     st.surface(p, cx, cy, cw, ch, r, Depth::Raised);
@@ -1277,7 +1389,7 @@ impl Clips {
                     p.rrect(tx, ty, tw, tth, (r - 4.0).max(0.0), Color(0.0, 0.0, 0.0, 0.55));
                     match &bmp {
                         Some(b) => {
-                            p.clip(tx, ty.max(y0), tw, (ty + tth - ty.max(y0)).max(0.0));
+                            p.clip(tx, ty, tw, tth);
                             // The picture swells a little under the pointer.
                             let big = tw * (1.0 + 0.05 * hv);
                             p.image(b, tx + tw / 2.0 - big / 2.0, ty + tth / 2.0 - big / 2.0, big, big, shown);
@@ -1329,12 +1441,32 @@ impl Clips {
                         st.ink(0.58),
                     );
                 });
-                p.translate(0.0, 0.0);
-            });
+            };
+            if came >= 0.999 {
+                // A card at rest is painted once and drawn from a picture of
+                // it while the page scrolls: every plate, line and label
+                // costs a frame its time, a picture is one copy.
+                use std::hash::{Hash, Hasher};
+                let mut key = std::collections::hash_map::DefaultHasher::new();
+                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks)
+                    .hash(&mut key);
+                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), gen, cw.to_bits(), ch.to_bits())
+                    .hash(&mut key);
+                (st.dark, st.glass, st.layers, st.radius.to_bits(), st.accent.0.to_bits(), st.accent.1.to_bits())
+                    .hash(&mut key);
+                (st.accent.2.to_bits(), st.raised.3.to_bits(), st.text.0.to_bits()).hash(&mut key);
+                p.cached(key.finish(), cx - 8.0, cy - 8.0, cw + 16.0, ch + 24.0, 1.0, |p, _, _, _| paint(p));
+            } else {
+                p.faded(came, cx - 8.0, cy - 8.0, cw + 16.0, ch + 24.0, || {
+                    p.translate(0.0, (1.0 - came) * 18.0);
+                    paint(p);
+                    p.translate(0.0, 0.0);
+                });
+            }
             if cy >= y0 - ch {
                 // Only the part that's in view takes clicks.
                 let top = cy.max(y0);
-                kit.hit(cx, top, cw, (cy + ch - top).max(0.0), card.id);
+                kit.hit(cx, top, cw, ((cy + ch).min(sy + sh) - top).max(0.0), card.id);
             }
         }
         drop(loaded);
@@ -1349,7 +1481,9 @@ impl Clips {
             self.draw_head(p, f, w, kit);
             p.translate(0.0, 0.0);
         });
-        p.faded(e, 0.0, h - PANEL, w, PANEL, || {
+        let ph = self.panel_h();
+        stage(p, w, h, ph);
+        p.faded(e, 0.0, h - ph, w, ph, || {
             p.translate(0.0, (1.0 - e) * 48.0);
             self.draw_panel(p, f, w, h, kit);
             p.translate(0.0, 0.0);
@@ -1377,7 +1511,14 @@ impl Clips {
                 p.text(&title, &f.title, nx, 8.0, right - nx - 12.0, 30.0, Align::Left, st.ink(0.95));
                 let mut sub = clip.game.clone();
                 if self.session.is_some() {
-                    sub = format!("Timeline from {}: pick a part and save it as a clip", when(clip.modified));
+                    sub = format!("Timeline from {}", when(clip.modified));
+                }
+                if self.editing {
+                    sub = if self.session.is_some() {
+                        format!("{sub} \u{00B7} Editing: pick a part and save it as a clip")
+                    } else {
+                        format!("{sub} \u{00B7} Editing")
+                    };
                 }
                 if clip.is_recording() {
                     sub = format!("{sub} \u{00B7} Recording");
@@ -1386,7 +1527,7 @@ impl Clips {
                 if tracks > 1 {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
                     let out = self.keep.iter().filter(|k| !**k).count();
-                    if out > 0 {
+                    if out > 0 && self.editing {
                         sub = format!("{sub}, {out} left out when saving");
                     }
                     if let Some(n) = clip.side.audio_tracks.get(self.listen).filter(|_| self.listen > 0) {
@@ -1418,10 +1559,13 @@ impl Clips {
 
     fn draw_panel(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         let st = super::style();
-        // The panel under the picture.
-        let y0 = h - PANEL;
-        st.surface(p, 8.0, y0 + 4.0, w - 16.0, PANEL - 12.0, st.r(PANEL, 12.0), Depth::Overlay);
-        let (tx, ty, tw, th) = Self::timeline(w, h);
+        // The panel under the picture (taller while editing).
+        let ph = self.panel_h();
+        let y0 = h - ph;
+        st.surface(p, 8.0, y0 + 4.0, w - 16.0, ph - 12.0, st.r(PANEL, 12.0), Depth::Overlay);
+        // How far into editing (0: watching).
+        let e = self.anim.edit.value.clamp(0.0, 1.0);
+        let (tx, ty, tw, th) = self.timeline(w, h);
         let len = self.len.max(0.001);
         let x_of = |t: f64| tx + tw * (t / len).clamp(0.0, 1.0) as f32;
         p.text(&hms(self.pos), &f.small, 16.0, ty, 64.0, th, Align::Right, st.ink(0.75));
@@ -1450,20 +1594,35 @@ impl Clips {
         follow(&mut an.head, to_head, drag.is_some() || live);
         let (a, b, hx) = (an.a.value, an.b.value, an.head.value);
         p.rrect(tx, ty, tw, th, 6.0, st.wash(0.10));
-        p.rrect(a, ty, (b - a).max(0.0), th, 6.0, st.accent.alpha(0.32));
-        for (x, which, id) in [(a, Drag::Start, GL_START), (b, Drag::End, GL_END)] {
-            // A handle thickens under the pointer and while it's held.
-            let g = self.anim.glow(id, (drag == Some(which) || self.hover_h == Some(which)) as u32 as f32).min(1.0);
-            let hw = 8.0 + 3.0 * g;
-            p.rrect(x - hw / 2.0, ty - 4.0 - 1.5 * g, hw, th + 8.0 + 3.0 * g, 3.0 + g, st.accent);
-            p.rrect(
-                x - 1.0,
-                ty + th / 2.0 - 6.0,
-                2.0,
-                12.0,
-                1.0,
-                if drag == Some(which) { Color::white(1.0) } else { st.on_accent },
-            );
+        // Watching, the track fills up to where it's playing; editing, the
+        // part picked and its handles come in over it.
+        if e < 0.995 {
+            p.rrect(tx, ty, (hx - tx).max(0.0), th, 6.0, st.wash(0.08 * (1.0 - e)));
+        }
+        if e > 0.005 {
+            let hover = self.hover_h;
+            let g_start =
+                self.anim.glow(GL_START, (drag == Some(Drag::Start) || hover == Some(Drag::Start)) as u32 as f32);
+            let g_end = self.anim.glow(GL_END, (drag == Some(Drag::End) || hover == Some(Drag::End)) as u32 as f32);
+            p.faded(e, tx - 16.0, ty - 12.0, tw + 32.0, th + 24.0, || {
+                p.rrect(a, ty, (b - a).max(0.0), th, 6.0, st.accent.alpha(0.32));
+                for (x, which, g) in [(a, Drag::Start, g_start.min(1.0)), (b, Drag::End, g_end.min(1.0))] {
+                    // A handle thickens under the pointer and while it's held;
+                    // it grows out of the track as editing comes in.
+                    let hw = 8.0 + 3.0 * g;
+                    let grow = 0.6 + 0.4 * e;
+                    let hh = (th + 8.0 + 3.0 * g) * grow;
+                    p.rrect(x - hw / 2.0, ty + th / 2.0 - hh / 2.0, hw, hh, 3.0 + g, st.accent);
+                    p.rrect(
+                        x - 1.0,
+                        ty + th / 2.0 - 6.0,
+                        2.0,
+                        12.0,
+                        1.0,
+                        if drag == Some(which) { Color::white(1.0) } else { st.on_accent },
+                    );
+                }
+            });
         }
         let amber = Color(1.0, 0.76, 0.2, 1.0);
         let marks = self.marks();
@@ -1494,8 +1653,63 @@ impl Clips {
         p.rrect(hx - 1.0, ty - 6.0, 2.0, th + 12.0, 1.0, st.ink(0.95));
         p.circle(hx, ty - 6.0, 4.0 + 1.5 * g, st.ink(0.95));
 
-        // The buttons: play, pick the part, bookmarks; then save it.
-        let by = y0 + 88.0;
+        // The buttons: the viewer's row, and the editing tools coming in
+        // over it (lifting into place). The row on its way out is only a
+        // picture: it takes no clicks.
+        let by = y0 + ROW;
+        let editing = self.editing;
+        if e < 0.995 {
+            kit.quiet(editing);
+            p.faded(1.0 - e, 0.0, by - 12.0, w, 56.0, || self.draw_watch_row(p, f, w, by - 8.0 * e, kit));
+        }
+        if e > 0.005 {
+            kit.quiet(!editing);
+            let lift = (1.0 - e) * 10.0;
+            p.faded(e, 0.0, by - 12.0, w, ph - ROW, || {
+                self.draw_edit_row(p, f, w, by + lift, kit);
+                self.draw_tracks(p, f, w, y0 + ROW2 + lift * 1.6, kit);
+            });
+        }
+        kit.quiet(false);
+    }
+
+    /// What just happened, or else `idle`, in the panel's row from `x` to
+    /// `right`; what just happened slides in.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_status(&self, p: &Painter, f: &Fonts, x: f32, right: f32, y: f32, idle: &str, ink: f32) {
+        if right - x <= 80.0 {
+            return;
+        }
+        let st = super::style();
+        let (text, ink) = match &self.status {
+            Some((s, t)) if t.elapsed().as_secs() < 6 || self.busy => (s.as_str(), 0.7),
+            _ => (idle, ink),
+        };
+        let e = if self.status.is_some() { self.anim.say.value.clamp(0.0, 1.0) } else { 1.0 };
+        p.faded(e, x, y, right - x, 32.0, || {
+            p.text(text, &f.small, x + (1.0 - e) * 10.0, y, right - x - 12.0, 32.0, Align::Left, st.ink(ink));
+        });
+    }
+
+    /// Watching: play, the bookmarks, the sound, and Edit.
+    fn draw_watch_row(&mut self, p: &Painter, f: &Fonts, w: f32, by: f32, kit: &mut Kit) {
+        kit.round(p, f, 40.0, by + 16.0, 20.0, if self.playing { 0xE769 } else { 0xE768 }, Look::Accent, PLAY);
+        kit.round(p, f, 88.0, by + 16.0, 16.0, 0xE76B, Look::Plain, PREV_MARK);
+        kit.round(p, f, 124.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
+        let speaker = if self.muted { 0xE74F } else { 0xE767 };
+        kit.round(p, f, 160.0, by + 16.0, 16.0, speaker, Look::Plain, VOLUME);
+        let edit_x = w - 24.0 - 120.0;
+        kit.button(p, f, edit_x, by, 120.0, 32.0, "Edit", Some(0xE70F), Look::Accent, EDIT);
+        let idle = if self.session.is_some() {
+            "Edit to pick a part and save it as a clip"
+        } else {
+            "Edit to trim it, pick its sound tracks or save part of it as a new clip"
+        };
+        self.draw_status(p, f, 192.0, edit_x, by, idle, 0.55);
+    }
+
+    /// Editing: play, pick the part, bookmarks; then save it.
+    fn draw_edit_row(&mut self, p: &Painter, f: &Fonts, w: f32, by: f32, kit: &mut Kit) {
         kit.round(p, f, 40.0, by + 16.0, 20.0, if self.playing { 0xE769 } else { 0xE768 }, Look::Accent, PLAY);
         let mut x = 72.0;
         for (label, icon, id, bw) in [
@@ -1510,29 +1724,120 @@ impl Clips {
         kit.round(p, f, x + 16.0, by + 16.0, 16.0, 0xE76B, Look::Plain, PREV_MARK);
         kit.round(p, f, x + 52.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
         x += 80.0;
-        // The sound: which track, how loud, which to keep.
-        let speaker = if self.muted { 0xE74F } else { 0xE767 };
-        kit.button(p, f, x, by, 104.0, 32.0, "Sound", Some(speaker), Look::Soft, SOUND);
-        x += 112.0;
         let save_x = w - 24.0 - 2.0 * 150.0 - 8.0;
         if self.session.is_none() {
             kit.button(p, f, save_x, by, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
         }
         kit.button(p, f, save_x + 158.0, by, 150.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
         // The part picked, or what just happened.
-        let text = match &self.status {
-            Some((s, t)) if t.elapsed().as_secs() < 6 || self.busy => s.clone(),
-            _ => {
-                let (s, e) = (self.sel.0, self.sel_end());
-                format!("{} to {} \u{00B7} {} picked", hms(s), hms(e), hms(e - s))
+        let (s, e) = (self.sel.0, self.sel_end());
+        let idle = format!("{} to {} \u{00B7} {} picked", hms(s), hms(e), hms(e - s));
+        self.draw_status(p, f, x, save_x, by, &idle, 0.7);
+    }
+
+    /// Editing's second row: the sound tracks (hear one, keep it or leave it
+    /// out of what's saved), how loud, and Done (back to watching).
+    fn draw_tracks(&mut self, p: &Painter, f: &Fonts, w: f32, y: f32, kit: &mut Kit) {
+        let st = super::style();
+        let names = self.track_names();
+        if self.keep.len() != names.len() {
+            self.keep = vec![true; names.len()];
+        }
+        let done_x = w - 24.0 - 112.0;
+        kit.button(p, f, done_x, y, 112.0, 32.0, "Done", Some(0xE73E), Look::Soft, DONE);
+        let speaker = if self.muted { 0xE74F } else { 0xE767 };
+        kit.round(p, f, done_x - 28.0, y + 16.0, 16.0, speaker, Look::Plain, VOLUME);
+        p.text("Sound tracks", &f.small, 24.0, y, 96.0, 32.0, Align::Left, st.ink(0.6));
+        let right = done_x - 56.0;
+        let mut x = 120.0;
+        let timeline = self.session.is_some();
+        let widths: Vec<f32> =
+            names.iter().map(|n| p.measure(n, &f.small) + if timeline { 48.0 } else { 64.0 }).collect();
+        for (i, n) in names.iter().enumerate() {
+            let cw = widths[i];
+            // Room for this one, and the "+N" chip if more come after it.
+            let more = i + 1 < names.len();
+            let need = if more && x + cw + 8.0 + widths[i + 1..].iter().map(|w| w + 8.0).sum::<f32>() > right {
+                cw + 8.0 + 56.0
+            } else {
+                cw
+            };
+            if x + need > right {
+                let label = format!("+{}", names.len() - i);
+                kit.button(p, f, x, y, 56.0, 32.0, &label, None, Look::Soft, TRACK_MORE);
+                break;
             }
-        };
-        if save_x - x > 80.0 {
-            // What just happened slides in.
-            let e = if self.status.is_some() { self.anim.say.value.clamp(0.0, 1.0) } else { 1.0 };
-            p.faded(e, x, by, save_x - x, 32.0, || {
-                p.text(&text, &f.small, x + (1.0 - e) * 10.0, by, save_x - x - 12.0, 32.0, Align::Left, st.ink(0.7));
-            });
+            self.track_chip(p, f, kit, x, y, cw, n, i, timeline);
+            x += cw + 8.0;
+        }
+        if timeline && right - x > 120.0 {
+            p.text(
+                "A timeline's sound is saved as its Mix",
+                &f.small,
+                x + 4.0,
+                y,
+                right - x - 8.0,
+                32.0,
+                Align::Left,
+                st.ink(0.5),
+            );
+        }
+    }
+
+    /// A sound track's chip: its speaker (lit while it's the one heard), its
+    /// name, and a tick while it's kept (left out: faded, struck through).
+    #[allow(clippy::too_many_arguments)]
+    fn track_chip(
+        &mut self,
+        p: &Painter,
+        f: &Fonts,
+        kit: &mut Kit,
+        x: f32,
+        y: f32,
+        cw: f32,
+        name: &str,
+        i: usize,
+        fixed: bool,
+    ) {
+        let st = super::style();
+        let (hear_id, keep_id) = (TRACK_HEAR + i as u32, TRACK_KEEP + i as u32);
+        let kept = self.keep.get(i).copied().unwrap_or(true);
+        let on = self.anim.glow(PICKED | keep_id, kept as u32 as f32).min(1.0);
+        let heard = self.anim.glow(PICKED | hear_id, (self.listen == i) as u32 as f32).min(1.0);
+        let (hot_k, down_k) = kit.lit(keep_id);
+        let (hot_h, _) = kit.lit(hear_id);
+        let hv = self.anim.glow(keep_id, (hot_k || hot_h) as u32 as f32).min(1.0);
+        let r = st.r(32.0, 8.0).max(if st.radius > 0.0 { 4.0 } else { 0.0 });
+        let a = 0.03 + 0.04 * on + 0.04 * hv - if down_k { 0.02 } else { 0.0 };
+        p.rrect(x, y, cw, 32.0, r, st.wash(a));
+        let line = p.px(1.0);
+        p.stroke_rrect(
+            x + line / 2.0,
+            y + line / 2.0,
+            cw - line,
+            32.0 - line,
+            r,
+            blend(st.accent.alpha(0.35), st.line().alpha(0.06), 1.0 - heard),
+            line,
+        );
+        // The speaker: hear this track.
+        let sc = blend(st.accent, st.ink(0.55), 1.0 - heard);
+        glyph(p, f, 0xE767, x + 8.0, y + 8.0, 16.0, sc);
+        kit.hit(x, y, 30.0, 32.0, hear_id);
+        // The name, and whether it's kept.
+        let ink = st.ink(0.45 + 0.47 * on);
+        let tw = p.measure(name, &f.small);
+        p.text(name, &f.small, x + 30.0, y, tw + 4.0, 32.0, Align::Left, ink);
+        if on < 0.99 {
+            p.rrect(x + 30.0, y + 16.0, tw * (1.0 - on), 1.0, 0.5, st.ink(0.5));
+        }
+        if !fixed {
+            if on > 0.01 {
+                p.scaled(0.6 + 0.4 * on, x + cw - 18.0, y + 16.0, || {
+                    glyph(p, f, 0xE73E, x + cw - 25.0, y + 9.0, 14.0, st.accent.alpha(on));
+                });
+            }
+            kit.hit(x + 30.0, y, cw - 30.0, 32.0, keep_id);
         }
     }
 }
@@ -1583,11 +1888,18 @@ impl App for Clips {
         }
         match id {
             SETTINGS => self.open_settings(None),
+            // Back from editing to watching, then to the gallery.
+            BACK if self.editing => self.set_editing(false),
             BACK => self.close_editor(),
+            EDIT => self.set_editing(true),
+            DONE => self.set_editing(false),
+            VOLUME => self.sound_menu(false),
+            TRACK_MORE => self.sound_menu(true),
+            id if (TRACK_HEAR..TRACK_KEEP).contains(&id) => self.hear((id - TRACK_HEAR) as usize),
+            id if (TRACK_KEEP..TRACK_MORE).contains(&id) => self.toggle_keep((id - TRACK_KEEP) as usize),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             REFRESH => self.refresh(),
             PLAY => self.toggle(),
-            SOUND => self.sound_menu(),
             SET_START => self.sel.0 = self.pos.min(self.sel_end() - 1.0).max(0.0),
             SET_END => self.sel.1 = Some(self.pos.max(self.sel.0 + 1.0).min(self.len)),
             WHOLE => self.sel = (0.0, None),
@@ -1640,7 +1952,9 @@ impl App for Clips {
             return false;
         }
         let (w, h) = ctx.size();
-        let (tx, ty, tw, th) = Self::timeline(w, h);
+        let (tx, ty, tw, th) = self.timeline(w, h);
+        // Watching, the timeline only moves the playhead; the handles are editing's.
+        let editing = self.editing;
         let len = self.len.max(0.001);
         let x_of = |t: f64| tx + tw * (t / len).clamp(0.0, 1.0) as f32;
         let on_track = y >= ty - 12.0 && y <= ty + th + 8.0 && x >= tx - 10.0 && x <= tx + tw + 10.0;
@@ -1648,7 +1962,9 @@ impl App for Clips {
             Mouse::Down if on_track => {
                 // A handle if it's near one, else the playhead.
                 let (a, b) = (x_of(self.sel.0), x_of(self.sel_end()));
-                self.drag = Some(if (x - a).abs() <= 8.0 && (x - a).abs() <= (x - b).abs() {
+                self.drag = Some(if !editing {
+                    Drag::Head
+                } else if (x - a).abs() <= 8.0 && (x - a).abs() <= (x - b).abs() {
                     Drag::Start
                 } else if (x - b).abs() <= 8.0 {
                     Drag::End
@@ -1671,6 +1987,8 @@ impl App for Clips {
                     let (a, b) = (x_of(self.sel.0), x_of(self.sel_end()));
                     let over = if !on_track {
                         None
+                    } else if !editing {
+                        Some(Drag::Head)
                     } else if (x - a).abs() <= 8.0 && (x - a).abs() <= (x - b).abs() {
                         Some(Drag::Start)
                     } else if (x - b).abs() <= 8.0 {
@@ -1738,10 +2056,12 @@ impl App for Clips {
     fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
         // In the editor, once it has come in, only the panel under the
         // picture moves (the playhead, the handles, what just happened).
-        if self.settings.is_some() || self.open.is_none() || !self.anim.scene.settled() {
+        // While it grows into editing (or back), the picture moves too: all of it.
+        if self.settings.is_some() || self.open.is_none() || !self.anim.scene.settled() || !self.anim.edit.settled() {
             return None;
         }
-        Some((0.0, h - PANEL - 8.0, w, PANEL + 8.0))
+        let ph = self.panel_h();
+        Some((0.0, h - ph - 8.0, w, ph + 8.0))
     }
 
     fn tick_ms(&self) -> u32 {
@@ -1768,8 +2088,13 @@ impl App for Clips {
         }
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
+        let panel = self.panel_h();
         let moving = self.anim.step();
         let animated = moving || std::mem::replace(&mut self.anim.was_busy, moving);
+        // The panel grew or shrank: the picture makes room (or takes it back).
+        if self.open.is_some() && (self.panel_h() - panel).abs() > 0.01 {
+            self.place();
+        }
         if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 6) && !self.busy {
             self.status = None;
             return true;
@@ -1842,12 +2167,24 @@ impl App for Clips {
             VK_SPACE => self.toggle(),
             VK_RIGHT => self.seek(self.pos + 5.0),
             VK_LEFT => self.seek(self.pos - 5.0),
-            VK_HOME => self.seek(self.sel.0),
+            VK_HOME if self.editing => self.seek(self.sel.0),
+            VK_HOME => self.seek(0.0),
+            VK_END => self.seek(self.len),
+            // Esc steps back: from editing to watching, then to the gallery.
+            VK_ESCAPE | VK_BROWSER_BACK if self.editing => self.set_editing(false),
             VK_ESCAPE | VK_BROWSER_BACK => self.close_editor(),
             VK_DELETE => self.delete(),
             VK_F2 => self.renaming = self.open.as_ref().map(|c| c.name()),
-            VK_I => self.press(SET_START, ctx),
-            VK_O => self.press(SET_END, ctx),
+            VK_E => self.set_editing(!self.editing),
+            // Picking a start or end while watching brings the editing tools in.
+            VK_I => {
+                self.set_editing(true);
+                self.press(SET_START, ctx);
+            }
+            VK_O => {
+                self.set_editing(true);
+                self.press(SET_END, ctx);
+            }
             VK_M => self.add_mark(),
             VK_OEM_COMMA => self.jump_mark(false),
             VK_OEM_PERIOD => self.jump_mark(true),
@@ -1998,6 +2335,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             asked: Default::default(),
             bitmaps: HashMap::new(),
             open: None,
+            editing: false,
             mf: None,
             pos: 0.0,
             len: 0.0,
@@ -2013,7 +2351,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             session: None,
             pieces: Vec::new(),
             piece: 0,
-            timeline: (s.timeline && s.background(), s.timeline_seconds, s.timeline_gb),
+            timeline: (s.timeline && s.background(), s.timeline_seconds),
             anim: Anim::new(),
             hover_h: None,
             listen: 0,

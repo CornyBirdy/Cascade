@@ -473,15 +473,18 @@ clips_this_key = Alt+F12
 # any app that fills its screen) or everything (the main screen, all the time,
 # the desktop included).
 clips_target = games
-# Seconds the replay keeps (5 to 1800), and the most memory it may use (MB).
+# Seconds the replay keeps (5 to 1800).
 clips_seconds = 60
+# auto: the memory is sized from the clip length and the quality; manual: at
+# most clips_ram_mb (MB).
+clips_limits = auto
 clips_ram_mb = 1024
 # In the background, also keep the whole session on disk (as Steam does), to
-# go back to in Clips: at most clips_timeline_seconds (300 to 86400) and
-# clips_timeline_gb. The oldest minutes go first.
+# go back to in Clips: clips_timeline_seconds (300 to 86400) of it, however
+# much disk that takes (the oldest minutes go sooner only if the drive gets
+# nearly full).
 clips_timeline = true
 clips_timeline_seconds = 3600
-clips_timeline_gb = 20
 # The picture: low, balanced, high or ultra; custom uses clips_quality,
 # clips_fps and clips_resolution below.
 clips_preset = balanced

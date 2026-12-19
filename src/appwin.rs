@@ -153,6 +153,11 @@ static MICA_VER: AtomicU32 = AtomicU32::new(0);
 type MicaBitmap = ((usize, u32, u32), windows::Win32::Graphics::Direct2D::ID2D1Bitmap);
 thread_local! {
     static MICA_BMP: std::cell::RefCell<Option<MicaBitmap>> = const { std::cell::RefCell::new(None) };
+    /// The window's whole backdrop (the picture stretched and its tint) as
+    /// one bitmap, pixel for pixel, by what it was made for; and the last
+    /// such key seen, so it's only made once the window keeps still.
+    static MICA_FRAME: std::cell::RefCell<(Option<(u64, windows::Win32::Graphics::Direct2D::ID2D1Bitmap)>, u64)> =
+        const { std::cell::RefCell::new((None, 0)) };
 }
 
 /// The wallpaper of `screen`, a sixteenth of its size, blurred, and mostly
@@ -241,15 +246,47 @@ pub fn backdrop(p: &Painter, hwnd: HWND, w: f32, h: f32) {
                     let _ = ClientToScreen(hwnd, &mut origin);
                 }
                 let k = scale(hwnd);
-                p.image(
-                    &bmp,
-                    (screen.left - origin.x) as f32 / k,
-                    (screen.top - origin.y) as f32 / k,
-                    (screen.right - screen.left) as f32 / k,
-                    (screen.bottom - screen.top) as f32 / k,
-                    1.0,
-                );
-                p.rrect(0.0, 0.0, w, h, 0.0, s.mica_tint);
+                let draw = |p: &Painter| {
+                    p.image(
+                        &bmp,
+                        (screen.left - origin.x) as f32 / k,
+                        (screen.top - origin.y) as f32 / k,
+                        (screen.right - screen.left) as f32 / k,
+                        (screen.bottom - screen.top) as f32 / k,
+                        1.0,
+                    );
+                    p.rrect(0.0, 0.0, w, h, 0.0, s.mica_tint);
+                };
+                // Stretching the small picture over the window, then tinting
+                // it, is most of a frame's work in software; while the window
+                // stays where it is, it's done once and copied after.
+                let (pw, ph) = ((w * k).round() as u32, (h * k).round() as u32);
+                let key = {
+                    use std::hash::{Hash, Hasher};
+                    let mut key = std::collections::hash_map::DefaultHasher::new();
+                    (made, screen.left - origin.x, screen.top - origin.y, pw, ph, k.to_bits()).hash(&mut key);
+                    let t = s.mica_tint;
+                    (t.0.to_bits(), t.1.to_bits(), t.2.to_bits(), t.3.to_bits(), s.glass).hash(&mut key);
+                    key.finish()
+                };
+                let frame = MICA_FRAME.with(|c| {
+                    let mut c = c.borrow_mut();
+                    match &c.0 {
+                        Some((at, b)) if *at == key => return Some(b.clone()),
+                        _ if c.1 != key => {
+                            c.1 = key;
+                            return None;
+                        }
+                        _ => {}
+                    }
+                    let b = p.snapshot(pw, ph, draw)?;
+                    c.0 = Some((key, b.clone()));
+                    Some(b)
+                });
+                match frame {
+                    Some(b) => p.image_px(&b, 0.0, 0.0, 1.0),
+                    None => draw(p),
+                }
             }
         }
         _ => {
@@ -538,7 +575,7 @@ pub fn caption_press(hwnd: HWND, b: u8) {
 /// Cascade's apps as the taskbar knows them: (AppUserModelID, name, how
 /// it's started, Windows' stock icon for it, and a file whose icon is
 /// better where there is one: Windows' own app of the same kind).
-pub const OWN_APPS: [(&str, &str, &str, i32, &str); 17] = [
+pub const OWN_APPS: [(&str, &str, &str, i32, &str); 16] = [
     ("Cascade.Files", "Files", "--files", 3, ""),
     ("Cascade.Photos", "Photos", "--view", 72, ""),
     ("Cascade.DiskUsage", "Disk Viewer", "--disk", 8, ""),
@@ -549,7 +586,6 @@ pub const OWN_APPS: [(&str, &str, &str, i32, &str); 17] = [
     ("Cascade.MediaPlayer", "Media Player", "--player", 73, "%ProgramFiles%\\Windows Media Player\\wmplayer.exe"),
     ("Cascade.SoundRecorder", "Sound Recorder", "--soundrec", 71, ""),
     ("Cascade.Clips", "Clips", "--clips", 73, ""),
-    ("Cascade.Packages", "Packages", "--packages", 2, ""),
     ("Cascade.Paint", "Paint", "--paint", 72, "mspaint.exe"),
     ("Cascade.Snip", "Snip", "--snip", 72, ""),
     ("Cascade.QuickShare", "Quick Share", "--quickshare-send", 72, ""),

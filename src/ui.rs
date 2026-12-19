@@ -1077,6 +1077,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                 if wp.0 > 0 {
                     if let Some(s) = &mut a.settings {
                         s.show_section(wp.0 - 1);
+                        // On the Packages page, a package's card to light up (its place, plus one).
+                        if lp.0 > 0 && wp.0 - 1 == crate::settings::PACKAGES_PAGE {
+                            s.light_package(lp.0 as usize - 1);
+                        }
                     }
                 }
             });
@@ -3872,11 +3876,11 @@ impl App {
 
     /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
     fn open_capture_note(&mut self, n: &CapNote) {
-        // A package's pop-up: its file, else the package (the Packages window for a problem).
+        // A package's pop-up: its file, else the package (Settings' Packages page for a problem).
         if let Some(id) = self.pkg_from.take() {
             match (&n.path, n.kind) {
                 (Some(path), _) => crate::shell::open(&path.to_string_lossy()),
-                (None, CapKind::Problem) => crate::packages::open_window(&id),
+                (None, CapKind::Problem) => crate::packages::open_page(&id),
                 _ => crate::packages::open_entry(&id, 0),
             }
             return;
@@ -4918,8 +4922,17 @@ impl App {
         self.apply_dock();
         self.retarget();
         self.restyle();
-        if let Some(s) = &self.settings {
-            s.invalidate();
+        // Packages that are off are gone: Start stops listing them, and their
+        // windows close (Clips' switch is its setting, see `packages`).
+        if crate::packages::ROLES.iter().any(|r| old.get(r.switch) != self.cfg.get(r.switch)) {
+            crate::tools::refresh();
+        }
+        if old.clips.on && !self.cfg.clips.on {
+            crate::apps::close_all(&["CascadeClips", "CascadeClipImport"]);
+        }
+        let cfg = &self.cfg;
+        if let Some(s) = &mut self.settings {
+            s.packages_changed(&|k: &str| setting_value(cfg, k));
         }
     }
 
@@ -5265,11 +5278,6 @@ impl App {
             }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
-            Change::Action("packages_open") => crate::packages::open_window(""),
-            Change::Action("packages_folder") => {
-                let _ = std::fs::create_dir_all(crate::packages::dir());
-                crate::appwin::launch(&["--files", &crate::packages::dir().to_string_lossy()]);
-            }
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
             Change::Action("defender_exclude") => {
                 std::thread::spawn(|| {

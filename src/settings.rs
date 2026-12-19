@@ -32,6 +32,9 @@ use crate::weather::Lookup;
 
 pub mod tree;
 mod changelog;
+mod packages;
+
+use packages::PkgPart;
 
 /// The window's size when it opens (less on a small screen), and the least it goes to.
 const DEF_W: f32 = 1120.0;
@@ -331,6 +334,8 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
 const SEARCH: usize = SECTIONS.len();
 /// First-run setup: its steps are pages after the search page, with no sidebar (see `setup_rows`).
 pub const SETUP: usize = SECTIONS.len() + 1;
+/// Cascade > Packages (see `packages::open_page`).
+pub const PACKAGES_PAGE: usize = tree::PACKAGES;
 const SETUP_STEPS: usize = 5;
 /// The bar along the bottom of setup (Back, Skip, Next).
 const SETUP_BAR: f32 = 68.0;
@@ -366,8 +371,9 @@ fn aliases(key: &str) -> &'static str {
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_preset" | "clips_quality" | "clips_codec" | "clips_fps" | "clips_resolution" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
-        "clips_timeline" | "clips_timeline_seconds" | "clips_timeline_gb" => "timeline background recording disk storage steam rewind hours",
-        "pg_packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
+        "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",
+        "clips_seconds" | "clips_limits" | "clips_ram_mb" => "clip length memory ram limit space calculator how long automatic advanced",
+        "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -415,10 +421,19 @@ fn aliases(key: &str) -> &'static str {
 /// description, key or where they are. Each page's are listed under a
 /// heading naming where it is ("System › Display"), which opens it.
 fn search(query: &str) {
+    let cfg = Config::load();
+    search_in(query, &|k: &str| cfg.get(k));
+}
+
+/// `search`, with settings read by `get` (a package that's off isn't found).
+fn search_in(query: &str, get: &dyn Fn(&str) -> String) {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let (mut out, mut from) = (Vec::new(), Vec::new());
     if !words.is_empty() {
         for s in tree::TREE..tree::TREE + tree::PAGES.len() {
+            if packages::page_off(s, get) {
+                continue;
+            }
             let name = tree::trail(s);
             let hits: Vec<Row> = searchable(s)
                 .into_iter()
@@ -477,6 +492,12 @@ fn searchable(s: usize) -> Vec<Row> {
                 "Pair, connect, disconnect or remove headphones, mice, controllers and phones.",
                 Ctl::Open(tree::BLUETOOTH),
             )),
+            Ctl::Packages => out.push(row(
+                r.key,
+                "Install, turn on or off, update or remove packages",
+                "Optional parts of Cascade, such as Clips.",
+                Ctl::Open(tree::PACKAGES),
+            )),
             Ctl::Cards(Shelf::Motion) => {
                 out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
             }
@@ -519,12 +540,22 @@ pub fn open_in_clips(key: Option<&str>) {
 /// Settings whose name holds every word of `query`, for the Start menu's
 /// search: (the setting's name, where it is, its page, its key), the best few.
 pub fn find(query: &str) -> Vec<(String, &'static str, usize, &'static str)> {
+    let cfg = Config::load();
+    find_in(query, &|k: &str| cfg.get(k))
+}
+
+/// `find`, with settings read by `get` (a package that's off isn't found).
+fn find_in(query: &str, get: &dyn Fn(&str) -> String) -> Vec<(String, &'static str, usize, &'static str)> {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     if words.is_empty() || query.trim().len() < 3 {
         return Vec::new();
     }
     let mut out = Vec::new();
     for s in tree::TREE..tree::TREE + tree::PAGES.len() {
+        // A package that's off isn't found (its settings go with it).
+        if packages::page_off(s, get) {
+            continue;
+        }
         let name = tree::trail(s);
         let last = tree::PAGES[s - tree::TREE].title;
         for r in searchable(s).into_iter().chain(clips_rows(s)) {
@@ -616,6 +647,9 @@ enum Ctl {
     /// Bluetooth: Add device (looking nearby, pairing with Cascade's own
     /// prompts) and the paired devices, to connect, disconnect or remove.
     Devices,
+    /// Packages: install one, and every package as a card to turn on or
+    /// off, open, update or remove (see `packages`).
+    Packages,
 }
 
 /// Which cards a `Ctl::Cards` row shows.
@@ -660,7 +694,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) | Ctl::Devices => 200.0,
+        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => 200.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -2422,14 +2456,8 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_cascade_files", "Cascade's files"),
             row("open_config", "Config file", "Every setting, as plain text.", Button("Open")),
             row("open_folder", "Data folder", "Config, pinned apps and logs.", Button("Open")),
-            // Packages (see `packages`): their own window does the work.
-            row("packages_open", "Packages", "", Button("Open Packages")),
-            row(
-                "packages_folder",
-                "Packages folder",
-                "Where installed packages live, a folder each. One that's off doesn't run at all.",
-                Button("Open"),
-            ),
+            // Packages (see `packages`): the whole page is this one row.
+            row(packages::ROW, "", "", Packages),
             row(
                 "defender_exclude",
                 "Stop Windows Security deleting Cascade",
@@ -2506,6 +2534,11 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     // The folds come and go with what's under them (see `visible_rows`).
     if key.starts_with("more_") {
         return true;
+    }
+    // A package's switch shows only while it's on: off, it's as good as
+    // uninstalled, and Settings > Cascade > Packages turns it back on.
+    if crate::packages::ROLES.iter().any(|r| r.switch == key) && !on(key) {
+        return false;
     }
     match (section, key) {
         (page::MOTION, "motion_cards") => on("animations"),
@@ -2810,6 +2843,8 @@ enum Hit {
     SetupNext,
     /// A button in the Bluetooth list: row, which.
     Dev(usize, DevPart),
+    /// A button or switch on the Packages page: row, which.
+    Pkg(usize, PkgPart),
 }
 
 /// The buttons of the Bluetooth list (`Ctl::Devices`).
@@ -3085,6 +3120,8 @@ pub struct Settings {
     bt_pin: String,
     /// The paired device whose Remove was clicked once (a second click removes it).
     bt_remove: Option<String>,
+    /// The Packages page's state (see `packages`).
+    pkg: RefCell<packages::PkgUi>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
@@ -3604,7 +3641,6 @@ impl Settings {
             "screens_info" => Some(crate::mouseedge::info()),
             "resources" => Some(crate::usage::summary()),
             "start_remove_shortcut" => Some(crate::startlinks::summary()),
-            "packages_open" => Some(crate::packages::summary()),
             k if k.starts_with("win_") => crate::winset::desc(k),
             _ => None,
         };
@@ -3715,6 +3751,7 @@ impl Settings {
 
     /// A frame of the animations; false once everything has settled (the timer stops).
     pub fn tick(&mut self) -> bool {
+        self.pkg_poll();
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.05);
         self.last_tick = Instant::now();
         // With animations off (here, or Windows' animation effects) everything jumps.
@@ -3998,6 +4035,7 @@ impl Settings {
                 pressed: None,
                 bt_pin: String::new(),
                 bt_remove: None,
+                pkg: RefCell::default(),
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
@@ -4327,7 +4365,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4358,7 +4396,6 @@ impl Settings {
         } else if r.key == "screens_info"
             || r.key == "resources"
             || r.key == "start_remove_shortcut"
-            || r.key == "packages_open"
         {
             self.slow_desc(r.key).unwrap_or_default()
         } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
@@ -4467,6 +4504,7 @@ impl Settings {
                         | Ctl::Links(_)
                         | Ctl::Preview(_)
                         | Ctl::Devices
+                        | Ctl::Packages
                 ) {
                     return self.visual_row_h(r, get);
                 }
@@ -4516,7 +4554,10 @@ impl Settings {
                     let _ = ShowWindow(e, SW_HIDE);
                     continue;
                 };
-                let (x, y, w, h) = self.ctl_rect(i, &rows[i].ctl);
+                let (x, y, w, h) = match rows[i].ctl {
+                    Ctl::Packages => self.pkg_link_rect(i),
+                    _ => self.ctl_rect(i, &rows[i].ctl),
+                };
                 let _ = SetWindowPos(
                     e,
                     None,
@@ -4576,7 +4617,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4610,12 +4651,17 @@ impl Settings {
             // One for every text row, shown or not, so a row coming back
             // finds its box; `place_edits` puts them on their rows.
             for (i, r) in rows(self.section).iter().enumerate() {
-                let Ctl::Text { secret } = r.ctl else { continue };
+                // The Packages page's link box, kept out of the config (see `packages`).
+                let secret = match r.ctl {
+                    Ctl::Text { secret } => secret,
+                    Ctl::Packages => false,
+                    _ => continue,
+                };
                 let mut style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
                 if secret {
                     style |= WINDOW_STYLE(0x20); // ES_PASSWORD
                 }
-                let loaded = get(r.key);
+                let loaded = if matches!(r.ctl, Ctl::Packages) { String::new() } else { get(r.key) };
                 let Ok(e) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     w!("EDIT"),
@@ -4634,6 +4680,9 @@ impl Settings {
                 };
                 SendMessageW(e, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
                 crate::editbox::adopt(e);
+                if matches!(r.ctl, Ctl::Packages) {
+                    Self::pkg_adopt_edit(e);
+                }
                 self.edits.push((e, r.key, loaded));
             }
         }
@@ -4666,7 +4715,7 @@ impl Settings {
 
     /// A text box lost focus: returns its new value.
     pub fn commit_edit(&self, edit: HWND) -> Option<Change> {
-        let (_, key, loaded) = self.edits.iter().find(|(h, _, _)| *h == edit)?;
+        let (_, key, loaded) = self.edits.iter().find(|(h, key, _)| *h == edit && *key != packages::ROW)?;
         let text = edit_text(edit).trim().to_string();
         if text == loaded.trim() {
             return None;
@@ -4715,7 +4764,13 @@ impl Settings {
         for (i, r) in self.rows().iter().enumerate() {
             if matches!(
                 r.ctl,
-                Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Devices
+                Ctl::Tiles(_)
+                    | Ctl::Chips(_)
+                    | Ctl::Looks(_)
+                    | Ctl::Cards(_)
+                    | Ctl::Links(_)
+                    | Ctl::Devices
+                    | Ctl::Packages
             ) {
                 if ly < TOP - 8.0 {
                     continue;
@@ -4895,7 +4950,8 @@ impl Settings {
             | Hit::SetupBack
             | Hit::SetupSkip
             | Hit::SetupNext
-            | Hit::Dev(..) => self.visual_down(hit, get),
+            | Hit::Dev(..)
+            | Hit::Pkg(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
@@ -5908,7 +5964,8 @@ impl Settings {
             | Ctl::Cards(_)
             | Ctl::Links(_)
             | Ctl::Preview(_)
-            | Ctl::Devices => {}
+            | Ctl::Devices
+            | Ctl::Packages => {}
         }
         let value = match self.drag {
             Some((d, v)) if d == i => format!("{v}"),
@@ -5934,7 +5991,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices)
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6394,6 +6451,7 @@ impl Settings {
                 let blocks = dev_blocks(&crate::bt::report());
                 return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
             }
+            Ctl::Packages => return self.pkg_height(),
             _ => return 0.0,
         };
         let (cols, _, h) = self.grid(r, get);
@@ -6419,6 +6477,7 @@ impl Settings {
         let area = self.ctl_rect(i, &r.ctl);
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
+            Ctl::Packages => self.pkg_hit(i, area, lx, ly, get),
             Ctl::Devices => {
                 let rep = crate::bt::report();
                 let mut y = area.1;
@@ -6582,6 +6641,7 @@ impl Settings {
                 self.dev_press(part);
                 None
             }
+            Hit::Pkg(_, part) => self.pkg_press(part, get),
             Hit::ApplyPart(p) => {
                 if let Some(b) = &mut self.apply {
                     b.parts[p] = !b.parts[p];
@@ -6818,6 +6878,10 @@ impl Settings {
     fn playing(&self, get: &dyn Fn(&str) -> String) -> bool {
         // The Bluetooth list's dots while it looks for devices.
         if crate::bt::report().searching && self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            return true;
+        }
+        // The Packages page while a job runs, a card is outlined or Remove waits.
+        if self.pkg_moving() {
             return true;
         }
         if let Some(Hit::Pick(i, _)) = self.hovered {
@@ -7144,6 +7208,7 @@ impl Settings {
                 }
             }
             Ctl::Devices => self.paint_devices(p, f, i, area),
+            Ctl::Packages => self.paint_packages(p, f, i, area, get),
             _ => {}
         }
     }
@@ -7570,15 +7635,37 @@ mod tests {
 
     #[test]
     fn search_finds_clips_settings_in_clips() {
+        let on = |k: &str| if k == "clips" { "true".to_string() } else { Config::default().get(k) };
         // Game clips' settings are set in Clips: search still finds them, as buttons that open it there.
-        search("bitrate");
+        search_in("bitrate", &on);
         let found = rows(SEARCH);
         let r = found.iter().find(|r| r.key == "clips_quality").expect("bitrate finds clips' bitrate");
         assert!(matches!(r.ctl, Ctl::Button(_)) && in_clips(r.key));
-        assert!(shown(SEARCH, "clips_quality", &|k: &str| Config::default().get(k)));
-        assert!(find("clip length").iter().any(|&(_, _, _, k)| k == "clips_seconds"));
+        assert!(shown(SEARCH, "clips_quality", &on));
+        assert!(find_in("clip length", &on).iter().any(|&(_, _, _, k)| k == "clips_seconds"));
         // The switch itself stays in Settings.
         assert!(!in_clips("clips") && tree::home_of("clips").is_some());
+    }
+
+    #[test]
+    fn a_package_thats_off_is_gone() {
+        let off = |k: &str| if k == "clips" { "false".to_string() } else { Config::default().get(k) };
+        let on = |k: &str| if k == "clips" { "true".to_string() } else { Config::default().get(k) };
+        // Search doesn't find Clips or its settings, in Settings or in Start.
+        search_in("clips", &off);
+        assert!(!rows(SEARCH).iter().any(|r| r.key.starts_with("clips")));
+        assert!(find_in("clip length", &off).is_empty());
+        assert!(!find_in("game clips", &off).iter().any(|&(_, _, _, k)| k.starts_with("clips")));
+        // Apps & gaming has no Game clips page (nor its switch) until it's on again...
+        let clips = tree::by_key("pg_clips").unwrap();
+        assert!(visible_rows(clips, &off).is_empty() && !shown(tree::APPS, "pg_clips", &off));
+        assert!(visible_rows(clips, &on).iter().any(|r| r.key == "clips") && shown(tree::APPS, "pg_clips", &on));
+        // ...and the Features page doesn't offer it either.
+        assert!(!shown(page::GAMING, "clips", &off) && shown(page::GAMING, "clips", &on));
+        // The Packages page has its list, and is found by search.
+        assert!(rows(tree::PACKAGES).iter().any(|r| matches!(r.ctl, Ctl::Packages)));
+        search_in("packages", &off);
+        assert!(rows(SEARCH).iter().any(|r| matches!(r.ctl, Ctl::Open(p) if p == tree::PACKAGES)));
     }
 
     #[test]

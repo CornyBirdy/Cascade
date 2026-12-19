@@ -136,16 +136,29 @@ pub struct Gfx {
     pub generation: u32,
     /// Pixels per layout unit of the frame being drawn.
     scale: std::cell::Cell<f32>,
+    /// Where the frame's (0, 0) lands on the render target: off its corner
+    /// when only part of a frame is drawn (`begin_part`, `begin_dc_part`).
+    /// `Painter::translate` moves from here, not from the target's corner.
+    origin: std::cell::Cell<(f32, f32)>,
     /// Panels painted once and drawn from a bitmap since (see `Painter::cached`).
     cache: std::cell::RefCell<PanelCache>,
     /// Laid-out text by (text, font, box, alignment) hash, with the text to
     /// check it against (see `Painter::text`).
     layouts: std::cell::RefCell<std::collections::HashMap<u64, (String, IDWriteTextLayout)>>,
+    /// Measured widths by (text, font) hash, with the text (see `measure`):
+    /// a page laid out every frame measures the same labels again and again,
+    /// and each measure lays the text out.
+    widths: std::cell::RefCell<std::collections::HashMap<u64, (String, f32)>>,
+    /// Windows' icon font at sizes other than `fonts.icons`' 16 px, made once
+    /// each (see `Painter::icons_at`).
+    icon_sizes: std::cell::RefCell<Vec<(u32, IDWriteTextFormat)>>,
 }
 
 /// Most laid-out strings kept before starting over (the Start menu's app
 /// list is the biggest user).
 const LAYOUTS: usize = 512;
+/// Most measured widths kept before starting over.
+const WIDTHS: usize = 2048;
 
 /// One cached panel: its bitmap, how many pixels it holds, and when it was
 /// last drawn.
@@ -158,7 +171,7 @@ struct Cached {
 
 /// Most panels and pixels kept (a few per surface; the Start menu and the
 /// widgets panel are the big ones).
-const CACHE_ITEMS: usize = 16;
+const CACHE_ITEMS: usize = 40;
 const CACHE_PIXELS: u32 = 6_000_000;
 
 #[derive(Default)]
@@ -288,12 +301,29 @@ fn text_width(dw: &IDWriteFactory, text: &str, font: &IDWriteTextFormat) -> f32 
 
 /// `text` laid out `w` wide, wrapping between words, top-aligned.
 fn wrapped(dw: &IDWriteFactory, text: &str, font: &IDWriteTextFormat, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+    wrapped_as(dw, text, font, w, h, Align::Left)
+}
+
+/// As `wrapped`, each line set `align` across the box.
+fn wrapped_as(
+    dw: &IDWriteFactory,
+    text: &str,
+    font: &IDWriteTextFormat,
+    w: f32,
+    h: f32,
+    align: Align,
+) -> Option<IDWriteTextLayout> {
     let wide: Vec<u16> = text.encode_utf16().collect();
+    let a = match align {
+        Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    };
     unsafe {
         let layout = dw.CreateTextLayout(&wide, font, w.max(1.0), h.max(1.0)).ok()?;
         layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
         layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
-        layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
+        layout.SetTextAlignment(a).ok()?;
         Some(layout)
     }
 }
@@ -357,8 +387,11 @@ impl Gfx {
                 fonts,
                 generation: 0,
                 scale: std::cell::Cell::new(1.0),
+                origin: std::cell::Cell::new((0.0, 0.0)),
                 cache: Default::default(),
                 layouts: Default::default(),
+                widths: Default::default(),
+                icon_sizes: Default::default(),
             })
         }
     }
@@ -410,6 +443,7 @@ impl Gfx {
             self.rt.SetDpi(96.0 * scale, 96.0 * scale);
             self.scale.set(scale);
             self.rt.BeginDraw();
+            self.origin.set((0.0, 0.0));
             self.rt.SetTransform(&windows_numerics::Matrix3x2::identity());
             self.rt.Clear(Some(&clear.d2d()));
         }
@@ -426,6 +460,7 @@ impl Gfx {
             self.scale.set(scale);
             self.rt.BeginDraw();
             let (dx, dy) = (-part.left as f32 / scale, -part.top as f32 / scale);
+            self.origin.set((dx, dy));
             self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(dx, dy));
             self.rt.Clear(Some(&clear.d2d()));
         }
@@ -446,19 +481,35 @@ impl Gfx {
             // The target starts at the part's corner: a whole number of pixels,
             // so everything lands on the same pixels as in a full frame.
             let (dx, dy) = (-part.left as f32 / scale, -part.top as f32 / scale);
+            self.origin.set((dx, dy));
             self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(dx, dy));
             self.rt.Clear(Some(&Color(0.0, 0.0, 0.0, 0.0).d2d()));
         }
         Ok(())
     }
 
-    /// Width of `text` in layout units.
+    /// Width of `text` in layout units (kept, so the same text is laid out once).
     pub fn measure(&self, text: &str, font: &IDWriteTextFormat) -> f32 {
-        text_width(&self.dw, text, font)
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (text, font.as_raw() as usize).hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some((t, w)) = self.widths.borrow().get(&key) {
+            if t == text {
+                return *w;
+            }
+        }
+        let w = text_width(&self.dw, text, font);
+        let mut widths = self.widths.borrow_mut();
+        if widths.len() >= WIDTHS {
+            widths.clear();
+        }
+        widths.insert(key, (text.to_string(), w));
+        w
     }
 
     pub fn painter(&self) -> Painter<'_> {
-        Painter { gfx: self, rt: &self.rt }
+        Painter { gfx: self, rt: &self.rt, origin: self.origin.get() }
     }
 
     /// Forgets the cached panels (see `Painter::cached`), e.g. after the
@@ -592,6 +643,8 @@ pub struct Painter<'a> {
     gfx: &'a Gfx,
     /// What it draws on: the frame, or a cached panel's bitmap (see `cached`).
     rt: &'a ID2D1RenderTarget,
+    /// Where the frame's (0, 0) is on `rt` (see `Gfx::origin`).
+    origin: (f32, f32),
 }
 
 impl Painter<'_> {
@@ -863,6 +916,26 @@ impl Painter<'_> {
         Some(layout)
     }
 
+    /// `s` wrapped to `w` (see `wrapped`), made once and kept as `layout` keeps its text.
+    fn wrapped_layout(&self, s: &str, font: &IDWriteTextFormat, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("wrap", s, font.as_raw() as usize, w.to_bits(), h.to_bits()).hash(&mut hasher);
+        let key = hasher.finish();
+        let mut layouts = self.gfx.layouts.borrow_mut();
+        if let Some((text, l)) = layouts.get(&key) {
+            if text == s {
+                return Some(l.clone());
+            }
+        }
+        let layout = wrapped(&self.gfx.dw, s, font, w, h)?;
+        if layouts.len() >= LAYOUTS {
+            layouts.clear();
+        }
+        layouts.insert(key, (s.to_string(), layout.clone()));
+        Some(layout)
+    }
+
     /// Left-aligned text wrapped between words to `w`, from the top of the
     /// box; what doesn't fit in `h` ends in an ellipsis.
     pub fn text_wrap(&self, s: &str, font: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, c: Color) {
@@ -870,12 +943,63 @@ impl Painter<'_> {
             return;
         }
         let (x, y) = (self.snap(x), self.snap(y));
-        let Some(layout) = wrapped(&self.gfx.dw, s, font, w, h) else { return };
+        let Some(layout) = self.wrapped_layout(s, font, w, h) else { return };
         unsafe {
             self.rt.PushAxisAlignedClip(&rect(x, y, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
             self.rt.DrawTextLayout(pt(x, y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
             self.rt.PopAxisAlignedClip();
         }
+    }
+
+    /// As `text_wrap`, each line centred across the box: for a message
+    /// standing on its own (an empty page's).
+    pub fn text_wrap_centred(&self, s: &str, font: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        if s.is_empty() || w <= 0.0 {
+            return;
+        }
+        let (x, y) = (self.snap(x), self.snap(y));
+        let Some(layout) = wrapped_as(&self.gfx.dw, s, font, w, h, Align::Center) else { return };
+        unsafe {
+            self.rt.PushAxisAlignedClip(&rect(x, y, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.rt.DrawTextLayout(pt(x, y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// How tall `s` stands wrapped to `w` (for centring it before it's drawn).
+    pub fn wrap_height(&self, s: &str, font: &IDWriteTextFormat, w: f32) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        match wrapped(&self.gfx.dw, s, font, w, 10_000.0) {
+            Some(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => m.height,
+            _ => 0.0,
+        }
+    }
+
+    /// Windows' icon font at `size` px (`fonts.icons` is 16 px), made once
+    /// and kept; none if the font isn't installed.
+    pub fn icons_at(&self, size: f32) -> Option<IDWriteTextFormat> {
+        let key = (size * 4.0).round() as u32;
+        let mut sizes = self.gfx.icon_sizes.borrow_mut();
+        if let Some((_, f)) = sizes.iter().find(|(k, _)| *k == key) {
+            return Some(f.clone());
+        }
+        let f = icon_format(&self.gfx.dw, size)?;
+        if sizes.len() >= 16 {
+            sizes.clear();
+        }
+        sizes.push((key, f.clone()));
+        Some(f)
+    }
+
+    /// An icon glyph `size` px across, centred on (cx, cy).
+    pub fn glyph_at(&self, code: u32, cx: f32, cy: f32, size: f32, c: Color) {
+        let (Some(font), Some(ch)) = (self.icons_at(size), char::from_u32(code)) else { return };
+        // A box well over the glyph, so its clip never shaves an edge off.
+        let b = size * 2.0;
+        self.text(&ch.to_string(), &font, cx - b / 2.0, cy - b / 2.0, b, b, Align::Center, c);
     }
 
     /// Makes a rectangle see-through but still clickable (a layered window
@@ -1169,10 +1293,14 @@ impl Painter<'_> {
                     D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE,
                 )
                 .ok()?;
+            // As the window's own target draws text (on a see-through
+            // bitmap ClearType would fringe).
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             target.BeginDraw();
-            target.SetTransform(&windows_numerics::Matrix3x2::translation(-px / k, -py / k));
+            let origin = (-px / k, -py / k);
+            target.SetTransform(&windows_numerics::Matrix3x2::translation(origin.0, origin.1));
             target.Clear(Some(&Color(0.0, 0.0, 0.0, 0.0).d2d()));
-            draw(&Painter { gfx: self.gfx, rt: &target });
+            draw(&Painter { gfx: self.gfx, rt: &target, origin });
             target.EndDraw(None, None).ok()?;
             target.GetBitmap().ok()
         }
@@ -1236,8 +1364,12 @@ impl Painter<'_> {
     }
 
     /// Moves everything drawn after it by (x, y); `translate(0.0, 0.0)` undoes it.
+    /// It moves from the frame's own corner, which isn't the target's when only
+    /// part of the frame is drawn (from the target's, that part's drawing landed
+    /// outside it and the part stayed blank).
     pub fn translate(&self, x: f32, y: f32) {
-        unsafe { self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(x, y)) };
+        let (ox, oy) = self.origin;
+        unsafe { self.rt.SetTransform(&windows_numerics::Matrix3x2::translation(ox + x, oy + y)) };
     }
 }
 

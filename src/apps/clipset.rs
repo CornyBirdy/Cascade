@@ -27,6 +27,8 @@ use crate::theme::Depth;
 const TOP: f32 = 64.0;
 /// The widest the rows get (a wide window centres them).
 const MOST_W: f32 = 880.0;
+/// Room under the rows' layer, at the window's foot.
+const FOOT_GAP: f32 = 8.0;
 const ROW_GAP: f32 = 4.0;
 const HEAD_H: f32 = 44.0;
 /// A control's height, and the gap above one that sits under its text.
@@ -39,6 +41,9 @@ const PAD: f32 = 16.0;
 const LINE: f32 = 17.0;
 /// The gap above a row's live note.
 const LIVE_GAP: f32 = 4.0;
+/// A calculator row (labels, then the boxes), without its note; Advanced settings' row.
+const CALC_H: f32 = 82.0;
+const EXPAND_H: f32 = 52.0;
 /// How long a setting shown from search stays lit.
 const FLASH_S: f32 = 1.8;
 /// After a shortcut is taken, the keys being let go of still belong to the box.
@@ -63,12 +68,17 @@ pub enum Kind {
     Choice(&'static [(&'static str, &'static str)]),
     /// A shortcut: click the box, then press the keys (see `capture::keys`).
     Keys,
-    /// A length typed in a box, in seconds ("90", "2 min", "1:30"), kept
-    /// between `min` and `max` (see `capture::settings::read_secs`).
-    Secs {
+    /// As Steam shows it: a length typed in a box, in seconds ("90", "2 min",
+    /// "1:30", kept between `min` and `max`, see `capture::settings::read_secs`), times the
+    /// quality preset (a drop-down), equals the memory it takes (or the
+    /// disk, for the timeline).
+    Calc {
         min: u32,
         max: u32,
+        disk: bool,
     },
+    /// Opens and closes the rows under it (Advanced settings).
+    Expand,
     /// A number dragged along a track, in MB or GB.
     Slider {
         min: f32,
@@ -80,8 +90,6 @@ pub enum Kind {
     /// A device chosen from a list (the microphone): a button with its name.
     Pick,
     Button(&'static str),
-    /// A line to read.
-    Note,
 }
 
 pub struct Row {
@@ -102,157 +110,136 @@ const fn head(key: &'static str, title: &'static str) -> Row {
 /// Every setting of game clips, in the order Clips shows them.
 pub const ROWS: &[Row] = &[
     head("h_clips", "Recording"),
-    row(
-        "clips",
-        "Game clips",
-        "Keeps the last moments of a game in memory while you play; a key or the notch saves them as a clip. Off, nothing of it runs.",
-        Kind::Toggle,
-    ),
+    row("clips", "Game clips", "Keeps the last moments of a game, ready to save as a clip.", Kind::Toggle),
     row(
         "clips_target",
         "What to record",
-        "Games: the ones found by themselves and those you add. Fullscreen apps: those, and any app that fills its screen. Everything: your whole main screen, all the time, the desktop included.",
+        "Everything records your whole main screen, the desktop included.",
         Kind::Choice(&[("games", "Games"), ("fullscreen", "Fullscreen apps"), ("everything", "Everything")]),
     ),
     row(
         "clips_mode",
         "Record",
-        "In the background: the last moments are always kept, ready to save. By hand: only recordings you start.",
+        "By hand: only recordings you start.",
         Kind::Choice(&[("background", "In the background"), ("manual", "By hand")]),
     ),
-    row(
-        "clips_seconds",
-        "Clip length",
-        "How much is kept, ready to save. Type seconds or minutes (90, 2 min, 1:30), up to 30 min; long ones need a bigger memory limit (under Quality).",
-        Kind::Secs { min: MIN_SECONDS, max: MAX_SECONDS },
-    ),
+    row("clips_seconds", "Clip length", "", Kind::Calc { min: MIN_SECONDS, max: MAX_SECONDS, disk: false }),
     head("h_clips_timeline", "Timeline"),
     row(
         "clips_timeline",
         "Keep a timeline on disk",
-        "As Steam does: the whole time you play is also kept on disk, so you can go back to any moment on the Timeline tab and save it.",
+        "Go back to any moment you played on the Timeline tab, as Steam does.",
         Kind::Toggle,
     ),
     row(
         "clips_timeline_seconds",
         "Timeline length",
-        "How far back it goes: type minutes or hours (30 min, 2 h). The oldest minutes go first.",
-        Kind::Secs { min: MIN_TIMELINE, max: MAX_TIMELINE },
-    ),
-    row(
-        "clips_timeline_gb",
-        "Timeline space",
-        "The most disk the timeline may take. When it's full the oldest minutes go first; the quality you pick decides how far back that is.",
-        Kind::Slider { min: 2.0, max: 500.0, step: 1.0, unit: "GB" },
+        "",
+        Kind::Calc { min: MIN_TIMELINE, max: MAX_TIMELINE, disk: true },
     ),
     row("clips_timeline_clear", "Delete the timeline", "Clips you saved stay.", Kind::Button("Delete")),
     head("h_clips_keys", "Shortcuts"),
-    row("clips_key", "Save a clip", "Saves the last moments. Click the box, then press the keys.", Kind::Keys),
-    row("clips_record_key", "Start or stop a recording", "Records until you press it again, as long as you like.", Kind::Keys),
-    row("clips_mark_key", "Add a bookmark", "Marks the moment on the timeline; it shows in the clip here.", Kind::Keys),
-    row(
-        "clips_this_key",
-        "Record this window",
-        "A game that isn't found by itself: press it with the game in front and it's recorded now, and from then on.",
-        Kind::Keys,
-    ),
+    row("clips_key", "Save a clip", "", Kind::Keys),
+    row("clips_record_key", "Start or stop a recording", "", Kind::Keys),
+    row("clips_mark_key", "Add a bookmark", "", Kind::Keys),
+    row("clips_this_key", "Record this window", "For a game that isn't found by itself.", Kind::Keys),
     head("h_clips_quality", "Quality"),
     row(
         "clips_preset",
-        "Quality",
-        "Low: 720p at 30 fps, small files. Balanced: 1080p at 60. High: the game's own size at 60. Ultra: the game's size at 120 fps, the most detail. Custom: the settings under this.",
-        Kind::Choice(&[("low", "Low"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra"), ("custom", "Custom")]),
+        "Quality preset",
+        "",
+        Kind::Choice(&[
+            ("low", "Low"),
+            ("balanced", "Balanced"),
+            ("high", "High"),
+            ("ultra", "Ultra"),
+            ("custom", "Custom"),
+        ]),
     ),
-    row("clips_adv_note", "Changing bitrate, frame rate or resolution sets Quality to Custom", "", Kind::Note),
+    row("clips_cursor", "Show the pointer", "", Kind::Toggle),
+    row("clips_advanced", "Advanced settings", "", Kind::Expand),
     row(
         "clips_quality",
         "Bitrate",
-        "How much detail each frame keeps: higher looks better and makes bigger files.",
+        "",
         Kind::Choice(&[("small", "Small"), ("balanced", "Balanced"), ("high", "High"), ("ultra", "Ultra")]),
     ),
     row(
         "clips_codec",
         "Video format",
-        "HEVC makes smaller files than H.264; AV1 smaller still (newer graphics cards). Falls back if the card can't.",
+        "Falls back if the graphics card can't.",
         Kind::Choice(&[("h264", "H.264"), ("hevc", "HEVC"), ("av1", "AV1")]),
     ),
     row("clips_fps", "Frame rate", "", Kind::Choice(&[("30", "30"), ("60", "60"), ("120", "120")])),
     row(
         "clips_resolution",
         "Resolution",
-        "The game's own, or smaller (kept in proportion).",
+        "",
         Kind::Choice(&[("game", "Game's"), ("1440", "1440p"), ("1080", "1080p"), ("720", "720p")]),
     ),
+    row("clips_limits", "Memory for clips", "", Kind::Choice(&[("auto", "Automatic"), ("manual", "Set my own")])),
     row(
         "clips_ram_mb",
         "Memory limit",
-        "The most memory the kept moments (picture and sound) may take. When it's full the oldest moments go first, so a small limit means a shorter clip, not a worse one.",
-        Kind::Slider { min: 256.0, max: 16384.0, step: 256.0, unit: "MB" },
+        "",
+        Kind::Slider { min: 256.0, max: cs::MAX_RAM_MB as f32, step: 256.0, unit: "MB" },
     ),
-    row("clips_cursor", "Show the pointer", "Draw the mouse pointer into clips.", Kind::Toggle),
     head("h_clips_sound", "Sound"),
     row(
         "clips_audio",
         "Record sound from",
-        "Every app gets a track of its own (keep or mute each one later), or only the game and your microphone, or only apps you pick.",
+        "Every app gets a track of its own, to keep or mute later.",
         Kind::Choice(&[("all", "Every app"), ("game_mic", "Game and mic"), ("picked", "Picked apps")]),
     ),
-    row("clips_mic", "Microphone", "Your microphone, as a track of its own.", Kind::Toggle),
-    row(
-        "clips_mic_device",
-        "Which microphone",
-        "The default one is whatever Windows uses. Pick another to always use that one; if it's unplugged, the default is used.",
-        Kind::Pick,
-    ),
+    row("clips_mic", "Microphone", "", Kind::Toggle),
+    row("clips_mic_device", "Which microphone", "", Kind::Pick),
     row(
         "clips_mic_gain",
         "Microphone loudness",
-        "How loud your voice is in clips: 100% is as the microphone gives it.",
+        "",
         Kind::Slider { min: cs::MIN_GAIN as f32, max: cs::MAX_GAIN as f32, step: 5.0, unit: "%" },
     ),
-    row(
-        "clips_cues",
-        "Sound cues",
-        "A short sound when a clip is saved, a recording starts or stops, a bookmark is added or something goes wrong. They aren't recorded into clips.",
-        Kind::Toggle,
-    ),
+    row("clips_cues", "Sound cues", "Short sounds for saves, recordings and problems. Not recorded.", Kind::Toggle),
     row("clips_cue_volume", "Cue volume", "", Kind::Slider { min: 0.0, max: 100.0, step: 5.0, unit: "%" }),
-    row("clips_cue_test", "Try the cues", "Plays a saved clip's sound, then a problem's.", Kind::Button("Play")),
-    row("clips_audio_include", "Apps to record", "App or program names, separated by commas (Discord, Spotify).", Kind::Text),
-    row("clips_audio_exclude", "Never record", "App or program names, separated by commas.", Kind::Text),
+    row("clips_cue_test", "Try the cues", "", Kind::Button("Play")),
+    row("clips_audio_include", "Apps to record", "Names, separated by commas (Discord, Spotify).", Kind::Text),
+    row("clips_audio_exclude", "Never record", "Names, separated by commas.", Kind::Text),
     head("h_clips_games", "Games"),
     row(
         "clips_launchers",
         "Find games by themselves",
-        "Games installed by Steam, Epic, GOG, EA, Ubisoft and the Xbox app, and games Windows knows.",
+        "Steam, Epic, GOG, EA, Ubisoft, Xbox and games Windows knows.",
         Kind::Toggle,
     ),
-    row("clips_games", "More games", "Programs to treat as games (exe names, separated by commas).", Kind::Text),
-    row("clips_add_game", "Add a game that's running", "Pick it from the apps open now.", Kind::Button("Pick\u{2026}")),
-    row("clips_blocked", "Never record these", "Programs never to record, even if they look like games.", Kind::Text),
+    row("clips_games", "More games", "Exe names, separated by commas.", Kind::Text),
+    row("clips_add_game", "Add a game that's running", "", Kind::Button("Pick\u{2026}")),
+    row("clips_blocked", "Never record these", "Exe names, separated by commas.", Kind::Text),
     head("h_clips_saving", "Saving and pop-ups"),
-    row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips (a folder per game).", Kind::Text),
+    row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips.", Kind::Text),
     row("clips_open", "Clips folder", "", Kind::Button("Open")),
-    row(
-        "clips_import",
-        "Import clips",
-        "Bring in clips from Steam's game recording, Medal or any folder. The originals stay where they are.",
-        Kind::Button("Import\u{2026}"),
-    ),
+    row("clips_import", "Import clips", "From Steam, Medal or any folder.", Kind::Button("Import\u{2026}")),
     row(
         "clips_popups",
         "Notch pop-ups",
-        "Recording started, clips and recordings saved, bookmarks and problems; or only what you did and problems.",
+        "",
         Kind::Choice(&[("all", "All"), ("clips", "Clips only"), ("none", "None")]),
     ),
 ];
+
+/// The rows under Advanced settings (hidden until it's opened).
+const ADVANCED: [&str; 6] =
+    ["clips_quality", "clips_codec", "clips_fps", "clips_resolution", "clips_limits", "clips_ram_mb"];
+
+fn advanced(key: &str) -> bool {
+    ADVANCED.contains(&key)
+}
 
 /// The shortcut rows, to warn about one used twice.
 const KEYS: [&str; 4] = ["clips_key", "clips_record_key", "clips_mark_key", "clips_this_key"];
 
 /// Whether `key` is one of the settings shown here.
 pub fn has(key: &str) -> bool {
-    ROWS.iter().any(|r| r.key == key && !matches!(r.kind, Kind::Head | Kind::Note))
+    ROWS.iter().any(|r| r.key == key && !matches!(r.kind, Kind::Head | Kind::Expand))
 }
 
 /// Whether row `key` shows, given the other settings: rows that do nothing
@@ -270,13 +257,17 @@ pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
         }
         // By hand, nothing is kept to save: no clip key, no length, no timeline.
         "clips_key" | "clips_seconds" | "clips_timeline" | "clips_timeline_clear" => !manual,
-        "clips_timeline_seconds" | "clips_timeline_gb" => !manual && get("clips_timeline") == "true",
+        "clips_timeline_seconds" => !manual && get("clips_timeline") == "true",
+        // The memory limit only matters while moments are kept; set by hand, it shows.
+        "clips_limits" => !manual,
+        "clips_ram_mb" => !manual && get("clips_limits") == "manual",
         _ => true,
     }
 }
 
-/// The rows showing now: a heading only while something under it shows.
-fn visible(get: &dyn Fn(&str) -> String) -> Vec<usize> {
+/// The rows showing now: a heading only while something under it shows,
+/// and Advanced settings' rows only while it's `open`.
+fn visible(get: &dyn Fn(&str) -> String, open: bool) -> Vec<usize> {
     let mut out = Vec::new();
     let mut head = None;
     for (i, r) in ROWS.iter().enumerate() {
@@ -284,7 +275,7 @@ fn visible(get: &dyn Fn(&str) -> String) -> Vec<usize> {
             head = Some(i);
             continue;
         }
-        if !shown(r.key, get) {
+        if !shown(r.key, get) || (!open && advanced(r.key)) {
             continue;
         }
         if let Some(h) = head.take() {
@@ -336,80 +327,66 @@ struct Live {
     warn: bool,
 }
 
-/// The main screen's size (what a recording of "the game's own" size is taken as).
-fn screen_size() -> (u32, u32) {
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    if w > 0 && h > 0 {
-        (w as u32, h as u32)
-    } else {
-        (1920, 1080)
+/// The disk the timeline could have in `clips`: the drive's free space plus
+/// what the timeline already takes. Read at most every few seconds (notes
+/// are made on every paint).
+fn timeline_room(clips: &std::path::Path) -> Option<f64> {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static LAST: RefCell<Option<(std::path::PathBuf, Instant, Option<f64>)>> = const { RefCell::new(None) };
     }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((dir, at, room)) = last.as_ref() {
+            if dir == clips && at.elapsed() < Duration::from_secs(5) {
+                return *room;
+            }
+        }
+        let room = crate::clips::drive_space(clips).map(|(free, _)| {
+            free as f64 + crate::clips::sessions(clips).iter().map(|(_, t)| t.bytes()).sum::<u64>() as f64
+        });
+        *last = Some((clips.to_path_buf(), Instant::now(), room));
+        room
+    })
 }
 
 /// The note under row `key` for settings `s`, if it has one.
 fn live(key: &str, s: &cs::Settings, (sw, sh): (u32, u32)) -> Option<Live> {
+    // What the preset records: the picture, plainly.
+    if key == "clips_preset" {
+        let (w, h, fps, _) = s.picture(sw, sh);
+        let from = if s.preset == "custom" { "From Advanced settings: " } else { "" };
+        return Some(Live { text: format!("{from}{w}\u{00D7}{h} at {fps} fps"), warn: false });
+    }
     if !s.background() {
         return None;
     }
-    let label = s.picture_label(sw, sh);
-    let size = |bytes: f64| amount((bytes / 1_048_576.0) as f32, "MB");
+    let auto = s.auto_limits();
     match key {
-        "clips_ram_mb" => {
-            let held = s.memory_holds(sw, sh);
-            let (limit, asked) = (amount(s.ram_mb as f32, "MB"), cs::show_secs(s.seconds));
-            Some(if held < s.seconds as f64 {
-                Live {
-                    text: format!(
-                        "At {label}, {limit} keeps only about {}: less than your {asked} clip length, so clips will be that short. The oldest moments go first.",
-                        cs::about_len(held)
-                    ),
-                    warn: true,
-                }
-            } else {
-                Live {
-                    text: format!("At {label}, {limit} keeps about {} of picture and sound.", cs::about_len(held)),
-                    warn: false,
-                }
-            })
-        }
-        "clips_seconds" => {
+        // Only when the limit keeps less than the length asked for.
+        "clips_seconds" | "clips_ram_mb" => {
             let held = s.memory_holds(sw, sh);
             (held < s.seconds as f64).then(|| Live {
-                text: format!(
-                    "The memory limit only holds about {} at {label}, so a clip can't be this long. Raise the memory limit or lower the quality.",
-                    cs::about_len(held)
-                ),
+                text: if auto {
+                    format!("Too much to keep in memory at this quality: clips will be about {}.", cs::about_len(held))
+                } else {
+                    format!(
+                        "The memory limit keeps only about {} at this quality, so clips will be that long.",
+                        cs::about_len(held)
+                    )
+                },
                 warn: true,
             })
         }
-        "clips_timeline_gb" if s.timeline => {
-            let held = s.disk_holds(sw, sh);
-            let (limit, asked) = (amount(s.timeline_gb as f32, "GB"), cs::show_secs(s.timeline_seconds));
-            Some(if held < s.timeline_seconds as f64 {
-                Live {
-                    text: format!(
-                        "At {label}, {limit} keeps only about {}: less than your {asked} timeline length. The oldest minutes go first.",
-                        cs::about_len(held)
-                    ),
-                    warn: true,
-                }
-            } else {
-                Live {
-                    text: format!(
-                        "At {label}, {limit} would keep about {}. Your {asked} timeline length comes first, so it takes about {}.",
-                        cs::about_len(held),
-                        size(s.disk_for(s.timeline_seconds as f64, sw, sh))
-                    ),
-                    warn: false,
-                }
-            })
-        }
         "clips_timeline_seconds" if s.timeline => {
-            let held = s.disk_holds(sw, sh);
-            (held < s.timeline_seconds as f64).then(|| Live {
+            // The drive can't hold the whole length: it keeps less till there's room.
+            let needs = s.disk_for(s.timeline_seconds as f64, sw, sh);
+            let room = timeline_room(&s.folder())?;
+            (room < needs).then(|| Live {
                 text: format!(
-                    "The space limit only holds about {} at {label}, so the timeline won't go back this far. Raise Timeline space or lower the quality.",
-                    cs::about_len(held)
+                    "The drive only has about {} free for it, so the timeline keeps less until there's room.",
+                    cs::about_size(room)
                 ),
                 warn: true,
             })
@@ -418,10 +395,26 @@ fn live(key: &str, s: &cs::Settings, (sw, sh): (u32, u32)) -> Option<Live> {
     }
 }
 
+/// A calculator row's answer: about how much memory (or disk) its length takes at the quality set.
+fn calc_answer(s: &cs::Settings, disk: bool, (sw, sh): (u32, u32)) -> String {
+    let bytes =
+        if disk { s.disk_for(s.timeline_seconds as f64, sw, sh) } else { s.memory_for(s.seconds as f64, sw, sh) };
+    format!("about {}", cs::about_size(bytes))
+}
+
+/// The presets as the calculators' drop-down lists them: (value, name, what it records).
+const PRESETS: [(&str, &str, &str); 5] = [
+    ("low", "Low", "720p, 30 fps"),
+    ("balanced", "Balanced", "1080p, 60 fps"),
+    ("high", "High", "the game's size, 60 fps"),
+    ("ultra", "Ultra", "the game's size, 120 fps"),
+    ("custom", "Custom", "from Advanced settings"),
+];
+
 /// What a text box shows for a value: a length as "90 s" or "2 min".
 fn box_text(kind: Kind, value: &str) -> String {
     match (kind, value.parse::<u32>()) {
-        (Kind::Secs { .. }, Ok(n)) => cs::show_secs(n),
+        (Kind::Calc { .. }, Ok(n)) => cs::show_secs(n),
         _ => value.to_string(),
     }
 }
@@ -465,6 +458,8 @@ pub struct View {
     /// Where clips are saved, as the header says it (read once per change).
     folder: String,
     stamp: Option<SystemTime>,
+    /// When the config file's time was last looked at (not every frame).
+    looked: Instant,
     /// Comes in (0 to 1) and goes out again (see `close`).
     reveal: Spring,
     closing: bool,
@@ -491,6 +486,11 @@ pub struct View {
     knobs: Vec<(usize, Spring)>,
     /// The microphones Windows has: (endpoint id, name).
     mics: Vec<(String, String)>,
+    /// Advanced settings open, and how far (its rows unroll from under it).
+    open: bool,
+    unroll: Spring,
+    /// Rows being drawn only as pictures (unrolling): no clicks, no text boxes, no sliders.
+    inert: bool,
 }
 
 impl View {
@@ -508,6 +508,7 @@ impl View {
             vals: Config::load().clips,
             folder: String::new(),
             stamp: stamp(),
+            looked: Instant::now(),
             reveal,
             closing: false,
             motion,
@@ -526,6 +527,9 @@ impl View {
             flash: None,
             knobs: Vec::new(),
             mics: crate::winset::audio::devices(true),
+            open: false,
+            unroll: Spring::reveal(0.0),
+            inert: false,
         };
         v.folder = v.vals.folder().display().to_string();
         v.restyled();
@@ -537,6 +541,11 @@ impl View {
     /// Scrolls to setting `key` and lights it up for a moment.
     pub fn go_to(&mut self, key: Option<&str>) {
         let Some(i) = key.and_then(|k| ROWS.iter().position(|r| r.key == k)) else { return };
+        // A setting under Advanced settings: open, at once.
+        if advanced(ROWS[i].key) {
+            self.open = true;
+            self.unroll.snap(1.0);
+        }
         self.pending = Some(i);
         self.flash = Some((i, Instant::now()));
         appwin_redraw(self.hwnd);
@@ -569,6 +578,7 @@ impl View {
     pub fn busy(&self) -> bool {
         !self.reveal.settled()
             || !self.scroll.settled()
+            || !self.unroll.settled()
             || self.knobs.iter().any(|(_, s)| !s.settled())
             || self.flash.is_some()
             || self.capture.is_some()
@@ -581,6 +591,7 @@ impl View {
         self.last = now;
         let mut moved = self.reveal.step(dt);
         moved |= self.scroll.step(dt);
+        moved |= self.unroll.step(dt);
         for (_, s) in &mut self.knobs {
             moved |= s.step(dt);
         }
@@ -626,6 +637,10 @@ impl View {
     /// The config file changed elsewhere (Cascade Settings' switch): read it
     /// again, and boxes not being typed in show the new values.
     fn reread(&mut self) {
+        if self.looked.elapsed().as_millis() < 500 {
+            return;
+        }
+        self.looked = Instant::now();
         let now = stamp();
         if now == self.stamp {
             return;
@@ -650,7 +665,7 @@ impl View {
 
     fn make_edits(&mut self) {
         for (i, r) in ROWS.iter().enumerate() {
-            if !matches!(r.kind, Kind::Text | Kind::Secs { .. }) {
+            if !matches!(r.kind, Kind::Text | Kind::Calc { .. }) {
                 continue;
             }
             let loaded = box_text(r.kind, &self.vals.get(r.key));
@@ -745,7 +760,7 @@ impl View {
         }
         let value = match r.kind {
             // A length: read in seconds or minutes, kept in range, and shown as it's kept.
-            Kind::Secs { min, max } => {
+            Kind::Calc { min, max, .. } => {
                 let secs = cs::read_secs(&text).map(|n| n.clamp(min, max));
                 let shown = secs.map_or(loaded.clone(), cs::show_secs);
                 unsafe {
@@ -841,6 +856,17 @@ impl View {
             }
             Kind::Button(_) => self.button(r.key),
             Kind::Pick => self.pick_mic(),
+            Kind::Expand => {
+                self.open = !self.open;
+                let to = if self.open { 1.0 } else { 0.0 };
+                if self.motion {
+                    self.unroll.set(to);
+                } else {
+                    self.unroll.snap(to);
+                }
+                self.last = Instant::now();
+            }
+            Kind::Calc { .. } if part == 1 => self.pick_preset(),
             Kind::Text if part == 1 && r.key == "clips_folder" => self.browse(),
             _ => {}
         }
@@ -872,6 +898,14 @@ impl View {
         let Some(i) = crate::winset::pick(self.hwnd, &names, Some(cur)) else { return };
         let id = if i == 0 { String::new() } else { self.mics[i - 1].0.clone() };
         self.set("clips_mic_device", &id);
+    }
+
+    /// The quality preset, from a calculator's drop-down.
+    fn pick_preset(&mut self) {
+        let names: Vec<String> = PRESETS.iter().map(|(_, n, what)| format!("{n}   \u{00B7}   {what}")).collect();
+        let cur = PRESETS.iter().position(|(v, _, _)| *v == self.vals.preset);
+        let Some(i) = crate::winset::pick(self.hwnd, &names, cur) else { return };
+        self.set("clips_preset", PRESETS[i].0);
     }
 
     /// Windows' folder picker, for where clips are saved.
@@ -1058,13 +1092,12 @@ impl View {
             Kind::Toggle => 92.0,
             Kind::Choice(opts) => opts.iter().map(|(_, l)| (p.measure(l, &f.body) + 28.0).max(64.0)).sum(),
             Kind::Keys => 200.0,
-            Kind::Secs { .. } => 170.0,
             Kind::Text if r.key == "clips_folder" => 320.0 + BROWSE_W + 8.0,
             Kind::Text => 260.0,
             Kind::Slider { .. } => 280.0,
             Kind::Pick => 300.0,
             Kind::Button(label) => (p.measure(label, &f.body) + 40.0).max(110.0),
-            Kind::Head | Kind::Note => 0.0,
+            Kind::Head | Kind::Calc { .. } | Kind::Expand => 0.0,
         };
         (w, w > card_w * 0.5)
     }
@@ -1073,7 +1106,11 @@ impl View {
     fn row_h(p: &Painter, f: &Fonts, r: &Row, card_w: f32, live: Option<&Live>) -> f32 {
         match r.kind {
             Kind::Head => return HEAD_H,
-            Kind::Note => return 44.0,
+            Kind::Expand => return EXPAND_H,
+            Kind::Calc { .. } => {
+                let note = live.map_or(0.0, |l| LIVE_GAP + Self::lines(p, f, &l.text, card_w - 2.0 * PAD) * LINE);
+                return CALC_H + note;
+            }
             _ => {}
         }
         let (cw, under) = Self::ctl_w(p, f, r, card_w);
@@ -1089,8 +1126,12 @@ impl View {
         let st = super::style();
         let t = self.reveal.value.clamp(0.0, 1.0);
         let lift = (1.0 - t) * 28.0;
+        let unrolled = self.unroll.value.clamp(0.0, 1.0);
         let get = |k: &str| self.vals.get(k);
-        let rows = visible(&get);
+        let rows = visible(&get, unrolled > 0.001);
+        // Scrolled by whole pixels, so text (drawn on whole pixels) and the
+        // boxes around it move as one instead of a pixel apart now and then.
+        let k = crate::appwin::scale(self.hwnd).max(0.5);
 
         p.faded(t, 0.0, 0.0, w, h, || {
             p.translate(0.0, lift);
@@ -1109,7 +1150,7 @@ impl View {
             let x0 = (w - card_w) / 2.0;
             // What the limits really keep at this quality; heights follow the
             // committed values, so a slider being dragged doesn't shift the rows.
-            let screen = screen_size();
+            let screen = cs::main_screen();
             let notes = |s: &cs::Settings| rows.iter().map(|&i| live(ROWS[i].key, s, screen)).collect::<Vec<_>>();
             let sized = notes(&self.vals);
             let drawn = match self.drag {
@@ -1122,13 +1163,24 @@ impl View {
             };
             let heights: Vec<f32> =
                 rows.iter().zip(&sized).map(|(&i, l)| Self::row_h(p, f, &ROWS[i], card_w, l.as_ref())).collect();
-            let total: f32 = heights.iter().map(|h| h + ROW_GAP).sum::<f32>() + 24.0;
-            self.max_scroll = (total - (h - TOP)).max(0.0);
+            // Advanced settings' rows take their room as they unroll.
+            let room = |n: usize| {
+                let full = heights[n] + ROW_GAP;
+                if advanced(ROWS[rows[n]].key) {
+                    full * unrolled
+                } else {
+                    full
+                }
+            };
+            let total: f32 = (0..rows.len()).map(room).sum::<f32>() + 24.0;
+            // The rows sit on one layer over the window, down to just above its foot.
+            let foot = h - FOOT_GAP;
+            self.max_scroll = (total - (foot - TOP)).max(0.0);
             // A setting asked for: scrolled to, once its place is known.
             if let Some(want) = self.pending.take() {
                 let at = rows.iter().position(|&i| i == want);
                 if let Some(n) = at {
-                    let y: f32 = heights[..n].iter().map(|h| h + ROW_GAP).sum();
+                    let y: f32 = (0..n).map(room).sum();
                     let to = (y - 24.0).clamp(0.0, self.max_scroll);
                     if self.motion && t > 0.5 {
                         self.scroll.set(to);
@@ -1142,19 +1194,73 @@ impl View {
             }
             self.places.clear();
             self.tracks.clear();
-            p.clip(0.0, TOP, w, h - TOP);
-            let mut y = TOP + 4.0 - self.scroll.value;
-            for (n, &i) in rows.iter().enumerate() {
-                let rh = heights[n];
-                if y + rh >= TOP && y <= h {
-                    self.draw_row(p, f, kit, i, x0, y, card_w, rh, h, drawn[n].as_ref(), sized[n].as_ref());
+            st.sheet(p, x0 - 12.0, TOP - 4.0, card_w + 24.0, foot - TOP + 4.0);
+            p.clip(x0 - 12.0, TOP - 3.0, card_w + 24.0, foot - TOP + 2.0);
+            let scroll = (self.scroll.value * k).round() / k;
+            let mut y = TOP + 4.0 - scroll;
+            let mut n = 0;
+            while n < rows.len() {
+                if !advanced(ROWS[rows[n]].key) {
+                    let rh = heights[n];
+                    if y + rh >= TOP && y <= foot {
+                        self.draw_row(
+                            p,
+                            f,
+                            kit,
+                            rows[n],
+                            x0,
+                            y,
+                            card_w,
+                            rh,
+                            foot,
+                            drawn[n].as_ref(),
+                            sized[n].as_ref(),
+                        );
+                    }
+                    y += rh + ROW_GAP;
+                    n += 1;
+                    continue;
                 }
-                y += rh + ROW_GAP;
+                // Advanced settings' rows, unrolling from under it: drawn in
+                // place and shown as far as it's open (only pictures till it's there).
+                let end = (n..rows.len()).find(|&m| !advanced(ROWS[rows[m]].key)).unwrap_or(rows.len());
+                let shown: f32 = (n..end).map(room).sum();
+                let (top, bottom) = (y.max(TOP), (y + shown).min(foot));
+                if bottom > top + 0.5 {
+                    self.inert = unrolled < 0.999;
+                    kit.quiet(self.inert);
+                    p.clip(x0 - 12.0, top, card_w + 24.0, bottom - top);
+                    let mut ry = y;
+                    for m in n..end {
+                        let rh = heights[m];
+                        if ry + rh >= top && ry <= bottom {
+                            self.draw_row(
+                                p,
+                                f,
+                                kit,
+                                rows[m],
+                                x0,
+                                ry,
+                                card_w,
+                                rh,
+                                foot,
+                                drawn[m].as_ref(),
+                                sized[m].as_ref(),
+                            );
+                        }
+                        ry += rh + ROW_GAP;
+                    }
+                    p.unclip();
+                    kit.quiet(false);
+                    self.inert = false;
+                }
+                y += shown;
+                n = end;
             }
             p.unclip();
             p.translate(0.0, 0.0);
         });
-        self.place_edits(h);
+        self.place_edits(h - FOOT_GAP);
         // Toggles' knobs going where they're set.
         let motion = self.motion;
         for (i, r) in ROWS.iter().enumerate() {
@@ -1192,8 +1298,8 @@ impl View {
                 p.text(r.title, &f.body, x + 4.0, y + h - 30.0, w, 24.0, Align::Left, st.ink(0.95));
                 return;
             }
-            Kind::Note => {
-                p.text_wrap(r.title, &f.small, x + 4.0, y + 12.0, w - 8.0, h - 12.0, st.ink(0.6));
+            Kind::Calc { .. } => {
+                self.draw_calc(p, f, kit, i, (x, y, w, h), view_h, live);
                 return;
             }
             _ => {}
@@ -1201,15 +1307,26 @@ impl View {
         let id = ROW_ID + i as u32 * PARTS;
         let rad = st.r(h, 8.0);
         st.surface(p, x, y, w, h, rad, Depth::Raised);
-        // A whole toggle row is its switch.
+        // A whole toggle row is its switch (and Advanced settings' its button).
         let (hot, down) = kit.lit(id);
-        if matches!(r.kind, Kind::Toggle) && hot {
+        if matches!(r.kind, Kind::Toggle | Kind::Expand) && hot {
             p.rrect(x, y, w, h, rad, st.wash(if down { 0.03 } else { 0.05 }));
         }
-        // Shown from search: outlined in the accent colour for a moment.
-        if let Some((_, at)) = self.flash.filter(|(k, _)| *k == i) {
-            let a = (1.0 - (at.elapsed().as_secs_f32() - FLASH_S + 0.6).max(0.0) / 0.6).clamp(0.0, 1.0);
-            p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, rad, st.accent.alpha(a), 2.0);
+        self.flash_ring(p, i, (x, y, w, h), rad);
+        if matches!(r.kind, Kind::Expand) {
+            p.text(r.title, &f.body, x + PAD, y, w - 2.0 * PAD - 40.0, h, Align::Left, st.ink(0.94));
+            // The chevron turns over as the rows under it unroll.
+            let (cx, cy) = (x + w - PAD - 8.0, y + h / 2.0);
+            if let (Some(font), Some(c)) = (&f.icons, char::from_u32(0xE70D)) {
+                p.rotated(180.0 * self.unroll.value.clamp(0.0, 1.0), cx, cy, || {
+                    p.text(&c.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, Align::Center, st.ink(0.75));
+                });
+            }
+            let top = y.max(TOP);
+            if !self.inert && y + h > top && top < view_h {
+                kit.hit(x, top, w, (y + h).min(view_h) - top, id);
+            }
+            return;
         }
         let (cw, under) = Self::ctl_w(p, f, r, w);
         let text_w = if under { w - 2.0 * PAD } else { w - 3.0 * PAD - cw };
@@ -1252,6 +1369,94 @@ impl View {
         }
     }
 
+    /// Shown from search: outlined in the accent colour for a moment.
+    fn flash_ring(&self, p: &Painter, i: usize, (x, y, w, h): (f32, f32, f32, f32), rad: f32) {
+        if let Some((_, at)) = self.flash.filter(|(k, _)| *k == i) {
+            let a = (1.0 - (at.elapsed().as_secs_f32() - FLASH_S + 0.6).max(0.0) / 0.6).clamp(0.0, 1.0);
+            p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, rad, super::style().accent.alpha(a), 2.0);
+        }
+    }
+
+    /// A text box's field, in its colour: the native box is put in it (see `place_edits`).
+    fn field(&mut self, p: &Painter, i: usize, x: f32, y: f32, w: f32) {
+        let st = super::style();
+        let h = CTL_H;
+        let (_, back) = super::edit_colours();
+        let fill = Color(
+            (back & 0xFF) as f32 / 255.0,
+            ((back >> 8) & 0xFF) as f32 / 255.0,
+            ((back >> 16) & 0xFF) as f32 / 255.0,
+            1.0,
+        );
+        let rad = st.r(h, 6.0);
+        p.rrect(x, y, w, h, rad, fill);
+        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, rad, st.line(), 1.0);
+        let focused = self.edits.iter().any(|e| e.row == i && e.hwnd == unsafe { GetFocus() });
+        if focused {
+            p.rrect(x + rad / 2.0, y + h - 2.0, w - rad, 2.0, 1.0, st.accent);
+        }
+        if !self.inert {
+            self.places.push((i, (x, y, w, h)));
+        }
+    }
+
+    /// A calculator row, as Steam's: the length (a box) times the quality
+    /// preset (a drop-down) equals about how much memory (or disk) it takes.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_calc(
+        &mut self,
+        p: &Painter,
+        f: &Fonts,
+        kit: &mut Kit,
+        i: usize,
+        (x, y, w, h): (f32, f32, f32, f32),
+        view_h: f32,
+        live: Option<&Live>,
+    ) {
+        let st = super::style();
+        let r = &ROWS[i];
+        let Kind::Calc { disk, .. } = r.kind else { return };
+        let rad = st.r(h, 8.0);
+        st.surface(p, x, y, w, h, rad, Depth::Raised);
+        self.flash_ring(p, i, (x, y, w, h), rad);
+        // Three columns, a sign between each: length, preset, what it takes.
+        let inner = w - 2.0 * PAD;
+        let sign = 36.0;
+        let len_w = (inner * 0.26).clamp(120.0, 180.0);
+        let pick_w = (inner * 0.32).clamp(150.0, 240.0);
+        let lx = x + PAD;
+        let px = lx + len_w + sign;
+        let ax = px + pick_w + sign;
+        let aw = (x + w - PAD - ax).max(0.0);
+        let (ly, fy) = (y + 12.0, y + 34.0);
+        let label = st.ink(0.6);
+        p.text(r.title, &f.small, lx, ly, len_w, 18.0, Align::Left, label);
+        p.text("Quality preset", &f.small, px, ly, pick_w, 18.0, Align::Left, label);
+        p.text(if disk { "Disk space" } else { "Memory" }, &f.small, ax, ly, aw, 18.0, Align::Right, label);
+        self.field(p, i, lx, fy, len_w);
+        let sign_ink = st.ink(0.45);
+        p.text("\u{00D7}", &f.title, lx + len_w, fy, sign, CTL_H, Align::Center, sign_ink);
+        p.text("=", &f.title, px + pick_w, fy, sign, CTL_H, Align::Center, sign_ink);
+        // The preset's drop-down (the same setting as Quality preset's buttons).
+        let clickable = !self.inert && fy >= TOP && fy + CTL_H <= view_h;
+        let was = kit.quiet_now();
+        kit.quiet(was || !clickable);
+        kit.button(p, f, px, fy, pick_w, CTL_H, "", None, Look::Soft, ROW_ID + i as u32 * PARTS + 1);
+        kit.quiet(was);
+        let name = PRESETS.iter().find(|(v, _, _)| *v == self.vals.preset).map_or("Custom", |(_, n, _)| n);
+        p.text(name, &f.body, px + 12.0, fy, pick_w - 44.0, CTL_H, Align::Left, st.ink(0.92));
+        if let (Some(font), Some(c)) = (&f.icons, char::from_u32(0xE70D)) {
+            p.text(&c.to_string(), font, px + pick_w - 28.0, fy + 8.0, 16.0, 16.0, Align::Center, st.ink(0.7));
+        }
+        let answer = calc_answer(&self.vals, disk, cs::main_screen());
+        p.text(&answer, &f.title, ax, fy, aw, CTL_H, Align::Right, st.ink(0.95));
+        // Less than asked for: why, in amber.
+        if let Some(l) = live {
+            let at = y + CALC_H - 8.0 + LIVE_GAP;
+            p.text_wrap(&l.text, &f.small, lx, at, inner, (y + h - at).max(LINE), Color(0.98, 0.76, 0.36, 1.0));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_ctl(
         &mut self,
@@ -1269,7 +1474,7 @@ impl View {
         let h = CTL_H;
         let value = self.vals.get(r.key);
         // Only what's in view takes clicks (the header covers the rest).
-        let clickable = y >= TOP && y + h <= view_h;
+        let clickable = !self.inert && y >= TOP && y + h <= view_h;
         match r.kind {
             Kind::Toggle => {
                 let t = self
@@ -1300,7 +1505,7 @@ impl View {
                 // The whole card is the switch (registered under the rest, so other parts win).
                 let (cx, cy, cw, ch) = card;
                 let top = cy.max(TOP);
-                if cy + ch > top && top < view_h {
+                if !self.inert && cy + ch > top && top < view_h {
                     kit.hit(cx, top, cw, (cy + ch).min(view_h) - top, id);
                 }
             }
@@ -1371,29 +1576,14 @@ impl View {
                     kit.hit(x, y, w, h, id);
                 }
             }
-            Kind::Secs { .. } | Kind::Text => {
+            Kind::Text => {
                 // A folder's box leaves room for Browse beside it.
                 let browse = r.key == "clips_folder";
                 let (bx, w) = if browse { (x + w - BROWSE_W, w - BROWSE_W - 8.0) } else { (x, w) };
                 if browse && clickable {
                     kit.button(p, f, bx, y, BROWSE_W, h, "Browse\u{2026}", None, Look::Soft, id + 1);
                 }
-                // The field the native box sits in (see `place_edits`), in its colour.
-                let (_, back) = super::edit_colours();
-                let fill = Color(
-                    (back & 0xFF) as f32 / 255.0,
-                    ((back >> 8) & 0xFF) as f32 / 255.0,
-                    ((back >> 16) & 0xFF) as f32 / 255.0,
-                    1.0,
-                );
-                let rad = st.r(h, 6.0);
-                p.rrect(x, y, w, h, rad, fill);
-                p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, rad, st.line(), 1.0);
-                let focused = self.edits.iter().any(|e| e.row == i && e.hwnd == unsafe { GetFocus() });
-                if focused {
-                    p.rrect(x + rad / 2.0, y + h - 2.0, w - rad, 2.0, 1.0, st.accent);
-                }
-                self.places.push((i, (x, y, w, h)));
+                self.field(p, i, x, y, w);
             }
             Kind::Slider { min, max, unit, .. } => {
                 let v = match self.drag {
@@ -1425,7 +1615,7 @@ impl View {
                     kit.button(p, f, x, y, w, h, label, None, look, id);
                 }
             }
-            Kind::Head | Kind::Note => {}
+            Kind::Head | Kind::Calc { .. } | Kind::Expand => {}
         }
     }
 }
@@ -1513,9 +1703,18 @@ mod tests {
 
     #[test]
     fn rows_follow_other_settings() {
-        let keys = |g: &dyn Fn(&str) -> String| visible(g).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
+        let keys = |g: &dyn Fn(&str) -> String| visible(g, false).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
         let normal = keys(&with(&[]));
-        assert!(normal.contains(&"clips_key") && normal.contains(&"clips_timeline_gb"));
+        assert!(
+            normal.contains(&"clips_key")
+                && normal.contains(&"clips_seconds")
+                && normal.contains(&"clips_timeline_seconds")
+        );
+        // Advanced settings hide their rows until opened; limits set by hand show theirs.
+        assert!(!normal.contains(&"clips_quality") && normal.contains(&"clips_advanced"));
+        let open = |g: &dyn Fn(&str) -> String| visible(g, true).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
+        assert!(open(&with(&[])).contains(&"clips_quality") && !open(&with(&[])).contains(&"clips_ram_mb"));
+        assert!(open(&with(&[("clips_limits", "manual")])).contains(&"clips_ram_mb"));
         assert!(!normal.contains(&"clips_audio_include"));
         // By hand: no clip key, length or timeline, and the Timeline heading goes with them.
         let manual = keys(&with(&[("clips_mode", "manual")]));

@@ -15,7 +15,6 @@ pub mod clips;
 pub mod clipset;
 pub mod clock;
 pub mod notepad;
-pub mod packages;
 pub mod paint;
 pub mod player;
 pub mod soundrec;
@@ -150,6 +149,53 @@ pub fn edit_colours() -> (u32, u32) {
     }
 }
 
+/// Seconds since the app started drawing: the clock busy rings turn by.
+pub fn spin_time() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
+/// An empty (or still loading) page, centred as one group in the box
+/// `x, y, w, h`: a raised disc holding `icon` (or, while `busy`, the busy
+/// ring), `title` under it, and `text` (if any) wrapped and centred under
+/// that. Every app's "nothing here" and "looking…" should be this, so they
+/// all stand in the same place with the same depth. A busy page needs
+/// ticks (`FRAME`) while it's shown, for the ring to turn.
+#[allow(clippy::too_many_arguments)]
+pub fn empty_state(
+    p: &Painter,
+    f: &Fonts,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    icon: u32,
+    title: &str,
+    text: &str,
+    busy: bool,
+) {
+    let s = style();
+    const DISC: f32 = 32.0;
+    let tw = (w - 48.0).clamp(120.0, 440.0);
+    let text_h = if text.is_empty() { 0.0 } else { p.wrap_height(text, &f.body, tw).min(120.0) };
+    let group = 2.0 * DISC + 18.0 + 24.0 + if text_h > 0.0 { 6.0 + text_h } else { 0.0 };
+    // A touch above the middle, where the eye expects it.
+    let top = (y + (h - group) / 2.0 - (h * 0.04).min(20.0)).max(y + 12.0);
+    let cx = x + w / 2.0;
+    let cy = top + DISC;
+    s.disc(p, cx, cy, DISC);
+    if busy {
+        s.spinner(p, cx, cy, 13.0, spin_time());
+    } else {
+        p.glyph_at(icon, cx, cy, 26.0, s.ink(0.72));
+    }
+    let ty = top + 2.0 * DISC + 18.0;
+    p.text(title, &f.title, x + 12.0, ty, w - 24.0, 24.0, Align::Center, s.ink(0.92));
+    if text_h > 0.0 {
+        p.text_wrap_centred(text, &f.body, cx - tw / 2.0, ty + 30.0, tw, text_h + 4.0, s.ink(0.62));
+    }
+}
+
 /// Buttons drawn this frame and where, which one is under the pointer and
 /// which is held down.
 #[derive(Default)]
@@ -157,6 +203,8 @@ pub struct Kit {
     hits: Vec<(f32, f32, f32, f32, u32)>,
     pub hover: Option<u32>,
     pub pressed: Option<u32>,
+    /// What's drawn while this is on takes no clicks (a row fading out).
+    quiet: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -178,7 +226,20 @@ pub enum Look {
 
 impl Kit {
     pub fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, id: u32) {
-        self.hits.push((x, y, w, h, id));
+        if !self.quiet {
+            self.hits.push((x, y, w, h, id));
+        }
+    }
+
+    /// While on, the buttons drawn are only pictures: they take no clicks
+    /// (one row fading out as another comes in over it).
+    pub fn quiet(&mut self, on: bool) {
+        self.quiet = on;
+    }
+
+    /// Whether what's drawn now takes no clicks (see `quiet`).
+    pub fn quiet_now(&self) -> bool {
+        self.quiet
     }
 
     pub fn at(&self, x: f32, y: f32) -> Option<u32> {
@@ -329,6 +390,17 @@ struct Host {
     /// When the app was last ticked (the timer stands aside while `pump` ticks it).
     last_tick: Instant,
     last_click: Option<(u32, Instant)>,
+    /// How long painting took, for the log when the window closes.
+    frames: Frames,
+}
+
+/// Paint times: how many, how many missed a 60 Hz frame, the slowest, and the total (ms).
+#[derive(Default)]
+struct Frames {
+    count: u32,
+    slow: u32,
+    worst: f32,
+    total: f32,
 }
 
 thread_local! {
@@ -346,7 +418,9 @@ fn with<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
 fn paint(hwnd: HWND) {
     let painted = with(|host| {
         let Some(mut gfx) = host.gfx.take() else { return };
+        let began_at = Instant::now();
         host.kit.hits.clear();
+        host.kit.quiet = false;
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
@@ -382,6 +456,12 @@ fn paint(hwnd: HWND) {
             let _ = EndPaint(hwnd, &ps);
         }
         host.gfx = Some(gfx);
+        let ms = began_at.elapsed().as_secs_f32() * 1000.0;
+        let fr = &mut host.frames;
+        fr.count += 1;
+        fr.slow += (ms > 16.0) as u32;
+        fr.worst = fr.worst.max(ms);
+        fr.total += ms;
         // The app's own pace for its timer.
         let want = host.app.tick_ms();
         if want != host.timer {
@@ -609,11 +689,24 @@ pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl F
             timer: 0,
             last_tick: Instant::now(),
             last_click: None,
+            frames: Frames::default(),
         })
     });
     appwin::redraw(hwnd);
     pump(hwnd);
-    HOST.with(|h| h.borrow_mut().take());
+    // How smooth it was: a frame over 16 ms is one a 60 Hz screen missed.
+    if let Some(host) = HOST.with(|h| h.borrow_mut().take()) {
+        let f = host.frames;
+        if f.count > 0 {
+            crate::config::log(&format!(
+                "apps: {title} painted {} frames, {} over 16 ms, slowest {:.1} ms, average {:.1} ms",
+                f.count,
+                f.slow,
+                f.worst,
+                f.total / f.count as f32
+            ));
+        }
+    }
 }
 
 /// Paints `part` of the window again (x, y, w, h in logical pixels), or all of it.
@@ -700,6 +793,21 @@ fn pump(hwnd: HWND) {
         }
         if let Some(t) = timer {
             let _ = CloseHandle(t);
+        }
+    }
+}
+
+/// Closes every window of these classes, whichever process it's in (the
+/// windows of a package that was just turned off).
+pub fn close_all(classes: &[&str]) {
+    for c in classes {
+        let class = windows::core::HSTRING::from(*c);
+        let mut after = None;
+        unsafe {
+            while let Ok(h) = FindWindowExW(None, after, &class, PCWSTR::null()) {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                after = Some(h);
+            }
         }
     }
 }

@@ -107,6 +107,8 @@ pub fn parse(line: &str) -> Option<Event> {
         }
         "marked" => Some(Event::Marked),
         "error" => Some(Event::Problem(rest.to_string())),
+        // A word from the helper that isn't a failure (the drive nearly full).
+        "notice" => Some(Event::Notice(rest.to_string())),
         _ => None,
     }
 }
@@ -366,10 +368,12 @@ impl Watch {
         post(Event::Back { held: self.held.is_some().then(|| self.names.1.clone()) }, &self.names.0);
     }
 
-    /// Two games kept share the memory limit (each gets half); one alone has it all.
+    /// Two games kept share a memory limit set by hand (each gets half); one
+    /// alone has it all. Automatic, each keeps its whole clip length.
     fn share_memory(&mut self) {
         let n = self.running.is_some() as u32 + self.held.is_some() as u32;
-        let mb = self.settings.ram_mb / n.max(1);
+        let cap = self.settings.effective().ram_cap_mb();
+        let mb = if self.settings.auto_limits() { cap } else { cap / n.max(1) };
         for r in [&mut self.running, &mut self.held].into_iter().flatten() {
             let _ = writeln!(r.input, "cap {mb}");
             let _ = r.input.flush();
@@ -802,6 +806,7 @@ mod tests {
         assert_eq!(parse("error No encoder"), Some(Event::Problem("No encoder".into())));
         assert_eq!(parse("recording"), Some(Event::Recording));
         assert_eq!(parse("marked"), Some(Event::Marked));
+        assert_eq!(parse("notice Drive full"), Some(Event::Notice("Drive full".into())));
         assert_eq!(
             parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
             Some(Event::Recorded { secs: 125, path: "C:\\Clips\\Game\\Game Recording.mp4".into() })
