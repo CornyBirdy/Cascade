@@ -1203,7 +1203,19 @@ impl View {
                 if !advanced(ROWS[rows[n]].key) {
                     let rh = heights[n];
                     if y + rh >= TOP && y <= foot {
-                        self.draw_row(p, f, kit, rows[n], x0, y, card_w, rh, foot, drawn[n].as_ref(), sized[n].as_ref());
+                        self.draw_row(
+                            p,
+                            f,
+                            kit,
+                            rows[n],
+                            x0,
+                            y,
+                            card_w,
+                            rh,
+                            foot,
+                            drawn[n].as_ref(),
+                            sized[n].as_ref(),
+                        );
                     }
                     y += rh + ROW_GAP;
                     n += 1;
