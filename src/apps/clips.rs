@@ -445,6 +445,33 @@ fn blend(a: Color, b: Color, t: f32) -> Color {
     Color(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
 }
 
+/// How far in from the window's sides the viewer's picture sits, and its
+/// room above the panel; its frame is `STAGE_RIM` round it.
+const STAGE_IN: f32 = 14.0;
+const STAGE_GAP: f32 = 6.0;
+const STAGE_RIM: f32 = 5.0;
+
+/// The viewer's picture stands in a raised frame, so it reads as a screen
+/// on the page rather than a hole in it. The picture itself is a window of
+/// its own (Windows' player), placed inside by `Clips::place`.
+fn stage(p: &Painter, w: f32, h: f32, panel: f32) {
+    let st = super::style();
+    let (x, y) = (STAGE_IN - STAGE_RIM, TOP - STAGE_RIM);
+    let (sw, sh) = (w - 2.0 * x, h - panel - STAGE_GAP - TOP + 2.0 * STAGE_RIM);
+    if sw > 0.0 && sh > 0.0 {
+        st.surface(p, x, y, sw, sh, st.radius.min(10.0), Depth::Raised);
+        // Black under the picture, for the moment before it's drawn.
+        p.rrect(STAGE_IN, TOP, w - 2.0 * STAGE_IN, sh - 2.0 * STAGE_RIM, 2.0, Color(0.0, 0.0, 0.0, 1.0));
+    }
+}
+
+/// The gallery's body layer (x, y, w, h) in a window `w` by `h`: under the
+/// chips (or the timeline's line), a little in from the sides and the foot.
+fn sheet(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let y = TOP + CHIPS - 4.0;
+    (12.0, y, w - 24.0, (h - 12.0 - y).max(0.0))
+}
+
 fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color) {
     if let (Some(font), Some(ch)) = (&f.icons, char::from_u32(code)) {
         p.text(&ch.to_string(), font, x, y, size, size, Align::Center, c);
@@ -575,11 +602,21 @@ impl Clips {
             let _ = GetClientRect(self.hwnd, &mut r);
             let k = crate::appwin::scale(self.hwnd);
             let (top, panel) = ((TOP * k) as i32, (self.panel_h() * k).round() as i32);
+            // In from the sides and off the panel: the picture sits in its
+            // frame (see `stage`).
+            let (side, gap) = ((STAGE_IN * k).round() as i32, (STAGE_GAP * k).round() as i32);
             // While the panel grows or shrinks, the picture is moved every
             // frame: Windows' player draws it again (UpdateVideo) rather than
             // the window flashing black first.
             let still = self.anim.edit.settled();
-            let _ = MoveWindow(self.video, 0, top, r.right, (r.bottom - top - panel).max(1), still);
+            let _ = MoveWindow(
+                self.video,
+                side,
+                top,
+                (r.right - 2 * side).max(1),
+                (r.bottom - top - panel - gap).max(1),
+                still,
+            );
             let _ = ShowWindow(self.video, SW_SHOWNA);
             if let Some(mf) = &self.mf {
                 let _ = mf.UpdateVideo();
@@ -1243,22 +1280,28 @@ impl Clips {
         }
 
         let y0 = TOP + CHIPS;
+        // The body: one layer over the window, the cards on it.
+        let (sx, sy, sw, sh) = sheet(w, h);
+        st.sheet(p, sx, sy, sw, sh);
         if cards.is_empty() {
-            let msg = if self.timeline_tab {
-                "Nothing on the timeline yet: it fills while you play.".to_string()
+            let (icon, title, msg) = if self.timeline_tab {
+                (0xE81C, "Nothing on the timeline yet".to_string(), "It fills while you play.".to_string())
             } else if self.clips.is_empty() {
-                format!(
-                    "No clips yet. In a game, {} saves the last moments and {} starts a recording.",
-                    self.keys.0, self.keys.1
+                (
+                    0xE714,
+                    "No clips yet".to_string(),
+                    format!(
+                        "In a game, {} saves the last moments and {} starts a recording.",
+                        self.keys.0, self.keys.1
+                    ),
                 )
             } else {
-                "No clips of this game".to_string()
+                (0xE714, "No clips of this game".to_string(), String::new())
             };
             let e = self.anim.scene.value;
-            p.faded(e, 0.0, y0, w, h - y0, || {
+            p.faded(e, sx, sy, sw, sh, || {
                 p.translate(0.0, (1.0 - e) * 12.0);
-                glyph(p, f, 0xE714, w / 2.0 - 20.0, y0 + 60.0, 40.0, st.ink(0.35));
-                p.text_wrap(&msg, &f.body, w / 2.0 - 220.0, y0 + 116.0, 440.0, 60.0, st.ink(0.65));
+                super::empty_state(p, f, sx, sy, sw, sh, icon, &title, &msg, false);
                 p.translate(0.0, 0.0);
             });
             self.max_scroll = 0.0;
@@ -1273,7 +1316,7 @@ impl Clips {
         let ch = th + 60.0;
         let rows = cards.len().div_ceil(cols);
         let total = rows as f32 * (ch + GAP);
-        self.max_scroll = (total - (h - y0 - 8.0)).max(0.0);
+        self.max_scroll = (total - (sy + sh - y0 - 8.0)).max(0.0);
         if self.anim.scroll.target > self.max_scroll {
             aim(&mut self.anim.scroll, self.max_scroll, self.anim.motion);
         }
@@ -1281,7 +1324,7 @@ impl Clips {
         // their plates move together, and a card scrolled is the same picture.
         let k = crate::appwin::scale(self.hwnd).max(0.5);
         self.scroll = (self.anim.scroll.value.clamp(0.0, self.max_scroll) * k).round() / k;
-        p.clip(0.0, y0, w, h - y0);
+        p.clip(sx, sy + 1.0, sw, sh - 2.0);
         let gen = p.generation();
         let loaded = self.loaded.clone();
         let loaded = loaded.lock().unwrap_or_else(|e| e.into_inner());
@@ -1423,7 +1466,7 @@ impl Clips {
             if cy >= y0 - ch {
                 // Only the part that's in view takes clicks.
                 let top = cy.max(y0);
-                kit.hit(cx, top, cw, (cy + ch - top).max(0.0), card.id);
+                kit.hit(cx, top, cw, ((cy + ch).min(sy + sh) - top).max(0.0), card.id);
             }
         }
         drop(loaded);
@@ -1439,6 +1482,7 @@ impl Clips {
             p.translate(0.0, 0.0);
         });
         let ph = self.panel_h();
+        stage(p, w, h, ph);
         p.faded(e, 0.0, h - ph, w, ph, || {
             p.translate(0.0, (1.0 - e) * 48.0);
             self.draw_panel(p, f, w, h, kit);

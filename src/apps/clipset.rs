@@ -27,6 +27,8 @@ use crate::theme::Depth;
 const TOP: f32 = 64.0;
 /// The widest the rows get (a wide window centres them).
 const MOST_W: f32 = 880.0;
+/// Room under the rows' layer, at the window's foot.
+const FOOT_GAP: f32 = 8.0;
 const ROW_GAP: f32 = 4.0;
 const HEAD_H: f32 = 44.0;
 /// A control's height, and the gap above one that sits under its text.
@@ -1171,7 +1173,9 @@ impl View {
                 }
             };
             let total: f32 = (0..rows.len()).map(room).sum::<f32>() + 24.0;
-            self.max_scroll = (total - (h - TOP)).max(0.0);
+            // The rows sit on one layer over the window, down to just above its foot.
+            let foot = h - FOOT_GAP;
+            self.max_scroll = (total - (foot - TOP)).max(0.0);
             // A setting asked for: scrolled to, once its place is known.
             if let Some(want) = self.pending.take() {
                 let at = rows.iter().position(|&i| i == want);
@@ -1190,15 +1194,16 @@ impl View {
             }
             self.places.clear();
             self.tracks.clear();
-            p.clip(0.0, TOP, w, h - TOP);
+            st.sheet(p, x0 - 12.0, TOP - 4.0, card_w + 24.0, foot - TOP + 4.0);
+            p.clip(x0 - 12.0, TOP - 3.0, card_w + 24.0, foot - TOP + 2.0);
             let scroll = (self.scroll.value * k).round() / k;
             let mut y = TOP + 4.0 - scroll;
             let mut n = 0;
             while n < rows.len() {
                 if !advanced(ROWS[rows[n]].key) {
                     let rh = heights[n];
-                    if y + rh >= TOP && y <= h {
-                        self.draw_row(p, f, kit, rows[n], x0, y, card_w, rh, h, drawn[n].as_ref(), sized[n].as_ref());
+                    if y + rh >= TOP && y <= foot {
+                        self.draw_row(p, f, kit, rows[n], x0, y, card_w, rh, foot, drawn[n].as_ref(), sized[n].as_ref());
                     }
                     y += rh + ROW_GAP;
                     n += 1;
@@ -1208,11 +1213,11 @@ impl View {
                 // place and shown as far as it's open (only pictures till it's there).
                 let end = (n..rows.len()).find(|&m| !advanced(ROWS[rows[m]].key)).unwrap_or(rows.len());
                 let shown: f32 = (n..end).map(room).sum();
-                let (top, bottom) = (y.max(TOP), (y + shown).min(h));
+                let (top, bottom) = (y.max(TOP), (y + shown).min(foot));
                 if bottom > top + 0.5 {
                     self.inert = unrolled < 0.999;
                     kit.quiet(self.inert);
-                    p.clip(0.0, top, w, bottom - top);
+                    p.clip(x0 - 12.0, top, card_w + 24.0, bottom - top);
                     let mut ry = y;
                     for m in n..end {
                         let rh = heights[m];
@@ -1226,7 +1231,7 @@ impl View {
                                 ry,
                                 card_w,
                                 rh,
-                                h,
+                                foot,
                                 drawn[m].as_ref(),
                                 sized[m].as_ref(),
                             );
@@ -1243,7 +1248,7 @@ impl View {
             p.unclip();
             p.translate(0.0, 0.0);
         });
-        self.place_edits(h);
+        self.place_edits(h - FOOT_GAP);
         // Toggles' knobs going where they're set.
         let motion = self.motion;
         for (i, r) in ROWS.iter().enumerate() {

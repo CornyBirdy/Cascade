@@ -150,6 +150,53 @@ pub fn edit_colours() -> (u32, u32) {
     }
 }
 
+/// Seconds since the app started drawing: the clock busy rings turn by.
+pub fn spin_time() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
+/// An empty (or still loading) page, centred as one group in the box
+/// `x, y, w, h`: a raised disc holding `icon` (or, while `busy`, the busy
+/// ring), `title` under it, and `text` (if any) wrapped and centred under
+/// that. Every app's "nothing here" and "looking…" should be this, so they
+/// all stand in the same place with the same depth. A busy page needs
+/// ticks (`FRAME`) while it's shown, for the ring to turn.
+#[allow(clippy::too_many_arguments)]
+pub fn empty_state(
+    p: &Painter,
+    f: &Fonts,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    icon: u32,
+    title: &str,
+    text: &str,
+    busy: bool,
+) {
+    let s = style();
+    const DISC: f32 = 32.0;
+    let tw = (w - 48.0).clamp(120.0, 440.0);
+    let text_h = if text.is_empty() { 0.0 } else { p.wrap_height(text, &f.body, tw).min(120.0) };
+    let group = 2.0 * DISC + 18.0 + 24.0 + if text_h > 0.0 { 6.0 + text_h } else { 0.0 };
+    // A touch above the middle, where the eye expects it.
+    let top = (y + (h - group) / 2.0 - (h * 0.04).min(20.0)).max(y + 12.0);
+    let cx = x + w / 2.0;
+    let cy = top + DISC;
+    s.disc(p, cx, cy, DISC);
+    if busy {
+        s.spinner(p, cx, cy, 13.0, spin_time());
+    } else {
+        p.glyph_at(icon, cx, cy, 26.0, s.ink(0.72));
+    }
+    let ty = top + 2.0 * DISC + 18.0;
+    p.text(title, &f.title, x + 12.0, ty, w - 24.0, 24.0, Align::Center, s.ink(0.92));
+    if text_h > 0.0 {
+        p.text_wrap_centred(text, &f.body, cx - tw / 2.0, ty + 30.0, tw, text_h + 4.0, s.ink(0.62));
+    }
+}
+
 /// Buttons drawn this frame and where, which one is under the pointer and
 /// which is held down.
 #[derive(Default)]
