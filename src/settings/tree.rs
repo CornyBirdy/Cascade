@@ -662,8 +662,7 @@ pub const PAGES: &[Page] = &[
     ]),
     whole("pg_features", "Features", "Every extra, to switch on and off", 0xE734, "pg_cascade", page::FEATURES),
     part("pg_packages", "Packages", "Optional parts of Cascade: install, update, turn on or off and remove", 0xE7B8, "pg_cascade", &[
-        "packages_open",
-        "packages_folder",
+        "packages",
     ]),
     part("pg_updates", "Updates", "New builds of Cascade, where they come from, and Windows Update", 0xE895, "pg_cascade", &[
         "update_check_now",
@@ -750,6 +749,7 @@ pub const DEBLOAT: usize = id("pg_debloat");
 pub const CASCADE: usize = id("pg_cascade");
 pub const GENERAL: usize = id("pg_general");
 pub const FEATURES: usize = id("pg_features");
+pub const PACKAGES: usize = id("pg_packages");
 pub const UPDATES: usize = id("pg_updates");
 pub const CHANGELOG: usize = id("pg_changelog");
 pub const ABOUT: usize = id("pg_about");

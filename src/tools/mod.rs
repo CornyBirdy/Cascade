@@ -26,7 +26,7 @@ pub enum Cat {
     Audio,
     Video,
     Pc,
-    /// Packages that are on, by their Start entries (see `packages`), and the Packages window.
+    /// Packages that are on, by their Start entries (see `packages`), and Settings' Packages page.
     Packages,
 }
 
@@ -562,7 +562,7 @@ pub const TOOLS: &[Tool] = &[
         Open("ms-settings:appsfeatures"),
         "",
     ),
-    // Packages: the window that adds and removes them (theirs join this group, see `all`).
+    // Packages: Settings' page that adds and removes them (theirs join this group, see `all`).
     t(
         "packages",
         "Packages",
