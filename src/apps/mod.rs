@@ -191,6 +191,11 @@ impl Kit {
         self.quiet = on;
     }
 
+    /// Whether what's drawn now takes no clicks (see `quiet`).
+    pub fn quiet_now(&self) -> bool {
+        self.quiet
+    }
+
     pub fn at(&self, x: f32, y: f32) -> Option<u32> {
         self.hits.iter().rev().find(|h| x >= h.0 && x < h.0 + h.2 && y >= h.1 && y < h.1 + h.3).map(|h| h.4)
     }

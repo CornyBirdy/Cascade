@@ -282,7 +282,7 @@ pub fn run(args: &[String]) {
         stop: AtomicBool::new(false),
         marks: Mutex::new(Vec::new()),
         keep: (kept + 3) * SECOND,
-        cap: AtomicUsize::new(settings.ram_mb as usize * 1024 * 1024),
+        cap: AtomicUsize::new(settings.ram_cap_mb() as usize * 1024 * 1024),
         cap_noted: AtomicBool::new(false),
         hold: Mutex::new((0, None)),
         settings,

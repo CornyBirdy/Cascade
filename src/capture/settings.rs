@@ -30,8 +30,12 @@ pub struct Settings {
     /// `clips_timeline_seconds` / `clips_timeline_gb`: the most the timeline keeps.
     pub timeline_seconds: u32,
     pub timeline_gb: u32,
-    /// `clips_ram_mb`: the most memory the buffer may hold (video and sound).
+    /// `clips_ram_mb`: the most memory the buffer may hold (video and sound),
+    /// when `limits` is manual.
     pub ram_mb: u32,
+    /// `clips_limits`: auto (the memory sized from the clip length and the
+    /// quality, see `ram_cap_mb`) or manual (`ram_mb` as set).
+    pub limits: String,
     /// `clips_preset`: low, balanced, high or ultra set the picture by
     /// themselves; custom uses `quality`, `fps` and `resolution` (Advanced).
     pub preset: String,
@@ -89,6 +93,7 @@ impl Default for Settings {
             timeline_seconds: 3600,
             timeline_gb: 20,
             ram_mb: 1024,
+            limits: "auto".into(),
             preset: "balanced".into(),
             quality: "balanced".into(),
             codec: "hevc".into(),
@@ -138,7 +143,8 @@ impl Settings {
                 self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
             }
             "clips_seconds" => self.seconds = num(MIN_SECONDS as f32, MAX_SECONDS as f32).unwrap_or(self.seconds),
-            "clips_ram_mb" => self.ram_mb = num(128.0, 16384.0).unwrap_or(self.ram_mb),
+            "clips_ram_mb" => self.ram_mb = num(128.0, MAX_RAM_MB as f32).unwrap_or(self.ram_mb),
+            "clips_limits" => self.limits = one_of(&["auto", "manual"]).unwrap_or(self.limits.clone()),
             "clips_timeline" => self.timeline = parse_bool(v).unwrap_or(self.timeline),
             "clips_timeline_seconds" => {
                 self.timeline_seconds =
@@ -186,6 +192,7 @@ impl Settings {
             "clips_target" => self.target.clone(),
             "clips_seconds" => self.seconds.to_string(),
             "clips_ram_mb" => self.ram_mb.to_string(),
+            "clips_limits" => self.limits.clone(),
             "clips_timeline" => self.timeline.to_string(),
             "clips_timeline_seconds" => self.timeline_seconds.to_string(),
             "clips_timeline_gb" => self.timeline_gb.to_string(),
@@ -303,10 +310,32 @@ impl Settings {
         1.0 + if self.mic { 1.0 } else { 0.0 } + if self.audio == "all" { 1.0 } else { 0.0 }
     }
 
-    /// About how many seconds `ram_mb` of memory keeps (the picture and the sound).
+    /// Whether the memory limit follows the clip length by itself.
+    pub fn auto_limits(&self) -> bool {
+        self.limits != "manual"
+    }
+
+    /// About how many bytes `secs` of kept moments take in memory (the picture and the sound).
+    pub fn memory_for(&self, secs: f64, sw: u32, sh: u32) -> f64 {
+        (self.picture(sw, sh).3 + self.tracks() * PCM_BYTES) * secs
+    }
+
+    /// The memory the kept moments may take, in MB: as set, or (automatic)
+    /// what the clip length needs at this quality with room to spare (a busy
+    /// scene takes more than the average, and every app heard is a track).
+    pub fn ram_cap_mb(&self) -> u32 {
+        if !self.auto_limits() {
+            return self.ram_mb;
+        }
+        let (sw, sh) = main_screen();
+        let mb = self.memory_for(self.seconds as f64, sw, sh) * 1.5 / 1_048_576.0 + 128.0;
+        (mb.ceil() as u32).clamp(256, MAX_RAM_MB)
+    }
+
+    /// About how many seconds the memory limit keeps (the picture and the sound).
     pub fn memory_holds(&self, sw: u32, sh: u32) -> f64 {
         let per_s = self.picture(sw, sh).3 + self.tracks() * PCM_BYTES;
-        self.ram_mb as f64 * 1024.0 * 1024.0 / per_s
+        self.ram_cap_mb() as f64 * 1024.0 * 1024.0 / per_s
     }
 
     /// About how many seconds `timeline_gb` of disk keeps.
@@ -318,6 +347,31 @@ impl Settings {
     /// About how many bytes `secs` of timeline take on disk.
     pub fn disk_for(&self, secs: f64, sw: u32, sh: u32) -> f64 {
         (self.picture(sw, sh).3 + AAC_BYTES) * secs
+    }
+}
+
+/// The main screen's size (what a recording of "the game's own" size is taken as).
+pub fn main_screen() -> (u32, u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if w > 0 && h > 0 {
+        (w as u32, h as u32)
+    } else {
+        (1920, 1080)
+    }
+}
+
+/// An amount of memory or disk for an estimate: "180 MB", "1.4 GB", "34 GB".
+pub fn about_size(bytes: f64) -> String {
+    let mb = bytes.max(0.0) / 1_048_576.0;
+    if mb < 1000.0 {
+        return format!("{} MB", ((mb / 10.0).round() as u32 * 10).max(10));
+    }
+    let gb = mb / 1024.0;
+    if gb < 10.0 {
+        format!("{gb:.1} GB")
+    } else {
+        format!("{} GB", gb.round() as u32)
     }
 }
 
@@ -344,6 +398,8 @@ pub fn about_len(secs: f64) -> String {
 /// memory, so long ones also need `clips_ram_mb`).
 pub const MIN_SECONDS: u32 = 5;
 pub const MAX_SECONDS: u32 = 1800;
+/// The most memory the kept moments may take (`clips_ram_mb`, and automatic limits).
+pub const MAX_RAM_MB: u32 = 16384;
 /// Quietest and loudest `clips_mic_gain`, in percent.
 pub const MIN_GAIN: u32 = 25;
 pub const MAX_GAIN: u32 = 400;
@@ -480,7 +536,7 @@ mod tests {
 
     #[test]
     fn spaces_hold_a_length() {
-        let s = Settings::default();
+        let s = Settings { limits: "manual".into(), ..Default::default() };
         // Balanced 1080p60 HEVC: about 2.6 MB/s of video, so 1 GB of memory
         // (with two sound tracks at 0.19 MB/s each) holds about 6 minutes.
         let m = s.memory_holds(1920, 1080);
@@ -489,10 +545,23 @@ mod tests {
         let d = s.disk_holds(1920, 1080);
         assert!((7500.0..8500.0).contains(&d), "{d}");
         // A better picture holds less; double the space holds twice as much.
-        let hi = Settings { preset: "ultra".into(), ..Default::default() };
+        let hi = Settings { preset: "ultra".into(), limits: "manual".into(), ..Default::default() };
         assert!(hi.memory_holds(2560, 1440) < m);
-        let big = Settings { ram_mb: 2048, ..Default::default() };
+        let big = Settings { ram_mb: 2048, limits: "manual".into(), ..Default::default() };
         assert!((big.memory_holds(1920, 1080) / m - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn automatic_memory_fits_the_clip_length() {
+        let s = Settings::default();
+        let (sw, sh) = main_screen();
+        // The memory keeps the whole clip length; set by hand, it's as set.
+        assert!(s.memory_holds(sw, sh) >= s.seconds as f64);
+        let m = Settings { limits: "manual".into(), ram_mb: 512, ..Default::default() };
+        assert_eq!(m.ram_cap_mb(), 512);
+        assert_eq!(about_size(180.0 * 1_048_576.0), "180 MB");
+        assert_eq!(about_size(1.44 * 1_073_741_824.0), "1.4 GB");
+        assert_eq!(about_size(34.2 * 1_073_741_824.0), "34 GB");
     }
 
     #[test]

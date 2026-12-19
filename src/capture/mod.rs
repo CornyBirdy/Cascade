@@ -366,10 +366,12 @@ impl Watch {
         post(Event::Back { held: self.held.is_some().then(|| self.names.1.clone()) }, &self.names.0);
     }
 
-    /// Two games kept share the memory limit (each gets half); one alone has it all.
+    /// Two games kept share a memory limit set by hand (each gets half); one
+    /// alone has it all. Automatic, each keeps its whole clip length.
     fn share_memory(&mut self) {
         let n = self.running.is_some() as u32 + self.held.is_some() as u32;
-        let mb = self.settings.ram_mb / n.max(1);
+        let cap = self.settings.effective().ram_cap_mb();
+        let mb = if self.settings.auto_limits() { cap } else { cap / n.max(1) };
         for r in [&mut self.running, &mut self.held].into_iter().flatten() {
             let _ = writeln!(r.input, "cap {mb}");
             let _ = r.input.flush();
