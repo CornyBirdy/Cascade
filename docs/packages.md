@@ -1,8 +1,10 @@
 # Making a Cascade package
 
 A package is an optional part of Cascade with its own program. Cascade finds it
-by its folder, shows it in the Packages window, Start's Tools and Files'
-sidebar, and starts it only while it's on. Nothing about a package is written
+by its folder, shows it in Settings > Cascade > Packages, Start's Tools and
+Files' sidebar, and starts it only while it's on. A package that's off is as
+good as uninstalled: nothing of it runs, Start doesn't list or find it, and
+only the Packages page turns it back on. Nothing about a package is written
 into Cascade's code: a new package is a `package.json` and an exe, zipped.
 
 ## The folder
@@ -46,14 +48,14 @@ you don't use:
 | Field | What it does |
 | --- | --- |
 | `id` | Folder name and key: lower-case letters, digits and `-` |
-| `name`, `version`, `publisher`, `description` | What the Packages window shows. Version like `1.2.3`, compared with release tags for updates |
+| `name`, `version`, `publisher`, `description` | What the Packages page shows. Version like `1.2.3`, compared with release tags for updates |
 | `icon` | A Segoe Fluent Icons glyph, as hex (`E714`) |
 | `min_cascade` | The lowest Cascade build it needs (0 = any) |
 | `entry` | Your exe, relative to the folder. It can't point outside it |
 | `role` | A slot of Cascade's it takes over (only `clips` for now, see below). Leave it out otherwise |
 | `start` | Cards in Start's Tools (Packages group) and Start search; each starts `entry` with its `args` |
 | `files` | Folders in Files' sidebar (`%VAR%` allowed) |
-| `settings` | Arguments that open your own settings (the Settings button in the Packages window) |
+| `settings` | Arguments that open your own settings (the Settings button on the Packages page) |
 | `host` | Run in the background while on, talking to Cascade (see below) |
 | `source` | Where Update looks: a GitHub repo's latest release and the zip asset in it |
 
@@ -68,7 +70,7 @@ are ignored.
 
 | Direction | Line | Meaning |
 | --- | --- | --- |
-| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages window. `info` and `recording` wait for Quiet hours to end |
+| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages page. `info` and `recording` wait for Quiet hours to end |
 | You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
 | Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
@@ -119,11 +121,11 @@ it opens windows, so no console flashes.
 
 1. Zip `package.json` and your files, either at the top of the zip or in one
    folder inside it.
-2. Install it: Packages window > **From a file…**, or attach the zip to a
+2. Install it: Settings > Cascade > Packages > **From a file…**, or attach the zip to a
    GitHub release and paste `owner/repo` (or the zip's link) into the box at
    the top, then **Install**.
 3. For updates, add `source` and publish each version as a release whose tag
-   is the version (`v1.1.0`). The Packages window shows **Update** when the
+   is the version (`v1.1.0`). The Packages page shows **Update** when the
    latest tag is newer than the installed `version`.
 
 The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked

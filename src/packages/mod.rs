@@ -15,10 +15,14 @@
 //! runs in the background while it's on and talks to Cascade in lines over
 //! its stdin and stdout (see `host`).
 //!
-//! Off means off: a package that's off or removed has no process, no thread,
-//! no timer and no hotkey. The Packages window (`cascade.exe --packages`,
-//! see `apps::packages`) installs, updates and removes them (see `install`),
-//! then tells Cascade to read them again (`changed`).
+//! Off means off, as if it weren't installed: a package that's off or
+//! removed has no process, no thread, no timer and no hotkey, Start doesn't
+//! list or find it, its settings page is gone and its own command lines
+//! (`--clips`) open Settings > Cascade > Packages instead. That page (see
+//! `settings`, `Ctl::Packages`) is where packages are installed, updated,
+//! removed and turned on or off (see `install`); Cascade then reads them
+//! again (`changed`). A role package's switch is its old setting (`clips`),
+//! so a switch for it anywhere else in Settings is the same switch.
 
 pub mod host;
 pub mod install;
@@ -256,16 +260,39 @@ pub struct Role {
     pub name: &'static str,
     /// The config key that turns it on and off (it was a setting before it was a package).
     pub switch: &'static str,
+    /// Its page in Settings (see `settings::tree`), shown only while it's on.
+    pub page: &'static str,
 }
 
 pub const ROLES: &[Role] = &[
     // Game clips: `--capture <pid> <hwnd> <name>` (lines on stdout, see
     // `capture`), `--clips [file]` for the gallery, `--clips --settings`.
-    Role { name: "clips", switch: "clips" },
+    Role { name: "clips", switch: "clips", page: "pg_clips" },
 ];
 
 pub fn role(name: &str) -> Option<&'static Role> {
     ROLES.iter().find(|r| !name.is_empty() && r.name == name)
+}
+
+/// Whether role `name`'s package is on (its switch, in the config file).
+pub fn role_on(name: &str) -> bool {
+    role(name).is_some_and(|r| crate::config::Config::load().get(r.switch) == "true")
+}
+
+/// The command lines (their first argument: "--clips") of the Start entries
+/// of packages that are off: Cascade's own apps started that way are hidden
+/// from Start until the package is on again.
+pub fn hidden_flags() -> Vec<String> {
+    let cfg = crate::config::Config::load();
+    let off = State::load().off;
+    all()
+        .into_iter()
+        .filter(|p| match role(&p.m.role) {
+            Some(r) => cfg.get(r.switch) != "true",
+            None => off.contains(&p.m.id),
+        })
+        .flat_map(|p| p.m.start.into_iter().filter_map(|e| e.args.into_iter().next()))
+        .collect()
 }
 
 /// Packages built into cascade.exe: their manifests, kept in the repo's
@@ -340,25 +367,35 @@ pub fn role_package(role: &str) -> Option<Package> {
     all().into_iter().find(|p| !p.bundled() && !role.is_empty() && p.m.role == role && p.usable())
 }
 
-/// Starts a package's Start entry `n`.
+/// Starts a package's Start entry `n` (not while it's off).
 pub fn open_entry(id: &str, n: usize) {
-    if let Some(p) = get(id) {
+    if let Some(p) = get(id).filter(|p| p.on()) {
         if let Some(e) = p.m.start.get(n) {
             p.run(&e.args);
         }
     }
 }
 
-/// Opens the Packages window, on one package if `id` isn't empty.
-pub fn open_window(id: &str) {
-    if id.is_empty() {
-        crate::appwin::launch(&["--packages"]);
-    } else {
-        crate::appwin::launch(&["--packages", id]);
+/// Opens Settings > Cascade > Packages, package `id`'s card lit up if it
+/// isn't empty. Works from any process: Cascade's main window is asked.
+pub fn open_page(id: &str) {
+    let lit = all().iter().position(|p| p.m.id == id).map_or(0, |i| i + 1);
+    if let Some(main) = crate::helper::main_window() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                windows::Win32::UI::WindowsAndMessaging::ASFW_ANY,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(main),
+                crate::msg::OPEN_SETTINGS_AT,
+                windows::Win32::Foundation::WPARAM(crate::settings::PACKAGES_PAGE + 1),
+                windows::Win32::Foundation::LPARAM(lit as isize),
+            );
+        }
     }
 }
 
-/// Something about packages changed (another process: the Packages window):
+/// Something about packages changed (Settings' Packages page, a job it ran):
 /// Cascade reads them again, starts or stops host packages, and Start and
 /// Files list what's there now.
 pub fn changed() {
@@ -423,23 +460,6 @@ pub fn newer(a: &str, b: &str) -> bool {
         }
     }
     false
-}
-
-/// Settings' line about packages: how many are installed and on.
-pub fn summary() -> String {
-    let list = all();
-    let installed = list.iter().filter(|p| !p.bundled()).count();
-    let on: Vec<String> = list.iter().filter(|p| p.on()).map(|p| p.m.name.clone()).collect();
-    let installed = match installed {
-        0 => "None installed".to_string(),
-        1 => "1 installed".to_string(),
-        n => format!("{n} installed"),
-    };
-    if on.is_empty() {
-        format!("{installed}; none on.")
-    } else {
-        format!("{installed}; on: {}.", on.join(", "))
-    }
 }
 
 /// The package a running exe belongs to, if it's inside one's folder.

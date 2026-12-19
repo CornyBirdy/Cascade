@@ -15,7 +15,6 @@ pub mod clips;
 pub mod clipset;
 pub mod clock;
 pub mod notepad;
-pub mod packages;
 pub mod paint;
 pub mod player;
 pub mod soundrec;
@@ -700,6 +699,21 @@ fn pump(hwnd: HWND) {
         }
         if let Some(t) = timer {
             let _ = CloseHandle(t);
+        }
+    }
+}
+
+/// Closes every window of these classes, whichever process it's in (the
+/// windows of a package that was just turned off).
+pub fn close_all(classes: &[&str]) {
+    for c in classes {
+        let class = windows::core::HSTRING::from(*c);
+        let mut after = None;
+        unsafe {
+            while let Ok(h) = FindWindowExW(None, after, &class, PCWSTR::null()) {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                after = Some(h);
+            }
         }
     }
 }

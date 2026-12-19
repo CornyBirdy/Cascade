@@ -880,6 +880,9 @@ pub struct Launcher {
     window_visible: bool,
     reveal: Spring,
     apps: Vec<AppEntry>,
+    /// The flags of Cascade's own apps whose package is off ("--clips"):
+    /// hidden from the list and search, as if they weren't installed.
+    hidden: Vec<String>,
     rows: Vec<Row>,
     scanned: Option<Instant>,
     /// Pinned dock apps: (target, name), refreshed on open.
@@ -994,6 +997,7 @@ impl Launcher {
             window_visible: false,
             reveal: Spring::reveal(0.0),
             apps: Vec::new(),
+            hidden: Vec::new(),
             rows: Vec::new(),
             scanned: None,
             pinned: Vec::new(),
@@ -1054,6 +1058,11 @@ impl Launcher {
         self.radius = cfg.corner_radius();
         self.geo = Geo::new(cfg);
         self.web = cfg.start_web_search.clone();
+        let hidden = crate::packages::hidden_flags();
+        if hidden != self.hidden {
+            self.hidden = hidden;
+            self.list_apps();
+        }
         if !cfg.start_show_tools {
             self.tools_page = false;
             self.tool = None;
@@ -1081,9 +1090,22 @@ impl Launcher {
     pub fn set_apps(&mut self, apps: Vec<AppEntry>) {
         self.apps = apps;
         self.scanned = Some(Instant::now());
+        self.list_apps();
+    }
+
+    /// Whether app `a` is listed: not one of Cascade's own whose package is off.
+    fn listed(&self, a: &AppEntry) -> bool {
+        !OWN_APPS.iter().any(|(_, target, flag)| *target == a.target && self.hidden.iter().any(|h| h == flag))
+    }
+
+    /// "All apps": the apps under their letters.
+    fn list_apps(&mut self) {
         self.rows.clear();
         let mut last = None;
         for (i, a) in self.apps.iter().enumerate() {
+            if !self.listed(a) {
+                continue;
+            }
             let l = letter_of(&a.name);
             if last != Some(l) {
                 self.rows.push(Row::Letter(l));
@@ -1245,6 +1267,7 @@ impl Launcher {
             .apps
             .iter()
             .enumerate()
+            .filter(|(_, a)| self.listed(a))
             .filter_map(|(i, a)| {
                 let s = score(&a.name, &self.query)?;
                 let (used, chosen) =
@@ -1796,10 +1819,10 @@ impl Launcher {
         if target == SETTINGS_TARGET {
             Action::Settings
         } else if let Some(rest) = target.strip_prefix("package:") {
-            // A package's Start entry ("package:<id>:<n>"), or the Packages window ("package:").
+            // A package's Start entry ("package:<id>:<n>"), or Settings' Packages page ("package:").
             match rest.rsplit_once(':') {
                 Some((id, n)) => crate::packages::open_entry(id, n.parse().unwrap_or(0)),
-                None => crate::packages::open_window(rest),
+                None => crate::packages::open_page(rest),
             }
             Action::Close
         } else if let Some((_, _, flag)) = OWN_APPS.iter().find(|a| a.1 == target) {

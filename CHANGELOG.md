@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-19
+
+**Changed**
+- **Packages live in Settings** (untested on Windows): Settings > Cascade > Packages is now the whole thing, with no separate Packages window. The page has the box to install a package (paste `owner/repo` or a zip's link, or **From a file…**), the packages folder, and a card for each package with its on/off switch, **Open**, **Settings**, **Update** and **Remove**. `cascade.exe --packages` and Start's Packages tool open this page.
+- **A package that's off is as good as uninstalled**: with Clips off, Start no longer lists or finds Clips (as an app, a tool or a setting), Settings' search doesn't find its settings, Apps & gaming has no Game clips page, the Features page doesn't offer it, and opening `--clips` (an old pin, the Run box) opens the Packages page on Clips instead. Nothing of it runs: no capture, no hotkeys, and any Clips window still open closes. Turn it back on from the Packages page. While it's on, the switch in Apps & gaming > Game clips is the same switch as the Packages page's (one setting, `clips`), so either turns it off.
+
 ## 2026-12-18
 
 **Added**
