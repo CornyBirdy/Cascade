@@ -240,6 +240,79 @@ impl AppStyle {
         }
     }
 
+    /// The fill of a page's body: a layer a step forward of the window
+    /// (as `content`'s), or none where the window is one flat colour.
+    fn sheet_fill(&self) -> Option<Color> {
+        match (self.mica, self.layers, self.dark) {
+            (true, _, true) => Some(Color(0.23, 0.23, 0.23, if self.layers { 0.30 } else { 0.22 })),
+            (true, _, false) => Some(Color::white(if self.layers { 0.55 } else { 0.4 })),
+            // Solid: halfway from the window to the cards, so both steps show.
+            (false, true, _) => {
+                let (a, b) = (self.base, self.raised);
+                Some(Color(mix(a.0, b.0, 0.45), mix(a.1, b.1, 0.45), mix(a.2, b.2, 0.45), 1.0))
+            }
+            (false, false, _) => None,
+        }
+    }
+
+    /// A page's body, for an app with no side bar (Clips, its importer and
+    /// its settings): one layer a step forward of the header, rounded all
+    /// round, that the page's cards then sit on. Layered, it casts a soft
+    /// shadow just outside its edge (drawn as rings, so a see-through layer
+    /// over Mica isn't darkened by it). The header stays on the window.
+    pub fn sheet(&self, p: &Painter, x: f32, y: f32, w: f32, h: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let Some(fill) = self.sheet_fill() else { return };
+        let r = self.radius.min(12.0);
+        let line = p.px(1.0);
+        if self.layers {
+            let k = if self.dark { 1.0 } else { 0.5 };
+            for i in 1..=4 {
+                let d = i as f32;
+                p.stroke_rrect(
+                    x - d + 0.5,
+                    y - d * 0.5 + 0.5,
+                    w + 2.0 * d - 1.0,
+                    h + d * 1.5 - 1.0,
+                    r + d,
+                    Color(0.0, 0.0, 0.0, 0.07 * k / d),
+                    1.0,
+                );
+            }
+        }
+        p.rrect(x, y, w, h, r, fill);
+        // Lit along the top, as the cards' edges are.
+        let (top, bottom) = if self.dark {
+            (Color::white(0.08), Color::white(0.025))
+        } else {
+            (Color(0.0, 0.0, 0.0, 0.05), Color(0.0, 0.0, 0.0, 0.09))
+        };
+        if let Some(b) = p.linear(x, y, x, y + h.min(240.0), &[(0.0, top), (1.0, bottom)]) {
+            p.stroke_rrect_with(x + line / 2.0, y + line / 2.0, w - line, h - line, r, &b, line);
+        }
+    }
+
+    /// A raised disc `r` round on (cx, cy): the plate an empty page's icon
+    /// (or a busy ring) stands on.
+    pub fn disc(&self, p: &Painter, cx: f32, cy: f32, r: f32) {
+        self.surface(p, cx - r, cy - r, 2.0 * r, 2.0 * r, r, Depth::Raised);
+    }
+
+    /// Windows 11's busy ring, `r` round on (cx, cy), `t` seconds in: an arc
+    /// in the accent going round, growing and shrinking as it goes, over a
+    /// faint track.
+    pub fn spinner(&self, p: &Painter, cx: f32, cy: f32, r: f32, t: f32) {
+        use std::f32::consts::{PI, TAU};
+        let width = (r * 0.18).clamp(2.0, 3.5);
+        p.stroke_circle(cx, cy, r, self.wash(0.08), width);
+        let grow = 0.5 - 0.5 * (t * PI * 0.9).cos();
+        let sweep = 0.35 + 3.4 * grow;
+        let head = (t * TAU * 0.75 + grow * 2.2) % TAU;
+        p.arc(cx, cy, r, head, head + sweep, self.accent, width);
+    }
+
     /// The corner radius for something `h` high, no rounder than `most`.
     pub fn r(&self, h: f32, most: f32) -> f32 {
         self.radius.min(most).min(h / 2.0)

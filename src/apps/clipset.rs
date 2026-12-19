@@ -27,6 +27,8 @@ use crate::theme::Depth;
 const TOP: f32 = 64.0;
 /// The widest the rows get (a wide window centres them).
 const MOST_W: f32 = 880.0;
+/// Room under the rows' layer, at the window's foot.
+const FOOT_GAP: f32 = 8.0;
 const ROW_GAP: f32 = 4.0;
 const HEAD_H: f32 = 44.0;
 /// A control's height, and the gap above one that sits under its text.
@@ -1123,7 +1125,9 @@ impl View {
             let heights: Vec<f32> =
                 rows.iter().zip(&sized).map(|(&i, l)| Self::row_h(p, f, &ROWS[i], card_w, l.as_ref())).collect();
             let total: f32 = heights.iter().map(|h| h + ROW_GAP).sum::<f32>() + 24.0;
-            self.max_scroll = (total - (h - TOP)).max(0.0);
+            // The rows sit on one layer over the window, down to just above its foot.
+            let foot = h - FOOT_GAP;
+            self.max_scroll = (total - (foot - TOP)).max(0.0);
             // A setting asked for: scrolled to, once its place is known.
             if let Some(want) = self.pending.take() {
                 let at = rows.iter().position(|&i| i == want);
@@ -1142,19 +1146,20 @@ impl View {
             }
             self.places.clear();
             self.tracks.clear();
-            p.clip(0.0, TOP, w, h - TOP);
+            st.sheet(p, x0 - 12.0, TOP - 4.0, card_w + 24.0, foot - TOP + 4.0);
+            p.clip(x0 - 12.0, TOP - 3.0, card_w + 24.0, foot - TOP + 2.0);
             let mut y = TOP + 4.0 - self.scroll.value;
             for (n, &i) in rows.iter().enumerate() {
                 let rh = heights[n];
-                if y + rh >= TOP && y <= h {
-                    self.draw_row(p, f, kit, i, x0, y, card_w, rh, h, drawn[n].as_ref(), sized[n].as_ref());
+                if y + rh >= TOP && y <= foot {
+                    self.draw_row(p, f, kit, i, x0, y, card_w, rh, foot, drawn[n].as_ref(), sized[n].as_ref());
                 }
                 y += rh + ROW_GAP;
             }
             p.unclip();
             p.translate(0.0, 0.0);
         });
-        self.place_edits(h);
+        self.place_edits(h - FOOT_GAP);
         // Toggles' knobs going where they're set.
         let motion = self.motion;
         for (i, r) in ROWS.iter().enumerate() {

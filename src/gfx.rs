@@ -145,6 +145,9 @@ pub struct Gfx {
     /// Laid-out text by (text, font, box, alignment) hash, with the text to
     /// check it against (see `Painter::text`).
     layouts: std::cell::RefCell<std::collections::HashMap<u64, (String, IDWriteTextLayout)>>,
+    /// Windows' icon font at sizes other than `fonts.icons`' 16 px, made once
+    /// each (see `Painter::icons_at`).
+    icon_sizes: std::cell::RefCell<Vec<(u32, IDWriteTextFormat)>>,
 }
 
 /// Most laid-out strings kept before starting over (the Start menu's app
@@ -292,12 +295,29 @@ fn text_width(dw: &IDWriteFactory, text: &str, font: &IDWriteTextFormat) -> f32 
 
 /// `text` laid out `w` wide, wrapping between words, top-aligned.
 fn wrapped(dw: &IDWriteFactory, text: &str, font: &IDWriteTextFormat, w: f32, h: f32) -> Option<IDWriteTextLayout> {
+    wrapped_as(dw, text, font, w, h, Align::Left)
+}
+
+/// As `wrapped`, each line set `align` across the box.
+fn wrapped_as(
+    dw: &IDWriteFactory,
+    text: &str,
+    font: &IDWriteTextFormat,
+    w: f32,
+    h: f32,
+    align: Align,
+) -> Option<IDWriteTextLayout> {
     let wide: Vec<u16> = text.encode_utf16().collect();
+    let a = match align {
+        Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+        Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+        Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+    };
     unsafe {
         let layout = dw.CreateTextLayout(&wide, font, w.max(1.0), h.max(1.0)).ok()?;
         layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP).ok()?;
         layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR).ok()?;
-        layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING).ok()?;
+        layout.SetTextAlignment(a).ok()?;
         Some(layout)
     }
 }
@@ -364,6 +384,7 @@ impl Gfx {
                 origin: std::cell::Cell::new((0.0, 0.0)),
                 cache: Default::default(),
                 layouts: Default::default(),
+                icon_sizes: Default::default(),
             })
         }
     }
@@ -886,6 +907,57 @@ impl Painter<'_> {
             self.rt.DrawTextLayout(pt(x, y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
             self.rt.PopAxisAlignedClip();
         }
+    }
+
+    /// As `text_wrap`, each line centred across the box: for a message
+    /// standing on its own (an empty page's).
+    pub fn text_wrap_centred(&self, s: &str, font: &IDWriteTextFormat, x: f32, y: f32, w: f32, h: f32, c: Color) {
+        if s.is_empty() || w <= 0.0 {
+            return;
+        }
+        let (x, y) = (self.snap(x), self.snap(y));
+        let Some(layout) = wrapped_as(&self.gfx.dw, s, font, w, h, Align::Center) else { return };
+        unsafe {
+            self.rt.PushAxisAlignedClip(&rect(x, y, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+            self.rt.DrawTextLayout(pt(x, y), &layout, self.brush(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// How tall `s` stands wrapped to `w` (for centring it before it's drawn).
+    pub fn wrap_height(&self, s: &str, font: &IDWriteTextFormat, w: f32) -> f32 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        let mut m = DWRITE_TEXT_METRICS::default();
+        match wrapped(&self.gfx.dw, s, font, w, 10_000.0) {
+            Some(l) if unsafe { l.GetMetrics(&mut m) }.is_ok() => m.height,
+            _ => 0.0,
+        }
+    }
+
+    /// Windows' icon font at `size` px (`fonts.icons` is 16 px), made once
+    /// and kept; none if the font isn't installed.
+    pub fn icons_at(&self, size: f32) -> Option<IDWriteTextFormat> {
+        let key = (size * 4.0).round() as u32;
+        let mut sizes = self.gfx.icon_sizes.borrow_mut();
+        if let Some((_, f)) = sizes.iter().find(|(k, _)| *k == key) {
+            return Some(f.clone());
+        }
+        let f = icon_format(&self.gfx.dw, size)?;
+        if sizes.len() >= 16 {
+            sizes.clear();
+        }
+        sizes.push((key, f.clone()));
+        Some(f)
+    }
+
+    /// An icon glyph `size` px across, centred on (cx, cy).
+    pub fn glyph_at(&self, code: u32, cx: f32, cy: f32, size: f32, c: Color) {
+        let (Some(font), Some(ch)) = (self.icons_at(size), char::from_u32(code)) else { return };
+        // A box well over the glyph, so its clip never shaves an edge off.
+        let b = size * 2.0;
+        self.text(&ch.to_string(), &font, cx - b / 2.0, cy - b / 2.0, b, b, Align::Center, c);
     }
 
     /// Makes a rectangle see-through but still clickable (a layered window

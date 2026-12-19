@@ -93,6 +93,13 @@ fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color)
     }
 }
 
+/// The body's layer (x, y, w, h) in a window `w` by `h`: under the source
+/// chips, over the floating bar at the foot, a little in from the sides.
+fn sheet(w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let y = TOP + CHIPS - 4.0;
+    (12.0, y, w - 24.0, (h - FOOT - 4.0 - y).max(0.0))
+}
+
 /// "3 clips".
 fn count(n: usize) -> String {
     if n == 1 {
@@ -244,25 +251,30 @@ impl Import {
     fn draw_list(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         let st = super::style();
         let y0 = TOP + CHIPS;
-        let bottom = h - FOOT;
+        // The body: one layer over the window, the clips' rows on it.
+        let (sx, sy, sw, sh) = sheet(w, h);
+        st.sheet(p, sx, sy, sw, sh);
+        let bottom = sy + sh;
         let shown = self.shown();
         if shown.is_empty() {
-            let msg = if self.scanning {
-                "Looking for clips\u{2026}".to_string()
+            let (title, msg) = if self.scanning {
+                ("Looking for clips\u{2026}", "Checking Steam's game recording, Medal and your added folders.")
             } else if self.found.is_empty() {
-                "No clips found from Steam or Medal. Steam keeps its clips in Steam\\userdata\\\u{2026}\\gamerecordings, Medal in C:\\Medal. Add a folder to look somewhere else.".to_string()
+                (
+                    "No clips found",
+                    "Steam keeps its clips in Steam\\userdata\\\u{2026}\\gamerecordings, Medal in C:\\Medal. Add a folder to look somewhere else.",
+                )
             } else {
-                "Nothing here".to_string()
+                ("Nothing here", "None of the clips found came from this place.")
             };
-            glyph(p, f, 0xE896, w / 2.0 - 20.0, y0 + 50.0, 40.0, st.ink(0.35));
-            p.text_wrap(&msg, &f.body, w / 2.0 - 240.0, y0 + 106.0, 480.0, 80.0, st.ink(0.65));
+            super::empty_state(p, f, sx, sy, sw, sh, 0xE896, title, msg, self.scanning);
             self.max_scroll = 0.0;
             return;
         }
         let total = shown.len() as f32 * (ROW + 6.0);
         self.max_scroll = (total - (bottom - y0 - 8.0)).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.max_scroll);
-        p.clip(0.0, y0, w, bottom - y0);
+        p.clip(sx, sy + 1.0, sw, sh - 2.0);
         let busy = self.job.is_some();
         for (n, &i) in shown.iter().enumerate() {
             let y = y0 + 4.0 + n as f32 * (ROW + 6.0) - self.scroll;
@@ -329,8 +341,10 @@ impl Import {
     fn draw_footer(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         let st = super::style();
         let y = h - FOOT;
-        p.rrect(0.0, y, w, 1.0, 0.0, st.line());
-        let cy = y + FOOT / 2.0;
+        // A bar floating over the foot of the window, as the player's and
+        // the Clips viewer's are.
+        st.surface(p, 8.0, y + 4.0, w - 16.0, FOOT - 12.0, st.r(FOOT - 12.0, 12.0), Depth::Overlay);
+        let cy = y + FOOT / 2.0 - 2.0;
         if let Some((prog, _)) = &self.job {
             // How far: the clip it's on, and a bar.
             let (line, frac) = {
@@ -349,7 +363,7 @@ impl Import {
                 };
                 (line, all as f32)
             };
-            p.text(&line, &f.body, 24.0, cy - 22.0, w - 200.0, 22.0, Align::Left, st.ink(0.9));
+            p.text(&line, &f.body, 24.0, cy - 20.0, w - 200.0, 22.0, Align::Left, st.ink(0.9));
             let bw = w - 48.0 - 140.0;
             p.rrect(24.0, cy + 6.0, bw, 6.0, 3.0, st.wash(0.12));
             p.rrect(24.0, cy + 6.0, (bw * frac.clamp(0.0, 1.0)).max(6.0), 6.0, 3.0, st.accent);
@@ -408,7 +422,8 @@ impl App for Import {
             x += cw + 8.0;
         }
         if self.scanning && !self.found.is_empty() {
-            p.text("Looking again\u{2026}", &f.small, x + 8.0, TOP, 200.0, 30.0, Align::Left, st.ink(0.55));
+            st.spinner(p, x + 16.0, TOP + 15.0, 6.0, super::spin_time());
+            p.text("Looking again\u{2026}", &f.small, x + 30.0, TOP, 200.0, 30.0, Align::Left, st.ink(0.55));
         }
         self.draw_list(p, f, w, h, kit);
         self.draw_footer(p, f, w, h, kit);
@@ -504,7 +519,10 @@ impl App for Import {
     }
 
     fn tick_ms(&self) -> u32 {
-        if self.status.is_some() {
+        if self.scanning {
+            // The busy ring turns.
+            super::FRAME
+        } else if self.status.is_some() {
             500
         } else {
             0
@@ -516,7 +534,7 @@ impl App for Import {
             self.status = None;
             return true;
         }
-        false
+        self.scanning
     }
 
     fn message(&mut self, m: u32, _: WPARAM, lp: LPARAM, _: &Ctx) -> bool {
