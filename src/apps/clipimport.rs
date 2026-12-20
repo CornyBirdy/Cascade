@@ -404,7 +404,7 @@ impl App for Import {
             Align::Left,
             st.ink(0.6),
         );
-        kit.button(p, f, w - 196.0, 16.0, 148.0, 32.0, "Add a folder", Some(0xE8F4), Look::Soft, ADD_FOLDER);
+        kit.button(p, f, w - 196.0, 16.0, 148.0, 32.0, "Add a folder", Some(0xE8F4), Look::Key, ADD_FOLDER);
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Where they're from, to show one at a time.
         let mut x = 24.0;

@@ -83,6 +83,10 @@ pub enum Event {
     Stopped(u32),
     /// The game on hold came back to the front and carries on; the one put on hold instead.
     Back { held: Option<String> },
+    /// Cascade's own: the game list has been read, so the window in front
+    /// can be looked at (a game already playing when Cascade started, such
+    /// as after an update, records straight away instead of at the next alt-tab).
+    Listed,
 }
 
 /// One line of the helper's output.
@@ -283,7 +287,49 @@ impl Watch {
             let g = Games::load(&s);
             config::log(&format!("capture: game list read ({})", g.summary()));
             *games.lock().unwrap_or_else(|e| e.into_inner()) = Some(g);
+            post(Event::Listed, "");
         });
+    }
+
+    /// What a restart now would cut short, as the name of the game (or app)
+    /// being recorded: a recording made with the record key, or a game kept
+    /// in the background (the clip key's last minute and the timeline), one
+    /// on hold included. Recording the whole screen, only while a game or a
+    /// fullscreen app is in front (the desktop starts again a moment later).
+    /// None when nothing would be lost, and with recording by hand only.
+    pub fn busy(&mut self) -> Option<String> {
+        if !self.settings.on {
+            return None;
+        }
+        let live = |r: &mut Option<Running>| r.as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None)));
+        let (running, held) = (live(&mut self.running), live(&mut self.held));
+        if self.recording && running {
+            return Some(self.names.0.clone());
+        }
+        if !self.settings.background() {
+            return None;
+        }
+        if self.everything() {
+            if !running {
+                return None;
+            }
+            let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+            let mut pid = 0u32;
+            unsafe {
+                GetWindowThreadProcessId(fg, Some(&mut pid));
+            }
+            if fg.0.is_null() || pid == 0 || pid == std::process::id() || is_shell(fg) {
+                return None;
+            }
+            let path = crate::dock::process_path(pid)?;
+            let is_game = self.games.lock().ok().and_then(|g| g.as_ref().map(|g| g.is_game(&path))).unwrap_or(false);
+            return (is_game || is_fullscreen(fg)).then(|| app_name(&path));
+        }
+        match (running, held) {
+            (true, _) => Some(self.names.0.clone()),
+            (false, true) => Some(self.names.1.clone()),
+            _ => None,
+        }
     }
 
     /// A window came to the front.
@@ -593,6 +639,12 @@ impl Watch {
                     let _ = r.child.wait();
                 }
                 self.share_memory();
+            }
+            // A game already in front when the list was read (Cascade just
+            // started) records now. Not one recording already, nor the whole
+            // screen (it started with the settings).
+            Event::Listed if !self.everything() && self.running.is_none() && !self.recording => {
+                self.look_again();
             }
             Event::Recording => self.recording = true,
             Event::Recorded { .. } => {

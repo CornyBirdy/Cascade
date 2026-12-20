@@ -639,6 +639,10 @@ struct App {
     cal_said: Vec<(i64, u8)>,
     update_available: Option<u32>,
     updating: bool,
+    /// A build downloaded while a game was being recorded: Cascade restarts
+    /// into it once that recording's over (`update_when_free`), or straight
+    /// away when Update is clicked again.
+    update_waiting: Option<u32>,
     /// The battery's level and whether it's plugged in, as last read (None
     /// without a battery), so plugging in or out can be told apart from the
     /// level moving.
@@ -1398,7 +1402,7 @@ fn setting_value(cfg: &Config, key: &str) -> String {
         "battery" => battery().is_some().to_string(),
         "update_branch" => update::channel_label(&cfg.update_branch),
         // Not a setting: whether a newer build was found (Settings shows Update now then).
-        "update_available" => (update::available() > 0).to_string(),
+        "update_available" => (update::available() > 0 || update::waiting() > 0).to_string(),
         "ducker_targets" if cfg.ducker_targets.trim().is_empty() => "Every other app".into(),
         _ => cfg.get(key),
     }
@@ -1736,6 +1740,7 @@ impl App {
             lens_on: false,
             update_available: None,
             updating: false,
+            update_waiting: None,
             power: battery(),
             battery_eta: false,
             hover_misses: 0,
@@ -3651,6 +3656,9 @@ impl App {
     fn on_capture(&mut self, e: crate::capture::Event, game: String) {
         use crate::capture::Event;
         self.capture.on_event(&e);
+        if matches!(e, Event::Stopped(_) | Event::Recorded { .. }) {
+            self.update_when_free();
+        }
         // The sound cue, whatever the pop-ups are set to (a problem none asked
         // for waits for Quiet hours to end, as its pop-up would).
         if let Some(cue) = crate::capture::cue::of(&e).filter(|&c| c != crate::capture::cue::Cue::Problem || !self.quiet()) {
@@ -3901,10 +3909,34 @@ impl App {
         self.notify(text.into(), theme::accent(), false);
     }
 
+    /// Restarts into the downloaded build (`update::spawn_finish`).
+    fn finish_update(&mut self, build: u32) {
+        self.updating = true;
+        self.update_waiting = None;
+        update::set_waiting(0);
+        update::spawn_finish(build);
+    }
+
+    /// A build waiting for a recording to end (see `update_waiting`) is
+    /// installed once nothing would be cut short: the game closed (its helper
+    /// stays a few seconds for a clip of the ending), a recording was stopped,
+    /// clips were turned off, or (whole screen) a game left the front.
+    fn update_when_free(&mut self) {
+        let Some(build) = self.update_waiting else { return };
+        if self.updating || self.capture.busy().is_some() {
+            return;
+        }
+        config::log(&format!("update: the recording is over, restarting into build {build}"));
+        self.notify(format!("Recording over \u{2014} restarting into build {build}\u{2026}"), GREEN, false);
+        self.finish_update(build);
+    }
+
     fn on_update(&mut self, outcome: usize, build: u32) {
         match outcome {
             update::PICKED => {
                 self.update_available = None;
+                self.update_waiting = None;
+                update::set_waiting(0);
                 self.reload_config();
                 if build == 1 {
                     self.on_menu(MenuCmd::Update);
@@ -3938,7 +3970,27 @@ impl App {
                 self.notify(format!("Cascade is up to date (build {build})"), GREEN, true);
             }
             update::INSTALLING => self.notify(format!("Downloading build {build}\u{2026}"), theme::accent(), false),
+            // Downloaded: restart into it now, unless that would cut short a
+            // game being recorded. Then it waits for the recording to end.
+            update::READY => match self.capture.busy() {
+                Some(game) => {
+                    self.updating = false;
+                    self.update_waiting = Some(build);
+                    update::set_waiting(build);
+                    config::log(&format!("update: build {build} waits for the recording of {game} to end"));
+                    update::set_status(format!(
+                        "Build {build} is downloaded. Cascade restarts into it once {game} stops recording."
+                    ));
+                    self.notify(
+                        format!("Update ready \u{2014} installs once {game} stops recording"),
+                        theme::accent(),
+                        false,
+                    );
+                }
+                None => self.finish_update(build),
+            },
             update::INSTALLED => {
+                update::set_waiting(0);
                 self.notify("Restarting into the new version\u{2026}".into(), GREEN, false);
                 // Quit outside this borrow so shutdown can run normally.
                 unsafe {
@@ -4505,6 +4557,7 @@ impl App {
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
             self.capture.on_foreground(hwnd);
+            self.update_when_free();
             let mut pid = 0u32;
             unsafe {
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -4791,11 +4844,13 @@ impl App {
     }
 
     fn menu_state(&self) -> MenuState {
-        let update_label = match self.update_available {
+        let update_label = match (self.update_waiting, self.update_available) {
             _ if self.updating => "Updating\u{2026}".to_string(),
-            Some(b) => format!("Update Cascade (build {b} available)"),
-            None if update::current() > 0 => format!("Update Cascade (on build {})", update::current()),
-            None => "Update Cascade".to_string(),
+            // Waiting for a game's recording to end: clicking restarts now.
+            (Some(b), _) => format!("Restart into build {b} now (stops recording)"),
+            (None, Some(b)) => format!("Update Cascade (build {b} available)"),
+            (None, None) if update::current() > 0 => format!("Update Cascade (on build {})", update::current()),
+            (None, None) => "Update Cascade".to_string(),
         };
         MenuState {
             update_label,
@@ -4845,6 +4900,14 @@ impl App {
                 self.apply_flyout();
             }
             MenuCmd::OpenConfig => shell::open_file(&config::path()),
+            // Clicked again while a downloaded build waits for a recording to
+            // end: restart into it now, as asked (the recording stops).
+            MenuCmd::Update if self.update_waiting.is_some() && !self.updating => {
+                let build = self.update_waiting.take().unwrap_or_default();
+                config::log(&format!("update: restarting into build {build} now, as asked (the recording stops)"));
+                self.notify(format!("Restarting into build {build}\u{2026}"), GREEN, false);
+                self.finish_update(build);
+            }
             MenuCmd::Update => {
                 if !self.updating {
                     self.updating = true;
@@ -4875,6 +4938,7 @@ impl App {
         }
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
         self.capture.configure(&self.cfg.clips);
+        self.update_when_free();
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
         theme::set_accent(&self.cfg.accent, self.cfg.accent_glass);
