@@ -4,6 +4,15 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-20
+
+**Added**
+- **Watch clips at a different speed** (untested on Windows): the viewer has a speed row beside play: **0.25×, 0.5×, 1×, 1.5×, 2×**. Click one and the clip carries on from where it is at that speed; the one playing is marked. The sound goes with it from half speed to double; slower than that it's switched off (stretched that far it's only noise), and the status line says so. `[` and `]` step the speed down and up. A new clip always opens at 1×. If Windows' player refuses a speed for a clip, it goes back to 1× and says so.
+
+**Changed**
+- **Clips' viewer and editor are laid out in groups** (untested on Windows): the bar under the picture used to be one long row of buttons, with the editing tools squeezed in beside the status line. It's now the timeline over a row of grouped controls, each on its own inset plate: **playback** (play, the speaker, and a plain **volume slider**), **speed**, and **bookmarks** (back, add, forward). These three stay put whether you're watching or editing; to their right sit **Edit** (or, editing, what part is picked and **Done**). Editing adds a second row, again in groups: **the part** (Start here, End here, All), **the sound tracks**, and **saving** (Cut this clip, Save as new clip). Bookmarks can be added while watching too.
+- **Fewer drop-downs in the viewer**: the speaker button is now a plain mute switch and volume is a slider (also Up and Down), instead of a Sound menu with a nested Volume menu. Choosing which sound track to hear stays behind Edit, on the track chips; the +N chip's menu now only has the tracks to hear and to keep.
+
 ## 2026-12-19
 
 **Changed**
