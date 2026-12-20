@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-20
+
+**Fixed**
+- **The auto ducker no longer ducks when the app it listens to is silent** (untested on Windows): with Discord quiet, Opera (or whatever it lowers) could still be turned down now and then. Two things could set it off. The ducker kept track of which app each sound belonged to by process number, and Windows gives a closed process's number to the next one, so another app's sound could be taken for Discord's; it now reads the app from the sound itself. And a single blip over **Counts as sound above** (a quiet hiss, a mic's noise floor, a click) was enough to start it or keep it down; now the app has to be over the line for most of about 0.4 s, which talking is and stray blips aren't. Each time it ducks, Cascade's log (`cascade.log` in Cascade's data folder) says which app set it off and how loud it was ("ducker: ducking for discord (process 1234, -28 dB)").
+
 ## 2026-12-19
 
 **Changed**

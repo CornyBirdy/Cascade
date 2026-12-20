@@ -4,8 +4,11 @@
 //!
 //! A thread of its own looks at Windows' audio sessions a few times a second.
 //! An app counts as speaking when its session is active and its meter is above
-//! the threshold (`ducker_threshold`) for a moment; others fade down to `level` of what they were
-//! and back up again. Volumes you change by hand while they're down are taken
+//! the threshold (`ducker_threshold`) for most of a short window (`Detector`),
+//! so stray blips of hiss or noise don't count; others fade down to `level` of
+//! what they were and back up again. Which app a session belongs to is read
+//! from the session itself (its exe path), not looked up by process id, since
+//! Windows hands a closed process's id to the next one. Volumes you change by hand while they're down are taken
 //! as the new "normal". Everything is put back when the ducker is turned off or
 //! Cascade closes.
 
@@ -22,9 +25,13 @@ use windows::Win32::System::Com::*;
 
 /// How often the sessions are looked at.
 const TICK: Duration = Duration::from_millis(80);
-/// How long the trigger has to be loud before the others go down, so a single
-/// notification ping doesn't.
-const ATTACK: Duration = Duration::from_millis(150);
+/// The trigger counts as making sound when it was over the threshold on at
+/// least `NEEDED` of the last `WINDOW` looks (3 of 5, about 400 ms): speech
+/// stays up across a window like that, while the odd spike of a quiet hiss,
+/// a mic's noise floor or a click doesn't. It's also how long the trigger has
+/// to be loud before the others go down.
+const WINDOW: u32 = 5;
+const NEEDED: u32 = 3;
 /// How long a full fade down or up takes.
 const FADE: Duration = Duration::from_millis(280);
 /// A volume this far from what the ducker set was changed by someone else.
@@ -91,6 +98,7 @@ pub fn configure(params: Option<Params>) {
 struct Sess {
     /// Stable for the session's life (an app can have several).
     id: String,
+    pid: u32,
     name: String,
     active: bool,
     peak: f32,
@@ -109,11 +117,30 @@ struct State {
     /// 0 (not ducked) to 1 (fully ducked).
     amount: f32,
     /// Whether the others should be down: set once the trigger has been loud
-    /// for `ATTACK`, cleared once it's been quiet for `release`.
+    /// for most of a window (`Detector`), cleared once it's been quiet for `release`.
     on: bool,
-    loud_since: Option<Instant>,
+    sound: Detector,
     last_loud: Option<Instant>,
     saved: HashMap<String, Saved>,
+}
+
+/// Whether the trigger is really making sound, from one reading per look.
+/// It keeps the last `WINDOW` readings (over the threshold or not) as bits.
+#[derive(Default, Clone, Copy)]
+struct Detector {
+    recent: u32,
+}
+
+impl Detector {
+    /// Takes this look's reading and says whether the trigger is making sound.
+    fn feed(&mut self, loud: bool) -> bool {
+        self.recent = ((self.recent << 1) | loud as u32) & ((1 << WINDOW) - 1);
+        self.recent.count_ones() >= NEEDED
+    }
+
+    fn clear(&mut self) {
+        self.recent = 0;
+    }
 }
 
 impl State {
@@ -126,6 +153,7 @@ impl State {
         }
         self.amount = 0.0;
         self.on = false;
+        self.sound.clear();
     }
 }
 
@@ -135,20 +163,44 @@ unsafe fn take(p: PWSTR) -> String {
     s
 }
 
-/// The process name ("discord") of `pid`, without its folder and ".exe".
-fn process_name(pid: u32, cache: &mut HashMap<u32, String>) -> String {
-    cache
-        .entry(pid)
-        .or_insert_with(|| {
-            let path = crate::dock::process_path(pid).unwrap_or_default().to_lowercase();
-            let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
-            file.strip_suffix(".exe").map(str::to_string).unwrap_or(file)
-        })
-        .clone()
+/// `C:\...\Discord.exe` as "discord": lower case, without its folder and ".exe".
+fn exe_name(path: &str) -> String {
+    let path = path.to_lowercase();
+    let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+    file.strip_suffix(".exe").map(str::to_string).unwrap_or(file)
 }
 
-/// The sessions playing through the default output.
-fn sessions(names: &mut HashMap<u32, String>) -> Result<Vec<Sess>> {
+/// The exe a session belongs to, from its instance identifier, which Windows
+/// writes as `{device}|\Device\HarddiskVolume3\...\Discord.exe%b{guid}|1%b1234`.
+/// None when it isn't in that shape (Windows' own sounds have "#" there).
+fn name_in_id(id: &str) -> Option<String> {
+    let path = id.split('|').nth(1)?;
+    let path = path.split("%b").next()?;
+    if !path.to_lowercase().ends_with(".exe") {
+        return None;
+    }
+    Some(exe_name(path)).filter(|n| !n.is_empty())
+}
+
+/// The app ("discord") session `id` of process `pid` belongs to, kept in
+/// `cache` by session, not by process id: Windows reuses a closed process's
+/// id, so a cache by id could go on calling another app's session "discord"
+/// (one of Discord's helper processes closes, a game gets its id) and that
+/// app's sound ducked the others.
+fn session_name(id: &str, pid: u32, cache: &mut HashMap<String, String>) -> String {
+    if let Some(name) = cache.get(id) {
+        return name.clone();
+    }
+    let name = name_in_id(id).unwrap_or_else(|| exe_name(&crate::dock::process_path(pid).unwrap_or_default()));
+    if !id.is_empty() {
+        cache.insert(id.to_string(), name.clone());
+    }
+    name
+}
+
+/// The sessions playing through the default output. `names` keeps the app of
+/// each session seen; ones that are gone are let go.
+fn sessions(names: &mut HashMap<String, String>) -> Result<Vec<Sess>> {
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
@@ -170,35 +222,37 @@ fn sessions(names: &mut HashMap<u32, String>) -> Result<Vec<Sess>> {
             }
             let id = session2.GetSessionInstanceIdentifier().map(|p| take(p)).unwrap_or_default();
             let peak = session.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue()).unwrap_or(0.0);
-            out.push(Sess {
-                id,
-                name: process_name(pid, names),
-                active: state == AudioSessionStateActive,
-                peak,
-                volume,
-            });
+            let name = session_name(&id, pid, names);
+            out.push(Sess { id, pid, name, active: state == AudioSessionStateActive, peak, volume });
         }
+        names.retain(|id, _| out.iter().any(|s| s.id == *id));
         Ok(out)
     }
 }
 
 /// One look at the sessions: decides whether the others should be down, moves
 /// them a step towards it and applies that.
-fn tick(st: &mut State, p: &Params, dt: Duration, names: &mut HashMap<u32, String>) -> Result<()> {
+fn tick(st: &mut State, p: &Params, dt: Duration, names: &mut HashMap<String, String>) -> Result<()> {
     let list = sessions(names)?;
     let now = Instant::now();
-    let speaking = list.iter().any(|s| s.active && s.peak > p.loud && listed(&s.name, &p.trigger));
-    if speaking {
+    let loudest = list.iter().filter(|s| s.active && s.peak > p.loud && listed(&s.name, &p.trigger)).max_by(|a, b| a.peak.total_cmp(&b.peak));
+    if st.sound.feed(loudest.is_some()) {
+        // Only sound that lasts holds the others down: a stray blip during
+        // the release doesn't start it over.
         st.last_loud = Some(now);
-        let since = *st.loud_since.get_or_insert(now);
-        if now.duration_since(since) >= ATTACK {
+        if !st.on {
             st.on = true;
+            if let Some(s) = loudest {
+                crate::config::log(&format!(
+                    "ducker: ducking for {} (process {}, {:.0} dB)",
+                    s.name,
+                    s.pid,
+                    20.0 * s.peak.max(1e-6).log10()
+                ));
+            }
         }
-    } else {
-        st.loud_since = None;
-        if st.on && st.last_loud.is_none_or(|t| now.duration_since(t) >= p.release) {
-            st.on = false;
-        }
+    } else if st.on && st.last_loud.is_none_or(|t| now.duration_since(t) >= p.release) {
+        st.on = false;
     }
     let step = dt.as_secs_f32() / FADE.as_secs_f32();
     st.amount = if st.on { (st.amount + step).min(1.0) } else { (st.amount - step).max(0.0) };
@@ -250,7 +304,7 @@ fn run(stop: Arc<AtomicBool>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut st = State::default();
-    let mut names: HashMap<u32, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
     let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(TICK);
@@ -265,9 +319,7 @@ fn run(stop: Arc<AtomicBool>) {
                     st.saved.clear();
                     st.amount = 0.0;
                     st.on = false;
-                }
-                // Names of processes that came and went aren't kept for ever.
-                if names.len() > 256 {
+                    st.sound.clear();
                     names.clear();
                 }
             }
@@ -287,7 +339,7 @@ fn run(stop: Arc<AtomicBool>) {
 /// does (`sessions`), so the bar and the cutoff are on the same scale.
 #[derive(Default)]
 pub struct Meter {
-    names: HashMap<u32, String>,
+    names: HashMap<String, String>,
 }
 
 impl Meter {
@@ -298,9 +350,6 @@ impl Meter {
     pub fn peak(&mut self, trigger: &[String]) -> Option<f32> {
         if trigger.is_empty() {
             return None;
-        }
-        if self.names.len() > 256 {
-            self.names.clear();
         }
         let list = sessions(&mut self.names).ok()?;
         Some(list.iter().filter(|s| s.active && listed(&s.name, trigger)).fold(0.0, |m, s| m.max(s.peak)))
@@ -430,5 +479,31 @@ mod tests {
         let list = parse_list("discord, game");
         assert!(listed("discord", &list) && listed("discordptb", &list) && listed("mygame", &list));
         assert!(!listed("spotify", &list));
+    }
+
+    #[test]
+    fn the_app_is_read_from_the_session() {
+        let id = r"{0.0.0.00000000}.{6a0e2b5c-1f3d-4c8e-9a1b-2c3d4e5f6a7b}|\Device\HarddiskVolume3\Users\me\AppData\Local\Discord\app-1.0.9175\Discord.exe%b{00000000-0000-0000-0000-000000000000}|1%b18244";
+        assert_eq!(name_in_id(id).as_deref(), Some("discord"));
+        let opera = r"{0.0.0.00000000}.{guid}|\Device\HarddiskVolume3\Program Files\Opera GX\opera.exe%b{00000000-0000-0000-0000-000000000000}|1%b912";
+        assert_eq!(name_in_id(opera).as_deref(), Some("opera"));
+        assert_eq!(name_in_id(r"{0.0.0.00000000}.{guid}|#%b{a45c254e-df1c-4efd-8020-67d146a850e0}|1%b#"), None);
+        assert_eq!(name_in_id(""), None);
+    }
+
+    #[test]
+    fn stray_blips_are_not_sound() {
+        let mut d = Detector::default();
+        // A spike now and then, as a quiet hiss crossing the line, never counts.
+        for loud in [true, false, false, true, false, false, false, true, false, false, true, false] {
+            assert!(!d.feed(loud));
+        }
+        // Talking (loud most of the time, short gaps between words) does.
+        let mut d = Detector::default();
+        let heard: Vec<bool> = [true, true, false, true, true, false, true].iter().map(|&l| d.feed(l)).collect();
+        assert_eq!(heard, [false, false, false, true, true, true, true]);
+        // And it stops counting once it's mostly quiet again.
+        assert!(d.feed(false));
+        assert!(!d.feed(false));
     }
 }
