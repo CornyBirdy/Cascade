@@ -4412,6 +4412,11 @@ impl Settings {
             get("profile_picture")
         } else if r.key == "update_check_now" && !crate::update::status().is_empty() {
             crate::update::status()
+        } else if r.key == "update_now" && crate::update::waiting() > 0 {
+            format!(
+                "Build {} is downloaded and installs once the game stops recording. Update now restarts into it now (the recording stops).",
+                crate::update::waiting()
+            )
         } else if r.key == "update_now" && crate::update::available() > 0 {
             format!("Build {} is ready: it downloads, and Cascade restarts into it.", crate::update::available())
         } else if r.key == "quickshare" && get(r.key) == "true" && !crate::quickshare::status().is_empty() {

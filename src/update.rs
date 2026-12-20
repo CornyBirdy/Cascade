@@ -10,6 +10,11 @@
 //! the branch (`update_branch`; empty for the default branch's releases), and
 //! picking one only keeps the choice: the next update (Update now) installs that
 //! branch's newest build, even when its number is lower.
+//!
+//! An update is downloaded first (`READY`), and Cascade then decides when to
+//! restart into it (`spawn_finish`): straight away, or once game clips has
+//! finished recording the game being played, so a restart never drops the
+//! clip being kept or cuts a recording short.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -85,6 +90,9 @@ pub const FAILED: usize = 5;
 pub const NO_ACCESS: usize = 6;
 /// A check asked for found nothing newer (lParam: the build running).
 pub const CHECKED: usize = 8;
+/// The new build is downloaded and waits beside the running exe (lParam:
+/// its build): Cascade restarts into it with `spawn_finish`.
+pub const READY: usize = 9;
 
 /// The newest build found that's newer than this one (0: none found).
 static AVAILABLE_BUILD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -98,6 +106,18 @@ pub fn available() -> u32 {
 
 pub fn set_available(build: u32) {
     AVAILABLE_BUILD.store(build, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A build downloaded and waiting for a game's recording to end (0: none).
+static WAITING_BUILD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The build waiting to be restarted into, if one is (for Settings).
+pub fn waiting() -> u32 {
+    WAITING_BUILD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_waiting(build: u32) {
+    WAITING_BUILD.store(build, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// What the last check found (empty before any).
@@ -319,9 +339,18 @@ fn old_slot(old: &std::path::Path) -> PathBuf {
     old.with_file_name(format!("cascade.old-{stamp}.exe"))
 }
 
-fn swap_and_relaunch(bytes: &[u8]) -> Result<(), String> {
+/// Puts the downloaded exe beside the running one, as `cascade.new.exe`.
+fn stage(bytes: &[u8]) -> Result<(), String> {
+    let Some((_, new, _)) = exe_paths() else { return Err("can't tell where cascade.exe is".into()) };
+    std::fs::write(&new, bytes).map_err(|e| format!("writing {}: {e}", new.display()))
+}
+
+/// Swaps the staged `cascade.new.exe` in and starts it.
+fn swap_and_relaunch() -> Result<(), String> {
     let Some((exe, new, old)) = exe_paths() else { return Err("can't tell where cascade.exe is".into()) };
-    std::fs::write(&new, bytes).map_err(|e| format!("writing {}: {e}", new.display()))?;
+    if !new.exists() {
+        return Err(format!("{} is gone", new.display()));
+    }
     let old = old_slot(&old);
     if let Err(e) = std::fs::rename(&exe, &old) {
         let _ = std::fs::remove_file(&new);
@@ -356,7 +385,8 @@ pub fn spawn_checker() {
     });
 }
 
-/// The one-click update: check, download, swap, restart.
+/// The one-click update: check and download, then `READY` (Cascade restarts
+/// into it with `spawn_finish`, now or once the game's recording is over).
 pub fn spawn_install() {
     std::thread::spawn(move || {
         let (channel, token) = setup();
@@ -378,16 +408,31 @@ pub fn spawn_install() {
         msg::post(msg::UPDATE, INSTALLING, release.build as isize);
         let result = download(&release.asset_url, &token)
             .map_err(|e| (FAIL_DOWNLOAD, e))
-            .and_then(|bytes| swap_and_relaunch(&bytes).map_err(|e| (FAIL_REPLACE, e)));
+            .and_then(|bytes| stage(&bytes).map_err(|e| (FAIL_REPLACE, e)));
         match result {
             Ok(()) => {
-                crate::config::log(&format!("update: installed build {}", release.build));
-                msg::post(msg::UPDATE, INSTALLED, release.build as isize);
+                crate::config::log(&format!("update: build {} downloaded", release.build));
+                msg::post(msg::UPDATE, READY, release.build as isize);
             }
             Err((why, e)) => {
                 crate::config::log(&format!("update: build {} failed: {e}", release.build));
                 msg::post(msg::UPDATE, FAILED, why);
             }
+        }
+    });
+}
+
+/// Restarts into the build `spawn_install` downloaded: swaps the exes and
+/// starts the new copy, then posts INSTALLED (Cascade closes) or FAILED.
+pub fn spawn_finish(build: u32) {
+    std::thread::spawn(move || match swap_and_relaunch() {
+        Ok(()) => {
+            crate::config::log(&format!("update: installed build {build}"));
+            msg::post(msg::UPDATE, INSTALLED, build as isize);
+        }
+        Err(e) => {
+            crate::config::log(&format!("update: build {build} failed: {e}"));
+            msg::post(msg::UPDATE, FAILED, FAIL_REPLACE);
         }
     });
 }

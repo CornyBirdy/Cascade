@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-20
+
+**Fixed**
+- **Updating Cascade no longer cuts off the game you're recording** (untested on Windows): clicking Update while game clips was recording a game used to restart Cascade straight away, which ended the capture helper: the last minute kept for the clip key was lost, a game on hold too, the timeline lost the minute it was writing and started a new session, and a recording made with the record key got only five seconds to be saved. The new build now downloads first, and if a game is being recorded the notch says **"Update ready, installs once <game> stops recording"**. Cascade restarts into it by itself once the recording is over: the game closes (after the few seconds kept for a clip of the ending), a record-key recording is stopped, or game clips is turned off. Recording the whole screen, it waits while a game or a fullscreen app is in front. Click **Update** again (the menu reads **Restart into build N now**, and Settings' **Update now** says the same) to restart right away anyway.
+- **A game already playing when Cascade starts records straight away**: after an update or a restart, game clips only noticed the game at the next alt-tab, because the game list was still being read when the game's window was looked at. Cascade now looks at the window in front again once the list is read.
+
 ## 2026-12-19
 
 **Changed**
