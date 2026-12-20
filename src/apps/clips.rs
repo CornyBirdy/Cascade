@@ -30,15 +30,29 @@ use crate::spring::Spring;
 use crate::theme::Depth;
 
 /// The header, the game filter's row, and the panel under the picture: for
-/// watching (the timeline and its one row of buttons), and taller for editing
-/// (a second row: the sound tracks).
+/// watching (the timeline and one row of grouped controls), and taller for
+/// editing (a second row: the part picked, the sound tracks, saving).
 const TOP: f32 = 64.0;
 const CHIPS: f32 = 44.0;
-const PANEL: f32 = 128.0;
-const PANEL_EDIT: f32 = 176.0;
-/// Where the panel's rows of buttons are, from its top.
-const ROW: f32 = 72.0;
-const ROW2: f32 = 116.0;
+const PANEL: f32 = 136.0;
+const PANEL_EDIT: f32 = 188.0;
+/// Where the panel's rows of control groups ("wells") are, from its top, and
+/// how tall a well is.
+const ROW: f32 = 68.0;
+const ROW2: f32 = 120.0;
+const WELL: f32 = 44.0;
+/// The panel's side margin, and the gap between wells.
+const SIDE: f32 = 24.0;
+const WELL_GAP: f32 = 8.0;
+/// The volume slider inside the playback well: where it starts and how long.
+const VOL_X: f32 = SIDE + 4.0 + 36.0 + 8.0 + 32.0 + 2.0;
+const VOL_W: f32 = 96.0;
+/// The playback speeds on offer (1x is the clip as it was).
+const SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
+/// Under this the sound is turned off: stretched that far it's only noise.
+const SOUND_MIN_SPEED: f32 = 0.5;
+/// How long after a new speed is asked for the player is asked what it's at.
+const SPEED_CHECK: Duration = Duration::from_millis(500);
 /// The gallery's cards: their least width and the gaps between them.
 const CARD_MIN: f32 = 250.0;
 const GAP: f32 = 16.0;
@@ -80,6 +94,8 @@ const EDIT: u32 = 24;
 const DONE: u32 = 25;
 /// How loud, muted, and which track to hear (the speaker button).
 const VOLUME: u32 = 26;
+/// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
+const SPEED: u32 = 33;
 /// A sound track's chip in editing: its speaker (hear it) and the rest of it
 /// (keep it or leave it out), by the track's place; the chip for the tracks
 /// that don't fit opens the Sound menu.
@@ -95,6 +111,7 @@ const SESSION: u32 = 5000;
 const GL_START: u32 = 30;
 const GL_END: u32 = 31;
 const GL_HEAD: u32 = 32;
+const GL_VOL: u32 = 29;
 /// Added to a button's id for how far it's held down, or picked.
 const PRESSED: u32 = 1 << 29;
 const PICKED: u32 = 1 << 30;
@@ -358,6 +375,13 @@ struct Clips {
     volume: f32,
     muted: bool,
     keep: Vec<bool>,
+    /// How fast it plays (see `SPEEDS`), and when the player is next asked
+    /// whether it took the speed (it can say no, and says so without a word).
+    speed: f32,
+    speed_check: Option<Instant>,
+    /// The volume slider: held, and under the pointer.
+    vol_drag: bool,
+    hover_vol: bool,
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -401,6 +425,11 @@ unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) {
     for (k, i) in audio.into_iter().enumerate() {
         let _ = item.SetStreamSelection(i, k == pick);
     }
+}
+
+/// "0.25\u{00D7}", "1\u{00D7}", "1.5\u{00D7}".
+fn speed_label(s: f32) -> String {
+    format!("{s}\u{00D7}")
 }
 
 /// "1:05", "1:02:03".
@@ -566,7 +595,9 @@ impl Clips {
         self.anim.track_fresh = true;
         self.anim.marks_seen.clear();
         self.hover_h = None;
-        // Each one opens to watch; Edit brings in the tools.
+        // Each one opens to watch at normal speed; Edit brings in the tools.
+        self.speed = 1.0;
+        self.speed_check = None;
         self.editing = false;
         self.anim.edit.snap(0.0);
     }
@@ -673,7 +704,12 @@ impl Clips {
             }
             let _ = mf.SetMediaItem(item.as_ref());
             let _ = mf.SetVolume(self.volume);
-            let _ = mf.SetMute(self.muted);
+            let _ = mf.SetMute(self.muted || self.speed < SOUND_MIN_SPEED);
+            // A new player starts at 1x: it takes the speed picked again.
+            if self.speed != 1.0 {
+                let _ = mf.SetRate(self.speed);
+                self.speed_check = Some(Instant::now());
+            }
             if at > 0.0 {
                 let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((at * 1e7) as i64));
             }
@@ -761,6 +797,74 @@ impl Clips {
         self.playing = !self.playing;
     }
 
+    /// Plays at `speed` (one of `SPEEDS`) from here on. The sound goes with
+    /// it down to half speed and up to double; slower than that it's off.
+    fn set_speed(&mut self, speed: f32) {
+        if (speed - self.speed).abs() < 0.001 {
+            return;
+        }
+        self.speed = speed;
+        if let Some(mf) = &self.mf {
+            unsafe {
+                let _ = mf.SetRate(speed);
+                let _ = mf.SetMute(self.muted || speed < SOUND_MIN_SPEED);
+            }
+            self.speed_check = (speed != 1.0).then(Instant::now);
+        }
+        let note = if speed < SOUND_MIN_SPEED { " (sound is off this slow)" } else { "" };
+        self.say(format!("Playing at {}{note}", speed_label(speed)));
+    }
+
+    /// The next speed up or down (`[` and `]`).
+    fn step_speed(&mut self, up: bool) {
+        let at = SPEEDS.iter().position(|s| (s - self.speed).abs() < 0.001).unwrap_or(2);
+        let to = if up { (at + 1).min(SPEEDS.len() - 1) } else { at.saturating_sub(1) };
+        self.set_speed(SPEEDS[to]);
+    }
+
+    /// The player was asked for a speed a moment ago: did it take it? If not
+    /// (a clip can refuse), it goes back to 1x and says so.
+    fn check_speed(&mut self) {
+        let Some(at) = self.speed_check else { return };
+        if at.elapsed() < SPEED_CHECK {
+            return;
+        }
+        self.speed_check = None;
+        let Some(mf) = self.mf.clone() else { return };
+        let got = unsafe { mf.GetRate().unwrap_or(self.speed) };
+        if (got - self.speed).abs() > 0.01 {
+            self.speed = 1.0;
+            unsafe {
+                let _ = mf.SetRate(1.0);
+                let _ = mf.SetMute(self.muted);
+            }
+            self.say("Windows' player can't play this clip at that speed");
+        }
+    }
+
+    /// The volume, from the slider (0 to 1). Raising it unmutes.
+    fn set_volume(&mut self, v: f32) {
+        self.volume = ((v * 100.0).round() / 100.0).clamp(0.0, 1.0);
+        if self.volume > 0.0 {
+            self.muted = false;
+        }
+        self.apply_sound();
+    }
+
+    fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.apply_sound();
+    }
+
+    fn apply_sound(&self) {
+        if let Some(mf) = &self.mf {
+            unsafe {
+                let _ = mf.SetVolume(self.volume);
+                let _ = mf.SetMute(self.muted || self.speed < SOUND_MIN_SPEED);
+            }
+        }
+    }
+
     /// The clip's sound tracks' names (as many as it has; "Sound" for one with no names kept).
     fn track_names(&self) -> Vec<String> {
         let names = self.open.as_ref().map(|c| c.side.audio_tracks.clone()).unwrap_or_default();
@@ -811,33 +915,23 @@ impl Clips {
         }
     }
 
-    /// The Sound menu: the track to hear, how loud, and (`with_keep`, while
-    /// editing) which tracks a saved or cut clip keeps (the Mix is made again
-    /// from those kept).
-    fn sound_menu(&mut self, with_keep: bool) {
-        use crate::menu::{check, item, sub, Entry};
+    /// The sound tracks' menu (editing): the track to hear, and which tracks
+    /// a saved or cut clip keeps (the Mix is made again from those kept).
+    /// The volume and mute are the panel's own slider and speaker.
+    fn sound_menu(&mut self) {
+        use crate::menu::{check, item, Entry};
         let names = self.track_names();
         if self.keep.len() != names.len() {
             self.keep = vec![true; names.len()];
         }
         const HEAR: usize = 1;
-        const MUTE: usize = 100;
-        const VOL: usize = 200;
         const KEEP: usize = 300;
         let mut entries = vec![Entry::Header("Listen to".into())];
         for (i, n) in names.iter().enumerate() {
             entries.push(check(HEAR + i, n.as_str(), self.listen == i));
         }
-        entries.push(Entry::Separator);
-        let levels = [100, 75, 50, 25];
-        let now = (self.volume * 100.0).round() as u32;
-        entries.push(sub(
-            format!("Volume \u{00B7} {now}%"),
-            levels.iter().enumerate().map(|(k, v)| check(VOL + k, format!("{v}%"), now == *v)).collect(),
-        ));
-        entries.push(check(MUTE, "Mute", self.muted));
         // A timeline's one track (the Mix) is always kept.
-        if with_keep && self.session.is_none() && names.len() > 1 {
+        if self.session.is_none() && names.len() > 1 {
             entries.push(Entry::Separator);
             entries.push(Entry::Header("Keep when saving or cutting".into()));
             for (i, n) in names.iter().enumerate() {
@@ -850,31 +944,11 @@ impl Clips {
         let picked = crate::menu::show(self.hwnd, entries, crate::menu::Place::Cursor);
         match picked {
             0 => {}
-            MUTE => {
-                self.muted = !self.muted;
-                if let Some(mf) = &self.mf {
-                    unsafe {
-                        let _ = mf.SetMute(self.muted);
-                    }
-                }
-            }
             p if p >= KEEP + 99 => {
                 self.keep.iter_mut().for_each(|k| *k = true);
                 self.say("Every sound track is kept");
             }
             p if p >= KEEP => self.toggle_keep(p - KEEP),
-            p if p >= VOL => {
-                if let Some(v) = levels.get(p - VOL) {
-                    self.volume = *v as f32 / 100.0;
-                    self.muted = false;
-                    if let Some(mf) = &self.mf {
-                        unsafe {
-                            let _ = mf.SetVolume(self.volume);
-                            let _ = mf.SetMute(false);
-                        }
-                    }
-                }
-            }
             p if p >= HEAR => self.hear(p - HEAR),
             _ => {}
         }
@@ -944,7 +1018,7 @@ impl Clips {
     /// The timeline's rect (x, y, w, h) in a window `w` by `h` (it rides
     /// up with the panel as it grows into editing).
     fn timeline(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
-        (88.0, h - self.panel_h() + 26.0, (w - 176.0).max(40.0), 30.0)
+        (88.0, h - self.panel_h() + 24.0, (w - 176.0).max(40.0), 30.0)
     }
 
     fn time_at(&self, x: f32, w: f32, h: f32) -> f64 {
@@ -1653,24 +1727,113 @@ impl Clips {
         p.rrect(hx - 1.0, ty - 6.0, 2.0, th + 12.0, 1.0, st.ink(0.95));
         p.circle(hx, ty - 6.0, 4.0 + 1.5 * g, st.ink(0.95));
 
-        // The buttons: the viewer's row, and the editing tools coming in
-        // over it (lifting into place). The row on its way out is only a
-        // picture: it takes no clicks.
-        let by = y0 + ROW;
+        // The controls, in groups. Playback, speed and bookmarks are the same
+        // watching and editing, so they're drawn once and stay put; what's to
+        // their right (Edit, or the part picked and Done) and editing's second
+        // row (the part, the sound tracks, saving) cross-fade and lift in.
+        // The side that's on its way out is only a picture: it takes no clicks.
+        let y1 = y0 + ROW;
+        let after = self.draw_controls(p, f, y1, kit);
         let editing = self.editing;
         if e < 0.995 {
             kit.quiet(editing);
-            p.faded(1.0 - e, 0.0, by - 12.0, w, 56.0, || self.draw_watch_row(p, f, w, by - 8.0 * e, kit));
+            p.faded(1.0 - e, after, y1 - 8.0, w - after, WELL + 16.0, || {
+                self.draw_watch_end(p, f, w, after, y1, kit);
+            });
         }
         if e > 0.005 {
             kit.quiet(!editing);
             let lift = (1.0 - e) * 10.0;
-            p.faded(e, 0.0, by - 12.0, w, ph - ROW, || {
-                self.draw_edit_row(p, f, w, by + lift, kit);
-                self.draw_tracks(p, f, w, y0 + ROW2 + lift * 1.6, kit);
+            p.faded(e, after, y1 - 8.0, w - after, WELL + 16.0, || {
+                self.draw_edit_end(p, f, w, after, y1, kit);
+            });
+            p.faded(e, 0.0, y0 + ROW2 - 8.0, w, ph - ROW2, || {
+                self.draw_edit_row(p, f, w, y0 + ROW2 + lift * 1.6, kit);
             });
         }
         kit.quiet(false);
+    }
+
+    /// A group of controls: a faint inset plate, so what belongs together
+    /// reads as one thing.
+    fn well(&self, p: &Painter, x: f32, y: f32, w: f32) {
+        let st = super::style();
+        let r = st.r(WELL, 10.0).max(if st.radius > 0.0 { 4.0 } else { 0.0 });
+        p.rrect(x, y, w, WELL, r, st.wash(0.045));
+        let line = p.px(1.0);
+        p.stroke_rrect(x + line / 2.0, y + line / 2.0, w - line, WELL - line, r, st.line(), line);
+    }
+
+    /// Where the volume slider is: its track's left end, centre and length.
+    fn volume_track(&self, h: f32) -> (f32, f32, f32) {
+        (VOL_X, h - self.panel_h() + ROW + WELL / 2.0, VOL_W)
+    }
+
+    /// The groups that are the same watching and editing, from the left:
+    /// playback (play, speaker, volume), speed, and bookmarks. Returns where
+    /// the next group can start.
+    fn draw_controls(&mut self, p: &Painter, f: &Fonts, y: f32, kit: &mut Kit) -> f32 {
+        let st = super::style();
+        let cy = y + WELL / 2.0;
+        // Playback: play, then the speaker (mute) and a plain volume slider.
+        let play_w = 4.0 + 36.0 + 8.0 + 32.0 + 2.0 + VOL_W + 12.0;
+        self.well(p, SIDE, y, play_w);
+        let icon = if self.playing { 0xE769 } else { 0xE768 };
+        kit.round(p, f, SIDE + 4.0 + 18.0, cy, 18.0, icon, Look::Accent, PLAY);
+        let speaker = if self.muted || self.volume <= 0.0 { 0xE74F } else { 0xE767 };
+        kit.button(p, f, SIDE + 4.0 + 36.0 + 8.0, cy - 16.0, 32.0, 32.0, "", Some(speaker), Look::Plain, VOLUME);
+        let level = if self.muted { 0.0 } else { self.volume };
+        let g = self.anim.glow(GL_VOL, (self.vol_drag || self.hover_vol) as u32 as f32).min(1.0);
+        let (vx, vy) = (VOL_X, cy);
+        p.rrect(vx, vy - 2.0, VOL_W, 4.0, 2.0, st.wash(0.16));
+        p.rrect(vx, vy - 2.0, VOL_W * level, 4.0, 2.0, st.accent);
+        p.circle(vx + VOL_W * level, vy, 6.0 + 1.5 * g, st.ink(0.95));
+        let mut x = SIDE + play_w + WELL_GAP;
+        // Speed: the speeds side by side; the one playing is marked.
+        let sw = 46.0;
+        let speed_w = 8.0 + sw * SPEEDS.len() as f32;
+        self.well(p, x, y, speed_w);
+        for (n, s) in SPEEDS.iter().enumerate() {
+            let on = (s - self.speed).abs() < 0.001;
+            let look = if on { Look::Chosen } else { Look::Plain };
+            kit.button(
+                p,
+                f,
+                x + 4.0 + sw * n as f32,
+                cy - 16.0,
+                sw,
+                32.0,
+                &speed_label(*s),
+                None,
+                look,
+                SPEED + n as u32,
+            );
+        }
+        x += speed_w + WELL_GAP;
+        // Bookmarks: back, add, forward.
+        let marks_w = 4.0 + 32.0 + 2.0 + 112.0 + 2.0 + 32.0 + 4.0;
+        self.well(p, x, y, marks_w);
+        kit.button(p, f, x + 4.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76B), Look::Plain, PREV_MARK);
+        kit.button(p, f, x + 38.0, cy - 16.0, 112.0, 32.0, "Bookmark", Some(0xE7C1), Look::Soft, MARK);
+        kit.button(p, f, x + 152.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76C), Look::Plain, NEXT_MARK);
+        x + marks_w + WELL_GAP
+    }
+
+    /// Watching: a line on what Edit is for, and Edit.
+    fn draw_watch_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
+        let edit_x = w - SIDE - 120.0;
+        kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, "Edit", Some(0xE70F), Look::Accent, EDIT);
+        let idle = if self.session.is_some() { "Edit to save a part as a clip" } else { "Edit to trim or save a part" };
+        self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, idle, 0.55);
+    }
+
+    /// Editing: the part picked (or what just happened), and Done.
+    fn draw_edit_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
+        let done_x = w - SIDE - 112.0;
+        kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
+        let (s, e) = (self.sel.0, self.sel_end());
+        let idle = format!("{} to {} \u{00B7} {} picked", hms(s), hms(e), hms(e - s));
+        self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.7);
     }
 
     /// What just happened, or else `idle`, in the panel's row from `x` to
@@ -1691,65 +1854,47 @@ impl Clips {
         });
     }
 
-    /// Watching: play, the bookmarks, the sound, and Edit.
-    fn draw_watch_row(&mut self, p: &Painter, f: &Fonts, w: f32, by: f32, kit: &mut Kit) {
-        kit.round(p, f, 40.0, by + 16.0, 20.0, if self.playing { 0xE769 } else { 0xE768 }, Look::Accent, PLAY);
-        kit.round(p, f, 88.0, by + 16.0, 16.0, 0xE76B, Look::Plain, PREV_MARK);
-        kit.round(p, f, 124.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
-        let speaker = if self.muted { 0xE74F } else { 0xE767 };
-        kit.round(p, f, 160.0, by + 16.0, 16.0, speaker, Look::Plain, VOLUME);
-        let edit_x = w - 24.0 - 120.0;
-        kit.button(p, f, edit_x, by, 120.0, 32.0, "Edit", Some(0xE70F), Look::Accent, EDIT);
-        let idle = if self.session.is_some() {
-            "Edit to pick a part and save it as a clip"
-        } else {
-            "Edit to trim it, pick its sound tracks or save part of it as a new clip"
-        };
-        self.draw_status(p, f, 192.0, edit_x, by, idle, 0.55);
-    }
-
-    /// Editing: play, pick the part, bookmarks; then save it.
-    fn draw_edit_row(&mut self, p: &Painter, f: &Fonts, w: f32, by: f32, kit: &mut Kit) {
-        kit.round(p, f, 40.0, by + 16.0, 20.0, if self.playing { 0xE769 } else { 0xE768 }, Look::Accent, PLAY);
-        let mut x = 72.0;
+    /// Editing's second row: the part picked (start, end, all), the sound
+    /// tracks (hear one, keep it or leave it out of what's saved), and saving.
+    fn draw_edit_row(&mut self, p: &Painter, f: &Fonts, w: f32, y: f32, kit: &mut Kit) {
+        let st = super::style();
+        let cy = y + WELL / 2.0;
+        // The part: where it starts and ends.
+        let part_w = 4.0 + 112.0 + 2.0 + 104.0 + 2.0 + 64.0 + 4.0;
+        self.well(p, SIDE, y, part_w);
+        let mut x = SIDE + 4.0;
         for (label, icon, id, bw) in [
             ("Start here", 0xE892, SET_START, 112.0),
             ("End here", 0xE893, SET_END, 104.0),
             ("All", 0xE740, WHOLE, 64.0),
-            ("Bookmark", 0xE7C1, MARK, 112.0),
         ] {
-            kit.button(p, f, x, by, bw, 32.0, label, Some(icon), Look::Soft, id);
-            x += bw + 8.0;
+            kit.button(p, f, x, cy - 16.0, bw, 32.0, label, Some(icon), Look::Soft, id);
+            x += bw + 2.0;
         }
-        kit.round(p, f, x + 16.0, by + 16.0, 16.0, 0xE76B, Look::Plain, PREV_MARK);
-        kit.round(p, f, x + 52.0, by + 16.0, 16.0, 0xE76C, Look::Plain, NEXT_MARK);
-        x += 80.0;
-        let save_x = w - 24.0 - 2.0 * 150.0 - 8.0;
+        // Saving: cut the clip down to it, or keep it as a clip of its own.
+        let save_w = if self.session.is_none() { 4.0 + 150.0 + 2.0 + 164.0 + 4.0 } else { 4.0 + 164.0 + 4.0 };
+        let save_x = w - SIDE - save_w;
+        self.well(p, save_x, y, save_w);
+        let mut sx = save_x + 4.0;
         if self.session.is_none() {
-            kit.button(p, f, save_x, by, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
+            kit.button(p, f, sx, cy - 16.0, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
+            sx += 152.0;
         }
-        kit.button(p, f, save_x + 158.0, by, 150.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
-        // The part picked, or what just happened.
-        let (s, e) = (self.sel.0, self.sel_end());
-        let idle = format!("{} to {} \u{00B7} {} picked", hms(s), hms(e), hms(e - s));
-        self.draw_status(p, f, x, save_x, by, &idle, 0.7);
-    }
-
-    /// Editing's second row: the sound tracks (hear one, keep it or leave it
-    /// out of what's saved), how loud, and Done (back to watching).
-    fn draw_tracks(&mut self, p: &Painter, f: &Fonts, w: f32, y: f32, kit: &mut Kit) {
-        let st = super::style();
+        kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
+        // The sound tracks between them.
+        let sound_x = SIDE + part_w + WELL_GAP;
+        let sound_w = save_x - WELL_GAP - sound_x;
+        if sound_w < 120.0 {
+            return;
+        }
+        self.well(p, sound_x, y, sound_w);
         let names = self.track_names();
         if self.keep.len() != names.len() {
             self.keep = vec![true; names.len()];
         }
-        let done_x = w - 24.0 - 112.0;
-        kit.button(p, f, done_x, y, 112.0, 32.0, "Done", Some(0xE73E), Look::Soft, DONE);
-        let speaker = if self.muted { 0xE74F } else { 0xE767 };
-        kit.round(p, f, done_x - 28.0, y + 16.0, 16.0, speaker, Look::Plain, VOLUME);
-        p.text("Sound tracks", &f.small, 24.0, y, 96.0, 32.0, Align::Left, st.ink(0.6));
-        let right = done_x - 56.0;
-        let mut x = 120.0;
+        p.text("Sound", &f.small, sound_x + 12.0, cy - 16.0, 48.0, 32.0, Align::Left, st.ink(0.6));
+        let right = sound_x + sound_w - 4.0;
+        let mut x = sound_x + 12.0 + 48.0;
         let timeline = self.session.is_some();
         let widths: Vec<f32> =
             names.iter().map(|n| p.measure(n, &f.small) + if timeline { 48.0 } else { 64.0 }).collect();
@@ -1758,29 +1903,17 @@ impl Clips {
             // Room for this one, and the "+N" chip if more come after it.
             let more = i + 1 < names.len();
             let need = if more && x + cw + 8.0 + widths[i + 1..].iter().map(|w| w + 8.0).sum::<f32>() > right {
-                cw + 8.0 + 56.0
+                cw + 8.0 + 48.0
             } else {
                 cw
             };
             if x + need > right {
                 let label = format!("+{}", names.len() - i);
-                kit.button(p, f, x, y, 56.0, 32.0, &label, None, Look::Soft, TRACK_MORE);
+                kit.button(p, f, x, cy - 16.0, 48.0, 32.0, &label, None, Look::Soft, TRACK_MORE);
                 break;
             }
-            self.track_chip(p, f, kit, x, y, cw, n, i, timeline);
+            self.track_chip(p, f, kit, x, cy - 16.0, cw, n, i, timeline);
             x += cw + 8.0;
-        }
-        if timeline && right - x > 120.0 {
-            p.text(
-                "A timeline's sound is saved as its Mix",
-                &f.small,
-                x + 4.0,
-                y,
-                right - x - 8.0,
-                32.0,
-                Align::Left,
-                st.ink(0.5),
-            );
         }
     }
 
@@ -1893,8 +2026,9 @@ impl App for Clips {
             BACK => self.close_editor(),
             EDIT => self.set_editing(true),
             DONE => self.set_editing(false),
-            VOLUME => self.sound_menu(false),
-            TRACK_MORE => self.sound_menu(true),
+            VOLUME => self.toggle_mute(),
+            TRACK_MORE => self.sound_menu(),
+            id if (SPEED..SPEED + SPEEDS.len() as u32).contains(&id) => self.set_speed(SPEEDS[(id - SPEED) as usize]),
             id if (TRACK_HEAR..TRACK_KEEP).contains(&id) => self.hear((id - TRACK_HEAR) as usize),
             id if (TRACK_KEEP..TRACK_MORE).contains(&id) => self.toggle_keep((id - TRACK_KEEP) as usize),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
@@ -1958,7 +2092,26 @@ impl App for Clips {
         let len = self.len.max(0.001);
         let x_of = |t: f64| tx + tw * (t / len).clamp(0.0, 1.0) as f32;
         let on_track = y >= ty - 12.0 && y <= ty + th + 8.0 && x >= tx - 10.0 && x <= tx + tw + 10.0;
+        // The volume slider: a press anywhere along it sets the level, and
+        // dragging carries on from there.
+        let (vx, vy, vw) = self.volume_track(h);
+        let on_volume = y >= vy - 14.0 && y <= vy + 14.0 && x >= vx - 8.0 && x <= vx + vw + 8.0;
+        let level = |x: f32| ((x - vx) / vw).clamp(0.0, 1.0);
+        let hover_changed = matches!(ev, Mouse::Move) && std::mem::replace(&mut self.hover_vol, on_volume) != on_volume;
+        if self.vol_drag {
+            match ev {
+                Mouse::Move => self.set_volume(level(x)),
+                Mouse::Up => self.vol_drag = false,
+                _ => {}
+            }
+            return true;
+        }
         match ev {
+            Mouse::Down if on_volume => {
+                self.vol_drag = true;
+                self.set_volume(level(x));
+                true
+            }
             Mouse::Down if on_track => {
                 // A handle if it's near one, else the playhead.
                 let (a, b) = (x_of(self.sel.0), x_of(self.sel_end()));
@@ -1996,7 +2149,7 @@ impl App for Clips {
                     } else {
                         Some(Drag::Head)
                     };
-                    return std::mem::replace(&mut self.hover_h, over) != over;
+                    return std::mem::replace(&mut self.hover_h, over) != over || hover_changed;
                 };
                 let t = self.time_at(x, w, h);
                 match d {
@@ -2050,7 +2203,7 @@ impl App for Clips {
     }
 
     fn leave(&mut self) -> bool {
-        self.hover_h.take().is_some()
+        std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some()
     }
 
     fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
@@ -2106,6 +2259,7 @@ impl App for Clips {
                 self.seek(t);
             }
         }
+        self.check_speed();
         let Some(mf) = self.mf.clone() else { return animated || self.status.is_some() };
         let before = (self.len, self.pos);
         let secs = |v: &PROPVARIANT| {
@@ -2186,6 +2340,11 @@ impl App for Clips {
                 self.press(SET_END, ctx);
             }
             VK_M => self.add_mark(),
+            // [ and ] slow it down and speed it up; up and down are the volume.
+            VK_OEM_4 => self.step_speed(false),
+            VK_OEM_6 => self.step_speed(true),
+            VK_UP => self.set_volume(self.volume + 0.05),
+            VK_DOWN => self.set_volume(self.volume - 0.05),
             VK_OEM_COMMA => self.jump_mark(false),
             VK_OEM_PERIOD => self.jump_mark(true),
             _ => return false,
@@ -2358,6 +2517,10 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             volume: 1.0,
             muted: false,
             keep: Vec::new(),
+            speed: 1.0,
+            speed_check: None,
+            vol_drag: false,
+            hover_vol: false,
             scrub: None,
             last_seek: Instant::now(),
             resume: false,
