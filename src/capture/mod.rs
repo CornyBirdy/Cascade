@@ -450,6 +450,17 @@ impl Watch {
         }
     }
 
+    /// A helper is running: game clips is recording (the replay buffer, the
+    /// whole screen, or a recording by hand), for the notch to show.
+    pub fn active(&self) -> bool {
+        self.settings.on && self.running.is_some()
+    }
+
+    /// The record key's recording is going (not just the replay buffer).
+    pub fn manual(&self) -> bool {
+        self.recording && self.running.is_some()
+    }
+
     /// The game on hold, if one is (for pop-ups: which game a clip is of).
     pub fn held_game(&self) -> Option<&str> {
         self.held.as_ref().map(|_| self.names.1.as_str())
