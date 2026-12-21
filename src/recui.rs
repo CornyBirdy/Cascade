@@ -748,7 +748,7 @@ fn draw_preview(pv: &mut Preview) -> bool {
 }
 
 /// Puts `path` on the clipboard as a file (as Explorer's Copy does).
-fn copy_file(owner: HWND, path: &std::path::Path) -> bool {
+pub(crate) fn copy_file(owner: HWND, path: &std::path::Path) -> bool {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_HDROP: u32 = 15;

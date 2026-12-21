@@ -611,6 +611,13 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
                 continue;
             }
         }
+        // A screenshot asked for: the picture as the game drew it (its own size, no pointer).
+        if let Some(copy) = shared.shot.lock().ok().and_then(|mut s| s.take()) {
+            match &conv {
+                Some(c) => shot(shared, &device, &context, c, copy),
+                None => say("error No picture to take a screenshot of yet"),
+            }
+        }
         // Every beat, the latest picture (again, if nothing new was drawn).
         if let Some(c) = &conv {
             if enc.need_input() {
@@ -630,6 +637,59 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads the converter's input (the game's picture) back from the graphics
+/// card and saves it as a screenshot on a thread of its own, so the
+/// recording doesn't stall while the PNG is written.
+unsafe fn shot(shared: &Shared, device: &ID3D11Device, context: &ID3D11DeviceContext, c: &Convert, copy: bool) {
+    let read = || -> Result<Vec<u32>> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: c.w,
+            Height: c.h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+        context.CopyResource(&staging, &c.src);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let (w, h) = (c.w as usize, c.h as usize);
+        let mut px = vec![0u32; w * h];
+        for y in 0..h {
+            let row = (map.pData as *const u8).add(y * map.RowPitch as usize) as *const u32;
+            px[y * w..][..w].copy_from_slice(std::slice::from_raw_parts(row, w));
+        }
+        context.Unmap(&staging, 0);
+        Ok(px)
+    };
+    let mut px = match read() {
+        Ok(px) => px,
+        Err(e) => {
+            config::log(&format!("capture: screenshot couldn't be read ({e})"));
+            say("error The screenshot couldn't be taken");
+            return;
+        }
+    };
+    let (w, h, root, game) = (c.w, c.h, shared.settings.folder(), shared.name());
+    std::thread::spawn(move || {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        match crate::capture::shot::save(&root, &game, &mut px, w, h, copy) {
+            Ok((path, copied)) => {
+                config::log(&format!("capture: screenshot {}", path.display()));
+                say(&format!("shot {} {}", if copied { "copied" } else { "saved" }, path.display()));
+            }
+            Err(e) => say(&format!("error The screenshot couldn't be saved ({e})")),
+        }
+    });
 }
 
 #[cfg(test)]

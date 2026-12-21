@@ -469,6 +469,11 @@ clips_mark_key = Alt+F11
 # Records the window in front from now on, game or not (and adds it to
 # clips_games, so it's found next time).
 clips_this_key = Alt+F12
+# Saves a screenshot of the game (or, with nothing recording, of the window in
+# front) in the clips folder's Screenshots, and (clips_shot_copy) puts it on
+# the clipboard too.
+clips_shot_key = Alt+F8
+clips_shot_copy = true
 # What's recorded: games (found ones and clips_games), fullscreen (those, and
 # any app that fills its screen) or everything (the main screen, all the time,
 # the desktop included).
@@ -523,6 +528,8 @@ clips_folder =
 # Notch pop-ups: all, clips (clips and problems only) or none.
 clips_popups = all
 clips_cursor = false
+# Clips' Share > Export keeps its size limit here (clips_export_mb, in MB, 0
+# for none) and whether the export goes on the clipboard (clips_export_copy).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).

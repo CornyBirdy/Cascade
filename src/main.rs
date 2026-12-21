@@ -20,6 +20,7 @@ mod capture;
 mod calendar;
 mod clipboard;
 mod clipimport;
+mod clipexport;
 mod clips;
 mod config;
 mod deskicons;

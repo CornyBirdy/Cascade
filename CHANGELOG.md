@@ -4,6 +4,13 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-21
+
+**Added**
+- **Share clips from Clips** (untested on Windows): watching a clip (or the Timeline), a **Share** button beside **Edit** slides a panel in at the right of the picture, which makes room for it. **Copy > Clip** puts the clip on the clipboard as a file, as Explorer's Copy does, to paste straight into Discord, a chat or a folder (also Ctrl+C). **Copy > This frame** copies the frame showing as a picture. **Export as MP4** makes a copy to share that fits a **size limit**: pick **No limit**, **10 MB** (Discord's free cap), **25**, **50**, **100** or **500 MB**, or type your own with **Custom size**. Before you export, the panel says what it'll come out as ("Whole clip · 0:45 · 720p, 60 fps"), or that the part is too long for that size and how much would fit. The clip is encoded again as H.264 at the bitrate that fits, made smaller (and then less smooth) only as far as the limit needs; a file that still comes out over is made again a little smaller. While editing, only the part picked is exported, with the sound tracks you kept. With no limit, an H.264 clip is copied as it is (nothing lost, and quick), and an HEVC or AV1 one is made H.264 so it plays everywhere. Exports go in the clips folder's **Exports**, the panel shows how far along it is (with **Stop**) and a **Show** button after, and **Copy it when it's done** (on by default) puts the export on the clipboard ready to paste. The size you pick is remembered.
+- **Screenshots** (untested on Windows): a **screenshot key** (Alt+F8, set it under Shortcuts in Clips' settings). While a game is being recorded, the screenshot is the game's own picture as it was last drawn, at its full size and without the pointer, fullscreen games included; with nothing recording, it's the window in front (or the screen, with only the desktop in front). Each one is saved as a PNG in the clips folder's **Screenshots**, in a folder for the game, goes on the clipboard too (**Copy screenshots** in Clips' settings), plays a short shutter-like cue and pops out of the notch ("Screenshot saved and copied") with **Open**. In the viewer, **Share > Save this frame** (or S) saves the frame showing as a screenshot the same way.
+- **Screenshots tab in Clips**: next to Clips and Timeline, the screenshots as cards, a game at a time. Click one to see it big, with **Copy** (the picture, also Ctrl+C), **Show in folder** and **Delete**; the arrows (or Left and Right) step through the others, and Esc goes back.
+
 ## 2026-12-20
 
 **Added**

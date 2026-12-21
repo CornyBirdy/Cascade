@@ -18,6 +18,16 @@ pub struct Settings {
     /// `clips_this_key`: records the window in front from now on, game or
     /// not, and adds it to `games` so it's found next time.
     pub this_key: String,
+    /// `clips_shot_key`: saves a screenshot of the game (or, with nothing
+    /// recording, of the window in front) in the clips folder's Screenshots.
+    pub shot_key: String,
+    /// `clips_shot_copy`: each screenshot also goes on the clipboard.
+    pub shot_copy: bool,
+    /// `clips_export_mb`: the size limit Clips' Share > Export last used, in
+    /// MB (0: none). Remembered there, not set in Clips' settings.
+    pub export_mb: u32,
+    /// `clips_export_copy`: an export goes on the clipboard once it's made.
+    pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
     /// fullscreen (those, and any app filling its screen) or everything (the
     /// whole main screen, all the time, the desktop included).
@@ -88,6 +98,10 @@ impl Default for Settings {
             record_key: "Alt+F9".into(),
             mark_key: "Alt+F11".into(),
             this_key: "Alt+F12".into(),
+            shot_key: "Alt+F8".into(),
+            shot_copy: true,
+            export_mb: 10,
+            export_copy: true,
             target: "games".into(),
             seconds: 60,
             timeline: true,
@@ -139,6 +153,12 @@ impl Settings {
             "clips_record_key" => self.record_key = v.to_string(),
             "clips_mark_key" => self.mark_key = v.to_string(),
             "clips_this_key" => self.this_key = v.to_string(),
+            "clips_shot_key" => self.shot_key = v.to_string(),
+            "clips_shot_copy" => self.shot_copy = parse_bool(v).unwrap_or(self.shot_copy),
+            "clips_export_mb" => {
+                self.export_mb = n.map(|n| if n < 1.0 { 0 } else { (n as u32).clamp(MIN_EXPORT_MB, MAX_EXPORT_MB) }).unwrap_or(self.export_mb)
+            }
+            "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
                 self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
             }
@@ -188,6 +208,10 @@ impl Settings {
             "clips_record_key" => self.record_key.clone(),
             "clips_mark_key" => self.mark_key.clone(),
             "clips_this_key" => self.this_key.clone(),
+            "clips_shot_key" => self.shot_key.clone(),
+            "clips_shot_copy" => self.shot_copy.to_string(),
+            "clips_export_mb" => self.export_mb.to_string(),
+            "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),
             "clips_seconds" => self.seconds.to_string(),
             "clips_ram_mb" => self.ram_mb.to_string(),
@@ -240,12 +264,13 @@ impl Settings {
     }
 
     /// The shortcuts as (what it does, text), in order.
-    pub fn keys(&self) -> [(Action, &str); 4] {
+    pub fn keys(&self) -> [(Action, &str); 5] {
         [
             (Action::Clip, &self.key),
             (Action::Record, &self.record_key),
             (Action::Mark, &self.mark_key),
             (Action::This, &self.this_key),
+            (Action::Shot, &self.shot_key),
         ]
     }
 
@@ -382,6 +407,9 @@ pub const MAX_RAM_MB: u32 = 16384;
 /// Quietest and loudest `clips_mic_gain`, in percent.
 pub const MIN_GAIN: u32 = 25;
 pub const MAX_GAIN: u32 = 400;
+/// The smallest and biggest export size limit (`clips_export_mb`), in MB.
+pub const MIN_EXPORT_MB: u32 = crate::clipexport::MIN_MB;
+pub const MAX_EXPORT_MB: u32 = crate::clipexport::MAX_MB;
 /// Shortest and longest `clips_timeline_seconds` (5 minutes to a day).
 pub const MIN_TIMELINE: u32 = 300;
 pub const MAX_TIMELINE: u32 = 86_400;
@@ -397,6 +425,8 @@ pub enum Action {
     Mark,
     /// Record the window in front, game or not.
     This,
+    /// Save a screenshot.
+    Shot,
 }
 
 /// Seconds as Settings shows them in its box ("45 s", "2 min", "1 min 30 s", "2 h").
