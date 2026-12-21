@@ -369,6 +369,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
         "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
+        "clips_shot_key" | "clips_shot_copy" => "screenshot screen shot capture picture image print screen prtsc hotkey shortcut clipboard",
         "clips_preset" | "clips_quality" | "clips_codec" | "clips_fps" | "clips_resolution" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
         "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",

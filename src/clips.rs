@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use windows::core::{Result, GUID, HSTRING};
+use windows::core::{Interface, Result, GUID, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -106,6 +106,10 @@ pub fn list(root: &Path) -> Vec<Clip> {
         if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
             continue; // the timeline (`.timeline`)
         }
+        // Screenshots and exports have folders of their own (not games).
+        if p.file_name().is_some_and(|n| n == SHOTS || n == EXPORTS) {
+            continue;
+        }
         if p.is_dir() {
             let game = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
@@ -130,6 +134,232 @@ pub fn games(clips: &[Clip]) -> Vec<String> {
         }
     }
     g
+}
+
+/// The clips folder's folder of screenshots (a folder in it for each game)
+/// and of exports (copies made smaller to share, see `clipexport`).
+pub const SHOTS: &str = "Screenshots";
+pub const EXPORTS: &str = "Exports";
+
+/// A name safe for a file or folder ("Game" if nothing's left of it).
+pub fn file_safe(name: &str) -> String {
+    let s: String = name.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c }).collect();
+    let s = s.trim().trim_end_matches('.').to_string();
+    if s.is_empty() {
+        "Game".into()
+    } else {
+        s
+    }
+}
+
+/// Where a new screenshot of `game` goes: Screenshots\<game>\<game> <date time>.png
+/// in the clips folder `root` (the folder is made).
+pub fn shot_path(root: &Path, game: &str) -> PathBuf {
+    let game = file_safe(game);
+    let dir = root.join(SHOTS).join(&game);
+    let _ = std::fs::create_dir_all(&dir);
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    let base =
+        format!("{game} {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let mut p = dir.join(format!("{base}.png"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{base} ({n}).png"));
+        n += 1;
+    }
+    p
+}
+
+/// Where an export of `clip` goes: Exports\<clip's name> (<label>).mp4 in the clips folder.
+pub fn export_path(root: &Path, name: &str, label: &str) -> PathBuf {
+    let dir = root.join(EXPORTS);
+    let _ = std::fs::create_dir_all(&dir);
+    let base = format!("{} ({label})", file_safe(name));
+    let mut p = dir.join(format!("{base}.mp4"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{base} {n}.mp4"));
+        n += 1;
+    }
+    p
+}
+
+/// One screenshot in the gallery.
+#[derive(Clone, Debug)]
+pub struct Shot {
+    pub path: PathBuf,
+    pub game: String,
+    pub modified: SystemTime,
+    pub bytes: u64,
+}
+
+impl Shot {
+    pub fn name(&self) -> String {
+        self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// A screenshot's entry, if `p` is one.
+    pub fn of(p: &Path) -> Option<Shot> {
+        if !is_picture(p) {
+            return None;
+        }
+        let m = std::fs::metadata(p).ok()?;
+        let game = p
+            .parent()
+            .filter(|d| d.file_name().is_some_and(|n| n != SHOTS))
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(Shot {
+            path: p.to_path_buf(),
+            game,
+            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            bytes: m.len(),
+        })
+    }
+}
+
+fn is_picture(p: &Path) -> bool {
+    p.extension().is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+/// Every screenshot in the clips folder's Screenshots (and its games' folders), the newest first.
+pub fn shots(root: &Path) -> Vec<Shot> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(root.join(SHOTS)).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().filter_map(|f| Shot::of(&f.path())));
+        } else {
+            out.extend(Shot::of(&p));
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.modified));
+    out
+}
+
+/// The games that have screenshots, in the order of their newest one.
+pub fn shot_games(shots: &[Shot]) -> Vec<String> {
+    let mut g: Vec<String> = Vec::new();
+    for s in shots {
+        if !s.game.is_empty() && !g.contains(&s.game) {
+            g.push(s.game.clone());
+        }
+    }
+    g
+}
+
+/// A picture file's pixels (BGRA) and size, as it is (COM must be started).
+pub fn load_picture(path: &Path) -> Option<(Vec<u32>, u32, u32)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let dec = wic
+            .CreateDecoderFromFilename(
+                &HSTRING::from(path.as_os_str()),
+                None,
+                windows::Win32::Foundation::GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+            )
+            .ok()?;
+        let frame = dec.GetFrame(0).ok()?;
+        let bgra = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        bgra.GetSize(&mut w, &mut h).ok()?;
+        if w == 0 || h == 0 || w > 16384 || h > 16384 {
+            return None;
+        }
+        let mut px = vec![0u32; w as usize * h as usize];
+        let bytes = std::slice::from_raw_parts_mut(px.as_mut_ptr() as *mut u8, px.len() * 4);
+        bgra.CopyPixels(std::ptr::null(), w * 4, bytes).ok()?;
+        Some((px, w, h))
+    }
+}
+
+/// The picture at `secs` of a video (the frame showing then), as BGRA
+/// pixels (opaque) and its size. Media Foundation must be started.
+pub fn frame_at(path: &Path, secs: f64) -> Option<(Vec<u32>, u32, u32)> {
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 1).ok()?;
+        let attrs = attrs?;
+        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).ok()?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).ok()?;
+        let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
+        reader.SetStreamSelection(video, true).ok()?;
+        let want = MFCreateMediaType().ok()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
+        reader.SetCurrentMediaType(video, None, &want).ok()?;
+        let t = reader.GetCurrentMediaType(video).ok()?;
+        let size = t.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        let (w, h) = ((size >> 32) as u32, size as u32);
+        // What's to be seen of it (a 1080-line picture is decoded 1088 high).
+        let (mut ax, mut ay, mut aw, mut ah) = (0u32, 0u32, w, h);
+        let mut area = MFVideoArea::default();
+        let blob = std::slice::from_raw_parts_mut(
+            &mut area as *mut MFVideoArea as *mut u8,
+            std::mem::size_of::<MFVideoArea>(),
+        );
+        if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, None).is_ok() && area.Area.cx > 0 && area.Area.cy > 0 {
+            ax = area.OffsetX.value.max(0) as u32;
+            ay = area.OffsetY.value.max(0) as u32;
+            aw = (area.Area.cx as u32).min(w.saturating_sub(ax));
+            ah = (area.Area.cy as u32).min(h.saturating_sub(ay));
+        }
+        let at = (secs.max(0.0) * 1e7) as i64;
+        if at > 0 {
+            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at)).ok()?;
+        }
+        // From the keyframe before it, frame by frame to the one showing at `secs`.
+        let mut last: Option<IMFSample> = None;
+        for _ in 0..2000 {
+            let (mut flags, mut ts) = (0u32, 0i64);
+            let mut sample: Option<IMFSample> = None;
+            reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).ok()?;
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            let Some(s) = sample else { continue };
+            let dur = s.GetSampleDuration().unwrap_or(0);
+            last = Some(s);
+            if ts + dur > at {
+                break;
+            }
+        }
+        let s = last?;
+        let buf = s.ConvertToContiguousBuffer().ok()?;
+        let mut px = vec![0u32; aw as usize * ah as usize];
+        // A 2D buffer says where its rows start and how far apart they are
+        // (bottom-up pictures have them backwards); otherwise rows are packed.
+        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+            let (mut scan0, mut pitch) = (std::ptr::null_mut::<u8>(), 0i32);
+            b2.Lock2D(&mut scan0, &mut pitch).ok()?;
+            for y in 0..ah as usize {
+                let row = scan0.offset((y as isize + ay as isize) * pitch as isize) as *const u32;
+                let row = std::slice::from_raw_parts(row.add(ax as usize), aw as usize);
+                px[y * aw as usize..][..aw as usize].copy_from_slice(row);
+            }
+            let _ = b2.Unlock2D();
+        } else {
+            let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+            buf.Lock(&mut at, None, Some(&mut len)).ok()?;
+            let data = std::slice::from_raw_parts(at as *const u32, len as usize / 4);
+            for y in 0..ah as usize {
+                let from = (y + ay as usize) * w as usize + ax as usize;
+                if let Some(row) = data.get(from..from + aw as usize) {
+                    px[y * aw as usize..][..aw as usize].copy_from_slice(row);
+                }
+            }
+            let _ = buf.Unlock();
+        }
+        for p in &mut px {
+            *p |= 0xFF00_0000;
+        }
+        Some((px, aw, ah))
+    }
 }
 
 /// A name for a new file beside `path`: "<stem> <label>.mp4", or with (2), (3)...
@@ -355,7 +585,7 @@ pub fn join(
 
 /// The tracks `streams` of the pieces from `base` (100 ns, along the whole)
 /// for `span`, decoded and added up: 48 kHz stereo samples.
-unsafe fn mix_down(used: &[&(PathBuf, f64)], streams: &[u32], base: i64, span: i64) -> Result<Vec<i16>> {
+pub(crate) unsafe fn mix_down(used: &[&(PathBuf, f64)], streams: &[u32], base: i64, span: i64) -> Result<Vec<i16>> {
     use crate::capture::helper::RATE;
     let frames = (span as i128 * RATE as i128 / 10_000_000) as usize;
     let mut acc = vec![0i32; frames * 2];
@@ -435,7 +665,7 @@ unsafe fn mix_down(used: &[&(PathBuf, f64)], streams: &[u32], base: i64, span: i
 }
 
 /// 48 kHz stereo samples into stream `out` of `sink` (which encodes them), a second at a time.
-unsafe fn write_pcm(sink: &IMFSinkWriter, out: u32, pcm: &[i16]) -> Result<()> {
+pub(crate) unsafe fn write_pcm(sink: &IMFSinkWriter, out: u32, pcm: &[i16]) -> Result<()> {
     use crate::capture::helper::RATE;
     let frames = pcm.len() / 2;
     let mut from = 0;

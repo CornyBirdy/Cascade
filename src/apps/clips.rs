@@ -8,6 +8,11 @@
 //!
 //! Cutting copies the picture and sound as they are (see `crate::clips::cut`),
 //! from the keyframe at or before the start (one comes every second).
+//!
+//! Share (by Edit) slides a panel in at the right: copy the clip or the
+//! frame showing, save the frame as a screenshot, or export an MP4 that fits
+//! a size limit (`share`). The Screenshots tab shows the screenshots
+//! (`shots`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,8 +28,11 @@ use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod share;
+mod shots;
+
 use super::{App, Ctx, Kit, Look, Mouse, FRAME};
-use crate::clips::{Clip, Session, Side};
+use crate::clips::{Clip, Session, Shot, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::spring::Spring;
 use crate::theme::Depth;
@@ -173,6 +181,8 @@ struct Anim {
     /// From watching (0) to editing (1): the panel grows, the editing tools
     /// come in over the viewer's, the part picked and its handles fade in.
     edit: Spring,
+    /// The Share panel sliding in (1) or out (0).
+    share: Spring,
     /// The bar under the picked tab (its middle, in pixels), and whether
     /// it's yet to be drawn (it starts where it goes).
     tab_x: Spring,
@@ -209,6 +219,7 @@ impl Anim {
             thumbs: HashMap::new(),
             scene: Spring::reveal(1.0),
             edit: Spring::reveal(0.0),
+            share: Spring::reveal(0.0),
             tab_x: Spring::new(0.0, 520.0, 42.0).pixels(),
             tab_new: true,
             scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
@@ -264,7 +275,7 @@ impl Anim {
 
     fn busy(&self) -> bool {
         let springs =
-            [&self.scene, &self.edit, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+            [&self.scene, &self.edit, &self.share, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
         springs.iter().any(|s| !s.settled()) || self.glow.values().any(|s| !s.settled()) || self.timed()
     }
 
@@ -279,6 +290,7 @@ impl Anim {
         for s in [
             &mut self.scene,
             &mut self.edit,
+            &mut self.share,
             &mut self.tab_x,
             &mut self.scroll,
             &mut self.head,
@@ -438,6 +450,14 @@ struct Clips {
     /// The volume slider: held, and under the pointer.
     vol_drag: bool,
     hover_vol: bool,
+    /// The Share panel (see `share`).
+    share: share::Share,
+    /// The Screenshots tab, its screenshots, and the one open big (see `shots`).
+    shots_tab: bool,
+    shots: Vec<Shot>,
+    shot: Option<shots::ShotView>,
+    /// The screenshot key, for the empty Screenshots tab's hint.
+    shot_key: String,
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -539,14 +559,14 @@ const STAGE_RIM: f32 = 5.0;
 /// The viewer's picture stands in a raised frame, so it reads as a screen
 /// on the page rather than a hole in it. The picture itself is a window of
 /// its own (Windows' player), placed inside by `Clips::place`.
-fn stage(p: &Painter, w: f32, h: f32, top: f32, panel: f32) {
+fn stage(p: &Painter, w: f32, h: f32, top: f32, panel: f32, right: f32) {
     let st = super::style();
     let (x, y) = (STAGE_IN - STAGE_RIM, top - STAGE_RIM);
-    let (sw, sh) = (w - 2.0 * x, h - panel - STAGE_GAP - top + 2.0 * STAGE_RIM);
+    let (sw, sh) = (w - 2.0 * x - right, h - panel - STAGE_GAP - top + 2.0 * STAGE_RIM);
     if sw > 0.0 && sh > 0.0 {
         st.surface(p, x, y, sw, sh, st.radius.min(10.0), Depth::Raised);
         // Black under the picture, for the moment before it's drawn.
-        p.rrect(STAGE_IN, top, w - 2.0 * STAGE_IN, sh - 2.0 * STAGE_RIM, 2.0, Color(0.0, 0.0, 0.0, 1.0));
+        p.rrect(STAGE_IN, top, w - 2.0 * STAGE_IN - right, sh - 2.0 * STAGE_RIM, 2.0, Color(0.0, 0.0, 0.0, 1.0));
     }
 }
 
@@ -566,12 +586,18 @@ fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color)
 impl Clips {
     fn refresh(&mut self) {
         self.clips = crate::clips::list(&self.root);
-        if self.filter.as_ref().is_some_and(|g| !self.clips.iter().any(|c| &c.game == g)) {
+        self.shots = crate::clips::shots(&self.root);
+        if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
             self.filter = None;
         }
         // Thumbnails and lengths for the ones not asked for yet, on a thread.
-        let want: Vec<PathBuf> =
-            self.clips.iter().map(|c| c.path.clone()).filter(|p| !self.asked.contains(p)).collect();
+        let want: Vec<PathBuf> = self
+            .clips
+            .iter()
+            .map(|c| c.path.clone())
+            .chain(self.shots.iter().map(|s| s.path.clone()))
+            .filter(|p| !self.asked.contains(p))
+            .collect();
         if want.is_empty() {
             return;
         }
@@ -616,6 +642,7 @@ impl Clips {
     fn settings_closed(&mut self) {
         let s = crate::config::Config::load().clips;
         self.keys = (s.key.clone(), s.record_key.clone());
+        self.shot_key = s.shot_key.clone();
         self.timeline = (s.timeline && s.background(), s.timeline_seconds);
         let root = s.folder();
         if root != self.root {
@@ -657,6 +684,7 @@ impl Clips {
         self.speed_check = None;
         self.editing = false;
         self.anim.edit.snap(0.0);
+        self.share_opened();
     }
 
     /// Into editing (the part picked, the sound tracks, saving) or back to watching.
@@ -698,12 +726,14 @@ impl Clips {
             // While the panel grows or shrinks, the picture is moved every
             // frame: Windows' player draws it again (UpdateVideo) rather than
             // the window flashing black first.
-            let still = self.anim.edit.settled();
+            let still = self.anim.edit.settled() && self.anim.share.settled();
+            // The Share panel takes room at the right.
+            let share = (self.share_w() * k).round() as i32;
             let _ = MoveWindow(
                 self.video,
                 side,
                 top,
-                (r.right - 2 * side).max(1),
+                (r.right - 2 * side - share).max(1),
                 (r.bottom - top - panel - gap).max(1),
                 still,
             );
@@ -917,6 +947,9 @@ impl Clips {
 
     fn close_editor(&mut self) {
         self.unload();
+        self.share.open = false;
+        self.share.typing = None;
+        self.anim.share.snap(0.0);
         self.tl = None;
         self.drawn_seg = None;
         self.pieces.clear();
@@ -1246,6 +1279,10 @@ impl Clips {
         if in_place && from_session.is_some() {
             return;
         }
+        if in_place && self.share.running.is_some() {
+            self.say("Wait for the export to finish first");
+            return;
+        }
         self.busy = true;
         if in_place {
             self.unload();
@@ -1337,6 +1374,10 @@ impl Clips {
 
     fn finish_rename(&mut self) {
         let Some(name) = self.renaming.take() else { return };
+        if self.share.running.is_some() {
+            self.say("Wait for the export to finish first");
+            return;
+        }
         let Some(clip) = self.open.clone() else { return };
         if name.trim() == clip.name() {
             return;
@@ -1362,6 +1403,10 @@ impl Clips {
             return;
         }
         let Some(clip) = self.open.clone() else { return };
+        if self.share.running.is_some() {
+            self.say("Wait for the export to finish first");
+            return;
+        }
         self.unload();
         let files: Vec<String> = [clip.path.clone(), Side::path_for(&clip.path)]
             .iter()
@@ -1380,12 +1425,28 @@ impl Clips {
     /// What the gallery shows now, one entry a card: clips (of the game
     /// picked, by place in `clips`).
     fn cards(&self) -> Vec<usize> {
-        self.shown()
+        if self.shots_tab {
+            self.shown_shots()
+        } else {
+            self.shown()
+        }
+    }
+
+    /// The games over the gallery: those with clips, or (Screenshots) with screenshots.
+    fn chip_games(&self) -> Vec<String> {
+        if self.shots_tab {
+            crate::clips::shot_games(&self.shots)
+        } else {
+            crate::clips::games(&self.clips)
+        }
     }
 
     /// Card `i` of `cards`, made only for the cards in view (its lines are
     /// worked out each frame it's drawn).
     fn card(&self, i: usize) -> Card {
+        if self.shots_tab {
+            return self.shot_card(i);
+        }
         let c = &self.clips[i];
         let mut line = when(c.modified);
         if self.filter.is_none() && !c.game.is_empty() {
@@ -1477,6 +1538,14 @@ impl Clips {
             } else {
                 format!("Keeps the last {} you play", crate::capture::settings::show_secs(secs))
             }
+        } else if self.shots_tab {
+            let shown = self.shown_shots();
+            let bytes: u64 = shown.iter().map(|&i| self.shots[i].bytes).sum();
+            let count = match shown.len() {
+                1 => "1 screenshot".to_string(),
+                n => format!("{n} screenshots"),
+            };
+            format!("{count} \u{00B7} {}", crate::appwin::size_text(bytes))
         } else {
             let shown = self.shown();
             let bytes: u64 = shown.iter().map(|&i| self.clips[i].bytes).sum();
@@ -1489,13 +1558,13 @@ impl Clips {
         p.text(&sub, &f.small, 24.0, 38.0, (tabs - 40.0).max(120.0), 18.0, Align::Left, st.ink(0.6));
     }
 
-    /// Clips and Timeline as Windows 11 draws tabs: the label (and its
+    /// Clips, Timeline and Screenshots as Windows 11 draws tabs: the label (and its
     /// icon), lit under the pointer, the one picked in full ink with the
     /// accent's short bar under it, which slides (and stretches) to the
     /// other when it's picked. Ends at `right`; returns where they start.
     fn draw_tabs(&mut self, p: &Painter, f: &Fonts, kit: &mut Kit, right: f32) -> f32 {
         let st = super::style();
-        let tabs = [("Clips", 0xE714, TAB_CLIPS), ("Timeline", 0xE81C, TAB_TIMELINE)];
+        let tabs = [("Clips", 0xE714, TAB_CLIPS), ("Timeline", 0xE81C, TAB_TIMELINE), ("Screenshots", 0xE722, shots::TAB_SHOTS)];
         let widths: Vec<f32> = tabs.iter().map(|(l, _, _)| p.measure(l, &f.body) + 16.0 + 8.0 + 32.0).collect();
         let total = widths.iter().sum::<f32>() + 4.0;
         let (y, h) = (14.0, 36.0);
@@ -1504,7 +1573,11 @@ impl Clips {
         let mut bar = left;
         for (k, (label, icon, id)) in tabs.into_iter().enumerate() {
             let tw = widths[k];
-            let on = (id == TAB_TIMELINE) == self.timeline_tab;
+            let on = match id {
+                TAB_TIMELINE => self.timeline_tab,
+                shots::TAB_SHOTS => self.shots_tab,
+                _ => !self.timeline_tab && !self.shots_tab,
+            };
             let (hot, down) = kit.lit(id);
             let hv = self.anim.glow(id, hot as u32 as f32).min(1.0);
             let onv = self.anim.glow(PICKED | id, on as u32 as f32).min(1.0);
@@ -1549,12 +1622,13 @@ impl Clips {
             p.translate(0.0, 0.0);
         });
         let ph = self.panel_h();
-        stage(p, w, h, TOP + CHIPS, ph);
+        stage(p, w, h, TOP + CHIPS, ph, self.share_w());
         p.faded(e, 0.0, h - ph, w, ph, || {
             p.translate(0.0, (1.0 - e) * 48.0);
             self.draw_panel(p, f, w, h, kit);
             p.translate(0.0, 0.0);
         });
+        self.draw_share(p, f, w, h, TOP + CHIPS, kit);
     }
 
     /// The Timeline tab's games, to jump to (the one the playhead is in is
@@ -1588,7 +1662,7 @@ impl Clips {
         let y = TOP;
         if !self.timeline_tab {
             // The games, to show one at a time.
-            let games = crate::clips::games(&self.clips);
+            let games = self.chip_games();
             let mut x = 24.0;
             let all =
                 std::iter::once(("All".to_string(), None)).chain(games.iter().map(|g| (g.clone(), Some(g.clone()))));
@@ -1623,6 +1697,17 @@ impl Clips {
                         "Turn on Keep a timeline on disk in Clips' settings (the gear), and the last hour you play is kept here.".to_string(),
                     )
                 }
+            } else if self.shots_tab && self.shots.is_empty() {
+                (
+                    0xE722,
+                    "No screenshots yet".to_string(),
+                    format!(
+                        "In a game, {} saves a screenshot. Watching a clip, Share saves the frame showing.",
+                        self.shot_key
+                    ),
+                )
+            } else if self.shots_tab {
+                (0xE722, "No screenshots of this game".to_string(), String::new())
             } else if self.clips.is_empty() {
                 (
                     0xE714,
@@ -1819,12 +1904,13 @@ impl Clips {
             p.translate(0.0, 0.0);
         });
         let ph = self.panel_h();
-        stage(p, w, h, TOP, ph);
+        stage(p, w, h, TOP, ph, self.share_w());
         p.faded(e, 0.0, h - ph, w, ph, || {
             p.translate(0.0, (1.0 - e) * 48.0);
             self.draw_panel(p, f, w, h, kit);
             p.translate(0.0, 0.0);
         });
+        self.draw_share(p, f, w, h, TOP, kit);
     }
 
     fn draw_head(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
@@ -2092,6 +2178,7 @@ impl Clips {
     fn draw_watch_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
         let edit_x = w - SIDE - 120.0;
         kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, "Edit", Some(0xE70F), Look::Accent, EDIT);
+        let edit_x = self.draw_share_button(p, f, edit_x, y, kit);
         // On the timeline: what was being played there, and when.
         let idle = match self.seg_at(self.pos).and_then(|i| self.tl.as_ref()?.get(i)) {
             Some(g) => {
@@ -2103,10 +2190,20 @@ impl Clips {
         self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
     }
 
+    /// Share, left of Edit or Done (which starts at `right`): lit while its
+    /// panel's open. Returns where it starts.
+    fn draw_share_button(&mut self, p: &Painter, f: &Fonts, right: f32, y: f32, kit: &mut Kit) -> f32 {
+        let x = right - 8.0 - 112.0;
+        let look = if self.share.open { Look::Chosen } else { Look::Soft };
+        kit.button(p, f, x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Share", Some(0xE72D), look, share::SHARE);
+        x
+    }
+
     /// Editing: the part picked (or what just happened), and Done.
     fn draw_edit_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
         let done_x = w - SIDE - 112.0;
         kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
+        let done_x = self.draw_share_button(p, f, done_x, y, kit);
         let (s, e) = (self.sel.0, self.sel_end());
         let idle = format!("{} to {} \u{00B7} {} picked", hms(s), hms(e), hms(e - s));
         self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.7);
@@ -2268,7 +2365,11 @@ impl App for Clips {
         } else if self.open.is_some() {
             self.draw_editor(p, f, w, h, kit);
         } else {
-            self.draw_gallery(p, f, w, h, kit);
+            if self.shot.is_some() {
+                self.draw_shot(p, f, w, h, kit);
+            } else {
+                self.draw_gallery(p, f, w, h, kit);
+            }
             // What just happened rises from the bottom, and sinks away again.
             let live = self.status.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 6).map(|(s, _)| s.clone());
             if let Some(s) = &live {
@@ -2294,6 +2395,16 @@ impl App for Clips {
     fn press(&mut self, id: u32, ctx: &Ctx) {
         if self.settings.as_mut().is_some_and(|s| s.press(id)) {
             self.settings_gone();
+            ctx.redraw();
+            return;
+        }
+        // A screenshot open big, and the Share panel, answer their own.
+        if self.shot.is_some() && self.shot_press(id) {
+            ctx.redraw();
+            return;
+        }
+        if share::IDS.contains(&id) {
+            self.share_press(id);
             ctx.redraw();
             return;
         }
@@ -2327,13 +2438,16 @@ impl App for Clips {
                 Some(_) => self.finish_rename(),
                 None => self.renaming = self.open.as_ref().map(|c| c.name()),
             },
-            TAB_CLIPS | TAB_TIMELINE => {
+            TAB_CLIPS | TAB_TIMELINE | shots::TAB_SHOTS => {
                 let to_timeline = id == TAB_TIMELINE;
-                if to_timeline != self.timeline_tab {
+                let to_shots = id == shots::TAB_SHOTS;
+                if to_timeline != self.timeline_tab || to_shots != self.shots_tab {
                     self.timeline_tab = to_timeline;
+                    self.shots_tab = to_shots;
                     if self.open.is_some() {
                         self.close_editor();
                     }
+                    self.shot = None;
                     self.reset_view();
                     self.refresh();
                 }
@@ -2355,6 +2469,11 @@ impl App for Clips {
                 }
             }
             id if (JUMP..JUMP + 1000).contains(&id) => self.jump_game((id - JUMP) as usize),
+            id if id >= CARD && self.shots_tab => {
+                if let Some(s) = self.shots.get((id - CARD) as usize).cloned() {
+                    self.open_shot(s);
+                }
+            }
             id if id >= CARD => {
                 if let Some(c) = self.clips.get((id - CARD) as usize).cloned() {
                     self.edit(c);
@@ -2362,7 +2481,7 @@ impl App for Clips {
             }
             id if id >= CHIP => {
                 let j = (id - CHIP) as usize;
-                self.filter = if j == 0 { None } else { crate::clips::games(&self.clips).get(j - 1).cloned() };
+                self.filter = if j == 0 { None } else { self.chip_games().get(j - 1).cloned() };
                 self.reset_view();
             }
             _ => {}
@@ -2488,6 +2607,9 @@ impl App for Clips {
         if self.open.is_some() {
             return false;
         }
+        if self.shot.is_some() {
+            return true;
+        }
         // The page glides to where the wheel sent it.
         let to = (self.anim.scroll.target - delta as f32 * 0.6).clamp(0.0, self.max_scroll);
         aim(&mut self.anim.scroll, to, self.anim.motion);
@@ -2503,6 +2625,10 @@ impl App for Clips {
         // picture moves (the playhead, the handles, what just happened).
         // While it grows into editing (or back), the picture moves too: all of it.
         if self.settings.is_some() || self.open.is_none() || !self.anim.scene.settled() || !self.anim.edit.settled() {
+            return None;
+        }
+        // The Share panel (and its export's progress) is beside the picture, not under it.
+        if self.share.open || !self.anim.share.settled() {
             return None;
         }
         // The Timeline tab: the header's tabs and the games' row change too
@@ -2526,6 +2652,9 @@ impl App for Clips {
         // plays); otherwise only what the page needs.
         if self.anim.busy() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
+        } else if self.share.running.is_some() {
+            // An export's progress.
+            100
         } else if self.open.is_some() {
             250
         } else if self.status.is_some() {
@@ -2542,13 +2671,14 @@ impl App for Clips {
         }
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
-        let panel = self.panel_h();
+        let (panel, side) = (self.panel_h(), self.share_w());
         let moving = self.anim.step();
         let animated = moving || std::mem::replace(&mut self.anim.was_busy, moving);
-        // The panel grew or shrank: the picture makes room (or takes it back).
-        if self.open.is_some() && (self.panel_h() - panel).abs() > 0.01 {
+        // The panel grew or shrank, or Share slid in or out: the picture makes room (or takes it back).
+        if self.open.is_some() && ((self.panel_h() - panel).abs() > 0.01 || (self.share_w() - side).abs() > 0.01) {
             self.place();
         }
+        let exporting = self.share.running.is_some();
         if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 6) && !self.busy {
             self.status = None;
             return true;
@@ -2561,7 +2691,7 @@ impl App for Clips {
             }
         }
         self.check_speed();
-        let Some(mf) = self.mf.clone() else { return animated || self.status.is_some() };
+        let Some(mf) = self.mf.clone() else { return animated || exporting || self.status.is_some() };
         let before = (self.len, self.pos);
         let secs = |v: &PROPVARIANT| {
             u64::try_from(v).map(|t| t as f64 / 1e7).or_else(|_| i64::try_from(v).map(|t| t as f64 / 1e7)).ok()
@@ -2586,7 +2716,7 @@ impl App for Clips {
             }
         }
         // Paused and still: nothing to redraw.
-        animated || self.playing || before != (self.len, self.pos)
+        animated || exporting || self.playing || before != (self.len, self.pos)
     }
 
     fn key(&mut self, vk: u16, ctx: &Ctx) -> bool {
@@ -2594,6 +2724,19 @@ impl App for Clips {
             let used = s.key(vk);
             self.settings_gone();
             return used;
+        }
+        // Custom's size being typed: no shortcuts meanwhile (as renaming).
+        if self.share.typing.is_some() {
+            let used = self.share_key(vk);
+            if used {
+                ctx.redraw();
+            }
+            return used;
+        }
+        // A screenshot open big.
+        if self.shot.is_some() && self.shot_key(vk) {
+            ctx.redraw();
+            return true;
         }
         let key = VIRTUAL_KEY(vk);
         if self.renaming.is_some() {
@@ -2618,7 +2761,13 @@ impl App for Clips {
             }
             return false;
         }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         match key {
+            // Esc closes the Share panel first.
+            VK_ESCAPE if self.share.open => self.set_share(false),
+            // Ctrl+C copies the clip; S saves the frame showing as a screenshot.
+            VK_C if ctrl && self.tl.is_none() => self.press(share::COPY_CLIP, ctx),
+            VK_S if !ctrl => self.frame(true),
             VK_SPACE => self.toggle(),
             VK_RIGHT => self.seek(self.pos + 5.0),
             VK_LEFT => self.seek(self.pos - 5.0),
@@ -2662,6 +2811,9 @@ impl App for Clips {
         if self.settings.is_some() {
             return false;
         }
+        if self.share_char(c) {
+            return true;
+        }
         let Some(name) = &mut self.renaming else { return false };
         if !c.is_control() && !"<>:\"/\\|?*".contains(c) && name.chars().count() < 120 {
             name.push(c);
@@ -2697,6 +2849,8 @@ impl App for Clips {
                 let done = unsafe { Box::from_raw(lp.0 as *mut Done) };
                 self.cut_done(*done);
             }
+            shots::SHOT_LOADED => self.shot_loaded(),
+            m if self.share_message(m, lp) => {}
             OPEN_SETTINGS => {
                 let key = wp.0.checked_sub(1).and_then(|i| super::clipset::ROWS.get(i)).map(|r| r.key);
                 self.open_settings(key);
@@ -2711,6 +2865,7 @@ impl App for Clips {
         if let Some(s) = &mut self.settings {
             s.close();
         }
+        self.share.stop();
         self.unload();
         true
     }
@@ -2832,10 +2987,21 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             last_seek: Instant::now(),
             resume: false,
             settings: None,
+            share: share::Share::new(&s),
+            shots_tab: false,
+            shots: Vec::new(),
+            shot: None,
+            shot_key: s.shot_key.clone(),
         };
         app.refresh();
         if let Some(key) = settings {
             app.open_settings(key.as_deref());
+        }
+        // A screenshot (the notch's pop-up): the Screenshots tab, with it open.
+        if let Some(shot) = file.as_deref().and_then(|f| Shot::of(Path::new(f))) {
+            app.shots_tab = true;
+            app.open_shot(shot);
+            return Box::new(app);
         }
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             let path = PathBuf::from(&f);

@@ -143,6 +143,7 @@ pub const ROWS: &[Row] = &[
     row("clips_record_key", "Start or stop a recording", "", Kind::Keys),
     row("clips_mark_key", "Add a bookmark", "", Kind::Keys),
     row("clips_this_key", "Record this window", "For a game that isn't found by itself.", Kind::Keys),
+    row("clips_shot_key", "Take a screenshot", "Of the game, or of the window in front.", Kind::Keys),
     head("h_clips_quality", "Quality"),
     row(
         "clips_preset",
@@ -216,6 +217,12 @@ pub const ROWS: &[Row] = &[
     row("clips_blocked", "Never record these", "Exe names, separated by commas.", Kind::Text),
     head("h_clips_saving", "Saving and pop-ups"),
     row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips.", Kind::Text),
+    row(
+        "clips_shot_copy",
+        "Copy screenshots",
+        "Each one goes on the clipboard too, ready to paste.",
+        Kind::Toggle,
+    ),
     row("clips_open", "Clips folder", "", Kind::Button("Open")),
     row("clips_import", "Import clips", "From Steam, Medal or any folder.", Kind::Button("Import\u{2026}")),
     row(
@@ -235,7 +242,7 @@ fn advanced(key: &str) -> bool {
 }
 
 /// The shortcut rows, to warn about one used twice.
-const KEYS: [&str; 4] = ["clips_key", "clips_record_key", "clips_mark_key", "clips_this_key"];
+const KEYS: [&str; 5] = ["clips_key", "clips_record_key", "clips_mark_key", "clips_this_key", "clips_shot_key"];
 
 /// Whether `key` is one of the settings shown here.
 pub fn has(key: &str) -> bool {

@@ -23,6 +23,7 @@ pub mod games;
 pub mod helper;
 pub mod keys;
 pub mod settings;
+pub mod shot;
 
 use std::io::{BufRead, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -44,6 +45,7 @@ pub const HOTKEY_ID: i32 = 0x5D01;
 pub const RECORD_ID: i32 = 0x5D02;
 pub const MARK_ID: i32 = 0x5D03;
 pub const THIS_ID: i32 = 0x5D04;
+pub const SHOT_ID: i32 = 0x5D05;
 
 use settings::Action;
 
@@ -53,12 +55,13 @@ fn hotkey_id(a: Action) -> i32 {
         Action::Record => RECORD_ID,
         Action::Mark => MARK_ID,
         Action::This => THIS_ID,
+        Action::Shot => SHOT_ID,
     }
 }
 
 /// What a WM_HOTKEY id is, if it's one of these.
 pub fn action_of(id: i32) -> Option<Action> {
-    [Action::Clip, Action::Record, Action::Mark, Action::This].into_iter().find(|&a| hotkey_id(a) == id)
+    [Action::Clip, Action::Record, Action::Mark, Action::This, Action::Shot].into_iter().find(|&a| hotkey_id(a) == id)
 }
 
 /// What the helper said.
@@ -74,6 +77,8 @@ pub enum Event {
     Recorded { secs: u32, path: std::path::PathBuf },
     /// A bookmark was added.
     Marked,
+    /// A screenshot was saved (and put on the clipboard, if `copied`).
+    Shot { path: std::path::PathBuf, copied: bool },
     /// Something went wrong (said as a sentence).
     Problem(String),
     /// Cascade's own word on why nothing happened (said like a problem, but
@@ -110,6 +115,11 @@ pub fn parse(line: &str) -> Option<Event> {
             Some(Event::Recorded { secs: secs.parse().ok()?, path: path.into() })
         }
         "marked" => Some(Event::Marked),
+        // "shot copied <path>" or "shot saved <path>".
+        "shot" => {
+            let (how, path) = rest.split_once(' ')?;
+            Some(Event::Shot { path: path.into(), copied: how == "copied" })
+        }
         "error" => Some(Event::Problem(rest.to_string())),
         // A word from the helper that isn't a failure (the drive nearly full).
         "notice" => Some(Event::Notice(rest.to_string())),
@@ -188,6 +198,8 @@ pub struct Watch {
     failed: Option<(u32, Instant)>,
     /// The "record this window" key is registered (whenever clips are on).
     this_key: bool,
+    /// The screenshot key is registered (whenever clips are on).
+    shot_key: bool,
     /// Runs started, for `Running::id`.
     runs: u32,
     /// The app in front last told to a whole-screen helper.
@@ -228,6 +240,7 @@ impl Watch {
             recording: false,
             failed: None,
             this_key: false,
+            shot_key: false,
             runs: 0,
             told: String::new(),
             problem: None,
@@ -245,6 +258,7 @@ impl Watch {
         if !s.on {
             self.stop();
             self.set_this_key(false);
+            self.set_shot_key(false);
             *self.games.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
@@ -253,18 +267,28 @@ impl Watch {
             self.set_this_key(false);
         }
         self.set_this_key(s.target != "everything");
+        // The screenshot key, whenever clips are on (taken again if it changed).
+        if old.shot_key != s.shot_key {
+            self.set_shot_key(false);
+        }
+        self.set_shot_key(true);
         let loaded = self.games.lock().is_ok_and(|g| g.is_some());
         if old == *s && loaded {
             return;
         }
         // Only the game lists changed (a game added with the key or from Settings):
         // read them again, but leave what's recording now as it is.
-        // The sound cues are Cascade's, not the helper's: changing them leaves it alone too.
+        // The sound cues are Cascade's, not the helper's: changing them leaves it alone too,
+        // as do the screenshot key and what Clips' Share remembers.
         let lists_only = Settings {
             games: s.games.clone(),
             blocked: s.blocked.clone(),
             cues: s.cues,
             cue_volume: s.cue_volume,
+            shot_key: s.shot_key.clone(),
+            shot_copy: s.shot_copy,
+            export_mb: s.export_mb,
+            export_copy: s.export_copy,
             ..old.clone()
         } == *s;
         if !(lists_only && loaded) {
@@ -549,6 +573,17 @@ impl Watch {
 
     /// A shortcut was pressed.
     pub fn on_hotkey(&mut self, a: Action) {
+        // A screenshot: of the game, by the helper (it has the picture already,
+        // fullscreen too); with nothing recording, of the window in front.
+        if a == Action::Shot {
+            if self.alive() {
+                let how = if self.settings.shot_copy { "shot copy" } else { "shot" };
+                self.tell(how);
+            } else {
+                shot::front(&self.settings);
+            }
+            return;
+        }
         if a != Action::This && !self.alive() {
             // Taken while nothing records only for the whole screen; otherwise
             // the helper has just ended and the key is about to be let go of.
@@ -561,8 +596,8 @@ impl Watch {
             Action::Clip => self.tell("clip"),
             Action::Record => self.tell("record"),
             Action::Mark => self.tell("mark"),
-            // Handled by `record_this` (it needs the window in front and a pop-up).
-            Action::This => {}
+            // Handled by `record_this` (it needs the window in front and a pop-up), and above.
+            Action::This | Action::Shot => {}
         }
     }
 
@@ -702,7 +737,7 @@ impl Watch {
         for (a, text) in self.settings.keys() {
             // Recording by hand only: there's nothing kept to save as a clip.
             // The "record this window" key is taken separately, whenever clips are on.
-            if (a == Action::Clip && !background) || a == Action::This {
+            if (a == Action::Clip && !background) || a == Action::This || a == Action::Shot {
                 continue;
             }
             let Some((mods, vk)) = keys::parse(text) else { continue };
@@ -715,6 +750,7 @@ impl Watch {
                     Action::Record => "start recordings",
                     Action::Mark => "add bookmarks",
                     Action::This => "record windows",
+                    Action::Shot => "take screenshots",
                 };
                 msg::note(format!("{text} is taken by another app, so it can't {what}"));
             }
@@ -740,6 +776,28 @@ impl Watch {
             unsafe { RegisterHotKey(Some(self.main), THIS_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
         if !self.this_key {
             msg::note(format!("{text} is taken by another app, so it can't start recording a window"));
+        }
+    }
+
+    /// Takes or lets go of the screenshot key.
+    fn set_shot_key(&mut self, on: bool) {
+        if on == self.shot_key {
+            return;
+        }
+        if !on {
+            self.shot_key = false;
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.main), SHOT_ID);
+            }
+            return;
+        }
+        let text = self.settings.shot_key.clone();
+        let Some((mods, vk)) = keys::parse(&text) else { return };
+        const NO_REPEAT: u32 = 0x4000;
+        self.shot_key =
+            unsafe { RegisterHotKey(Some(self.main), SHOT_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
+        if !self.shot_key {
+            msg::note(format!("{text} is taken by another app, so it can't take screenshots"));
         }
     }
 
@@ -858,6 +916,11 @@ mod tests {
         assert_eq!(parse("error No encoder"), Some(Event::Problem("No encoder".into())));
         assert_eq!(parse("recording"), Some(Event::Recording));
         assert_eq!(parse("marked"), Some(Event::Marked));
+        assert_eq!(
+            parse("shot copied C:\\Clips\\Screenshots\\Game\\Game 1.png"),
+            Some(Event::Shot { path: "C:\\Clips\\Screenshots\\Game\\Game 1.png".into(), copied: true })
+        );
+        assert_eq!(action_of(SHOT_ID), Some(Action::Shot));
         assert_eq!(parse("notice Drive full"), Some(Event::Notice("Drive full".into())));
         assert_eq!(
             parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
