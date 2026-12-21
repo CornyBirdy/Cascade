@@ -462,7 +462,8 @@ unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM)
 
 /// Has `item` play only sound track `listen` (by its place among its sound
 /// tracks; the first if there's no such track). Its picture stays on.
-unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) {
+/// Returns what it found and chose, for the log.
+unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) -> String {
     let n = item.GetNumberOfStreams().unwrap_or(0);
     // Which streams are sound (MFPlay gives each stream's major type).
     let mut audio: Vec<u32> = (0..n)
@@ -473,13 +474,44 @@ unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) {
                 .is_some_and(|g| g == MFMediaType_Audio)
         })
         .collect();
+    let told = !audio.is_empty();
     // Not told: Clips' files have the picture first, then the sound tracks.
     if audio.is_empty() && n > 1 {
         audio = (1..n).collect();
     }
     let pick = if listen < audio.len() { listen } else { 0 };
-    for (k, i) in audio.into_iter().enumerate() {
-        let _ = item.SetStreamSelection(i, k == pick);
+    let mut refused = Vec::new();
+    for (k, &i) in audio.iter().enumerate() {
+        if let Err(e) = item.SetStreamSelection(i, k == pick) {
+            refused.push(format!("{i} ({e})"));
+        }
+    }
+    let on: Vec<u32> = (0..n).filter(|&i| item.GetStreamSelection(i).is_ok_and(|b| b.as_bool())).collect();
+    let mut note = format!(
+        "{n} streams, sound at {audio:?}{}, track {pick} asked, streams {on:?} on",
+        if told { "" } else { " (guessed)" }
+    );
+    if !refused.is_empty() {
+        note.push_str(&format!(", selection refused for {}", refused.join(", ")));
+    }
+    note
+}
+
+/// Hears Windows' player's own news, so a failure that comes only as an
+/// event (a sound track it can't play) is written to the log, not lost.
+#[windows::core::implement(IMFPMediaPlayerCallback)]
+struct PlayerNews;
+
+impl IMFPMediaPlayerCallback_Impl for PlayerNews_Impl {
+    fn OnMediaPlayerEvent(&self, ev: *const MFP_EVENT_HEADER) {
+        let Some(ev) = (unsafe { ev.as_ref() }) else { return };
+        if ev.eEventType == MFP_EVENT_TYPE_ERROR || ev.hrEvent.is_err() {
+            crate::config::log(&format!(
+                "clips: player event {} failed ({})",
+                ev.eEventType.0,
+                windows::core::Error::from_hresult(ev.hrEvent)
+            ));
+        }
     }
 }
 
@@ -738,11 +770,12 @@ impl Clips {
         let at = (at - start).max(0.0);
         unsafe {
             let mut mf: Option<IMFPMediaPlayer> = None;
+            let news: IMFPMediaPlayerCallback = PlayerNews.into();
             if MFPCreateMediaPlayer(
                 PCWSTR::null(),
                 false,
                 MFP_CREATION_OPTIONS(0),
-                None,
+                &news,
                 Some(self.video),
                 Some(&mut mf),
             )
@@ -758,10 +791,22 @@ impl Clips {
                 self.say("Couldn't play this clip");
                 return;
             }
-            if let Some(item) = &item {
-                choose_sound(item, self.listen);
+            let mut note = item.as_ref().map(|item| choose_sound(item, self.listen)).unwrap_or_default();
+            if let Err(e) = mf.SetMediaItem(item.as_ref()) {
+                note.push_str(&format!(", couldn't be set ({e})"));
             }
-            let _ = mf.SetMediaItem(item.as_ref());
+            if let Some(item) = &item {
+                let (mut has, mut on) = (windows::core::BOOL(0), windows::core::BOOL(0));
+                if item.HasAudio(Some(&mut has), Some(&mut on)).is_ok() {
+                    note.push_str(match (has.as_bool(), on.as_bool()) {
+                        (true, true) => ", sound on",
+                        (true, false) => ", sound NOT selected",
+                        _ => ", NO sound",
+                    });
+                }
+            }
+            let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            crate::config::log(&format!("clips: playing {file}: {note}"));
             let _ = mf.SetVolume(self.volume);
             let _ = mf.SetMute(self.muted || self.speed < SOUND_MIN_SPEED);
             // A new player starts at 1x: it takes the speed picked again.
