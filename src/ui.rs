@@ -278,6 +278,8 @@ enum CapKind {
     Marked,
     /// Clips being imported from Steam or Medal (see `clipimport`).
     Import,
+    /// A screenshot was saved (the screenshot key).
+    Shot,
 }
 
 struct CapNote {
@@ -3723,6 +3725,11 @@ impl App {
                 hot: false,
                 ms: 4500,
             },
+            // Asked for with a key, so said whatever the pop-ups are set to (but none).
+            Event::Shot { path, copied } => {
+                let text = if copied { "Screenshot saved and copied" } else { "Screenshot saved" };
+                CapNote { kind: CapKind::Shot, text: text.into(), path: Some(path), hot: false, ms: 3000 }
+            }
             Event::Marked if popups == "all" || popups == "clips" => {
                 CapNote { kind: CapKind::Marked, text: "Bookmark added".into(), path: None, hot: false, ms: 1800 }
             }
@@ -3896,7 +3903,7 @@ impl App {
         match (n.kind, &n.path) {
             (CapKind::Import, _) => crate::clipimport::open_window(),
             (CapKind::Problem, Some(p)) if p.as_os_str() == "--clips-import" => crate::clipimport::open_window(),
-            (CapKind::Saved, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
+            (CapKind::Saved | CapKind::Shot, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
             (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
             // A problem: game clips' settings, in Clips.
             _ => crate::settings::open_in_clips(None),
@@ -7868,6 +7875,15 @@ impl App {
                 let c = theme::accent().alpha(alpha);
                 fluent(p, &self.gfx.fonts, g, x, cy, 16.0, c, || p.circle(x, cy, 5.0, c));
             }
+            // A camera.
+            CapKind::Shot => {
+                let c = Color::white(0.95 * alpha);
+                fluent(p, &self.gfx.fonts, 0xE722, x, cy, 16.0, c, || {
+                    p.stroke_rrect(x - 7.0, cy - 4.5, 14.0, 10.0, 2.0, c, 1.6);
+                    p.stroke_circle(x, cy + 0.5, 3.0, c, 1.6);
+                    p.rrect(x - 3.0, cy - 7.0, 6.0, 2.5, 1.0, c);
+                });
+            }
             CapKind::Marked => {
                 let amber = Color(1.0, 0.76, 0.2, alpha);
                 fluent(p, &self.gfx.fonts, 0xE7C1, x, cy, 16.0, amber, || {
@@ -7878,7 +7894,7 @@ impl App {
         }
         let fonts = &self.gfx.fonts;
         let action = match n.kind {
-            CapKind::Saved if n.path.is_some() => Some("Open"),
+            CapKind::Saved | CapKind::Shot if n.path.is_some() => Some("Open"),
             CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
             CapKind::Problem => Some("Settings"),
             _ => None,

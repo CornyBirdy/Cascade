@@ -9,9 +9,11 @@
 //! in, `clip`, `record` (start, or stop the recording running), `mark`,
 //! `app <name>` (recording the whole screen: the app in front now), `hold`
 //! and `go` (another game is in front: stop taking the picture and sound but
-//! keep what's kept, then carry on), `cap <MB>` (the memory it may keep) and
-//! `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
-//! `recording`, `recorded <secs> <path>`, `marked` and `error <text>`.
+//! keep what's kept, then carry on), `cap <MB>` (the memory it may keep),
+//! `shot` or `shot copy` (a screenshot of the game, on the clipboard too)
+//! and `quit`; out, `started <codec> <w>x<h> <fps>`, `saved <secs> <path>`,
+//! `recording`, `recorded <secs> <path>`, `marked`, `shot copied|saved
+//! <path>` and `error <text>`.
 
 mod audio;
 pub(crate) mod clip;
@@ -120,6 +122,9 @@ pub(crate) struct Shared {
     pub game_name: String,
     /// Recording the whole screen: the app in front now, which clips are named for.
     pub app: Mutex<String>,
+    /// A screenshot asked for (`shot`): Some(put it on the clipboard too).
+    /// The picture's thread takes it from the next frame it has.
+    pub shot: Mutex<Option<bool>>,
 }
 
 impl Shared {
@@ -289,6 +294,7 @@ pub fn run(args: &[String]) {
         game_pid: pid,
         game_name: name,
         app: Mutex::new(String::new()),
+        shot: Mutex::new(None),
     });
     config::log(&format!("capture: recording {} (process {pid})", shared.game_name));
 
@@ -361,6 +367,9 @@ pub fn run(args: &[String]) {
                 if let Ok(mb) = cmd[4..].trim().parse::<usize>() {
                     shared.set_cap(mb.max(64) * 1024 * 1024);
                 }
+            }
+            Ok(cmd) if cmd == "shot" || cmd == "shot copy" => {
+                *shared.shot.lock().unwrap_or_else(|e| e.into_inner()) = Some(cmd == "shot copy");
             }
             Ok(cmd) if cmd.starts_with("app ") => {
                 *shared.app.lock().unwrap_or_else(|e| e.into_inner()) = cmd[4..].trim().to_string();

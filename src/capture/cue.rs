@@ -1,5 +1,5 @@
 //! Sound cues: a short sound for what clips just did (a clip saved, a
-//! recording started or stopped, a bookmark, a problem), so you know without
+//! recording started or stopped, a bookmark, a screenshot, a problem), so you know without
 //! looking away from the game. The sounds are made here (a few sine tones,
 //! nothing to install) and played by the process that shows the notch's
 //! pop-up, which the capture helper leaves out of what it records, so a cue
@@ -21,6 +21,8 @@ pub enum Cue {
     RecordStop,
     /// A bookmark was added.
     Marked,
+    /// A screenshot was saved.
+    Shot,
     /// Something went wrong.
     Problem,
 }
@@ -33,6 +35,7 @@ pub fn of(e: &Event) -> Option<Cue> {
         Event::Recording => Some(Cue::RecordStart),
         Event::Recorded { .. } => Some(Cue::RecordStop),
         Event::Marked => Some(Cue::Marked),
+        Event::Shot { .. } => Some(Cue::Shot),
         // Cascade's own word on why a key did nothing sounds like a problem.
         Event::Problem(_) | Event::Notice(_) => Some(Cue::Problem),
         Event::Started { .. } | Event::Stopped(_) | Event::Back { .. } | Event::Listed => None,
@@ -48,6 +51,8 @@ fn notes(c: Cue) -> &'static [(f32, u32)] {
         Cue::RecordStart => &[(660.0, 70), (880.0, 110)],
         Cue::RecordStop => &[(880.0, 70), (660.0, 130)],
         Cue::Marked => &[(1047.0, 70)],
+        // Two quick high clicks, like a shutter.
+        Cue::Shot => &[(1568.0, 35), (2093.0, 55)],
         Cue::Problem => &[(330.0, 120), (247.0, 200)],
     }
 }
@@ -104,7 +109,7 @@ mod tests {
 
     #[test]
     fn cues_are_wav_files_that_scale_with_volume() {
-        for c in [Cue::Saved, Cue::RecordStart, Cue::RecordStop, Cue::Marked, Cue::Problem] {
+        for c in [Cue::Saved, Cue::RecordStart, Cue::RecordStop, Cue::Marked, Cue::Shot, Cue::Problem] {
             let w = wav(c, 60);
             assert_eq!(&w[..4], b"RIFF");
             assert_eq!(&w[8..12], b"WAVE");
