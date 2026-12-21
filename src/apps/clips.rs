@@ -19,10 +19,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::playback::{self, Said, Video};
 use super::{App, Ctx, Kit, Look, Mouse, FRAME};
 use crate::clips::{Clip, Session, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
@@ -386,7 +386,8 @@ struct Clips {
     open: Option<Clip>,
     /// Its editing tools are in (Edit), rather than just watching it.
     editing: bool,
-    mf: Option<IMFPMediaPlayer>,
+    /// The clip playing (see `playback`).
+    player: Option<Video>,
     pos: f64,
     len: f64,
     playing: bool,
@@ -446,7 +447,11 @@ unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM)
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut ps);
-            FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            // The Media Engine draws its own picture (and the bars beside
+            // it): painting black over it would hide it until the next frame.
+            if !playback::engine_draws(hwnd) {
+                FillRect(dc, &ps.rcPaint, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+            }
             let _ = EndPaint(hwnd, &ps);
             let _ = PostMessageW(Some(parent), VIDEO_PAINT, WPARAM(0), LPARAM(0));
             LRESULT(0)
@@ -457,61 +462,6 @@ unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, m, wp, lp),
-    }
-}
-
-/// Has `item` play only sound track `listen` (by its place among its sound
-/// tracks; the first if there's no such track). Its picture stays on.
-/// Returns what it found and chose, for the log.
-unsafe fn choose_sound(item: &IMFPMediaItem, listen: usize) -> String {
-    let n = item.GetNumberOfStreams().unwrap_or(0);
-    // Which streams are sound (MFPlay gives each stream's major type).
-    let mut audio: Vec<u32> = (0..n)
-        .filter(|&i| {
-            item.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)
-                .ok()
-                .and_then(|v| windows::Win32::System::Com::StructuredStorage::PropVariantToGUID(&v).ok())
-                .is_some_and(|g| g == MFMediaType_Audio)
-        })
-        .collect();
-    let told = !audio.is_empty();
-    // Not told: Clips' files have the picture first, then the sound tracks.
-    if audio.is_empty() && n > 1 {
-        audio = (1..n).collect();
-    }
-    let pick = if listen < audio.len() { listen } else { 0 };
-    let mut refused = Vec::new();
-    for (k, &i) in audio.iter().enumerate() {
-        if let Err(e) = item.SetStreamSelection(i, k == pick) {
-            refused.push(format!("{i} ({e})"));
-        }
-    }
-    let on: Vec<u32> = (0..n).filter(|&i| item.GetStreamSelection(i).is_ok_and(|b| b.as_bool())).collect();
-    let mut note = format!(
-        "{n} streams, sound at {audio:?}{}, track {pick} asked, streams {on:?} on",
-        if told { "" } else { " (guessed)" }
-    );
-    if !refused.is_empty() {
-        note.push_str(&format!(", selection refused for {}", refused.join(", ")));
-    }
-    note
-}
-
-/// Hears Windows' player's own news, so a failure that comes only as an
-/// event (a sound track it can't play) is written to the log, not lost.
-#[windows::core::implement(IMFPMediaPlayerCallback)]
-struct PlayerNews;
-
-impl IMFPMediaPlayerCallback_Impl for PlayerNews_Impl {
-    fn OnMediaPlayerEvent(&self, ev: *const MFP_EVENT_HEADER) {
-        let Some(ev) = (unsafe { ev.as_ref() }) else { return };
-        if ev.eEventType == MFP_EVENT_TYPE_ERROR || ev.hrEvent.is_err() {
-            crate::config::log(&format!(
-                "clips: player event {} failed ({})",
-                ev.eEventType.0,
-                windows::core::Error::from_hresult(ev.hrEvent)
-            ));
-        }
     }
 }
 
@@ -740,19 +690,16 @@ impl Clips {
                 still,
             );
             let _ = ShowWindow(self.video, SW_SHOWNA);
-            if let Some(mf) = &self.mf {
-                let _ = mf.UpdateVideo();
+            if let Some(v) = &self.player {
+                v.fit();
             }
         }
     }
 
     /// Lets go of the file (to rename, cut or delete it).
     fn unload(&mut self) {
-        if let Some(mf) = self.mf.take() {
-            unsafe {
-                let _ = mf.Shutdown();
-            }
-        }
+        // Let go of at once (dropping it shuts it down), so the file's free.
+        self.player = None;
         self.playing = false;
     }
 
@@ -768,64 +715,50 @@ impl Clips {
         self.piece = i;
         let (path, start) = self.pieces[i].clone();
         let at = (at - start).max(0.0);
-        unsafe {
-            let mut mf: Option<IMFPMediaPlayer> = None;
-            let news: IMFPMediaPlayerCallback = PlayerNews.into();
-            if MFPCreateMediaPlayer(
-                PCWSTR::null(),
-                false,
-                MFP_CREATION_OPTIONS(0),
-                &news,
-                Some(self.video),
-                Some(&mut mf),
-            )
-            .is_err()
-            {
-                self.say("Windows' media player couldn't start");
-                return;
+        let title = if self.tl.is_some() {
+            "Timeline \u{2014} Clips".to_string()
+        } else {
+            format!("{} \u{2014} Clips", clip.name())
+        };
+        let opened = Video::open(self.hwnd, self.video, &path, at, self.listen);
+        if self.start(opened) {
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
-            let Some(mf) = mf else { return };
-            let mut item: Option<IMFPMediaItem> = None;
-            let url = HSTRING::from(path.as_os_str());
-            if mf.CreateMediaItemFromURL(&url, true, 0, Some(&mut item)).is_err() || item.is_none() {
-                self.say("Couldn't play this clip");
-                return;
-            }
-            let mut note = item.as_ref().map(|item| choose_sound(item, self.listen)).unwrap_or_default();
-            if let Err(e) = mf.SetMediaItem(item.as_ref()) {
-                note.push_str(&format!(", couldn't be set ({e})"));
-            }
-            if let Some(item) = &item {
-                let (mut has, mut on) = (windows::core::BOOL(0), windows::core::BOOL(0));
-                if item.HasAudio(Some(&mut has), Some(&mut on)).is_ok() {
-                    note.push_str(match (has.as_bool(), on.as_bool()) {
-                        (true, true) => ", sound on",
-                        (true, false) => ", sound NOT selected",
-                        _ => ", NO sound",
-                    });
+        }
+        self.place();
+    }
+
+    /// A player's been opened: it plays at the speed and loudness picked.
+    fn start(&mut self, opened: Result<Video, String>) -> bool {
+        match opened {
+            Ok(mut v) => {
+                // A new player starts at 1x: it takes the speed picked again.
+                if self.speed != 1.0 {
+                    v.set_rate(self.speed);
+                    self.speed_check = Some(Instant::now());
                 }
+                v.set_sound(self.volume, self.muted || self.speed < SOUND_MIN_SPEED);
+                self.player = Some(v);
+                self.playing = true;
+                true
             }
-            let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            crate::config::log(&format!("clips: playing {file}: {note}"));
-            let _ = mf.SetVolume(self.volume);
-            let _ = mf.SetMute(self.muted || self.speed < SOUND_MIN_SPEED);
-            // A new player starts at 1x: it takes the speed picked again.
-            if self.speed != 1.0 {
-                let _ = mf.SetRate(self.speed);
-                self.speed_check = Some(Instant::now());
+            Err(e) => {
+                self.say(e);
+                false
             }
-            if at > 0.0 {
-                let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((at * 1e7) as i64));
-            }
-            let _ = mf.Play();
-            self.playing = true;
-            self.mf = Some(mf);
-            let title = if self.tl.is_some() {
-                "Timeline \u{2014} Clips".to_string()
-            } else {
-                format!("{} \u{2014} Clips", clip.name())
-            };
-            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
+        }
+    }
+
+    /// The Media Engine couldn't play the piece open: Windows' older player
+    /// tries it, from where it was.
+    fn try_old(&mut self) {
+        let Some((path, start)) = self.pieces.get(self.piece).cloned() else { return };
+        let (was, at) = (self.playing, (self.pos - start).max(0.0));
+        self.player = None;
+        let opened = Video::open_old(self.video, &path, at, self.listen);
+        if self.start(opened) && !was {
+            self.toggle();
         }
         self.place();
     }
@@ -981,13 +914,11 @@ impl Clips {
     }
 
     fn toggle(&mut self) {
-        let Some(mf) = &self.mf else { return };
-        unsafe {
-            if self.playing {
-                let _ = mf.Pause();
-            } else {
-                let _ = mf.Play();
-            }
+        let Some(v) = &mut self.player else { return };
+        if self.playing {
+            v.pause();
+        } else {
+            v.play();
         }
         self.playing = !self.playing;
     }
@@ -999,11 +930,9 @@ impl Clips {
             return;
         }
         self.speed = speed;
-        if let Some(mf) = &self.mf {
-            unsafe {
-                let _ = mf.SetRate(speed);
-                let _ = mf.SetMute(self.muted || speed < SOUND_MIN_SPEED);
-            }
+        if let Some(v) = &mut self.player {
+            v.set_rate(speed);
+            v.set_sound(self.volume, self.muted || speed < SOUND_MIN_SPEED);
             self.speed_check = (speed != 1.0).then(Instant::now);
         }
         let note = if speed < SOUND_MIN_SPEED { " (sound is off this slow)" } else { "" };
@@ -1025,14 +954,12 @@ impl Clips {
             return;
         }
         self.speed_check = None;
-        let Some(mf) = self.mf.clone() else { return };
-        let got = unsafe { mf.GetRate().unwrap_or(self.speed) };
+        let Some(v) = &mut self.player else { return };
+        let got = v.rate();
         if (got - self.speed).abs() > 0.01 {
             self.speed = 1.0;
-            unsafe {
-                let _ = mf.SetRate(1.0);
-                let _ = mf.SetMute(self.muted);
-            }
+            v.set_rate(1.0);
+            v.set_sound(self.volume, self.muted);
             self.say("Windows' player can't play this clip at that speed");
         }
     }
@@ -1051,12 +978,10 @@ impl Clips {
         self.apply_sound();
     }
 
-    fn apply_sound(&self) {
-        if let Some(mf) = &self.mf {
-            unsafe {
-                let _ = mf.SetVolume(self.volume);
-                let _ = mf.SetMute(self.muted || self.speed < SOUND_MIN_SPEED);
-            }
+    fn apply_sound(&mut self) {
+        let muted = self.muted || self.speed < SOUND_MIN_SPEED;
+        if let Some(v) = &mut self.player {
+            v.set_sound(self.volume, muted);
         }
     }
 
@@ -1157,7 +1082,7 @@ impl Clips {
         }
         let i = self.pieces.iter().rposition(|(_, st)| *st <= s + 0.001).unwrap_or(0);
         // Another piece of a timeline: that one, played or paused as this was.
-        if i != self.piece || self.mf.is_none() {
+        if i != self.piece || self.player.is_none() {
             let was = self.playing;
             self.load(s);
             if !was {
@@ -1167,10 +1092,8 @@ impl Clips {
             return;
         }
         let start = self.pieces.get(i).map_or(0.0, |p| p.1);
-        let Some(mf) = &self.mf else { return };
-        unsafe {
-            let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from(((s - start) * 1e7) as i64));
-        }
+        let Some(v) = &mut self.player else { return };
+        v.seek(s - start);
         self.pos = s;
     }
 
@@ -1372,7 +1295,7 @@ impl Clips {
                 self.refresh();
             }
             Err(e) => {
-                if self.mf.is_none() {
+                if self.player.is_none() {
                     self.load(self.pos);
                 }
                 self.say(format!("Couldn't cut the clip ({e})"));
@@ -2606,28 +2529,23 @@ impl App for Clips {
             }
         }
         self.check_speed();
-        let Some(mf) = self.mf.clone() else { return animated || self.status.is_some() };
+        let Some(v) = &self.player else { return animated || self.status.is_some() };
         let before = (self.len, self.pos);
-        let secs = |v: &PROPVARIANT| {
-            u64::try_from(v).map(|t| t as f64 / 1e7).or_else(|_| i64::try_from(v).map(|t| t as f64 / 1e7)).ok()
-        };
-        unsafe {
-            // Where it is along the whole (a timeline's pieces laid end to end).
-            let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
-            let local = mf.GetPosition(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs);
-            if let (None, Some(t)) = (self.drag, local) {
-                self.pos = start + t;
-            }
-            let dur = mf.GetDuration(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs).unwrap_or(0.0);
-            if self.tl.is_none() && dur > 0.0 {
-                self.len = dur;
-            }
-            // At a piece's end: on to the next one, or stop at the last.
-            if self.playing && dur > 0.0 && local.is_some_and(|t| t >= dur - 0.2) {
-                match self.pieces.get(self.piece + 1).map(|p| p.1) {
-                    Some(next) => self.load(next),
-                    None => self.playing = false,
-                }
+        // Where it is along the whole (a timeline's pieces laid end to end).
+        let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
+        let local = v.position();
+        if let (None, Some(t)) = (self.drag, local) {
+            self.pos = start + t;
+        }
+        let dur = v.duration();
+        if self.tl.is_none() && dur > 0.0 {
+            self.len = dur;
+        }
+        // At a piece's end: on to the next one, or stop at the last.
+        if self.playing && dur > 0.0 && local.is_some_and(|t| t >= dur - 0.2) {
+            match self.pieces.get(self.piece + 1).map(|p| p.1) {
+                Some(next) => self.load(next),
+                None => self.playing = false,
             }
         }
         // Paused and still: nothing to redraw.
@@ -2721,10 +2639,14 @@ impl App for Clips {
     fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, _: &Ctx) -> bool {
         match m {
             VIDEO_PAINT => {
-                if let Some(mf) = &self.mf {
-                    unsafe {
-                        let _ = mf.UpdateVideo();
-                    }
+                if let Some(v) = &self.player {
+                    v.fit();
+                }
+            }
+            playback::ENGINE_EVENT => {
+                let said = self.player.as_mut().map(|v| v.event(wp.0, lp.0));
+                if let Some(Said::TryOld) = said {
+                    self.try_old();
                 }
             }
             VIDEO_CLICK => self.toggle(),
@@ -2845,7 +2767,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             bitmaps: HashMap::new(),
             open: None,
             editing: false,
-            mf: None,
+            player: None,
             pos: 0.0,
             len: 0.0,
             playing: false,

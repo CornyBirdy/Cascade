@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-21
+
+**Fixed**
+- **Clips play with sound, and at 60 fps** (untested on Windows): clips you saved played silent in Clips (the timeline was fine), and 60 fps clips looked like 30. The files were fine all along: Clips' player (Windows' old MFPlay) went quiet on files with several sound tracks (the Mix, then one per app, as clips have), and decoded through an old graphics path that couldn't keep up with 60 fps. Clips now plays with Windows' Media Engine, the player Films & TV uses: it decodes on the graphics card and plays exactly the track you pick (the Mix unless you pick another under Edit). If the Media Engine can't start or can't play a file, Clips falls back to the old player. Cascade's log (`cascade.log`) now says, for each clip opened, which player played it, its sound tracks and which one is heard, and when it's closed, how many frames were shown and dropped ("clips: … 955 frames shown, 0 dropped, 60 fps").
+
 ## 2026-12-20
 
 **Added**
