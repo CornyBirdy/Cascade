@@ -609,7 +609,7 @@ pub const PAGES: &[Page] = &[
     ]),
     // The rest of game clips' settings are in Clips (see `apps::clipset`).
     part("pg_clips", "Game clips", "Save the last moments of a game, record and bookmark with hotkeys", 0xE714, "pg_apps", &[
-        "clips",
+        "clips_capture",
         "clips_app",
     ]),
     // Privacy & security.

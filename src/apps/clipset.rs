@@ -110,7 +110,14 @@ const fn head(key: &'static str, title: &'static str) -> Row {
 /// Every setting of game clips, in the order Clips shows them.
 pub const ROWS: &[Row] = &[
     head("h_clips", "Recording"),
-    row("clips", "Game clips", "Keeps the last moments of a game, ready to save as a clip.", Kind::Toggle),
+    // Clipping, a feature of the Clips package. The package's own switch
+    // (`clips`) is in Cascade's Settings > Packages, not here.
+    row(
+        "clips_capture",
+        "Clipping",
+        "Records games so a key can save the last moments. Off, nothing records; your clips and the screenshot key stay.",
+        Kind::Toggle,
+    ),
     row(
         "clips_target",
         "What to record",
@@ -242,6 +249,21 @@ fn advanced(key: &str) -> bool {
 }
 
 /// The shortcut rows, to warn about one used twice.
+/// The rows that stay with clipping off (`clips_capture`).
+const WITHOUT_CLIPPING: &[&str] = &[
+    "clips_capture",
+    "clips_shot_key",
+    "clips_shot_copy",
+    "clips_timeline_clear",
+    "clips_folder",
+    "clips_open",
+    "clips_import",
+    "clips_popups",
+    "clips_cues",
+    "clips_cue_volume",
+    "clips_cue_test",
+];
+
 const KEYS: [&str; 5] = ["clips_key", "clips_record_key", "clips_mark_key", "clips_this_key", "clips_shot_key"];
 
 /// Whether `key` is one of the settings shown here.
@@ -252,6 +274,11 @@ pub fn has(key: &str) -> bool {
 /// Whether row `key` shows, given the other settings: rows that do nothing
 /// as things are set now step out of the way.
 pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
+    // Clipping off: only what still does something stays (screenshots,
+    // where clips go, importing, the cues and pop-ups).
+    if get("clips_capture") == "false" && !WITHOUT_CLIPPING.contains(&key) {
+        return false;
+    }
     let manual = get("clips_mode") == "manual";
     match key {
         "clips_mic_device" | "clips_mic_gain" => get("clips_mic") == "true",
@@ -1697,15 +1724,31 @@ mod tests {
     #[test]
     fn every_setting_has_a_row() {
         // Every clips line of the config file is set here (nothing was lost moving them out of Settings).
+        // (`clips` itself is the package's switch, in Cascade's Settings > Packages.)
         for line in crate::config::DEFAULT.lines().filter(|l| l.starts_with("clips")) {
             let key = line.split_once('=').unwrap().0.trim();
-            assert!(has(key), "{key} has no row in Clips' settings");
+            assert!(key == "clips" || has(key), "{key} has no row in Clips' settings");
         }
+        assert!(!has("clips"), "the package's switch isn't one of Clips' own settings");
+        // The rows kept with clipping off are real rows.
+        assert!(WITHOUT_CLIPPING.iter().all(|k| has(k)));
         // Keys are unique.
         let mut keys: Vec<_> = ROWS.iter().map(|r| r.key).collect();
         keys.sort();
         keys.dedup();
         assert_eq!(keys.len(), ROWS.len());
+    }
+
+    #[test]
+    fn clipping_off_leaves_what_still_works() {
+        let keys = |g: &dyn Fn(&str) -> String| visible(g, false).into_iter().map(|i| ROWS[i].key).collect::<Vec<_>>();
+        let off = keys(&with(&[("clips_capture", "false")]));
+        // The switch stays (to turn it back on), with screenshots and saving...
+        assert!(off.contains(&"clips_capture") && off.contains(&"clips_shot_key") && off.contains(&"clips_folder"));
+        // ...but nothing about recording does.
+        assert!(!off.contains(&"clips_key") && !off.contains(&"clips_seconds") && !off.contains(&"clips_preset"));
+        let on = keys(&with(&[]));
+        assert!(on.contains(&"clips_capture") && on.contains(&"clips_key"));
     }
 
     #[test]

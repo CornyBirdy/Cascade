@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-22
+
+**Added**
+- **Turn clipping off without turning off the Clips package** (untested on Windows): the Clips package and clipping are now two different switches. The package is installed and turned on or off on **Settings > Cascade > Packages**, as before. Inside it, **Clipping** (top of Clips' settings, under the gear, and on **Settings > Apps & gaming > Game clips**) turns recording on or off: off, nothing records (no background recording, no clip, record or bookmark keys), but Clips stays, with your clips, the timeline already kept, importing and the **screenshot key**. Clips' settings then only show what still does something, and the empty gallery says clipping is off. It used to be that the only way to stop clips recording was to turn off the whole package, which closed Clips and hid it. Clipping is on by default, so nothing changes for anyone who already uses it.
+- **Update anyway while a game is recording**: when an update is ready but would cut off a game being recorded, the notch now pops up **"Update ready, waits for <game> to stop recording"** with an **Update anyway** button, over a fullscreen game too. Click it to restart into the new build straight away (the recording stops; clips already saved stay). The right-click menu reads **Update anyway to build N (stops recording)**, and the button on Settings > Updates changes to **Update anyway**. Leave it and Cascade still updates by itself once the recording is over.
+
 ## 2026-12-21
 
 **Added**
