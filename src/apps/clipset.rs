@@ -46,7 +46,7 @@ const CALC_H: f32 = 82.0;
 const EXPAND_H: f32 = 52.0;
 /// How long a setting shown from search stays lit.
 const FLASH_S: f32 = 1.8;
-/// After a shortcut is taken, the keys being let go of still belong to the box.
+/// After a shortcut is taken, keys still on their way belong to the box.
 const LET_GO_S: f32 = 1.5;
 
 /// The ids this view's buttons are drawn with (well clear of Clips' own).
@@ -293,24 +293,34 @@ fn visible(get: &dyn Fn(&str) -> String, open: bool) -> Vec<usize> {
     out
 }
 
-/// The modifiers held now, as `capture::keys` counts them.
-fn mods_held() -> u32 {
+/// Keys pressed (as `keygrab` gives them) as `capture::keys`' modifiers and
+/// key: the key None while only modifiers are held.
+fn split_keys(vks: &[u16]) -> (u32, Option<u32>) {
     use crate::capture::keys::{ALT, CTRL, SHIFT, WIN};
-    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    let mut m = 0;
-    if down(VK_CONTROL) {
-        m |= CTRL;
+    use crate::keygrab as kg;
+    let mut mods = 0;
+    let mut key = None;
+    for &vk in vks {
+        match vk {
+            kg::CTRL => mods |= CTRL,
+            kg::ALT => mods |= ALT,
+            kg::SHIFT => mods |= SHIFT,
+            kg::WIN => mods |= WIN,
+            k => key = Some(k as u32),
+        }
     }
-    if down(VK_MENU) {
-        m |= ALT;
+    (mods, key)
+}
+
+/// Keys held in a waiting box, as it shows them ("Ctrl+Alt+\u{2026}", "Ctrl+F9").
+fn held_text(vks: &[u16]) -> String {
+    use crate::capture::keys;
+    let (mods, key) = split_keys(vks);
+    match key.and_then(keys::key_name) {
+        Some(k) => format!("{}{k}", keys::mods_text(mods)),
+        None if mods == 0 => "Press the keys\u{2026}".to_string(),
+        None => format!("{}\u{2026}", keys::mods_text(mods)),
     }
-    if down(VK_SHIFT) {
-        m |= SHIFT;
-    }
-    if down(VK_LWIN) || down(VK_RWIN) {
-        m |= WIN;
-    }
-    m
 }
 
 /// A slider's value as it's shown ("1.5 GB", "512 MB", "20 GB").
@@ -443,8 +453,8 @@ fn stamp() -> Option<SystemTime> {
 /// A shortcut box that was clicked and is waiting for keys.
 struct Capture {
     key: &'static str,
-    /// The modifiers held now (shown as they're pressed).
-    mods: u32,
+    /// The keys held now, shown as they're pressed (see `keygrab`).
+    held: Vec<u16>,
     /// Why the last keys weren't taken.
     note: Option<String>,
 }
@@ -561,7 +571,9 @@ impl View {
     /// Goes out (Back): the boxes' text is kept first.
     pub fn close(&mut self) {
         self.commit_all();
-        self.capture = None;
+        if self.capture.take().is_some() {
+            crate::keygrab::stop();
+        }
         self.closing = true;
         self.hide_edits();
         if self.motion {
@@ -605,14 +617,6 @@ impl View {
         if self.flash.is_some_and(|(_, t)| t.elapsed().as_secs_f32() > FLASH_S) {
             self.flash = None;
             moved = true;
-        }
-        // The modifiers held while a shortcut box waits.
-        if let Some(c) = &mut self.capture {
-            let m = mods_held();
-            if c.note.is_none() && m != c.mods {
-                c.mods = m;
-                moved = true;
-            }
         }
         moved || self.flash.is_some()
     }
@@ -844,8 +848,8 @@ impl View {
         }
         let (i, part) = (((id - ROW_ID) / PARTS) as usize, (id - ROW_ID) % PARTS);
         let r = &ROWS[i];
-        if !matches!(r.kind, Kind::Keys) {
-            self.capture = None;
+        if !matches!(r.kind, Kind::Keys) && self.capture.take().is_some() {
+            crate::keygrab::stop();
         }
         match r.kind {
             Kind::Toggle => {
@@ -858,7 +862,14 @@ impl View {
                 }
             }
             Kind::Keys => {
-                self.capture = Some(Capture { key: r.key, mods: 0, note: None });
+                // A second click on the box waiting leaves it.
+                if self.capture.as_ref().is_some_and(|c| c.key == r.key) {
+                    self.capture = None;
+                    crate::keygrab::stop();
+                } else {
+                    self.capture = Some(Capture { key: r.key, held: Vec::new(), note: None });
+                    crate::keygrab::start(self.hwnd);
+                }
                 self.last = Instant::now();
             }
             Kind::Button(_) => self.button(r.key),
@@ -987,7 +998,9 @@ impl View {
         };
         match ev {
             Mouse::Down => {
-                self.capture = None;
+                if self.capture.take().is_some() {
+                    crate::keygrab::stop();
+                }
                 let hit = self
                     .tracks
                     .iter()
@@ -1029,9 +1042,8 @@ impl View {
 
     /// A key went down; true if it was used.
     pub fn key(&mut self, vk: u16) -> bool {
+        // A shortcut box reads its keys itself (see `grabbed`).
         if self.capture.is_some() {
-            self.capture_key(vk as u32);
-            appwin_redraw(self.hwnd);
             return true;
         }
         match VIRTUAL_KEY(vk) {
@@ -1046,49 +1058,60 @@ impl View {
         }
     }
 
-    /// A key while a shortcut box waits: the shortcut, once there's a key
-    /// with the modifiers (Esc stops, Backspace or Delete clears it).
-    fn capture_key(&mut self, vk: u32) {
+    /// The keys pressed into a shortcut box changed (`keygrab::message`):
+    /// the shortcut, once they're let go of (Esc stops, Backspace or Delete
+    /// alone clears it).
+    pub fn grabbed(&mut self) {
+        use crate::keygrab::Grab;
+        let Some(news) = crate::keygrab::take() else { return };
+        appwin_redraw(self.hwnd);
+        let Some(cap) = &mut self.capture else { return };
+        match news {
+            Grab::Held(keys) => {
+                cap.held = keys;
+                cap.note = None;
+            }
+            Grab::Cancelled => self.capture = None,
+            Grab::Done(keys) => self.capture_keys(&keys),
+        }
+    }
+
+    /// Keys pressed and let go of in the waiting box: its shortcut, or why
+    /// not (and the box waits on).
+    fn capture_keys(&mut self, vks: &[u16]) {
         use crate::capture::keys;
         let Some(cap) = &mut self.capture else { return };
-        let mods = mods_held();
-        // Only modifiers so far: show them, and wait.
-        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
-            cap.mods = mods;
-            cap.note = None;
-            return;
-        }
-        if mods == 0 && vk == 0x1B {
-            self.capture = None;
-            return;
-        }
         let key = cap.key;
-        if mods == 0 && matches!(vk, 0x08 | 0x2E) {
+        let (mods, vk) = split_keys(vks);
+        if mods == 0 && matches!(vk, Some(0x08 | 0x2E)) {
             self.capture = None;
             self.set(key, "");
             return;
         }
-        let Some(text) = keys::text(mods & !keys::WIN, vk) else {
-            cap.mods = 0;
-            cap.note = Some(if keys::key_name(vk).is_some() {
-                "Add Ctrl, Alt or Shift to that key".into()
-            } else {
-                "That key can't be used; try an F key".into()
-            });
-            return;
+        let note = match vk {
+            None => Some("Add a key to that, like F9".to_string()),
+            Some(vk) => match keys::text(mods, vk) {
+                None if keys::key_name(vk).is_some() => Some("Add Ctrl, Alt or Shift to that key".to_string()),
+                None => Some("That key can't be used; try an F key".to_string()),
+                Some(text) => match KEYS.iter().find(|k| **k != key && keys::same(&self.vals.get(k), &text)) {
+                    Some(k) => {
+                        let what = ROWS.iter().find(|r| r.key == *k).map_or("", |r| r.title);
+                        Some(format!("{text} is {what}"))
+                    }
+                    None => {
+                        self.capture = None;
+                        self.taken = Some(Instant::now());
+                        self.set(key, &text);
+                        return;
+                    }
+                },
+            },
         };
-        let other = KEYS.iter().find(|k| **k != key && keys::same(&self.vals.get(k), &text));
-        if let Some(k) = other {
-            let what = ROWS.iter().find(|r| r.key == *k).map_or("", |r| r.title);
-            if let Some(cap) = &mut self.capture {
-                cap.mods = 0;
-                cap.note = Some(format!("{text} is {what}"));
-            }
-            return;
+        if let Some(cap) = &mut self.capture {
+            cap.held.clear();
+            cap.note = note;
         }
-        self.capture = None;
-        self.taken = Some(Instant::now());
-        self.set(key, &text);
+        crate::keygrab::start(self.hwnd);
     }
 
     // -------------------------------------------------------------- drawing --
@@ -1555,10 +1578,7 @@ impl View {
                 p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, rad, edge, width);
                 match waiting {
                     Some(c) => {
-                        let text = match c.mods {
-                            0 => "Press the keys\u{2026}".to_string(),
-                            m => format!("{}\u{2026}", crate::capture::keys::mods_text(m)),
-                        };
+                        let text = held_text(&c.held);
                         p.text(&text, &f.small, x + 10.0, y, w - 20.0, h, Align::Left, st.ink(0.75));
                     }
                     None if value.trim().is_empty() => {

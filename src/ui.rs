@@ -5297,7 +5297,9 @@ impl App {
             Change::Set(key, v) if key.starts_with("win_") => crate::winset::set(key, &v),
             // Run once this handler has returned: pickers and some buttons wait for an answer.
             Change::Action(key)
-                if key.starts_with("win_") || matches!(key, "update_branch" | "ducker_trigger" | "ducker_targets") =>
+                if key.starts_with("win_")
+                    || matches!(key, "update_branch" | "ducker_trigger" | "ducker_targets")
+                    || config::tablet_key_index(key).is_some() =>
             {
                 crate::winset::queue(key)
             }
@@ -5484,6 +5486,8 @@ impl App {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
             }
+            // A shortcut box's keys (see `keygrab`).
+            _ if m == crate::keygrab::message() => s.grabbed(),
             // A Bluetooth pairing's PIN, typed into the Bluetooth list.
             WM_CHAR if s.typing_pin() => {
                 s.pin_key(char::from_u32(wp.0 as u32), 0);

@@ -604,6 +604,12 @@ enum Ctl {
     Text {
         secret: bool,
     },
+    /// A shortcut: click it, then press the keys (see `keygrab`); nothing
+    /// is typed. With `mouse`, a tablet button's: a chevron at its end lists
+    /// right-click, middle-click, the eraser and nothing too.
+    Keys {
+        mouse: bool,
+    },
     /// Segmented buttons: (config value, label).
     Choice(&'static [(&'static str, &'static str)]),
     Button(&'static str),
@@ -2115,14 +2121,14 @@ fn rows(section: usize) -> Vec<Row> {
                 "",
                 Choice(&[("right", "Right-click"), ("middle", "Middle-click"), ("eraser", "Eraser"), ("keys", "Shortcut"), ("none", "Nothing")]),
             ),
-            row("tablet_lower_keys", "Its shortcut", "Keys it presses, held while the button is: ctrl+z, shift, f5\u{2026}", Text { secret: false }),
+            row("tablet_lower_keys", "Its shortcut", "Click the box, then press the keys. They're held while the button is.", Keys { mouse: false }),
             row(
                 "tablet_upper",
                 "Upper pen button",
                 "",
                 Choice(&[("right", "Right-click"), ("middle", "Middle-click"), ("eraser", "Eraser"), ("keys", "Shortcut"), ("none", "Nothing")]),
             ),
-            row("tablet_upper_keys", "Its shortcut", "Keys it presses, held while the button is: ctrl+z, shift, f5\u{2026}", Text { secret: false }),
+            row("tablet_upper_keys", "Its shortcut", "Click the box, then press the keys. They're held while the button is.", Keys { mouse: false }),
             row(
                 "tablet_hold_click",
                 "Press and hold to right-click",
@@ -2133,21 +2139,21 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "tablet_keys_note",
                 "The buttons on the tablet",
-                "Each a shortcut (ctrl+z, space, shift, f5\u{2026}, held while the button is), or right, middle, eraser or none. Press one to see which it is.",
+                "Click a box, then press the keys the button should press (held while the button is); its arrow has right-click, middle-click, the eraser and nothing. Press a button on the tablet to see which it is.",
                 Note,
             ),
-            row("tablet_key1", "Button 1", "", Text { secret: false }),
-            row("tablet_key2", "Button 2", "", Text { secret: false }),
-            row("tablet_key3", "Button 3", "", Text { secret: false }),
-            row("tablet_key4", "Button 4", "", Text { secret: false }),
-            row("tablet_key5", "Button 5", "", Text { secret: false }),
-            row("tablet_key6", "Button 6", "", Text { secret: false }),
-            row("tablet_key7", "Button 7", "", Text { secret: false }),
-            row("tablet_key8", "Button 8", "", Text { secret: false }),
-            row("tablet_key9", "Button 9", "", Text { secret: false }),
-            row("tablet_key10", "Button 10", "", Text { secret: false }),
-            row("tablet_key11", "Button 11", "", Text { secret: false }),
-            row("tablet_key12", "Button 12", "", Text { secret: false }),
+            row("tablet_key1", "Button 1", "", Keys { mouse: true }),
+            row("tablet_key2", "Button 2", "", Keys { mouse: true }),
+            row("tablet_key3", "Button 3", "", Keys { mouse: true }),
+            row("tablet_key4", "Button 4", "", Keys { mouse: true }),
+            row("tablet_key5", "Button 5", "", Keys { mouse: true }),
+            row("tablet_key6", "Button 6", "", Keys { mouse: true }),
+            row("tablet_key7", "Button 7", "", Keys { mouse: true }),
+            row("tablet_key8", "Button 8", "", Keys { mouse: true }),
+            row("tablet_key9", "Button 9", "", Keys { mouse: true }),
+            row("tablet_key10", "Button 10", "", Keys { mouse: true }),
+            row("tablet_key11", "Button 11", "", Keys { mouse: true }),
+            row("tablet_key12", "Button 12", "", Keys { mouse: true }),
         ],
         // Everything about the look, Cascade's and Windows', on one page: the
         // theme (the title and description show the one picked), its colours, the glass.
@@ -2993,7 +2999,7 @@ fn changed(r: &Row, value: &str) -> Option<String> {
             (Ok(a), Ok(b)) => (a - b).abs() > step / 2.0,
             _ => value != d,
         },
-        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } => value != d,
+        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } | Ctl::Keys { .. } => value != d,
         _ => false,
     };
     differs.then_some(d)
@@ -3134,6 +3140,65 @@ pub struct Settings {
     /// How far each page was scrolled when a page under it was opened (Back
     /// comes out to it there).
     scrolled: HashMap<usize, f32>,
+    /// The shortcut box that was clicked and is waiting for keys.
+    grab: Option<KeyBox>,
+}
+
+/// A shortcut box waiting for keys (see `keygrab`).
+struct KeyBox {
+    key: &'static str,
+    /// The keys held now, shown as they're pressed.
+    held: Vec<u16>,
+    /// Why the last keys weren't taken.
+    note: Option<String>,
+}
+
+/// The width of a tablet button box's arrow (its mouse actions).
+const KEYS_MENU_W: f32 = 34.0;
+
+/// A tablet button's mouse actions: (setting, as shown).
+const MOUSE_ACTIONS: [(&str, &str); 4] =
+    [("right", "Right-click"), ("middle", "Middle-click"), ("eraser", "Eraser"), ("none", "Nothing")];
+
+/// A shortcut box's value as keycaps ("Ctrl", "Shift", "Z"), or a mouse
+/// action's name as the one cap.
+fn key_caps(value: &str) -> Vec<String> {
+    let v = value.trim().to_ascii_lowercase();
+    let mouse = match v.as_str() {
+        "" | "none" | "nothing" => Some("Nothing"),
+        "right" | "right-click" | "right click" => Some("Right-click"),
+        "middle" | "middle-click" | "middle click" => Some("Middle-click"),
+        "eraser" => Some("Eraser"),
+        _ => None,
+    };
+    if let Some(m) = mouse {
+        return vec![m.to_string()];
+    }
+    match crate::tablet::keys(&v) {
+        Some(vks) => vks.iter().map(|&vk| cap_name(vk)).collect(),
+        // Not a shortcut it can read: as it's written.
+        None => vec![value.trim().to_string()],
+    }
+}
+
+/// A key as its cap shows it.
+fn cap_name(vk: u16) -> String {
+    match vk {
+        0x11 => "Ctrl".into(),
+        0x10 => "Shift".into(),
+        0x12 => "Alt".into(),
+        0x5B => "Win".into(),
+        0xBB => "=".into(),
+        0xBD => "-".into(),
+        _ => {
+            let t = crate::tablet::keys_text(&[vk]).unwrap_or_else(|| format!("#{vk}"));
+            let mut c = t.chars();
+            match c.next() {
+                Some(first) => first.to_uppercase().chain(c).collect(),
+                None => t,
+            }
+        }
+    }
 }
 
 /// The rows shown (see `shown`), their heights (descriptions wrap onto
@@ -3496,6 +3561,9 @@ impl Settings {
 
     /// Opens page `section`: it slides in, and the sidebar shows it.
     fn go_to(&mut self, section: usize) {
+        if self.grab.take().is_some() {
+            crate::keygrab::stop();
+        }
         if section != self.section {
             self.page_since = Instant::now();
             // Setup's steps come in from the side they're on.
@@ -4042,6 +4110,7 @@ impl Settings {
                 apply_closing: None,
                 flash: None,
                 scrolled: HashMap::new(),
+                grab: None,
             };
             s.apply_dpi(None);
             s.search_edit = CreateWindowExW(
@@ -4379,6 +4448,13 @@ impl Settings {
     /// A row's description as shown: live text for some rows, and for the
     /// weather location a note (with its colour and a tick or cross).
     fn desc(&self, r: &Row, get: &dyn Fn(&str) -> String, build: u32) -> (String, Color, Option<bool>) {
+        // A shortcut box waiting: what to do (or why the keys weren't taken).
+        if let Some(g) = self.grab.as_ref().filter(|g| g.key == r.key) {
+            return match &g.note {
+                Some(n) => (n.clone(), WARN, None),
+                None => ("Press the keys. Esc stops; Backspace sets it to nothing.".to_string(), theme::accent(), None),
+            };
+        }
         let picked =
             matches!(r.ctl, Ctl::Gallery).then(|| theme::THEMES.iter().find(|t| t.key == get(r.key))).flatten();
         let desc = if let Some(t) = picked {
@@ -4586,6 +4662,7 @@ impl Settings {
             Ctl::Toggle => (x1 - 40.0, y + (h - 20.0) / 2.0, 40.0, 20.0),
             Ctl::Slider { .. } => (x1 - 170.0, y + 14.0, 170.0, h - 28.0),
             Ctl::Text { .. } => (x1 - 250.0, y + (h - 30.0) / 2.0, 250.0, 30.0),
+            Ctl::Keys { .. } => (x1 - 250.0, y + (h - 32.0) / 2.0, 250.0, 32.0),
             Ctl::Choice(opts) => {
                 let w = opts.len() as f32 * self.seg_w(i);
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
@@ -4716,6 +4793,60 @@ impl Settings {
                 }
                 *loaded = now;
             }
+        }
+    }
+
+    /// The keys pressed into a shortcut box changed (`keygrab::message`):
+    /// the shortcut, once they're let go of.
+    pub fn grabbed(&mut self) -> Option<Change> {
+        use crate::keygrab::{Grab, BACKSPACE};
+        let news = crate::keygrab::take()?;
+        self.invalidate();
+        let g = self.grab.as_mut()?;
+        match news {
+            Grab::Held(keys) => {
+                g.held = keys;
+                g.note = None;
+                None
+            }
+            Grab::Cancelled => {
+                self.grab = None;
+                None
+            }
+            Grab::Done(keys) => {
+                let key = g.key;
+                let text =
+                    if keys == [BACKSPACE] { Some("none".to_string()) } else { crate::tablet::keys_text(&keys) };
+                match text {
+                    Some(t) => {
+                        self.grab = None;
+                        Some(Change::Set(key, t))
+                    }
+                    None => {
+                        g.held.clear();
+                        g.note = Some("A button can't press that key. Try another.".to_string());
+                        crate::keygrab::start(self.hwnd);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a shortcut box is waiting for keys.
+    pub fn grabbing(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    /// A tablet button's arrow was clicked: its mouse actions, to pick from
+    /// (run once the window's handler has returned: the menu waits).
+    pub fn pick_mouse_action(owner: HWND, key: &str) {
+        let now = crate::config::Config::load().get(key).trim().to_ascii_lowercase();
+        let names: Vec<String> = MOUSE_ACTIONS.iter().map(|(_, n)| n.to_string()).collect();
+        let current = MOUSE_ACTIONS.iter().position(|(v, _)| *v == now);
+        if let Some(i) = crate::winset::pick(owner, &names, current) {
+            crate::config::Config::set(key, MOUSE_ACTIONS[i].0);
+            crate::msg::post(crate::msg::RELOAD, 0, 0);
         }
     }
 
@@ -4942,6 +5073,12 @@ impl Settings {
     }
 
     pub fn on_down(&mut self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        // A shortcut box waiting for keys stops at any click (a second click on it too).
+        let waited = self.grab.take().map(|g| g.key);
+        if waited.is_some() {
+            crate::keygrab::stop();
+            self.invalidate();
+        }
         let hit = self.hit(x, y, get)?;
         self.pressed = Some(hit);
         match hit {
@@ -5132,6 +5269,27 @@ impl Settings {
                             self.pad.borrow_mut().clear();
                             self.invalidate();
                         }
+                        None
+                    }
+                    Ctl::Keys { mouse } => {
+                        let (cx, cy, cw, ch) = self.ctl_rect(i, &r.ctl);
+                        if mouse && x as f32 / self.k >= cx + cw - KEYS_MENU_W {
+                            // The arrow: the mouse actions drop down from the box.
+                            let k = self.k;
+                            let mut a = POINT { x: (cx * k) as i32, y: (cy * k) as i32 };
+                            let mut b = POINT { x: ((cx + cw) * k) as i32, y: ((cy + ch) * k) as i32 };
+                            unsafe {
+                                let _ = ClientToScreen(self.hwnd, &mut a);
+                                let _ = ClientToScreen(self.hwnd, &mut b);
+                            }
+                            crate::menu::set_anchor(RECT { left: a.x, top: a.y, right: b.x, bottom: b.y });
+                            return Some(Change::Action(r.key));
+                        }
+                        if waited != Some(r.key) {
+                            self.grab = Some(KeyBox { key: r.key, held: Vec::new(), note: None });
+                            crate::keygrab::start(self.hwnd);
+                        }
+                        self.invalidate();
                         None
                     }
                     // The list drops down from the control.
@@ -5530,6 +5688,42 @@ impl Settings {
             Ctl::Text { .. } => {
                 p.rrect(cx, cy, cwid, ch, 6.0, Color(0.17, 0.17, 0.17, 1.0));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.12), 1.0);
+            }
+            Ctl::Keys { mouse } => {
+                let waiting = self.grab.as_ref().filter(|g| g.key == r.key);
+                let lit = self.glow(Hit::Row(i));
+                p.rrect(cx, cy, cwid, ch, 6.0, Color::white(if waiting.is_some() { 0.09 } else { 0.05 + 0.03 * lit }));
+                let (edge, width) = if waiting.is_some() { (theme::accent(), 1.5) } else { (Color::white(0.12), 1.0) };
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, edge, width);
+                let end = if mouse { cx + cwid - KEYS_MENU_W } else { cx + cwid - 6.0 };
+                let caps: Vec<String> = match waiting {
+                    Some(g) => g.held.iter().map(|&vk| cap_name(vk)).collect(),
+                    None => key_caps(&get(r.key)),
+                };
+                if waiting.is_some() && caps.is_empty() {
+                    let c = Color::white(0.6);
+                    p.text("Press the keys\u{2026}", &f.small, cx + 12.0, cy, end - cx - 12.0, ch, Align::Left, c);
+                }
+                // Each key a cap, as Windows' own shortcut boxes show them.
+                let mut kx = cx + 7.0;
+                for cap in &caps {
+                    let kw = p.measure(cap, &f.small) + 16.0;
+                    if kx + kw > end {
+                        break;
+                    }
+                    p.rrect(kx, cy + 5.0, kw, ch - 10.0, 4.0, Color::white(0.10));
+                    p.stroke_rrect(kx + 0.5, cy + 5.5, kw - 1.0, ch - 11.0, 4.0, Color::white(0.14), 1.0);
+                    p.text(cap, &f.small, kx, cy + 5.0, kw, ch - 10.0, Align::Center, Color::white(0.92));
+                    kx += kw + 5.0;
+                }
+                if mouse {
+                    // The arrow: right-click, middle-click, the eraser or nothing.
+                    let ax = cx + cwid - KEYS_MENU_W;
+                    p.line(ax, cy + 7.0, ax, cy + ch - 7.0, Color::white(0.10), 1.0);
+                    let (vx, vy) = (ax + KEYS_MENU_W / 2.0, cy + ch / 2.0);
+                    p.line(vx - 4.0, vy - 2.0, vx, vy + 2.0, Color::white(0.6), 1.5);
+                    p.line(vx, vy + 2.0, vx + 4.0, vy - 2.0, Color::white(0.6), 1.5);
+                }
             }
             Ctl::Choice(opts) => {
                 let current = get(r.key);
@@ -7474,6 +7668,9 @@ impl Settings {
 
 impl Drop for Settings {
     fn drop(&mut self) {
+        if self.grab.is_some() {
+            crate::keygrab::stop();
+        }
         unsafe {
             if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());

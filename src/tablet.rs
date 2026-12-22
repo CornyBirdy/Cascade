@@ -144,60 +144,97 @@ impl Button {
     }
 }
 
+/// Keys by name: (the name written, virtual key, other spellings read).
+const KEY_NAMES: &[(&str, u16, &[&str])] = &[
+    ("ctrl", 0x11, &["control"]),
+    ("shift", 0x10, &[]),
+    ("alt", 0x12, &[]),
+    ("win", 0x5B, &["windows"]),
+    ("space", 0x20, &[]),
+    ("tab", 0x09, &[]),
+    ("enter", 0x0D, &["return"]),
+    ("esc", 0x1B, &["escape"]),
+    ("backspace", 0x08, &[]),
+    ("delete", 0x2E, &["del"]),
+    ("insert", 0x2D, &["ins"]),
+    ("home", 0x24, &[]),
+    ("end", 0x23, &[]),
+    ("pageup", 0x21, &["pgup"]),
+    ("pagedown", 0x22, &["pgdn"]),
+    ("left", 0x25, &[]),
+    ("up", 0x26, &[]),
+    ("right", 0x27, &[]),
+    ("down", 0x28, &[]),
+    ("plus", 0xBB, &["="]),
+    ("minus", 0xBD, &["-"]),
+    ("[", 0xDB, &[]),
+    ("]", 0xDD, &[]),
+    (",", 0xBC, &[]),
+    (".", 0xBE, &[]),
+    ("/", 0xBF, &[]),
+    (";", 0xBA, &[]),
+    ("'", 0xDE, &[]),
+    ("`", 0xC0, &[]),
+    ("\\", 0xDC, &[]),
+    ("capslock", 0x14, &[]),
+    ("printscreen", 0x2C, &["prtsc"]),
+    ("pause", 0x13, &[]),
+    ("multiply", 0x6A, &[]),
+    ("add", 0x6B, &[]),
+    ("subtract", 0x6D, &[]),
+    ("decimal", 0x6E, &[]),
+    ("divide", 0x6F, &[]),
+];
+
 /// A shortcut as virtual-key codes: "ctrl+shift+z", "f5", "space", "[".
-/// None if a part isn't a key it knows.
+/// Parts may be split by spaces too ("ctrl z"). None if a part isn't a key it knows.
 pub fn keys(text: &str) -> Option<Vec<u16>> {
     let mut out = Vec::new();
-    for part in text.split('+').map(|p| p.trim().to_ascii_lowercase()) {
-        if part.is_empty() {
+    for chunk in text.split('+') {
+        if chunk.trim().is_empty() {
             // "ctrl++": the + key itself.
             out.push(0xBB);
             continue;
         }
-        let vk: u16 = match part.as_str() {
-            "ctrl" | "control" => 0x11,
-            "shift" => 0x10,
-            "alt" => 0x12,
-            "win" | "windows" => 0x5B,
-            "space" => 0x20,
-            "tab" => 0x09,
-            "enter" | "return" => 0x0D,
-            "esc" | "escape" => 0x1B,
-            "backspace" => 0x08,
-            "delete" | "del" => 0x2E,
-            "insert" | "ins" => 0x2D,
-            "home" => 0x24,
-            "end" => 0x23,
-            "pageup" | "pgup" => 0x21,
-            "pagedown" | "pgdn" => 0x22,
-            "left" => 0x25,
-            "up" => 0x26,
-            "right" => 0x27,
-            "down" => 0x28,
-            "plus" | "=" => 0xBB,
-            "minus" | "-" => 0xBD,
-            "[" => 0xDB,
-            "]" => 0xDD,
-            "," => 0xBC,
-            "." => 0xBE,
-            "/" => 0xBF,
-            ";" => 0xBA,
-            "'" => 0xDE,
-            "`" => 0xC0,
-            "\\" => 0xDC,
-            p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => p.as_bytes()[0].to_ascii_uppercase() as u16,
-            p if p.starts_with('f') && p.len() <= 3 => {
-                let n: u16 = p[1..].parse().ok()?;
-                if !(1..=24).contains(&n) {
-                    return None;
-                }
-                0x70 + n - 1
-            }
-            _ => return None,
-        };
-        out.push(vk);
+        for part in chunk.split_whitespace().map(str::to_ascii_lowercase) {
+            out.push(key_vk(&part)?);
+        }
     }
     Some(out)
+}
+
+fn key_vk(p: &str) -> Option<u16> {
+    if let Some(&(_, vk, _)) = KEY_NAMES.iter().find(|(n, _, other)| *n == p || other.contains(&p)) {
+        return Some(vk);
+    }
+    let b = p.as_bytes();
+    if b.len() == 1 && b[0].is_ascii_alphanumeric() {
+        return Some(b[0].to_ascii_uppercase() as u16);
+    }
+    if let Some(n) = p.strip_prefix("num").and_then(|n| n.parse::<u16>().ok()) {
+        return (n <= 9).then_some(0x60 + n);
+    }
+    let n: u16 = p.strip_prefix('f')?.parse().ok()?;
+    (1..=24).contains(&n).then_some(0x70 + n - 1)
+}
+
+fn key_name(vk: u16) -> Option<String> {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_ascii_lowercase().to_string()),
+        0x60..=0x69 => Some(format!("num{}", vk - 0x60)),
+        0x70..=0x87 => Some(format!("f{}", vk - 0x6F)),
+        _ => KEY_NAMES.iter().find(|&&(_, v, _)| v == vk).map(|(n, _, _)| n.to_string()),
+    }
+}
+
+/// Keys pressed (as `keygrab` gives them) as a tablet button's setting,
+/// "ctrl+shift+z"; None if one isn't a key a button can press.
+pub fn keys_text(vks: &[u16]) -> Option<String> {
+    if vks.is_empty() {
+        return None;
+    }
+    let names = vks.iter().map(|&vk| key_name(vk)).collect::<Option<Vec<_>>>()?;
+    Some(names.join("+"))
 }
 
 /// Presses (or lets go of) keys, as one batch.
@@ -1066,6 +1103,19 @@ mod tests {
         assert_eq!(keys("f5"), Some(vec![0x74]));
         assert_eq!(keys("ctrl+plus"), Some(vec![0x11, 0xBB]));
         assert_eq!(keys("ctrl+nope"), None);
+        // Typed with a space rather than a +.
+        assert_eq!(keys("ctrl z"), Some(vec![0x11, b'Z' as u16]));
+        assert_eq!(keys("ctrl + shift z"), Some(vec![0x11, 0x10, b'Z' as u16]));
+        // Keys pressed into a box are written back as they're read.
+        assert_eq!(keys_text(&[0x11, 0x10, b'Z' as u16]).as_deref(), Some("ctrl+shift+z"));
+        assert_eq!(keys_text(&[0x11, 0xBB]).as_deref(), Some("ctrl+plus"));
+        assert_eq!(keys_text(&[0x12]).as_deref(), Some("alt"));
+        assert_eq!(keys_text(&[0xFF]), None);
+        for vk in 0x08..=0xDE {
+            if let Some(t) = keys_text(&[0x11, vk]) {
+                assert_eq!(keys(&t), Some(vec![0x11, vk]), "{t}");
+            }
+        }
         assert_eq!(Button::from_text("Right"), Button::Right);
         assert_eq!(Button::from_text(""), Button::Nothing);
         assert_eq!(Button::from_text("space"), Button::Keys(vec![0x20]));
