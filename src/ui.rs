@@ -2822,16 +2822,23 @@ impl App {
         self.cfg.clips.on && self.capture.active()
     }
 
+    /// Music, the focus timer or an event coming up, for the resting notch
+    /// (Live activity, which can be off).
+    fn others_live(&self) -> bool {
+        self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some())
+    }
+
     /// Something for the resting notch to show: music, the focus timer, an
-    /// event coming up, or clips recording.
+    /// event coming up, or clips recording. The recording shows whatever
+    /// Live activity says: it's how you know you're being recorded.
     fn live_any(&self) -> bool {
-        self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some() || self.rec_live())
+        self.others_live() || self.rec_live()
     }
 
     /// Whether the resting notch shows the recording on its own: nothing
     /// else is live (else it's a dot in the corner).
     fn rec_alone(&self) -> bool {
-        self.rec_live() && !self.playing() && !self.pomo.running() && self.countdown().is_none()
+        self.rec_live() && !self.others_live()
     }
 
     /// How long the record key's recording has gone, as "1:05" or "1:02:03".
@@ -2997,6 +3004,7 @@ impl App {
         self.notch_bars = self.shown
             && playing
             && match self.view {
+                View::Live if self.rec_alone() => false,
                 View::Live if self.flat_rest() => self.cfg.lip_visualizer,
                 View::Live => self.cfg.visualizer,
                 View::Expanded => self.mode == Mode::Media && self.cfg.visualizer,
@@ -7736,7 +7744,21 @@ impl App {
         let ox = self.origin;
         let th = self.cfg.idle_height;
         let tw = self.content_w;
-        if self.playing() {
+        if self.rec_alone() {
+            // Clips recording, alone: the red dot, and what it's recording
+            // or how long the recording has gone.
+            let cy = th / 2.0;
+            let red = self.rec_red(alpha);
+            if self.capture.manual() {
+                p.stroke_circle(ox + 22.0, cy, 8.0, red, 1.6);
+                p.circle(ox + 22.0, cy, 4.5, red);
+            } else {
+                p.circle(ox + 22.0, cy, 5.5, red);
+            }
+            let text = self.rec_time().unwrap_or_else(|| "Clips".into());
+            let fonts = &self.gfx.fonts;
+            p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
+        } else if self.playing() {
             let s = (th - 10.0).max(10.0);
             self.draw_art(p, ox + 12.0, (th - s) / 2.0, s, alpha);
             let (bar, gap) = (3.0, 2.2);
@@ -7759,20 +7781,6 @@ impl App {
                 Color::white(0.95 * alpha),
             );
             p.text(&left, &fonts.num, ox + tw - 60.0, 0.0, 48.0, th, Align::Right, Color::white(0.7 * alpha));
-        } else if !self.pomo.running() {
-            // Clips recording, alone: the red dot, and what it's recording
-            // or how long the recording has gone.
-            let cy = th / 2.0;
-            let red = self.rec_red(alpha);
-            if self.capture.manual() {
-                p.stroke_circle(ox + 22.0, cy, 8.0, red, 1.6);
-                p.circle(ox + 22.0, cy, 4.5, red);
-            } else {
-                p.circle(ox + 22.0, cy, 5.5, red);
-            }
-            let text = self.rec_time().unwrap_or_else(|| "Clips".into());
-            let fonts = &self.gfx.fonts;
-            p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
         } else {
             let c = if self.pomo.focus { theme::accent() } else { GREEN };
             let (cx, cy, r) = (ox + 22.0, th / 2.0, (th / 2.0 - 6.0).max(5.0));
@@ -7812,7 +7820,10 @@ impl App {
             let (x, y, w, h) = edge.rect(base, a + inset, v, l, t);
             p.rrect(x, y, w, h, t / 2.0, c);
         };
-        if self.playing() && self.cfg.lip_visualizer {
+        if self.rec_alone() {
+            // Clips recording, alone: a red line (blinking while by hand).
+            line(lw, self.rec_red(0.9 * alpha));
+        } else if self.playing() && self.cfg.lip_visualizer {
             // Solid lines reaching out from the middle with the music, over a
             // faint one the whole length: the whole mix, and the bass on top.
             let c = self.accent();
@@ -7836,9 +7847,6 @@ impl App {
             if done > 0.5 {
                 line(done.max(t), theme::accent().alpha(alpha));
             }
-        } else if !self.pomo.running() {
-            // Clips recording, alone: a red line (blinking while by hand).
-            line(lw, self.rec_red(0.9 * alpha));
         } else {
             let c = if self.pomo.focus { theme::accent() } else { GREEN };
             line(lw, Color::white(0.14 * alpha));

@@ -27,6 +27,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod mix;
 mod share;
 mod shots;
 
@@ -444,6 +445,12 @@ struct Clips {
     volume: f32,
     muted: bool,
     keep: Vec<bool>,
+    /// The Mix made again without the tracks left out (the clip it's of,
+    /// and the scratch file), which remake is wanted, and whether one's
+    /// being made (see `mix`).
+    mixed: Option<(PathBuf, PathBuf)>,
+    mix_gen: u64,
+    mixing: bool,
     /// How fast it plays (see `SPEEDS`), and when the player is next asked
     /// whether it took the speed (it can say no, and says so without a word).
     speed: f32,
@@ -750,7 +757,8 @@ impl Clips {
         } else {
             format!("{} \u{2014} Clips", clip.name())
         };
-        let opened = Video::open(self.hwnd, self.video, &path, at, self.listen);
+        let file = self.heard_file(&path);
+        let opened = Video::open(self.hwnd, self.video, &file, at, self.listen);
         if self.start(opened) {
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
@@ -786,7 +794,8 @@ impl Clips {
         let Some((path, start)) = self.pieces.get(self.piece).cloned() else { return };
         let (was, at) = (self.playing, (self.pos - start).max(0.0));
         self.player = None;
-        let opened = Video::open_old(self.video, &path, at, self.listen);
+        let file = self.heard_file(&path);
+        let opened = Video::open_old(self.video, &file, at, self.listen);
         if self.start(opened) && !was {
             self.toggle();
         }
@@ -794,6 +803,7 @@ impl Clips {
     }
 
     fn edit(&mut self, clip: Clip) {
+        self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
         self.listen = 0;
         self.keep = vec![true; clip.side.audio_tracks.len()];
@@ -884,6 +894,9 @@ impl Clips {
             modified: last.as_ref().map_or(std::time::UNIX_EPOCH, |g| g.wall(g.at)),
             bytes: segs.iter().map(|g| g.sess.bytes()).sum(),
         });
+        if self.tl.is_none() {
+            self.forget_mix();
+        }
         self.tl = Some(segs);
         self.listen = 0;
         self.keep = vec![true];
@@ -924,6 +937,7 @@ impl Clips {
     }
 
     fn close_editor(&mut self) {
+        self.forget_mix();
         self.unload();
         self.share.open = false;
         self.share.typing = None;
@@ -1051,20 +1065,29 @@ impl Clips {
 
     /// Keeps sound track `i` in a saved or cut clip, or leaves it out.
     fn toggle_keep(&mut self, i: usize) {
-        // A timeline's one track (the Mix) is always kept.
-        if self.tl.is_some() {
+        // A timeline's one track (the Mix) is always kept, and so is a
+        // clip's Mix: it's what's heard of the others.
+        let names = self.track_names();
+        if self.tl.is_some() || mix::is_mix(&names, i) {
             return;
         }
-        let names = self.track_names();
         if self.keep.len() != names.len() {
             self.keep = vec![true; names.len()];
         }
         if let Some(k) = self.keep.get_mut(i) {
             *k = !*k;
-            let what = if *k { "kept" } else { "left out" };
-            let mix =
-                if !*k && crate::clips::remix(&names, &self.keep) { " (the Mix is made again without it)" } else { "" };
-            self.say(format!("{} {what} when saving{mix}", names[i]));
+            let kept = *k;
+            self.remix_heard();
+            let mix = mix::is_mix(&names, 0);
+            self.say(match (kept, mix) {
+                (false, true) => {
+                    format!("{} left out of the Mix and saved clips (making the Mix without it\u{2026})", names[i])
+                }
+                (false, false) => format!("{} left out when saving", names[i]),
+                (true, _) if self.keep.iter().all(|k| *k) => format!("{} back in: every track is in", names[i]),
+                (true, true) => format!("{} back in the Mix (making it again\u{2026})", names[i]),
+                (true, false) => format!("{} kept when saving", names[i]),
+            });
         }
     }
 
@@ -1086,9 +1109,11 @@ impl Clips {
         // A timeline's one track (the Mix) is always kept.
         if self.tl.is_none() && names.len() > 1 {
             entries.push(Entry::Separator);
-            entries.push(Entry::Header("Keep when saving or cutting".into()));
+            entries.push(Entry::Header("In the Mix and saved clips".into()));
             for (i, n) in names.iter().enumerate() {
-                entries.push(check(KEEP + i, n.as_str(), self.keep[i]));
+                if !mix::is_mix(&names, i) {
+                    entries.push(check(KEEP + i, n.as_str(), self.keep[i]));
+                }
             }
             if self.keep.iter().any(|k| !*k) {
                 entries.push(item(KEEP + 99, "Keep them all"));
@@ -1099,7 +1124,8 @@ impl Clips {
             0 => {}
             p if p >= KEEP + 99 => {
                 self.keep.iter_mut().for_each(|k| *k = true);
-                self.say("Every sound track is kept");
+                self.remix_heard();
+                self.say("Every sound track is in");
             }
             p if p >= KEEP => self.toggle_keep(p - KEEP),
             p if p >= HEAR => self.hear(p - HEAR),
@@ -1317,10 +1343,13 @@ impl Clips {
                 self.asked.remove(&path);
                 self.loaded.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
                 if in_place {
-                    // The cut clip, opened again from its start.
+                    // The cut clip, opened again from its start (with the
+                    // tracks it kept, all of them in the Mix it now has).
+                    self.forget_mix();
                     if let Some(c) = &mut self.open {
                         c.side = Side::load(&path).unwrap_or_default();
                     }
+                    self.keep = vec![true; self.track_names().len()];
                     self.len = len;
                     self.sel = (0.0, None);
                     self.load(0.0);
@@ -1911,7 +1940,8 @@ impl Clips {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
                     let out = self.keep.iter().filter(|k| !**k).count();
                     if out > 0 && self.editing {
-                        sub = format!("{sub}, {out} left out when saving");
+                        let mixing = if self.mixing { ", making the Mix\u{2026}" } else { "" };
+                        sub = format!("{sub}, {out} left out{mixing}");
                     }
                     if let Some(n) = clip.side.audio_tracks.get(self.listen).filter(|_| self.listen > 0) {
                         sub = format!("{sub} \u{00B7} hearing {n}");
@@ -2237,8 +2267,13 @@ impl Clips {
         let right = sound_x + sound_w - 4.0;
         let mut x = sound_x + 12.0 + 48.0;
         let timeline = self.tl.is_some();
-        let widths: Vec<f32> =
-            names.iter().map(|n| p.measure(n, &f.small) + if timeline { 48.0 } else { 64.0 }).collect();
+        // The Mix has no tick: it's what's heard of the others.
+        let fixed = |i: usize| timeline || mix::is_mix(&names, i);
+        let widths: Vec<f32> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| p.measure(n, &f.small) + if fixed(i) { 48.0 } else { 64.0 })
+            .collect();
         for (i, n) in names.iter().enumerate() {
             let cw = widths[i];
             // Room for this one, and the "+N" chip if more come after it.
@@ -2253,13 +2288,15 @@ impl Clips {
                 kit.button(p, f, x, cy - 16.0, 48.0, 32.0, &label, None, Look::Soft, TRACK_MORE);
                 break;
             }
-            self.track_chip(p, f, kit, x, cy - 16.0, cw, n, i, timeline);
+            self.track_chip(p, f, kit, x, cy - 16.0, cw, n, i, fixed(i));
             x += cw + 8.0;
         }
     }
 
-    /// A sound track's chip: its speaker (lit while it's the one heard), its
-    /// name, and a tick while it's kept (left out: faded, struck through).
+    /// A sound track's chip: its speaker (lit while it's the one heard: that
+    /// track alone), its name, and a tick while it's in (left out: faded,
+    /// struck through, and gone from the Mix you hear and from saved clips).
+    /// `fixed`: no tick (the Mix, which is what's heard of the others).
     #[allow(clippy::too_many_arguments)]
     fn track_chip(
         &mut self,
@@ -2816,6 +2853,10 @@ impl App for Clips {
                 let done = unsafe { Box::from_raw(lp.0 as *mut Done) };
                 self.cut_done(*done);
             }
+            mix::MIX_DONE => {
+                let done = unsafe { Box::from_raw(lp.0 as *mut mix::Mixed) };
+                self.mix_done(*done);
+            }
             shots::SHOT_LOADED => self.shot_loaded(),
             m if self.share_message(m, lp) => {}
             OPEN_SETTINGS => {
@@ -2833,6 +2874,7 @@ impl App for Clips {
             s.close();
         }
         self.share.stop();
+        self.forget_mix();
         self.unload();
         true
     }
@@ -2946,6 +2988,9 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             volume: 1.0,
             muted: false,
             keep: Vec::new(),
+            mixed: None,
+            mix_gen: 0,
+            mixing: false,
             speed: 1.0,
             speed_check: None,
             vol_drag: false,
@@ -2960,6 +3005,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             shot: None,
             shot_key: s.shot_key.clone(),
         };
+        mix::sweep();
         app.refresh();
         if let Some(key) = settings {
             app.open_settings(key.as_deref());
