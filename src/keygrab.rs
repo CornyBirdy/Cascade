@@ -126,11 +126,6 @@ pub fn message() -> u32 {
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("CascadeKeyGrab")) })
 }
 
-/// Whether keys are being read for a box now.
-pub fn active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
-}
-
 /// What happened since last asked (the latest only: a box shows what's held now).
 pub fn take() -> Option<Grab> {
     RUN.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|r| r.news.take())
