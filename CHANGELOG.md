@@ -4,6 +4,15 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-22
+
+**Changed**
+- **Shortcut boxes take the keys you press** (untested on Windows): in Settings (tablet and pen buttons) and in Clips' shortcuts, click a box and press the combination instead of typing it. **Esc** cancels and **Backspace** clears. Win, Alt, F10 and Cascade's own hotkeys are caught too.
+- **Press a tablet button to pick it** (untested on Windows): on the Tablet buttons page, pressing a button on the tablet scrolls to its row and waits for the keys, without running its current shortcut.
+
+**Fixed**
+- **Tablet buttons** (untested on Windows): pressing the same button twice in a row counts both times and no longer leaves its keys held down, the lower buttons on a 10moon T605 now work, and `ctrl z` typed with a space is read.
+
 ## 2026-12-21
 
 **Added**
