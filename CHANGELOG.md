@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-22
+
+**Added**
+- **Pen smoothing in Paint** (untested on Windows): with a drawing tablet or pen plugged in (one Cascade's own tablet driver has connected, or a pen Windows knows, like a Wacom or a pen screen), Paint's ribbon gets a **Pen** group. **Smooth** turns pen smoothing on for the Pencil, Brush and Eraser, and the arrow beside it opens its settings: the **Style**, either **Smooth** (evens out a shaky line, which trails the pen a little and eases in after it) or **Rope** (the line only moves once the pen pulls it, like a string, so small wobbles never reach it), the **Strength** (1 to 100; for Rope it says how long the string is), **Finish the line at the pen when it lifts**, **Show where the line is pulled from** (a thin line from the pen to where the stroke is), and **Smooth the mouse too**. Smoothing feels the same at any zoom and on fast or slow tablets. The settings are remembered (`paint_smooth*` in Cascade's config), and the status line says when it's on. Mouse strokes aren't smoothed unless you ask: Paint tells the pen from the mouse by the marks Windows (and Cascade's driver, in mouse mode too) put on pen input.
+
 ## 2026-12-21
 
 **Added**
