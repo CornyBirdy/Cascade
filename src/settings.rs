@@ -2139,7 +2139,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "tablet_keys_note",
                 "The buttons on the tablet",
-                "Click a box, then press the keys the button should press (held while the button is); its arrow has right-click, middle-click, the eraser and nothing. Press a button on the tablet to see which it is.",
+                "Press a button on the tablet (or click a box), then the keys it should press: they're held while the button is. The arrow has right-click, middle-click, the eraser and nothing.",
                 Note,
             ),
             row("tablet_key1", "Button 1", "", Keys { mouse: true }),
@@ -3034,6 +3034,8 @@ pub struct Settings {
     pad: RefCell<Vec<Vec<(f32, f32, f32)>>>,
     pad_down: bool,
     pen_seq: u64,
+    /// The tablet's own buttons held when last looked (see `follow_buttons`).
+    tablet_held: u16,
     /// The trigger app's level for the Auto ducker's slider: the meter, the
     /// level shown (dB, quick up and slow down; None: no app chosen), when it
     /// was last read, and the apps it watches (and when they were last read).
@@ -3918,10 +3920,14 @@ impl Settings {
             || self.flash.is_some()
             || growing;
         self.moving.set(busy);
-        // With the pen's settings showing, the pen is followed (redrawn only as it moves).
+        // With the pen's settings (or the tablet's buttons) showing, the pen
+        // is followed (redrawn only as it moves).
         let watching = {
             let fit = self.fit.borrow();
-            fit.section == Some(self.section) && fit.rows.iter().any(|r| matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad))
+            fit.section == Some(self.section)
+                && fit.rows.iter().any(|r| {
+                    matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad) || crate::config::tablet_key_index(r.key).is_some()
+                })
         };
         let mut pen_moved = false;
         if watching {
@@ -3929,6 +3935,7 @@ impl Settings {
             if live.seq != self.pen_seq {
                 self.pen_seq = live.seq;
                 self.follow_pen(&live);
+                self.follow_buttons(live.buttons);
                 pen_moved = true;
             }
         }
@@ -3994,6 +4001,29 @@ impl Settings {
     }
 
     /// The pen's latest reading: it draws on the test pad while it touches inside it.
+    /// The tablet's own buttons held now: one just pressed, with its row in
+    /// view, is the one set: its row is shown and lit, and its box waits for
+    /// the keys (so there's no working out which number a button is).
+    fn follow_buttons(&mut self, held: u16) {
+        let pressed = held & !self.tablet_held;
+        self.tablet_held = held;
+        let in_front = unsafe { GetForegroundWindow() } == self.hwnd;
+        if pressed == 0 || !in_front || self.grab.is_some() {
+            return;
+        }
+        let rows = self.rows();
+        let found = rows.iter().enumerate().find(|(_, r)| {
+            crate::config::tablet_key_index(r.key).is_some_and(|b| pressed & (1 << b) != 0)
+                && matches!(r.ctl, Ctl::Keys { .. })
+        });
+        let Some((i, r)) = found else { return };
+        self.scroll_to = (self.offset(i) - 16.0).clamp(0.0, self.max_scroll());
+        self.flash = Some((r.key, Instant::now()));
+        self.grab = Some(KeyBox { key: r.key, held: Vec::new(), note: None });
+        crate::keygrab::start(self.hwnd);
+        self.invalidate();
+    }
+
     fn follow_pen(&mut self, live: &crate::tablet::Live) {
         let rows = self.rows();
         let Some(i) = rows.iter().position(|r| matches!(r.ctl, Ctl::PenPad)) else { return };
@@ -4058,6 +4088,7 @@ impl Settings {
                 pad: RefCell::default(),
                 pad_down: false,
                 pen_seq: 0,
+                tablet_held: 0,
                 duck_meter: crate::ducker::Meter::default(),
                 duck_db: None,
                 duck_read: Instant::now(),
@@ -4831,11 +4862,6 @@ impl Settings {
                 }
             }
         }
-    }
-
-    /// Whether a shortcut box is waiting for keys.
-    pub fn grabbing(&self) -> bool {
-        self.grab.is_some()
     }
 
     /// A tablet button's arrow was clicked: its mouse actions, to pick from
