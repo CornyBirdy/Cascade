@@ -610,11 +610,20 @@ pub fn curve(level: f32, tip: f32, full: f32, firmness: f32) -> f32 {
 
 /// A report of the tablet's own buttons (as OpenTabletDriver reads the
 /// 10moon's): which are held, bit n for button n + 1. None for other reports.
+///
+/// While a button's held, every report says so; the first that doesn't (a
+/// pen report, or the same report with byte 11 back at 0xFF, which is how a
+/// button's let go of with the pen away) means none is: Some(0). Without
+/// that, a release was never seen, so the same button pressed again counted
+/// for nothing and its shortcut's keys stayed down.
 fn parse_buttons(m: &Model, r: &[u8]) -> Option<u16> {
     match m.format {
         Format::TenMoon => {
-            if r.len() < 13 || r[11] == 0xFF {
+            if r.len() < 13 {
                 return None;
+            }
+            if r[11] == 0xFF {
+                return Some(0);
             }
             let (code, bits) = (r[12], r[11]);
             let held = |b: u8| code == 0x33 && bits & (1 << b) == 0;
@@ -700,6 +709,21 @@ fn place(m: &Model, s: &Setup, pen: &Pen) -> POINT {
     POINT { x: area.left + (u * (sw - 1.0)).round() as i32, y: area.top + (v * (sh - 1.0)).round() as i32 }
 }
 
+/// Until when the tablet's own buttons only show which they are (Settings
+/// has their page in front: pressing one picks its box there), their
+/// shortcuts held back.
+static QUIET_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Holds the tablet's buttons' shortcuts back for a moment; called over and
+/// over while Settings shows them, so it lapses on its own once it doesn't.
+pub fn quiet_buttons() {
+    *QUIET_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_millis(600));
+}
+
+fn buttons_quiet() -> bool {
+    QUIET_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t)
+}
+
 /// Where the pen was last, for the transitions Windows wants.
 #[derive(Default)]
 struct Out {
@@ -714,6 +738,9 @@ struct Out {
     /// of them is holding the eraser on.
     aux: u16,
     aux_eraser: bool,
+    /// The buttons whose press was acted on (so their release is too): one
+    /// pressed while Settings shows the buttons isn't.
+    aux_acted: u16,
 }
 
 impl Out {
@@ -723,11 +750,25 @@ impl Out {
         if changed == 0 {
             return;
         }
+        let quiet = buttons_quiet();
         for i in 0..12 {
-            if changed & (1 << i) == 0 {
+            let bit = 1 << i;
+            if changed & bit == 0 {
                 continue;
             }
-            let pressed = down & (1 << i) != 0;
+            let pressed = down & bit != 0;
+            if pressed && quiet {
+                crate::config::log(&format!("tablet: button {} pressed (Settings shows the buttons: nothing done)", i + 1));
+                continue;
+            }
+            if !pressed && self.aux_acted & bit == 0 {
+                continue;
+            }
+            if pressed {
+                self.aux_acted |= bit;
+            } else {
+                self.aux_acted &= !bit;
+            }
             match s.keys.get(i) {
                 Some(Button::Eraser) => self.aux_eraser = pressed,
                 Some(b) => button(b, pressed, None),
@@ -1014,11 +1055,12 @@ fn read(m: &'static Model, h: HANDLE) {
         };
         match rx.recv_timeout(Duration::from_millis(60)) {
             Ok(Some(r)) => {
+                if let Some(down) = parse_buttons(m, &r) {
+                    out.buttons(&s, down);
+                }
                 if let Some(pen) = parse(m, &r) {
                     last = Instant::now();
                     out.send(m, &s, Some(pen));
-                } else if let Some(down) = parse_buttons(m, &r) {
-                    out.buttons(&s, down);
                 }
             }
             Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1127,8 +1169,11 @@ mod tests {
         assert_eq!(parse_buttons(m, &r), Some(1));
         r[12] = 0x33;
         assert_eq!(parse_buttons(m, &r), Some(1 << 9));
+        // Let go of: the same report with byte 11 back at 0xFF (as the
+        // 10moon sends it with the pen away), or any pen report.
         r[11] = 0xFF;
-        assert_eq!(parse_buttons(m, &r), None);
+        assert_eq!(parse_buttons(m, &r), Some(0));
+        assert_eq!(parse_buttons(m, &r[..12]), None);
     }
 
     #[test]

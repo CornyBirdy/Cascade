@@ -3938,6 +3938,12 @@ impl Settings {
                 self.follow_buttons(live.buttons);
                 pen_moved = true;
             }
+            // With the tablet's buttons showing (and Settings in front), a
+            // press only picks its box: its shortcut isn't run.
+            let buttons_page = self.fit.borrow().rows.iter().any(|r| crate::config::tablet_key_index(r.key).is_some());
+            if buttons_page && unsafe { GetForegroundWindow() } == self.hwnd {
+                crate::tablet::quiet_buttons();
+            }
         }
         // With the Auto ducker's cutoff in view, the trigger app's level is followed.
         let listening = self.listen_ducker(dt);
