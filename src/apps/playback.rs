@@ -1,0 +1,569 @@
+//! Plays a video file into a child window, for Clips: Windows' Media Engine
+//! (what Films & TV plays with: decoded on the graphics card through
+//! Direct3D 11, the sound track picked for certain), or MFPlay if the Media
+//! Engine can't start or can't play the file.
+//!
+//! Why not MFPlay alone: Clips' files hold several sound tracks (the Mix,
+//! then each app), all marked "default". MFPlay played them silent, and it
+//! decodes through the old Direct3D 9 path, which showed 60 fps clips at
+//! about 30.
+//!
+//! The Media Engine opens a file in the background: what it has to say
+//! (metadata loaded, an error, the end) comes to the app's window as
+//! `ENGINE_EVENT` (wparam: the event, lparam: which player said it), and the
+//! app hands it to `Video::event`.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+
+use windows::core::{implement, Interface, BSTR, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantToGUID, PROPVARIANT};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// The Media Engine's news, posted to the app's window.
+pub const ENGINE_EVENT: u32 = WM_APP + 40;
+
+/// The window the Media Engine draws into now (0: none). Its window
+/// procedure mustn't paint over it.
+static ENGINE_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Each player made gets a number, so news from one already let go is ignored.
+static MADE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the Media Engine draws in `hwnd` (its window procedure should
+/// only validate WM_PAINT, never fill it).
+pub fn engine_draws(hwnd: HWND) -> bool {
+    ENGINE_WINDOW.load(Ordering::Acquire) == hwnd.0 as isize
+}
+
+#[implement(IMFMediaEngineNotify)]
+struct Notify {
+    to: isize,
+    id: u32,
+}
+
+impl IMFMediaEngineNotify_Impl for Notify_Impl {
+    fn EventNotify(&self, event: u32, _: usize, _: u32) -> windows::core::Result<()> {
+        // From one of the engine's own threads: the window's thread acts on it.
+        let worth = [
+            MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+            MF_MEDIA_ENGINE_EVENT_ERROR,
+            MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+        ];
+        if worth.iter().any(|e| e.0 as u32 == event) {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(self.to as _)),
+                    ENGINE_EVENT,
+                    WPARAM(event as usize),
+                    LPARAM(self.id as isize),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Windows' older player's news: a failure that comes only as an event goes to the log.
+#[implement(IMFPMediaPlayerCallback)]
+struct PlayerNews;
+
+impl IMFPMediaPlayerCallback_Impl for PlayerNews_Impl {
+    fn OnMediaPlayerEvent(&self, ev: *const MFP_EVENT_HEADER) {
+        let Some(ev) = (unsafe { ev.as_ref() }) else { return };
+        if ev.eEventType == MFP_EVENT_TYPE_ERROR || ev.hrEvent.is_err() {
+            crate::config::log(&format!(
+                "clips: player event {} failed ({})",
+                ev.eEventType.0,
+                windows::core::Error::from_hresult(ev.hrEvent)
+            ));
+        }
+    }
+}
+
+enum Kind {
+    Engine {
+        me: IMFMediaEngineEx,
+        /// The graphics card it decodes on (kept alive as long as it).
+        _gpu: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
+        /// Its metadata is in: tracks chosen, ready to be told where and how.
+        ready: bool,
+    },
+    Old(IMFPMediaPlayer),
+}
+
+/// What the app has to do after an event.
+pub enum Said {
+    Nothing,
+    /// The Media Engine can't play this file: open it with `open_old`.
+    TryOld,
+}
+
+pub struct Video {
+    kind: Kind,
+    id: u32,
+    window: HWND,
+    file: String,
+    /// The sound track to hear (by its place among the file's sound tracks; the first is the Mix).
+    listen: usize,
+    /// Asked for before the engine was ready: applied once it is.
+    at: f64,
+    playing: bool,
+    rate: f32,
+    volume: f32,
+    muted: bool,
+}
+
+impl Video {
+    /// Starts playing `path` from `at` seconds in `window` (a child of
+    /// `owner`, which hears the engine's news), hearing sound track `listen`.
+    pub fn open(owner: HWND, window: HWND, path: &Path, at: f64, listen: usize) -> Result<Video, String> {
+        let id = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        unsafe {
+            match engine(owner, window, id, path) {
+                Ok((me, gpu)) => {
+                    ENGINE_WINDOW.store(window.0 as isize, Ordering::Release);
+                    let gpu_note = if gpu.is_some() { "graphics card" } else { "processor" };
+                    crate::config::log(&format!(
+                        "clips: opening {file} with the Media Engine (decoding on the {gpu_note})"
+                    ));
+                    Ok(Video {
+                        kind: Kind::Engine { me, _gpu: gpu, ready: false },
+                        id,
+                        window,
+                        file,
+                        listen,
+                        at,
+                        playing: true,
+                        rate: 1.0,
+                        volume: 1.0,
+                        muted: false,
+                    })
+                }
+                Err(e) => {
+                    crate::config::log(&format!("clips: the Media Engine couldn't start ({e}); using MFPlay"));
+                    Video::open_old(window, path, at, listen)
+                }
+            }
+        }
+    }
+
+    /// Plays `path` with MFPlay (Windows' older player).
+    pub fn open_old(window: HWND, path: &Path, at: f64, listen: usize) -> Result<Video, String> {
+        let id = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        if engine_draws(window) {
+            ENGINE_WINDOW.store(0, Ordering::Release);
+        }
+        unsafe {
+            let news: IMFPMediaPlayerCallback = PlayerNews.into();
+            let mut mf: Option<IMFPMediaPlayer> = None;
+            MFPCreateMediaPlayer(PCWSTR::null(), false, MFP_CREATION_OPTIONS(0), &news, Some(window), Some(&mut mf))
+                .map_err(|_| "Windows' media player couldn't start".to_string())?;
+            let mf = mf.ok_or("Windows' media player couldn't start")?;
+            let mut item: Option<IMFPMediaItem> = None;
+            let url = HSTRING::from(path.as_os_str());
+            if mf.CreateMediaItemFromURL(&url, true, 0, Some(&mut item)).is_err() {
+                let _ = mf.Shutdown();
+                return Err("Couldn't play this clip".into());
+            }
+            let item = item.ok_or("Couldn't play this clip")?;
+            let mut note = old_sound(&item, listen);
+            if let Err(e) = mf.SetMediaItem(&item) {
+                note.push_str(&format!(", couldn't be set ({e})"));
+            }
+            crate::config::log(&format!("clips: playing {file} with MFPlay: {note}"));
+            if at > 0.0 {
+                let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((at * 1e7) as i64));
+            }
+            let _ = mf.Play();
+            Ok(Video {
+                kind: Kind::Old(mf),
+                id,
+                window,
+                file,
+                listen,
+                at: 0.0,
+                playing: true,
+                rate: 1.0,
+                volume: 1.0,
+                muted: false,
+            })
+        }
+    }
+
+    /// The engine's news (`ENGINE_EVENT`'s wparam and lparam).
+    pub fn event(&mut self, event: usize, id: isize) -> Said {
+        if id != self.id as isize {
+            return Said::Nothing;
+        }
+        let Kind::Engine { me, ready, .. } = &mut self.kind else { return Said::Nothing };
+        let me = me.clone();
+        let event = MF_MEDIA_ENGINE_EVENT(event as i32);
+        unsafe {
+            if event == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA {
+                *ready = true;
+                let note = engine_sound(&me, self.listen);
+                crate::config::log(&format!("clips: playing {} with the Media Engine: {note}", self.file));
+                if self.at > 0.0 {
+                    let _ = me.SetCurrentTime(self.at);
+                }
+                self.at = 0.0;
+                if self.rate != 1.0 {
+                    let _ = me.SetPlaybackRate(self.rate as f64);
+                }
+                let _ = me.SetVolume(self.volume as f64);
+                let _ = me.SetMuted(self.muted);
+                self.fit();
+                if self.playing {
+                    let _ = me.Play();
+                }
+            } else if event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE {
+                self.fit();
+            } else if event == MF_MEDIA_ENGINE_EVENT_ERROR {
+                let (code, ext) = match me.GetError() {
+                    Ok(e) => {
+                        (e.GetErrorCode(), e.GetExtendedErrorCode().err().map(|e| e.to_string()).unwrap_or_default())
+                    }
+                    Err(_) => (0, String::new()),
+                };
+                crate::config::log(&format!(
+                    "clips: the Media Engine couldn't play {} (error {code} {ext}); trying MFPlay",
+                    self.file
+                ));
+                return Said::TryOld;
+            }
+        }
+        Said::Nothing
+    }
+
+    /// Where the player's at (seconds), if it knows.
+    pub fn position(&self) -> Option<f64> {
+        unsafe {
+            match &self.kind {
+                Kind::Engine { ready: false, .. } => Some(self.at),
+                Kind::Engine { me, .. } => Some(me.GetCurrentTime()).filter(|t| t.is_finite()),
+                Kind::Old(mf) => mf.GetPosition(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs),
+            }
+        }
+    }
+
+    /// How long the file is (seconds; 0 until it's known).
+    pub fn duration(&self) -> f64 {
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, .. } => Some(me.GetDuration()).filter(|d| d.is_finite() && *d > 0.0).unwrap_or(0.0),
+                Kind::Old(mf) => mf.GetDuration(&MFP_POSITIONTYPE_100NS).ok().as_ref().and_then(secs).unwrap_or(0.0),
+            }
+        }
+    }
+
+    pub fn play(&mut self) {
+        self.playing = true;
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let _ = me.Play();
+                }
+                Kind::Engine { .. } => {}
+                Kind::Old(mf) => {
+                    let _ = mf.Play();
+                }
+            }
+        }
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let _ = me.Pause();
+                }
+                Kind::Engine { .. } => {}
+                Kind::Old(mf) => {
+                    let _ = mf.Pause();
+                }
+            }
+        }
+    }
+
+    pub fn seek(&mut self, secs: f64) {
+        let secs = secs.max(0.0);
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let _ = me.SetCurrentTime(secs);
+                }
+                Kind::Engine { .. } => self.at = secs,
+                Kind::Old(mf) => {
+                    let _ = mf.SetPosition(&MFP_POSITIONTYPE_100NS, &PROPVARIANT::from((secs * 1e7) as i64));
+                }
+            }
+        }
+    }
+
+    pub fn set_rate(&mut self, rate: f32) {
+        self.rate = rate;
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let _ = me.SetPlaybackRate(rate as f64);
+                }
+                Kind::Engine { .. } => {}
+                Kind::Old(mf) => {
+                    let _ = mf.SetRate(rate);
+                }
+            }
+        }
+    }
+
+    /// The speed it really plays at (a file can refuse one).
+    pub fn rate(&self) -> f32 {
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => me.GetPlaybackRate() as f32,
+                Kind::Engine { .. } => self.rate,
+                Kind::Old(mf) => mf.GetRate().unwrap_or(self.rate),
+            }
+        }
+    }
+
+    /// How loud (0 to 1), and muted.
+    pub fn set_sound(&mut self, volume: f32, muted: bool) {
+        self.volume = volume;
+        self.muted = muted;
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let _ = me.SetVolume(volume as f64);
+                    let _ = me.SetMuted(muted);
+                }
+                Kind::Engine { .. } => {}
+                Kind::Old(mf) => {
+                    let _ = mf.SetVolume(volume);
+                    let _ = mf.SetMute(muted);
+                }
+            }
+        }
+    }
+
+    /// The window moved, was resized or needs painting: the picture fills it again.
+    pub fn fit(&self) {
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let mut r = RECT::default();
+                    let _ = GetClientRect(self.window, &mut r);
+                    let black = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
+                    let _ = me.UpdateVideoStream(None, Some(&fitted(me, r)), Some(&black));
+                }
+                Kind::Engine { .. } => {}
+                Kind::Old(mf) => {
+                    let _ = mf.UpdateVideo();
+                }
+            }
+        }
+    }
+
+    /// Writes how smoothly it played (frames shown and dropped) to the log.
+    fn log_frames(&self) {
+        let Kind::Engine { me, ready: true, .. } = &self.kind else { return };
+        unsafe {
+            // Each as a number, whatever kind of number Windows gives.
+            let stat = |s: MF_MEDIA_ENGINE_STATISTIC| {
+                me.GetStatistics(s).ok().and_then(|v| f64::try_from(&v).ok()).map(|n| {
+                    if n.fract() == 0.0 {
+                        format!("{n:.0}")
+                    } else {
+                        format!("{n:.1}")
+                    }
+                })
+            };
+            let shown = stat(MF_MEDIA_ENGINE_STATISTIC_FRAMES_RENDERED).unwrap_or_else(|| "?".into());
+            let dropped = stat(MF_MEDIA_ENGINE_STATISTIC_FRAMES_DROPPED).unwrap_or_else(|| "?".into());
+            let fps = stat(MF_MEDIA_ENGINE_STATISTIC_FRAMES_PER_SECOND).unwrap_or_else(|| "?".into());
+            crate::config::log(&format!("clips: {}: {shown} frames shown, {dropped} dropped, {fps} fps", self.file));
+        }
+    }
+}
+
+impl Drop for Video {
+    fn drop(&mut self) {
+        self.log_frames();
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, .. } => {
+                    let _ = me.Shutdown();
+                    if engine_draws(self.window) {
+                        ENGINE_WINDOW.store(0, Ordering::Release);
+                    }
+                }
+                Kind::Old(mf) => {
+                    let _ = mf.Shutdown();
+                }
+            }
+        }
+    }
+}
+
+fn secs(v: &PROPVARIANT) -> Option<f64> {
+    u64::try_from(v).map(|t| t as f64 / 1e7).or_else(|_| i64::try_from(v).map(|t| t as f64 / 1e7)).ok()
+}
+
+/// A Media Engine drawing into `window`, telling `owner` its news, decoding
+/// on the graphics card when it can.
+unsafe fn engine(
+    owner: HWND,
+    window: HWND,
+    id: u32,
+    path: &Path,
+) -> windows::core::Result<(IMFMediaEngineEx, Option<(ID3D11Device, IMFDXGIDeviceManager)>)> {
+    let factory: IMFMediaEngineClassFactory =
+        CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+    let mut attrs: Option<IMFAttributes> = None;
+    MFCreateAttributes(&mut attrs, 4)?;
+    let attrs = attrs.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    let notify: IMFMediaEngineNotify = Notify { to: owner.0 as isize, id }.into();
+    attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
+    attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, window.0 as usize as u64)?;
+    attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+    let gpu = gpu().ok();
+    if let Some((_, manager)) = &gpu {
+        attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, manager)?;
+    }
+    let me: IMFMediaEngine = factory.CreateInstance(0, &attrs)?;
+    let me: IMFMediaEngineEx = me.cast()?;
+    // It opens it once told where; play waits for the tracks to be chosen.
+    let _ = me.SetAutoPlay(false);
+    if let Err(e) = me.SetSource(&BSTR::from(path.to_string_lossy().as_ref())) {
+        let _ = me.Shutdown();
+        return Err(e);
+    }
+    Ok((me, gpu))
+}
+
+/// A Direct3D 11 device for decoding, shared with the Media Engine.
+unsafe fn gpu() -> windows::core::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
+    let mut device = None;
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        HMODULE::default(),
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        None,
+    )?;
+    let device: ID3D11Device = device.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    // The engine uses it from its own threads.
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        let _ = mt.SetMultithreadProtected(true);
+    }
+    let mut token = 0u32;
+    let mut manager: Option<IMFDXGIDeviceManager> = None;
+    MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+    let manager = manager.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
+    manager.ResetDevice(&device, token)?;
+    Ok((device, manager))
+}
+
+/// Where the picture goes in `r`: as big as fits, its shape kept, centred.
+unsafe fn fitted(me: &IMFMediaEngineEx, r: RECT) -> RECT {
+    let (mut vw, mut vh) = (0u32, 0u32);
+    let _ = me.GetNativeVideoSize(Some(&mut vw), Some(&mut vh));
+    let (w, h) = ((r.right - r.left).max(1), (r.bottom - r.top).max(1));
+    if vw == 0 || vh == 0 {
+        return r;
+    }
+    let k = (w as f64 / vw as f64).min(h as f64 / vh as f64);
+    let (fw, fh) = ((vw as f64 * k).round() as i32, (vh as f64 * k).round() as i32);
+    let (x, y) = ((w - fw) / 2, (h - fh) / 2);
+    RECT { left: r.left + x, top: r.top + y, right: r.left + x + fw, bottom: r.top + y + fh }
+}
+
+/// Whether stream `i`'s attribute `major` says it's sound.
+fn is_sound(v: windows::core::Result<PROPVARIANT>) -> Option<bool> {
+    let v = v.ok()?;
+    let g = unsafe { PropVariantToGUID(&v) }.ok()?;
+    Some(g == MFMediaType_Audio)
+}
+
+/// Which streams are sound (picture first, then sound, when not told) and
+/// which of them to hear: track `listen`, or the first.
+fn pick(n: u32, sound: impl Fn(u32) -> Option<bool>, listen: usize) -> (Vec<u32>, bool, usize) {
+    let told: Vec<Option<bool>> = (0..n).map(&sound).collect();
+    let mut audio: Vec<u32> = (0..n).filter(|&i| told[i as usize] == Some(true)).collect();
+    let known = told.iter().any(|t| t.is_some());
+    if !known && n > 1 {
+        audio = (1..n).collect();
+    }
+    let at = if listen < audio.len() { listen } else { 0 };
+    (audio, known, at)
+}
+
+/// Hears only sound track `listen` (the Media Engine): chosen, then applied.
+unsafe fn engine_sound(me: &IMFMediaEngineEx, listen: usize) -> String {
+    let n = me.GetNumberOfStreams().unwrap_or(0);
+    let (audio, known, at) = pick(n, |i| is_sound(me.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)), listen);
+    let mut refused = Vec::new();
+    for (k, &i) in audio.iter().enumerate() {
+        if let Err(e) = me.SetStreamSelection(i, k == at) {
+            refused.push(format!("{i} ({e})"));
+        }
+    }
+    let applied = me.ApplyStreamSelections();
+    let on: Vec<u32> = (0..n).filter(|&i| me.GetStreamSelection(i).is_ok_and(|b| b.as_bool())).collect();
+    let mut note = format!(
+        "{n} streams, sound at {audio:?}{}, track {at} asked, streams {on:?} on",
+        if known { "" } else { " (guessed)" }
+    );
+    if !refused.is_empty() {
+        note.push_str(&format!(", selection refused for {}", refused.join(", ")));
+    }
+    if let Err(e) = applied {
+        note.push_str(&format!(", not applied ({e})"));
+    }
+    note
+}
+
+/// Hears only sound track `listen` (MFPlay): chosen before the item is set.
+unsafe fn old_sound(item: &IMFPMediaItem, listen: usize) -> String {
+    let n = item.GetNumberOfStreams().unwrap_or(0);
+    let (audio, known, at) = pick(n, |i| is_sound(item.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)), listen);
+    for (k, &i) in audio.iter().enumerate() {
+        let _ = item.SetStreamSelection(i, k == at);
+    }
+    let on: Vec<u32> = (0..n).filter(|&i| item.GetStreamSelection(i).is_ok_and(|b| b.as_bool())).collect();
+    format!(
+        "{n} streams, sound at {audio:?}{}, track {at} asked, streams {on:?} on",
+        if known { "" } else { " (guessed)" }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick;
+
+    #[test]
+    fn picks_the_track_asked_for() {
+        // A clip: the picture, then the Mix and two apps.
+        let told = |i: u32| Some(i > 0);
+        assert_eq!(pick(4, told, 0), (vec![1, 2, 3], true, 0));
+        assert_eq!(pick(4, told, 2), (vec![1, 2, 3], true, 2));
+        // A track that isn't there: the first (the Mix).
+        assert_eq!(pick(4, told, 7), (vec![1, 2, 3], true, 0));
+        // Not told: the picture first, then the sound.
+        assert_eq!(pick(3, |_| None, 1), (vec![1, 2], false, 1));
+        // Only a picture.
+        assert_eq!(pick(1, |_| Some(false), 0), (vec![], true, 0));
+    }
+}
