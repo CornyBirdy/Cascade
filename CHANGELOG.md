@@ -4,6 +4,14 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-23
+
+**Fixed**
+- **The wallpaper no longer comes and goes by itself in shell mode** (untested on Windows). A few things could take it away, and nothing put it back:
+  - Programs that clear the screen for themselves (Claude's computer use is one) hide every window they don't know. They leave Explorer's desktop alone, but not Cascade's, so the wallpaper and the desktop's icons went with the rest. The desktop now refuses to be hidden, and Cascade checks on it every couple of seconds and after the PC wakes: shown, over every screen, and with a picture for each. Whatever it had to put right is said in `cascade.log`.
+  - A copy of Cascade under another name (a test build, say `cascade-test.exe`) didn't see that shell mode was on, so with no Explorer either there was no desktop at all. Any copy now takes the shell's job. It no longer makes itself the one Windows starts at sign-in, though, unless it's the installed copy or the old one is gone.
+  - If the picture can't be read for a moment (a drive still waking up), the one on screen stays and Cascade tries again, instead of leaving a plain colour.
+
 ## 2026-12-21
 
 **Added**
