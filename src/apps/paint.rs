@@ -41,7 +41,7 @@ enum Tool {
 }
 
 const TOOLS: [(Tool, u32, &str); 8] = [
-    (Tool::Pencil, 0xED63, "Pencil"),
+    (Tool::Pencil, 0xE70F, "Pencil"),
     (Tool::Brush, 0xE771, "Brush"),
     (Tool::Eraser, 0xE75C, "Eraser"),
     (Tool::Fill, 0xE8CF, "Fill"),
@@ -1008,11 +1008,17 @@ impl App for Paint {
         let g0 = x;
         for (i, (t, g, _)) in TOOLS.iter().enumerate() {
             let look = if self.tool == *t { Look::Chosen } else { Look::Plain };
-            // Fill is drawn as a bucket of the colour in use: the icon font has none.
-            let glyph = if *t == Tool::Fill { None } else { Some(*g) };
+            // Fill is drawn as a bucket of the colour in use (the icon font has
+            // none), and Line as the font's dash turned to a slant, so it isn't
+            // read as a minus.
+            let drawn = matches!(*t, Tool::Fill | Tool::Line);
+            let glyph = if drawn { None } else { Some(*g) };
             kit.button(p, f, x, by, 38.0, bh, "", glyph, look, T_TOOL + i as u32);
-            if *t == Tool::Fill {
-                bucket(p, x + 19.0, by + bh / 2.0, colour_of(self.colour), st.ink(0.92));
+            let (cx, cy) = (x + 19.0, by + bh / 2.0);
+            match *t {
+                Tool::Fill => bucket(p, cx, cy, colour_of(self.colour), st.ink(0.92)),
+                Tool::Line => p.rotated(-45.0, cx, cy, || p.glyph_at(*g, cx, cy, 16.0, st.ink(0.92))),
+                _ => {}
             }
             x += 40.0;
         }
@@ -1626,19 +1632,48 @@ fn switch(p: &Painter, x: f32, y: f32, on: bool) {
     p.circle(kx, y + sh / 2.0, if on { 6.0 } else { 5.0 }, if on { st.on_accent } else { st.ink(0.8) });
 }
 
-/// The Fill tool's icon: a bucket tipped to pour, a drop of the colour in use
-/// coming out of it.
+/// The Fill tool's icon. Windows' icon font has no paint bucket, so it's
+/// drawn to match the font's outline icons: a bucket tipped to pour, with
+/// its handle over the rim, and a drop of the colour in use falling from it.
 fn bucket(p: &Painter, cx: f32, cy: f32, paint: Color, ink: Color) {
-    p.rotated(20.0, cx - 1.0, cy + 1.0, || {
-        // The handle, an arch over the rim.
-        p.line(cx - 7.5, cy - 4.0, cx - 4.5, cy - 9.5, ink, 1.4);
-        p.line(cx - 4.5, cy - 9.5, cx + 4.5, cy - 9.5, ink, 1.4);
-        p.line(cx + 4.5, cy - 9.5, cx + 7.5, cy - 4.0, ink, 1.4);
-        // The bucket, wider at the rim, with the paint showing in it.
-        p.polygon(&[(cx - 8.5, cy - 4.5), (cx + 8.5, cy - 4.5), (cx + 6.0, cy + 8.0), (cx - 6.0, cy + 8.0)], ink);
-        p.rrect(cx - 7.2, cy - 4.0, 14.4, 2.6, 1.3, paint);
+    // Points round an arc (degrees, clockwise from the right).
+    let arc = |out: &mut Vec<(f32, f32)>, x: f32, y: f32, r: f32, a0: f32, a1: f32, n: usize| {
+        for i in 0..=n {
+            let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
+            out.push((x + r * a.cos(), y + r * a.sin()));
+        }
+    };
+    let k = 1.08;
+    let (ox, oy) = (cx - 1.3, cy + 1.1);
+    let at = |pts: Vec<(f32, f32)>| pts.into_iter().map(|(x, y)| (ox + x * k, oy + y * k)).collect::<Vec<_>>();
+    let tilt = 38.0f32;
+    p.rotated(tilt, ox, oy, || {
+        // The bucket: the rim across the top, the sides coming in to a rounded foot.
+        let mut body = vec![(-4.6, -2.6)];
+        arc(&mut body, -2.0, 3.0, 1.6, 180.0, 90.0, 6);
+        arc(&mut body, 2.0, 3.0, 1.6, 90.0, 0.0, 6);
+        body.push((4.6, -2.6));
+        p.polyline(&at(body), true, ink, 1.1);
+        // The handle, arched over the rim.
+        let mut handle = Vec::new();
+        arc(&mut handle, 0.0, -2.6, 4.6, 180.0, 360.0, 16);
+        p.polyline(&at(handle), false, ink, 1.1);
     });
-    p.circle(cx + 11.0, cy + 6.5, 2.4, paint);
+    // The drop, under the rim's low end (where the tilt took it).
+    let t = tilt.to_radians();
+    let (lx, ly) = (4.6 * k, -2.6 * k);
+    let (lx, ly) = (ox + lx * t.cos() - ly * t.sin(), oy + lx * t.sin() + ly * t.cos());
+    let (dx, dy) = (lx + 0.6, ly + 4.0);
+    let mut drop = vec![(dx, dy - 3.4)];
+    arc(&mut drop, dx, dy, 1.9, -25.0, 205.0, 12);
+    p.polygon(&drop, paint);
+    // A colour close to the background (white on light, black on dark) gets
+    // a faint edge, so the drop still shows.
+    let lum = 0.2126 * paint.0 + 0.7152 * paint.1 + 0.0722 * paint.2;
+    let ink_lum = 0.2126 * ink.0 + 0.7152 * ink.1 + 0.0722 * ink.2;
+    if (lum - (1.0 - ink_lum)).abs() < 0.25 {
+        p.polyline(&drop, true, ink.alpha(0.6), 0.8);
+    }
 }
 
 /// Windows' colour picker, starting at `c` (0xRRGGBB).

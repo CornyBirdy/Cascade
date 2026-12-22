@@ -9,6 +9,9 @@ Settings > Cascade > What's new shows the latest.
 **Added**
 - **Pen smoothing in Paint** (untested on Windows): with a drawing tablet or pen plugged in (one Cascade's own tablet driver has connected, or a pen Windows knows, like a Wacom or a pen screen), Paint's ribbon gets a **Pen** group. **Smooth** turns pen smoothing on for the Pencil, Brush and Eraser, and the arrow beside it opens its settings: the **Style**, either **Smooth** (evens out a shaky line, which trails the pen a little and eases in after it) or **Rope** (the line only moves once the pen pulls it, like a string, so small wobbles never reach it), the **Strength** (1 to 100; for Rope it says how long the string is), **Finish the line at the pen when it lifts**, **Show where the line is pulled from** (a thin line from the pen to where the stroke is), and **Smooth the mouse too**. Smoothing feels the same at any zoom and on fast or slow tablets. The settings are remembered (`paint_smooth*` in Cascade's config), and the status line says when it's on. Mouse strokes aren't smoothed unless you ask: Paint tells the pen from the mouse by the marks Windows (and Cascade's driver, in mouse mode too) put on pen input.
 
+**Changed**
+- **Paint's tool icons match** (untested on Windows): the Fill tool's paint bucket was a solid, heavy shape beside the other tools' thin outline icons. It's now drawn in the same outline style and weight as Windows' icon font (which has no bucket of its own): a bucket tipped to pour, its handle over the rim, and a drop of the colour in use falling from it (with a faint edge when the colour is close to the background). The Pencil is now the font's pencil instead of a tip that looked like a shield, and the Line tool's dash is slanted so it no longer reads as a minus.
+
 ## 2026-12-21
 
 **Added**
