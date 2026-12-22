@@ -622,10 +622,12 @@ fn parse_buttons(m: &Model, r: &[u8]) -> Option<u16> {
             if r.len() < 13 {
                 return None;
             }
-            if r[11] == 0xFF {
+            let (code, bits) = (r[12], r[11]);
+            // Buttons 1, 7, 8 and 9 come as byte 12 alone, with byte 11 at
+            // 0xFF like a pen report's.
+            if bits == 0xFF && !BYTE12_BUTTONS.contains(&code) {
                 return Some(0);
             }
-            let (code, bits) = (r[12], r[11]);
             let held = |b: u8| code == 0x33 && bits & (1 << b) == 0;
             let list = [
                 code == 0x31,
@@ -646,11 +648,15 @@ fn parse_buttons(m: &Model, r: &[u8]) -> Option<u16> {
     }
 }
 
+/// Byte 12 of a 10moon report that's a tablet button (1, 7, 8 or 9) held,
+/// not the pen.
+const BYTE12_BUTTONS: [u8; 4] = [0x31, 0x23, 0x32, 0x13];
+
 /// A report from the pen interface, if it's a pen report.
 fn parse(m: &Model, r: &[u8]) -> Option<Pen> {
     match m.format {
         Format::TenMoon => {
-            if r.len() < 12 || r[11] != 0xFF {
+            if r.len() < 12 || r[11] != 0xFF || r.get(12).is_some_and(|c| BYTE12_BUTTONS.contains(c)) {
                 return None;
             }
             let x = ((r[1] as u16) << 8 | r[2] as u16) as f32;
@@ -1174,6 +1180,11 @@ mod tests {
         r[11] = 0xFF;
         assert_eq!(parse_buttons(m, &r), Some(0));
         assert_eq!(parse_buttons(m, &r[..12]), None);
+        // One of the buttons byte 11 doesn't carry (as a T605 sends its
+        // lower ones): byte 12 alone, which isn't a pen report.
+        r[12] = 0x32;
+        assert_eq!(parse_buttons(m, &r), Some(1 << 7));
+        assert!(parse(m, &r).is_none());
     }
 
     #[test]
