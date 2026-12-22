@@ -138,6 +138,9 @@ const TIMER_QUICK: usize = 31;
 const TIMER_MAXED: usize = 32;
 /// Every few seconds: looks whether Quiet hours have ended (see `check_quiet`).
 const TIMER_QUIET: usize = 33;
+/// While the record key's recording runs and the notch shows it: a redraw each
+/// second (the time, the blinking dot).
+const TIMER_REC: usize = 34;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -627,6 +630,8 @@ struct App {
     /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
     pkg_from: Option<String>,
     cap_peek: bool,
+    /// When the record key's recording started (the notch shows how long it's been).
+    rec_since: Option<Instant>,
     /// Files being dragged over a taskbar app: (taskbar, app, since when,
     /// whether its window was brought up).
     drag: Option<(usize, usize, Instant, bool)>,
@@ -1729,6 +1734,7 @@ impl App {
             hosts: Default::default(),
             pkg_from: None,
             cap_peek: false,
+            rec_since: None,
             drag: None,
             desks: desktops::read(),
             events: Vec::new(),
@@ -2803,10 +2809,52 @@ impl App {
             View::Peek
         } else if self.expanded {
             View::Expanded
-        } else if self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some()) {
+        } else if self.live_any() {
             View::Live
         } else {
             View::Idle
+        }
+    }
+
+    /// Game clips is recording (a game's replay buffer, the whole screen, or
+    /// a recording by hand): the notch says so while it rests.
+    fn rec_live(&self) -> bool {
+        self.cfg.clips.on && self.capture.active()
+    }
+
+    /// Something for the resting notch to show: music, the focus timer, an
+    /// event coming up, or clips recording.
+    fn live_any(&self) -> bool {
+        self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some() || self.rec_live())
+    }
+
+    /// Whether the resting notch shows the recording on its own: nothing
+    /// else is live (else it's a dot in the corner).
+    fn rec_alone(&self) -> bool {
+        self.rec_live() && !self.playing() && !self.pomo.running() && self.countdown().is_none()
+    }
+
+    /// How long the record key's recording has gone, as "1:05" or "1:02:03".
+    fn rec_time(&self) -> Option<String> {
+        let s = self.rec_since.filter(|_| self.capture.manual())?.elapsed().as_secs();
+        Some(if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) })
+    }
+
+    /// The recording's red, blinking once a second while it's by hand.
+    fn rec_red(&self, alpha: f32) -> Color {
+        let dim = self.capture.manual() && self.rec_since.is_some_and(|t| t.elapsed().as_secs() % 2 == 1);
+        Color(1.0, 0.27, 0.23, alpha * if dim { 0.35 } else { 1.0 })
+    }
+
+    /// Starts or stops the once-a-second redraw for the recording's time.
+    fn sync_rec_timer(&mut self) {
+        let on = self.rec_live() && self.capture.manual() && self.rec_since.is_some();
+        unsafe {
+            if on {
+                SetTimer(Some(self.hwnd), TIMER_REC, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_REC);
+            }
         }
     }
 
@@ -3661,6 +3709,16 @@ impl App {
         if matches!(e, Event::Stopped(_) | Event::Recorded { .. }) {
             self.update_when_free();
         }
+        // The resting notch shows the recording, so it follows what the helper does.
+        match &e {
+            Event::Recording => self.rec_since = Some(Instant::now()),
+            Event::Recorded { .. } | Event::Stopped(_) | Event::Problem(_) => self.rec_since = None,
+            _ => {}
+        }
+        if matches!(e, Event::Started { .. } | Event::Recording | Event::Recorded { .. } | Event::Stopped(_) | Event::Problem(_)) {
+            self.sync_rec_timer();
+            self.retarget();
+        }
         // The sound cue, whatever the pop-ups are set to (a problem none asked
         // for waits for Quiet hours to end, as its pop-up would).
         if let Some(cue) = crate::capture::cue::of(&e).filter(|&c| c != crate::capture::cue::Cue::Problem || !self.quiet()) {
@@ -4389,7 +4447,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED, TIMER_REC].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -4416,6 +4474,7 @@ impl App {
                 self.retarget();
             }
             TIMER_TICK => self.dirty = true,
+            TIMER_REC => self.dirty = true,
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
             TIMER_FULLSCREEN => self.check_fullscreen(),
             TIMER_MAXED => self.poll_maxed(),
@@ -5886,7 +5945,7 @@ impl App {
     fn sync_notch_gap(&mut self) {
         let row = self.notch_row_bar();
         let gap = row.map(|_| {
-            let live = self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some());
+            let live = self.live_any();
             let (w, _, _) = self.size_of(if live { View::Live } else { View::Idle });
             let ear = if self.cfg.lip() { 0.0 } else { EAR };
             let space = self.cfg.taskbar_gap.max(4.0) * self.dpi;
@@ -7700,6 +7759,20 @@ impl App {
                 Color::white(0.95 * alpha),
             );
             p.text(&left, &fonts.num, ox + tw - 60.0, 0.0, 48.0, th, Align::Right, Color::white(0.7 * alpha));
+        } else if !self.pomo.running() {
+            // Clips recording, alone: the red dot, and what it's recording
+            // or how long the recording has gone.
+            let cy = th / 2.0;
+            let red = self.rec_red(alpha);
+            if self.capture.manual() {
+                p.stroke_circle(ox + 22.0, cy, 8.0, red, 1.6);
+                p.circle(ox + 22.0, cy, 4.5, red);
+            } else {
+                p.circle(ox + 22.0, cy, 5.5, red);
+            }
+            let text = self.rec_time().unwrap_or_else(|| "Clips".into());
+            let fonts = &self.gfx.fonts;
+            p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
         } else {
             let c = if self.pomo.focus { theme::accent() } else { GREEN };
             let (cx, cy, r) = (ox + 22.0, th / 2.0, (th / 2.0 - 6.0).max(5.0));
@@ -7718,6 +7791,10 @@ impl App {
                 Align::Right,
                 Color::white(0.95 * alpha),
             );
+        }
+        // Recording beside something else: a small red dot at the corner.
+        if self.rec_live() && !self.rec_alone() {
+            p.circle(ox + 6.0, 7.0, 3.0, self.rec_red(alpha));
         }
     }
 
@@ -7759,6 +7836,9 @@ impl App {
             if done > 0.5 {
                 line(done.max(t), theme::accent().alpha(alpha));
             }
+        } else if !self.pomo.running() {
+            // Clips recording, alone: a red line (blinking while by hand).
+            line(lw, self.rec_red(0.9 * alpha));
         } else {
             let c = if self.pomo.focus { theme::accent() } else { GREEN };
             line(lw, Color::white(0.14 * alpha));
@@ -7766,6 +7846,11 @@ impl App {
             if done > 0.5 {
                 line(done.max(t), c.alpha(alpha));
             }
+        }
+        // Recording beside something else: a short red stretch at the start.
+        if self.rec_live() && !self.rec_alone() {
+            let (x, y, w, h) = edge.rect(base, a + inset, v, (lw / 6.0).min(14.0).max(t), t);
+            p.rrect(x, y, w, h, t / 2.0, self.rec_red(alpha));
         }
     }
 
