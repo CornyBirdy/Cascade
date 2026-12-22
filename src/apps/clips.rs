@@ -105,12 +105,8 @@ const DONE: u32 = 25;
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
 const SPEED: u32 = 33;
-/// A sound track's chip in editing: its speaker (hear it) and the rest of it
-/// (keep it or leave it out), by the track's place; the chip for the tracks
-/// that don't fit opens the Sound menu.
-const TRACK_HEAR: u32 = 40;
-const TRACK_KEEP: u32 = 70;
-const TRACK_MORE: u32 = 99;
+/// Editing's Sound button: its menu picks the track heard and the tracks kept.
+const SOUND: u32 = 99;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
 /// The Timeline tab's row: jump to a game (by its place in `tl_games`), or to the latest moment.
@@ -718,14 +714,20 @@ impl Clips {
             let still = self.anim.edit.settled() && self.anim.share.settled();
             // The Share panel takes room at the right.
             let share = (self.share_w() * k).round() as i32;
-            let _ = MoveWindow(
-                self.video,
-                side,
-                top,
-                (r.right - 2 * side - share).max(1),
-                (r.bottom - top - panel - gap).max(1),
-                still,
-            );
+            let (aw, ah) = ((r.right - 2 * side - share).max(1), (r.bottom - top - panel - gap).max(1));
+            // The window takes the picture's own shape, centred in the room
+            // (the frame's black shows round it): the player then fills its
+            // window edge to edge, leaving none of it unpainted.
+            let (x, y, vw, vh) = match self.player.as_ref().and_then(|v| v.picture_size()) {
+                Some((pw, ph)) => {
+                    let k = (aw as f64 / pw as f64).min(ah as f64 / ph as f64);
+                    let (vw, vh) =
+                        (((pw as f64 * k).round() as i32).clamp(1, aw), ((ph as f64 * k).round() as i32).clamp(1, ah));
+                    (side + (aw - vw) / 2, top + (ah - vh) / 2, vw, vh)
+                }
+                None => (side, top, aw, ah),
+            };
+            let _ = MoveWindow(self.video, x, y, vw, vh, still);
             let _ = ShowWindow(self.video, SW_SHOWNA);
             if let Some(v) = &self.player {
                 v.fit();
@@ -2163,12 +2165,12 @@ impl Clips {
             );
         }
         x += speed_w + WELL_GAP;
-        // Bookmarks: back, add, forward.
-        let marks_w = 4.0 + 32.0 + 2.0 + 112.0 + 2.0 + 32.0 + 4.0;
+        // Bookmarks: back, add (just the flag), forward.
+        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0;
         self.well(p, x, y, marks_w);
         kit.button(p, f, x + 4.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76B), Look::Plain, PREV_MARK);
-        kit.button(p, f, x + 38.0, cy - 16.0, 112.0, 32.0, "Bookmark", Some(0xE7C1), Look::Soft, MARK);
-        kit.button(p, f, x + 152.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76C), Look::Plain, NEXT_MARK);
+        kit.button(p, f, x + 38.0, cy - 16.0, 32.0, 32.0, "", Some(0xE7C1), Look::Plain, MARK);
+        kit.button(p, f, x + 72.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76C), Look::Plain, NEXT_MARK);
         x + marks_w + WELL_GAP
     }
 
@@ -2197,14 +2199,15 @@ impl Clips {
         x
     }
 
-    /// Editing: the part picked (or what just happened), and Done.
+    /// Editing: what just happened (the part picked is shown in the row
+    /// below, beside its buttons), and Done.
     fn draw_edit_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
         let done_x = w - SIDE - 112.0;
         kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
         let done_x = self.draw_share_button(p, f, done_x, y, kit);
         let (s, e) = (self.sel.0, self.sel_end());
-        let idle = format!("{} to {} \u{00B7} {} picked", hms(s), hms(e), hms(e - s));
-        self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.7);
+        let idle = format!("{} picked", hms(e - s));
+        self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
     }
 
     /// What just happened, or else `idle`, in the panel's row from `x` to
@@ -2225,130 +2228,74 @@ impl Clips {
         });
     }
 
-    /// Editing's second row: the part picked (start, end, all), the sound
-    /// tracks (hear one, keep it or leave it out of what's saved), and saving.
+    /// Editing's second row, in three groups: the part picked (start, end,
+    /// all, and how long it is), the sound (one button: what's heard, and
+    /// how many tracks are left out; its menu has the rest), and saving.
     fn draw_edit_row(&mut self, p: &Painter, f: &Fonts, w: f32, y: f32, kit: &mut Kit) {
         let st = super::style();
         let cy = y + WELL / 2.0;
-        // The part: where it starts and ends.
-        let part_w = 4.0 + 112.0 + 2.0 + 104.0 + 2.0 + 64.0 + 4.0;
-        self.well(p, SIDE, y, part_w);
-        let mut x = SIDE + 4.0;
-        for (label, icon, id, bw) in [
-            ("Start here", 0xE892, SET_START, 112.0),
-            ("End here", 0xE893, SET_END, 104.0),
-            ("All", 0xE740, WHOLE, 64.0),
-        ] {
-            kit.button(p, f, x, cy - 16.0, bw, 32.0, label, Some(icon), Look::Soft, id);
-            x += bw + 2.0;
-        }
-        // Saving: cut the clip down to it, or keep it as a clip of its own.
-        let save_w = if self.tl.is_none() { 4.0 + 150.0 + 2.0 + 164.0 + 4.0 } else { 4.0 + 164.0 + 4.0 };
+        // Saving, at the right: cut the clip down to the part, or keep it as a clip of its own.
+        let save_w = if self.tl.is_none() { 4.0 + 136.0 + 2.0 + 164.0 + 4.0 } else { 4.0 + 164.0 + 4.0 };
         let save_x = w - SIDE - save_w;
         self.well(p, save_x, y, save_w);
         let mut sx = save_x + 4.0;
         if self.tl.is_none() {
-            kit.button(p, f, sx, cy - 16.0, 150.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Soft, TRIM);
-            sx += 152.0;
+            kit.button(p, f, sx, cy - 16.0, 136.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Plain, TRIM);
+            sx += 138.0;
         }
         kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
-        // The sound tracks between them.
-        let sound_x = SIDE + part_w + WELL_GAP;
-        let sound_w = save_x - WELL_GAP - sound_x;
-        if sound_w < 120.0 {
-            return;
-        }
-        self.well(p, sound_x, y, sound_w);
+        // The sound, left of saving (a timeline has only the one track: nothing to pick).
+        let mut right = save_x - WELL_GAP;
         let names = self.track_names();
         if self.keep.len() != names.len() {
             self.keep = vec![true; names.len()];
         }
-        p.text("Sound", &f.small, sound_x + 12.0, cy - 16.0, 48.0, 32.0, Align::Left, st.ink(0.6));
-        let right = sound_x + sound_w - 4.0;
-        let mut x = sound_x + 12.0 + 48.0;
-        let timeline = self.tl.is_some();
-        // The Mix has no tick: it's what's heard of the others.
-        let fixed = |i: usize| timeline || mix::is_mix(&names, i);
-        let widths: Vec<f32> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| p.measure(n, &f.small) + if fixed(i) { 48.0 } else { 64.0 })
-            .collect();
-        for (i, n) in names.iter().enumerate() {
-            let cw = widths[i];
-            // Room for this one, and the "+N" chip if more come after it.
-            let more = i + 1 < names.len();
-            let need = if more && x + cw + 8.0 + widths[i + 1..].iter().map(|w| w + 8.0).sum::<f32>() > right {
-                cw + 8.0 + 48.0
+        if self.tl.is_none() && names.len() > 1 {
+            let heard = if self.listen > 0 { names.get(self.listen).map_or("Mix", |n| n.as_str()) } else { "Mix" };
+            let out = self.keep.iter().filter(|k| !**k).count();
+            let label = if self.mixing {
+                format!("{heard} \u{00B7} mixing\u{2026}")
+            } else if out > 0 {
+                format!("{heard} \u{00B7} {out} out")
             } else {
-                cw
+                heard.to_string()
             };
-            if x + need > right {
-                let label = format!("+{}", names.len() - i);
-                kit.button(p, f, x, cy - 16.0, 48.0, 32.0, &label, None, Look::Soft, TRACK_MORE);
-                break;
-            }
-            self.track_chip(p, f, kit, x, cy - 16.0, cw, n, i, fixed(i));
-            x += cw + 8.0;
+            let tw = p.measure(&label, &f.body).min(180.0);
+            let bw = 12.0 + 16.0 + 8.0 + tw + 10.0 + 12.0 + 12.0;
+            let sound_x = right - (bw + 8.0);
+            self.well(p, sound_x, y, bw + 8.0);
+            let (bx, by) = (sound_x + 4.0, cy - 16.0);
+            // A plain button drawn by hand: speaker, what's heard, and a
+            // chevron (its menu opens over it).
+            kit.button(p, f, bx, by, bw, 32.0, "", None, Look::Plain, SOUND);
+            let ink = st.ink(0.92);
+            let speaker = if self.listen > 0 { st.accent } else { ink };
+            glyph(p, f, 0xE767, bx + 12.0, by + 8.0, 16.0, speaker);
+            p.text(&label, &f.body, bx + 36.0, by, tw + 4.0, 32.0, Align::Left, ink);
+            glyph(p, f, 0xE70E, bx + bw - 24.0, by + 10.0, 12.0, st.ink(0.6));
+            right = sound_x - WELL_GAP;
         }
-    }
-
-    /// A sound track's chip: its speaker (lit while it's the one heard: that
-    /// track alone), its name, and a tick while it's in (left out: faded,
-    /// struck through, and gone from the Mix you hear and from saved clips).
-    /// `fixed`: no tick (the Mix, which is what's heard of the others).
-    #[allow(clippy::too_many_arguments)]
-    fn track_chip(
-        &mut self,
-        p: &Painter,
-        f: &Fonts,
-        kit: &mut Kit,
-        x: f32,
-        y: f32,
-        cw: f32,
-        name: &str,
-        i: usize,
-        fixed: bool,
-    ) {
-        let st = super::style();
-        let (hear_id, keep_id) = (TRACK_HEAR + i as u32, TRACK_KEEP + i as u32);
-        let kept = self.keep.get(i).copied().unwrap_or(true);
-        let on = self.anim.glow(PICKED | keep_id, kept as u32 as f32).min(1.0);
-        let heard = self.anim.glow(PICKED | hear_id, (self.listen == i) as u32 as f32).min(1.0);
-        let (hot_k, down_k) = kit.lit(keep_id);
-        let (hot_h, _) = kit.lit(hear_id);
-        let hv = self.anim.glow(keep_id, (hot_k || hot_h) as u32 as f32).min(1.0);
-        let r = st.r(32.0, 8.0).max(if st.radius > 0.0 { 4.0 } else { 0.0 });
-        let a = 0.03 + 0.04 * on + 0.04 * hv - if down_k { 0.02 } else { 0.0 };
-        p.rrect(x, y, cw, 32.0, r, st.wash(a));
-        let line = p.px(1.0);
-        p.stroke_rrect(
-            x + line / 2.0,
-            y + line / 2.0,
-            cw - line,
-            32.0 - line,
-            r,
-            blend(st.accent.alpha(0.35), st.line().alpha(0.06), 1.0 - heard),
-            line,
-        );
-        // The speaker: hear this track.
-        let sc = blend(st.accent, st.ink(0.55), 1.0 - heard);
-        glyph(p, f, 0xE767, x + 8.0, y + 8.0, 16.0, sc);
-        kit.hit(x, y, 30.0, 32.0, hear_id);
-        // The name, and whether it's kept.
-        let ink = st.ink(0.45 + 0.47 * on);
-        let tw = p.measure(name, &f.small);
-        p.text(name, &f.small, x + 30.0, y, tw + 4.0, 32.0, Align::Left, ink);
-        if on < 0.99 {
-            p.rrect(x + 30.0, y + 16.0, tw * (1.0 - on), 1.0, 0.5, st.ink(0.5));
+        // The part, at the left: where it starts and ends, and how long it is.
+        let (s, e) = (self.sel.0, self.sel_end());
+        let picked = format!("{} \u{2013} {}", hms(s), hms(e));
+        let pw = p.measure(&picked, &f.small);
+        let buttons = 84.0 + 2.0 + 76.0 + 2.0 + 60.0;
+        let part_w = (4.0 + buttons + 12.0 + pw + 14.0).min(right - SIDE);
+        if part_w < 4.0 + buttons + 4.0 {
+            return;
         }
-        if !fixed {
-            if on > 0.01 {
-                p.scaled(0.6 + 0.4 * on, x + cw - 18.0, y + 16.0, || {
-                    glyph(p, f, 0xE73E, x + cw - 25.0, y + 9.0, 14.0, st.accent.alpha(on));
-                });
-            }
-            kit.hit(x + 30.0, y, cw - 30.0, 32.0, keep_id);
+        self.well(p, SIDE, y, part_w);
+        let mut x = SIDE + 4.0;
+        for (label, icon, id, bw) in
+            [("Start", 0xE892, SET_START, 84.0), ("End", 0xE893, SET_END, 76.0), ("All", 0xE740, WHOLE, 60.0)]
+        {
+            kit.button(p, f, x, cy - 16.0, bw, 32.0, label, Some(icon), Look::Plain, id);
+            x += bw + 2.0;
+        }
+        let tx = x + 10.0;
+        if SIDE + part_w - tx > 24.0 {
+            p.rrect(x + 3.0, cy - 10.0, p.px(1.0), 20.0, 0.0, st.line());
+            p.text(&picked, &f.small, tx, cy - 16.0, SIDE + part_w - tx - 8.0, 32.0, Align::Left, st.ink(0.7));
         }
     }
 }
@@ -2421,10 +2368,8 @@ impl App for Clips {
             EDIT => self.set_editing(true),
             DONE => self.set_editing(false),
             VOLUME => self.toggle_mute(),
-            TRACK_MORE => self.sound_menu(),
+            SOUND => self.sound_menu(),
             id if (SPEED..SPEED + SPEEDS.len() as u32).contains(&id) => self.set_speed(SPEEDS[(id - SPEED) as usize]),
-            id if (TRACK_HEAR..TRACK_KEEP).contains(&id) => self.hear((id - TRACK_HEAR) as usize),
-            id if (TRACK_KEEP..TRACK_MORE).contains(&id) => self.toggle_keep((id - TRACK_KEEP) as usize),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             // The timeline read again (a game still playing has added to it), staying where it was.
             REFRESH if self.tl.is_some() => self.open_timeline(Some(self.pos)),
@@ -2836,6 +2781,9 @@ impl App for Clips {
                 let said = self.player.as_mut().map(|v| v.event(wp.0, lp.0));
                 if let Some(Said::TryOld) = said {
                     self.try_old();
+                } else {
+                    // Its size may be known now: the window takes the picture's shape.
+                    self.place();
                 }
             }
             VIDEO_CLICK => self.toggle(),
