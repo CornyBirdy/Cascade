@@ -137,6 +137,19 @@ tablet_key9 = space
 tablet_key10 = ctrl+s
 tablet_key11 = shift
 tablet_key12 = alt
+# Paint's pen smoothing (the Pen group shows with a pen or tablet plugged in;
+# Paint's own Pen smoothing menu sets these). smooth (evens a shaky line, which
+# trails the pen a little) or rope (the line follows only when the pen pulls it,
+# like a string); strength 1 to 100.
+paint_smooth = false
+paint_smooth_style = smooth
+paint_smooth_strength = 40
+# Draw the rest of the line to the pen's tip when it lifts.
+paint_smooth_finish = true
+# Show where the line is being pulled from while drawing.
+paint_smooth_guide = true
+# Smooth mouse strokes too, not only the pen's.
+paint_smooth_mouse = false
 # Shell mode: drag a window to a screen edge or corner to snap it.
 snap_drag = true
 # Snapped windows glide into place, and the snap preview and layouts ease in
@@ -627,6 +640,13 @@ pub struct Config {
     pub tablet_hold_click: bool,
     /// The tablet's 12 buttons (`tablet_key1` to `tablet_key12`).
     pub tablet_keys: Vec<String>,
+    /// Paint's pen smoothing (see `apps::penstab`).
+    pub paint_smooth: bool,
+    pub paint_smooth_style: String,
+    pub paint_smooth_strength: f32,
+    pub paint_smooth_finish: bool,
+    pub paint_smooth_guide: bool,
+    pub paint_smooth_mouse: bool,
     pub snap_drag: bool,
     pub snap_animation: bool,
     pub popup_animation: bool,
@@ -821,6 +841,12 @@ impl Default for Config {
             tablet_upper_keys: "ctrl+y".into(),
             tablet_hold_click: true,
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
+            paint_smooth: false,
+            paint_smooth_style: "smooth".into(),
+            paint_smooth_strength: 40.0,
+            paint_smooth_finish: true,
+            paint_smooth_guide: true,
+            paint_smooth_mouse: false,
             snap_drag: true,
             snap_animation: true,
             popup_animation: true,
@@ -1202,6 +1228,12 @@ impl Config {
                         c.tablet_keys[i] = v.trim().to_string();
                     }
                 }
+                "paint_smooth" => set_b(&mut c.paint_smooth),
+                "paint_smooth_style" if matches!(v, "smooth" | "rope") => c.paint_smooth_style = v.into(),
+                "paint_smooth_strength" => set_f(&mut c.paint_smooth_strength, 1.0, 100.0),
+                "paint_smooth_finish" => set_b(&mut c.paint_smooth_finish),
+                "paint_smooth_guide" => set_b(&mut c.paint_smooth_guide),
+                "paint_smooth_mouse" => set_b(&mut c.paint_smooth_mouse),
                 "snap_drag" => set_b(&mut c.snap_drag),
                 "snap_animation" => set_b(&mut c.snap_animation),
                 "popup_animation" => set_b(&mut c.popup_animation),
@@ -1435,6 +1467,12 @@ impl Config {
             k if tablet_key_index(k).is_some() => {
                 tablet_key_index(k).map(|i| self.tablet_keys[i].clone()).unwrap_or_default()
             }
+            "paint_smooth" => b(self.paint_smooth),
+            "paint_smooth_style" => self.paint_smooth_style.clone(),
+            "paint_smooth_strength" => self.paint_smooth_strength.to_string(),
+            "paint_smooth_finish" => b(self.paint_smooth_finish),
+            "paint_smooth_guide" => b(self.paint_smooth_guide),
+            "paint_smooth_mouse" => b(self.paint_smooth_mouse),
             "snap_drag" => b(self.snap_drag),
             "snap_animation" => b(self.snap_animation),
             "popup_animation" => b(self.popup_animation),
