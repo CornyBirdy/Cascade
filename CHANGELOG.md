@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-23
+
+**Fixed**
+- **The auto ducker no longer ducks for a steady hiss** (untested on Windows): with Discord quiet, Opera could still go down every couple of seconds. Cascade's log showed why: Discord's sound was sitting at about -20 dB the whole time (a friend's open mic or background noise, too quiet to notice under Opera), just over the -22 dB **Counts as sound above**, so it kept crossing the line. The ducker now also learns each app's background level over the last few seconds and only counts sound that stands 10 dB above it. Talking dips between words, so it still counts straight away, and a steady hiss or hum never does, however loud it is. "Ducking for..." is noted in the log at most every 30 seconds now, with how many times it ducked in between and the background level, so it no longer pushes everything else out of the log.
+
 ## 2026-12-21
 
 **Added**
