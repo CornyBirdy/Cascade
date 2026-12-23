@@ -3516,8 +3516,18 @@ impl App {
         }
     }
 
+    /// Shell mode: the wallpaper and the desktop's icons are where they
+    /// should be, whatever happened to them (see `shellmode::keep_desktop`).
+    fn keep_desktop(&self) {
+        shellmode::keep_desktop();
+        if let Some(d) = &self.deskicons {
+            d.keep_shown();
+        }
+    }
+
     fn refresh_after_wake(&mut self) {
         keyhook::reinstall();
+        self.keep_desktop();
         crate::superdrag::cancel();
         self.update_display();
         let fullscreen = shell::fullscreen_now();
@@ -4535,6 +4545,7 @@ impl App {
             }
             TIMER_SHELLPOLL => {
                 self.sync_fullscreen();
+                self.keep_desktop();
                 // Windows' notification pop-ups are Explorer's: read the list
                 // every few seconds and show what's new in the notch.
                 self.shell_ticks = self.shell_ticks.wrapping_add(1);
