@@ -283,6 +283,9 @@ enum CapKind {
     Import,
     /// A screenshot was saved (the screenshot key).
     Shot,
+    /// A downloaded update waits for a recording to end; its chip, Update
+    /// anyway, restarts into it now (see `App::update_anyway`).
+    Update,
 }
 
 struct CapNote {
@@ -2822,16 +2825,23 @@ impl App {
         self.cfg.clips.on && self.capture.active()
     }
 
+    /// Music, the focus timer or an event coming up, for the resting notch
+    /// (Live activity, which can be off).
+    fn others_live(&self) -> bool {
+        self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some())
+    }
+
     /// Something for the resting notch to show: music, the focus timer, an
-    /// event coming up, or clips recording.
+    /// event coming up, or clips recording. The recording shows whatever
+    /// Live activity says: it's how you know you're being recorded.
     fn live_any(&self) -> bool {
-        self.cfg.live_activity && (self.playing() || self.pomo.running() || self.countdown().is_some() || self.rec_live())
+        self.others_live() || self.rec_live()
     }
 
     /// Whether the resting notch shows the recording on its own: nothing
     /// else is live (else it's a dot in the corner).
     fn rec_alone(&self) -> bool {
-        self.rec_live() && !self.playing() && !self.pomo.running() && self.countdown().is_none()
+        self.rec_live() && !self.others_live()
     }
 
     /// How long the record key's recording has gone, as "1:05" or "1:02:03".
@@ -2997,6 +3007,7 @@ impl App {
         self.notch_bars = self.shown
             && playing
             && match self.view {
+                View::Live if self.rec_alone() => false,
                 View::Live if self.flat_rest() => self.cfg.lip_visualizer,
                 View::Live => self.cfg.visualizer,
                 View::Expanded => self.mode == Mode::Media && self.cfg.visualizer,
@@ -3505,8 +3516,18 @@ impl App {
         }
     }
 
+    /// Shell mode: the wallpaper and the desktop's icons are where they
+    /// should be, whatever happened to them (see `shellmode::keep_desktop`).
+    fn keep_desktop(&self) {
+        shellmode::keep_desktop();
+        if let Some(d) = &self.deskicons {
+            d.keep_shown();
+        }
+    }
+
     fn refresh_after_wake(&mut self) {
         keyhook::reinstall();
+        self.keep_desktop();
         crate::superdrag::cancel();
         self.update_display();
         let fullscreen = shell::fullscreen_now();
@@ -3949,6 +3970,10 @@ impl App {
 
     /// A clip pop-up was clicked: play the clip, or open what fixes the problem.
     fn open_capture_note(&mut self, n: &CapNote) {
+        if n.kind == CapKind::Update {
+            self.update_anyway();
+            return;
+        }
         // A package's pop-up: its file, else the package (Settings' Packages page for a problem).
         if let Some(id) = self.pkg_from.take() {
             match (&n.path, n.kind) {
@@ -3980,6 +4005,37 @@ impl App {
         self.update_waiting = None;
         update::set_waiting(0);
         update::spawn_finish(build);
+    }
+
+    /// A downloaded build waits for `game`'s recording to end: a clips-style
+    /// pop-up says so with an Update anyway chip, shown over a fullscreen game
+    /// too (it was asked for, so Quiet hours and clips' pop-up setting don't
+    /// hold it). The right-click menu and Settings offer the same.
+    fn show_update_waiting(&mut self, game: &str) {
+        let text = format!("Update ready \u{2014} waits for {game} to stop recording");
+        self.cap_note = Some(CapNote { kind: CapKind::Update, text, path: None, hot: false, ms: 12000 });
+        self.pkg_from = None;
+        self.cap_peek = true;
+        self.retarget();
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Capture);
+    }
+
+    /// Update anyway: restarts into the build waiting for a recording to end
+    /// now, as asked (the recording stops; what's saved stays).
+    fn update_anyway(&mut self) {
+        if self.updating {
+            return;
+        }
+        let Some(build) = self.update_waiting.take() else { return };
+        config::log(&format!("update: restarting into build {build} now, as asked (the recording stops)"));
+        self.notify(format!("Restarting into build {build}\u{2026}"), GREEN, false);
+        self.finish_update(build);
     }
 
     /// A build waiting for a recording to end (see `update_waiting`) is
@@ -4046,11 +4102,7 @@ impl App {
                     update::set_status(format!(
                         "Build {build} is downloaded. Cascade restarts into it once {game} stops recording."
                     ));
-                    self.notify(
-                        format!("Update ready \u{2014} installs once {game} stops recording"),
-                        theme::accent(),
-                        false,
-                    );
+                    self.show_update_waiting(&game);
                 }
                 None => self.finish_update(build),
             },
@@ -4493,6 +4545,7 @@ impl App {
             }
             TIMER_SHELLPOLL => {
                 self.sync_fullscreen();
+                self.keep_desktop();
                 // Windows' notification pop-ups are Explorer's: read the list
                 // every few seconds and show what's new in the notch.
                 self.shell_ticks = self.shell_ticks.wrapping_add(1);
@@ -4913,7 +4966,7 @@ impl App {
         let update_label = match (self.update_waiting, self.update_available) {
             _ if self.updating => "Updating\u{2026}".to_string(),
             // Waiting for a game's recording to end: clicking restarts now.
-            (Some(b), _) => format!("Restart into build {b} now (stops recording)"),
+            (Some(b), _) => format!("Update anyway to build {b} (stops recording)"),
             (None, Some(b)) => format!("Update Cascade (build {b} available)"),
             (None, None) if update::current() > 0 => format!("Update Cascade (on build {})", update::current()),
             (None, None) => "Update Cascade".to_string(),
@@ -4968,12 +5021,7 @@ impl App {
             MenuCmd::OpenConfig => shell::open_file(&config::path()),
             // Clicked again while a downloaded build waits for a recording to
             // end: restart into it now, as asked (the recording stops).
-            MenuCmd::Update if self.update_waiting.is_some() && !self.updating => {
-                let build = self.update_waiting.take().unwrap_or_default();
-                config::log(&format!("update: restarting into build {build} now, as asked (the recording stops)"));
-                self.notify(format!("Restarting into build {build}\u{2026}"), GREEN, false);
-                self.finish_update(build);
-            }
+            MenuCmd::Update if self.update_waiting.is_some() && !self.updating => self.update_anyway(),
             MenuCmd::Update => {
                 if !self.updating {
                     self.updating = true;
@@ -7736,7 +7784,21 @@ impl App {
         let ox = self.origin;
         let th = self.cfg.idle_height;
         let tw = self.content_w;
-        if self.playing() {
+        if self.rec_alone() {
+            // Clips recording, alone: the red dot, and what it's recording
+            // or how long the recording has gone.
+            let cy = th / 2.0;
+            let red = self.rec_red(alpha);
+            if self.capture.manual() {
+                p.stroke_circle(ox + 22.0, cy, 8.0, red, 1.6);
+                p.circle(ox + 22.0, cy, 4.5, red);
+            } else {
+                p.circle(ox + 22.0, cy, 5.5, red);
+            }
+            let text = self.rec_time().unwrap_or_else(|| "Clips".into());
+            let fonts = &self.gfx.fonts;
+            p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
+        } else if self.playing() {
             let s = (th - 10.0).max(10.0);
             self.draw_art(p, ox + 12.0, (th - s) / 2.0, s, alpha);
             let (bar, gap) = (3.0, 2.2);
@@ -7759,20 +7821,6 @@ impl App {
                 Color::white(0.95 * alpha),
             );
             p.text(&left, &fonts.num, ox + tw - 60.0, 0.0, 48.0, th, Align::Right, Color::white(0.7 * alpha));
-        } else if !self.pomo.running() {
-            // Clips recording, alone: the red dot, and what it's recording
-            // or how long the recording has gone.
-            let cy = th / 2.0;
-            let red = self.rec_red(alpha);
-            if self.capture.manual() {
-                p.stroke_circle(ox + 22.0, cy, 8.0, red, 1.6);
-                p.circle(ox + 22.0, cy, 4.5, red);
-            } else {
-                p.circle(ox + 22.0, cy, 5.5, red);
-            }
-            let text = self.rec_time().unwrap_or_else(|| "Clips".into());
-            let fonts = &self.gfx.fonts;
-            p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
         } else {
             let c = if self.pomo.focus { theme::accent() } else { GREEN };
             let (cx, cy, r) = (ox + 22.0, th / 2.0, (th / 2.0 - 6.0).max(5.0));
@@ -7812,7 +7860,10 @@ impl App {
             let (x, y, w, h) = edge.rect(base, a + inset, v, l, t);
             p.rrect(x, y, w, h, t / 2.0, c);
         };
-        if self.playing() && self.cfg.lip_visualizer {
+        if self.rec_alone() {
+            // Clips recording, alone: a red line (blinking while by hand).
+            line(lw, self.rec_red(0.9 * alpha));
+        } else if self.playing() && self.cfg.lip_visualizer {
             // Solid lines reaching out from the middle with the music, over a
             // faint one the whole length: the whole mix, and the bass on top.
             let c = self.accent();
@@ -7836,9 +7887,6 @@ impl App {
             if done > 0.5 {
                 line(done.max(t), theme::accent().alpha(alpha));
             }
-        } else if !self.pomo.running() {
-            // Clips recording, alone: a red line (blinking while by hand).
-            line(lw, self.rec_red(0.9 * alpha));
         } else {
             let c = if self.pomo.focus { theme::accent() } else { GREEN };
             line(lw, Color::white(0.14 * alpha));
@@ -7914,9 +7962,11 @@ impl App {
     /// A problem too long for one line of the clips pop-up gets two, so its
     /// reason can be read whole (the pop-up is as wide as it is either way).
     fn cap_two_lines(&self) -> bool {
-        let Some(n) = self.cap_note.as_ref().filter(|n| n.kind == CapKind::Problem) else { return false };
+        let Some(n) = self.cap_note.as_ref().filter(|n| matches!(n.kind, CapKind::Problem | CapKind::Update)) else {
+            return false;
+        };
         let fonts = &self.gfx.fonts;
-        let chip_w = self.gfx.measure("Settings", &fonts.small) + 22.0;
+        let chip_w = cap_action(n).map_or(0.0, |a| self.gfx.measure(a, &fonts.small) + 22.0);
         let text_w = self.cfg.idle_width + 250.0 - 34.0 - 14.0 - chip_w - 8.0;
         self.gfx.measure(&n.text, &fonts.label) > text_w
     }
@@ -7969,6 +8019,14 @@ impl App {
                     p.rrect(x - 3.0, cy - 7.0, 6.0, 2.5, 1.0, c);
                 });
             }
+            // Two arrows round: an update.
+            CapKind::Update => {
+                let c = theme::accent().alpha(alpha);
+                fluent(p, &self.gfx.fonts, 0xE895, x, cy, 16.0, c, || {
+                    p.stroke_circle(x, cy, 6.0, c, 1.8);
+                    p.polygon(&[(x + 6.0, cy - 5.0), (x + 9.0, cy + 0.5), (x + 3.0, cy + 0.5)], c);
+                });
+            }
             CapKind::Marked => {
                 let amber = Color(1.0, 0.76, 0.2, alpha);
                 fluent(p, &self.gfx.fonts, 0xE7C1, x, cy, 16.0, amber, || {
@@ -7978,12 +8036,7 @@ impl App {
             }
         }
         let fonts = &self.gfx.fonts;
-        let action = match n.kind {
-            CapKind::Saved | CapKind::Shot if n.path.is_some() => Some("Open"),
-            CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
-            CapKind::Problem => Some("Settings"),
-            _ => None,
-        };
+        let action = cap_action(n);
         let chip_w = action.map_or(0.0, |a| self.gfx.measure(a, &fonts.small) + 22.0);
         let text_w = tw - 34.0 - 14.0 - if chip_w > 0.0 { chip_w + 8.0 } else { 0.0 };
         if self.cap_two_lines() {
@@ -8941,6 +8994,17 @@ fn wifi(p: &Painter, cx: f32, cy: f32, c: Color) {
 }
 
 /// Signal strength: four bars rising to the right, `n` of them lit.
+/// The chip a clips pop-up offers to click (the whole pop-up takes the click).
+fn cap_action(n: &CapNote) -> Option<&'static str> {
+    match n.kind {
+        CapKind::Saved | CapKind::Shot if n.path.is_some() => Some("Open"),
+        CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
+        CapKind::Problem => Some("Settings"),
+        CapKind::Update => Some("Update anyway"),
+        _ => None,
+    }
+}
+
 fn signal_bars(p: &Painter, x: f32, cy: f32, n: u32, c: Color, alpha: f32) {
     for i in 0..4u32 {
         let h = 4.0 + i as f32 * 3.5;

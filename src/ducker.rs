@@ -4,12 +4,14 @@
 //!
 //! A thread of its own looks at Windows' audio sessions a few times a second.
 //! An app counts as speaking when its session is active and its meter is above
-//! the threshold (`ducker_threshold`) for most of a short window (`Detector`),
-//! so stray blips of hiss or noise don't count; others fade down to `level` of
-//! what they were and back up again. Which app a session belongs to is read
-//! from the session itself (its exe path), not looked up by process id, since
-//! Windows hands a closed process's id to the next one. Volumes you change by hand while they're down are taken
-//! as the new "normal". Everything is put back when the ducker is turned off or
+//! the threshold (`ducker_threshold`) for most of a short window, and well
+//! above its own background level (`Detector`): stray blips don't count, and
+//! neither does a steady hiss or hum that sits over the threshold (a friend's
+//! open mic in a quiet call). Others fade down to `level` of what they were
+//! and back up again. Which app a session belongs to is read from the session
+//! itself (its exe path), not looked up by process id, since Windows hands a
+//! closed process's id to the next one. Volumes you change by hand while
+//! they're down are taken as the new "normal". Everything is put back when the ducker is turned off or
 //! Cascade closes.
 
 use std::collections::{HashMap, HashSet};
@@ -25,13 +27,23 @@ use windows::Win32::System::Com::*;
 
 /// How often the sessions are looked at.
 const TICK: Duration = Duration::from_millis(80);
-/// The trigger counts as making sound when it was over the threshold on at
-/// least `NEEDED` of the last `WINDOW` looks (3 of 5, about 400 ms): speech
-/// stays up across a window like that, while the odd spike of a quiet hiss,
-/// a mic's noise floor or a click doesn't. It's also how long the trigger has
-/// to be loud before the others go down.
+/// The trigger counts as making sound when it was loud on at least `NEEDED`
+/// of the last `WINDOW` looks (3 of 5, about 400 ms): speech stays up across a
+/// window like that, while the odd spike or click doesn't. It's also how long
+/// the trigger has to be loud before the others go down.
 const WINDOW: u32 = 5;
 const NEEDED: u32 = 3;
+/// A look is loud only when it's this many dB over the trigger's background
+/// level: the quietest reading of the last `BACKGROUND` looks (about 3 s).
+/// Talking dips between words and phrases, so its background stays low and
+/// the words stand well above it; a steady hiss or hum is its own background
+/// and never does, however loud it is.
+const ABOVE_BACKGROUND: f32 = 10.0;
+const BACKGROUND: usize = 38;
+/// What a session with nothing playing (or none at all) reads as, in dB.
+const SILENT: f32 = -100.0;
+/// "Ducking for..." goes in the log at most this often.
+const LOG_EVERY: Duration = Duration::from_secs(30);
 /// How long a full fade down or up takes.
 const FADE: Duration = Duration::from_millis(280);
 /// A volume this far from what the ducker set was changed by someone else.
@@ -122,24 +134,51 @@ struct State {
     sound: Detector,
     last_loud: Option<Instant>,
     saved: HashMap<String, Saved>,
+    /// When "ducking for..." was last logged, and how many ducks since.
+    logged: Option<Instant>,
+    unlogged: u32,
 }
 
-/// Whether the trigger is really making sound, from one reading per look.
-/// It keeps the last `WINDOW` readings (over the threshold or not) as bits.
-#[derive(Default, Clone, Copy)]
+/// Whether the trigger is really making sound, from one reading (its loudest
+/// session's peak, in dB) per look.
+#[derive(Default, Clone)]
 struct Detector {
+    /// The last `WINDOW` looks, loud or not, as bits.
     recent: u32,
+    /// The last `BACKGROUND` readings, oldest first.
+    levels: std::collections::VecDeque<f32>,
 }
 
 impl Detector {
-    /// Takes this look's reading and says whether the trigger is making sound.
-    fn feed(&mut self, loud: bool) -> bool {
+    /// Takes this look's reading `db` and says whether the trigger is making
+    /// sound with the threshold at `threshold` dB.
+    fn feed(&mut self, db: f32, threshold: f32) -> bool {
+        let loud = db > threshold && db >= self.background(db) + ABOVE_BACKGROUND;
+        self.levels.push_back(db);
+        while self.levels.len() > BACKGROUND {
+            self.levels.pop_front();
+        }
         self.recent = ((self.recent << 1) | loud as u32) & ((1 << WINDOW) - 1);
         self.recent.count_ones() >= NEEDED
     }
 
+    /// The quietest of the recent readings and `now`.
+    fn background(&self, now: f32) -> f32 {
+        self.levels.iter().copied().fold(now, f32::min)
+    }
+
     fn clear(&mut self) {
         self.recent = 0;
+        self.levels.clear();
+    }
+}
+
+/// A meter reading (0 to 1) in dB.
+fn db(peak: f32) -> f32 {
+    if peak > 0.0 {
+        (20.0 * peak.log10()).max(SILENT)
+    } else {
+        SILENT
     }
 }
 
@@ -235,20 +274,28 @@ fn sessions(names: &mut HashMap<String, String>) -> Result<Vec<Sess>> {
 fn tick(st: &mut State, p: &Params, dt: Duration, names: &mut HashMap<String, String>) -> Result<()> {
     let list = sessions(names)?;
     let now = Instant::now();
-    let loudest = list.iter().filter(|s| s.active && s.peak > p.loud && listed(&s.name, &p.trigger)).max_by(|a, b| a.peak.total_cmp(&b.peak));
-    if st.sound.feed(loudest.is_some()) {
+    let loudest = list.iter().filter(|s| s.active && listed(&s.name, &p.trigger)).max_by(|a, b| a.peak.total_cmp(&b.peak));
+    let level = loudest.map_or(SILENT, |s| db(s.peak));
+    if st.sound.feed(level, db(p.loud)) {
         // Only sound that lasts holds the others down: a stray blip during
         // the release doesn't start it over.
         st.last_loud = Some(now);
         if !st.on {
             st.on = true;
-            if let Some(s) = loudest {
+            st.unlogged += 1;
+            if let Some(s) = loudest.filter(|_| st.logged.is_none_or(|t| now.duration_since(t) >= LOG_EVERY)) {
+                let more = match st.unlogged - 1 {
+                    0 => String::new(),
+                    n => format!(", {n} more time(s) since the last note"),
+                };
                 crate::config::log(&format!(
-                    "ducker: ducking for {} (process {}, {:.0} dB)",
+                    "ducker: ducking for {} (process {}, {level:.0} dB, background {:.0} dB{more})",
                     s.name,
                     s.pid,
-                    20.0 * s.peak.max(1e-6).log10()
+                    st.sound.background(level)
                 ));
+                st.logged = Some(now);
+                st.unlogged = 0;
             }
         }
     } else if st.on && st.last_loud.is_none_or(|t| now.duration_since(t) >= p.release) {
@@ -491,19 +538,36 @@ mod tests {
         assert_eq!(name_in_id(""), None);
     }
 
+    /// Readings for `d` with the threshold at -22 dB; what it said for each.
+    fn hear(d: &mut Detector, levels: &[f32]) -> Vec<bool> {
+        levels.iter().map(|&l| d.feed(l, -22.0)).collect()
+    }
+
     #[test]
     fn stray_blips_are_not_sound() {
         let mut d = Detector::default();
-        // A spike now and then, as a quiet hiss crossing the line, never counts.
-        for loud in [true, false, false, true, false, false, false, true, false, false, true, false] {
-            assert!(!d.feed(loud));
-        }
+        // A spike now and then over silence never counts.
+        let blips = [-15.0, SILENT, SILENT, -15.0, SILENT, SILENT, SILENT, -15.0, SILENT, SILENT, -15.0, SILENT];
+        assert!(hear(&mut d, &blips).iter().all(|&h| !h));
         // Talking (loud most of the time, short gaps between words) does.
         let mut d = Detector::default();
-        let heard: Vec<bool> = [true, true, false, true, true, false, true].iter().map(|&l| d.feed(l)).collect();
+        hear(&mut d, &[SILENT; 5]);
+        let heard = hear(&mut d, &[-12.0, -10.0, -30.0, -9.0, -14.0, -45.0, -11.0]);
         assert_eq!(heard, [false, false, false, true, true, true, true]);
         // And it stops counting once it's mostly quiet again.
-        assert!(d.feed(false));
-        assert!(!d.feed(false));
+        assert!(d.feed(SILENT, -22.0));
+        assert!(!d.feed(SILENT, -22.0));
+    }
+
+    #[test]
+    fn a_steady_hiss_over_the_threshold_is_not_sound() {
+        // As in the log of 2026-12-23: Discord sat at about -20 dB with the
+        // threshold at -22, so the others went down every couple of seconds.
+        let mut d = Detector::default();
+        let hiss: Vec<f32> = (0..200).map(|i| -21.0 + [0.0, 3.0, -2.0, 6.0, 1.0, -3.0, 4.0][i % 7]).collect();
+        assert!(hear(&mut d, &hiss).iter().all(|&h| !h));
+        // Someone talking over it still counts.
+        let talk: Vec<f32> = (0..20).map(|i| if i % 4 == 3 { -22.0 } else { -6.0 }).collect();
+        assert!(hear(&mut d, &talk).iter().filter(|&&h| h).count() >= 15);
     }
 }

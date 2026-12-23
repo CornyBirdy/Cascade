@@ -9,8 +9,9 @@
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::*;
@@ -211,6 +212,12 @@ unsafe impl Send for Painted {}
 static PAINTED: Mutex<Vec<Painted>> = Mutex::new(Vec::new());
 /// Bumped for every load, so an older one that finishes late is dropped.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
+/// The last load that finished, and how many in a row couldn't draw the picture.
+static LOADED: AtomicU32 = AtomicU32::new(0);
+static FAILS: AtomicU32 = AtomicU32::new(0);
+/// How many times a picture that couldn't be drawn is tried again (a few
+/// seconds apart: a drive still waking up, a file being replaced).
+const RETRIES: u32 = 6;
 
 fn painted() -> std::sync::MutexGuard<'static, Vec<Painted>> {
     PAINTED.lock().unwrap_or_else(|e| e.into_inner())
@@ -320,17 +327,18 @@ impl Picture {
         Some(s)
     }
 
-    /// Draws the picture, scaled to `sw`×`sh`, at (x, y) in the `w`×`h` pixels `out`.
-    unsafe fn draw(&mut self, out: &mut [u32], w: i32, h: i32, (sw, sh, x, y): (i32, i32, i32, i32)) {
+    /// Draws the picture, scaled to `sw`×`sh`, at (x, y) in the `w`×`h`
+    /// pixels `out`. False if it couldn't be read.
+    unsafe fn draw(&mut self, out: &mut [u32], w: i32, h: i32, (sw, sh, x, y): (i32, i32, i32, i32)) -> bool {
         let (x0, y0, x1, y1) = (x.max(0), y.max(0), (x + sw).min(w), (y + sh).min(h));
         if x1 <= x0 || y1 <= y0 {
-            return;
+            return true;
         }
-        let Some(source) = self.at(sw, sh) else { return };
+        let Some(source) = self.at(sw, sh) else { return false };
         let rect = WICRect { X: x0 - x, Y: y0 - y, Width: x1 - x0, Height: y1 - y0 };
         let start = (y0 * w + x0) as usize;
         let bytes = std::slice::from_raw_parts_mut(out[start..].as_mut_ptr() as *mut u8, (out.len() - start) * 4);
-        let _ = source.CopyPixels(&rect, (w * 4) as u32, bytes);
+        source.CopyPixels(&rect, (w * 4) as u32, bytes).is_ok()
     }
 }
 
@@ -369,18 +377,15 @@ pub fn thumbnail(w: i32, h: i32) -> Option<Vec<u8>> {
 }
 
 /// Every screen's picture, in desktop-window coordinates (`origin` is the
-/// window's top left on the screen).
-unsafe fn render(origin: (i32, i32)) -> Vec<Painted> {
+/// window's top left on the screen), and whether they show what they should:
+/// false if there's a picture and it couldn't be read.
+unsafe fn render(origin: (i32, i32)) -> (Vec<Painted>, bool) {
     let bg = background();
     let fit = fit();
     let all = screens();
-    let mut picture = picture().and_then(|p| {
-        let opened = Picture::open(&p, fit == Fit::Tile);
-        if opened.is_none() {
-            config::log(&format!("wallpaper: couldn't read {}", p.display()));
-        }
-        opened
-    });
+    let file = picture();
+    let mut picture = file.as_deref().and_then(|p| Picture::open(p, fit == Fit::Tile));
+    let mut good = picture.is_some() || file.is_none();
     // Span: one picture over the box round every screen.
     let span = all.iter().fold(None::<RECT>, |acc, r| {
         Some(match acc {
@@ -407,48 +412,117 @@ unsafe fn render(origin: (i32, i32)) -> Vec<Painted> {
                     let (tw, th) = (p.w as i32, p.h as i32);
                     for ty in (0..h).step_by(th.max(1) as usize) {
                         for tx in (0..w).step_by(tw.max(1) as usize) {
-                            p.draw(pixels, w, h, (tw, th, tx, ty));
+                            good &= p.draw(pixels, w, h, (tw, th, tx, ty));
                         }
                     }
                 }
                 Fit::Span => {
                     let s = span.unwrap_or(screen);
                     let (sw, sh, x, y) = place(p.w, p.h, s.right - s.left, s.bottom - s.top, Fit::Span);
-                    p.draw(pixels, w, h, (sw, sh, x - (screen.left - s.left), y - (screen.top - s.top)));
+                    good &= p.draw(pixels, w, h, (sw, sh, x - (screen.left - s.left), y - (screen.top - s.top)));
                 }
                 _ => {
                     let at = place(p.w, p.h, w, h, fit);
-                    p.draw(pixels, w, h, at);
+                    good &= p.draw(pixels, w, h, at);
                 }
             }
         }
-        let at = RECT {
-            left: screen.left - origin.0,
-            top: screen.top - origin.1,
-            right: screen.right - origin.0,
-            bottom: screen.bottom - origin.1,
-        };
-        out.push(Painted { at, bitmap });
+        out.push(Painted { at: in_window(screen, origin), bitmap });
     }
-    out
+    note(file.as_deref(), &out, good);
+    (out, good)
+}
+
+/// A screen's place in the desktop window, whose top left is at `origin`.
+fn in_window(r: RECT, origin: (i32, i32)) -> RECT {
+    RECT { left: r.left - origin.0, top: r.top - origin.1, right: r.right - origin.0, bottom: r.bottom - origin.1 }
+}
+
+/// Says in the log what the desktop shows now, when that's not what it said last.
+fn note(file: Option<&Path>, painted: &[Painted], good: bool) {
+    static SAID: Mutex<String> = Mutex::new(String::new());
+    let what = file.map_or("the desktop colour".to_string(), |f| f.display().to_string());
+    let text = format!("{} {what} on {} screen(s)", if good { "showing" } else { "couldn't read" }, painted.len());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if *said != text {
+        config::log(&format!("wallpaper: {text}"));
+        *said = text;
+    }
+}
+
+/// Whether two sets of places are the same, in any order.
+fn same_places(a: &[RECT], b: &[RECT]) -> bool {
+    a.len() == b.len() && a.iter().all(|r| b.contains(r))
+}
+
+/// Loads the picture again if what's painted isn't right for the screens as
+/// they are, or it couldn't be read last time. Asked every couple of seconds;
+/// a look at the screens when all is well.
+pub fn check(window: HWND, origin: (i32, i32)) {
+    if LOADED.load(Ordering::Acquire) != GENERATION.load(Ordering::Acquire) {
+        return; // one's on its way
+    }
+    // No screens at all (they're asleep): nothing to put right yet.
+    let now: Vec<RECT> = screens().into_iter().map(|r| in_window(r, origin)).collect();
+    if now.is_empty() {
+        return;
+    }
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
+        return;
+    }
+    let fits = same_places(&painted().iter().map(|p| p.at).collect::<Vec<_>>(), &now);
+    let fails = FAILS.load(Ordering::Acquire);
+    // Said once until it's right again.
+    static OFF: AtomicBool = AtomicBool::new(false);
+    if fits && (fails == 0 || fails > RETRIES) {
+        OFF.store(false, Ordering::Release);
+        return;
+    }
+    if !OFF.swap(!fits, Ordering::AcqRel) && !fits {
+        config::log("wallpaper: it didn't match the screens; drawing it again");
+    }
+    *last = Some(Instant::now());
+    load(window, origin);
 }
 
 /// (Re)loads the picture on a thread of its own, then has `window` (whose
 /// top left is at `origin` on the screen) repaint.
 pub fn reload(window: HWND, origin: (i32, i32)) {
+    // Asked for afresh: a picture that can't be read gets its tries again.
+    FAILS.store(0, Ordering::Release);
+    load(window, origin);
+}
+
+fn load(window: HWND, origin: (i32, i32)) {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     let window = window.0 as isize;
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let fresh = render(origin);
-        if GENERATION.load(Ordering::Acquire) != generation {
-            for p in fresh {
-                let _ = DeleteObject(p.bitmap.into());
+        let (fresh, good) = render(origin);
+        let mut drop_these = fresh;
+        {
+            let mut list = painted();
+            if GENERATION.load(Ordering::Acquire) == generation {
+                // One that couldn't be read doesn't take away the picture
+                // that's up, if that's still right for the screens; nor does
+                // a moment with no screens at all.
+                let places = |v: &[Painted]| v.iter().map(|p| p.at).collect::<Vec<_>>();
+                let keep = !list.is_empty()
+                    && (drop_these.is_empty() || (!good && same_places(&places(&list), &places(&drop_these))));
+                if !keep {
+                    std::mem::swap(&mut *list, &mut drop_these);
+                }
+                if good {
+                    FAILS.store(0, Ordering::Release);
+                } else {
+                    FAILS.fetch_add(1, Ordering::AcqRel);
+                }
+                LOADED.store(generation, Ordering::Release);
             }
-            return;
         }
-        let old = std::mem::replace(&mut *painted(), fresh);
-        for p in old {
+        for p in drop_these {
             let _ = DeleteObject(p.bitmap.into());
         }
         let _ = InvalidateRect(Some(HWND(window as *mut c_void)), None, false);
@@ -500,6 +574,18 @@ mod tests {
         assert_eq!(place(800, 600, 1920, 1080, Fit::Center), (800, 600, 560, 240));
         // Bigger than the screen at its own size: cut off evenly.
         assert_eq!(place(4000, 2000, 1920, 1080, Fit::Center), (4000, 2000, -1040, -460));
+    }
+
+    #[test]
+    fn matches_screens_in_any_order() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        let (a, b) = (r(0, 0, 1920, 1080), r(1920, 0, 3000, 1920));
+        assert!(same_places(&[a, b], &[b, a]));
+        assert!(!same_places(&[a], &[a, b]));
+        assert!(!same_places(&[a, r(1920, 0, 3000, 1080)], &[a, b]));
+        assert!(!same_places(&[], &[a]));
+        // The desktop window starts at the leftmost, topmost screen.
+        assert_eq!(in_window(r(-1080, -200, 0, 1720), (-1080, -200)), r(0, 0, 1080, 1920));
     }
 
     #[test]

@@ -94,14 +94,37 @@ fn shell_value() -> Option<String> {
     reg_text(HKEY_CURRENT_USER, WINLOGON, "Shell")
 }
 
-/// Whether a Shell setting is the one Cascade writes.
-fn is_ours(value: &str) -> bool {
-    let name = std::env::current_exe()
+/// The program a Shell setting names (as `command` writes it), if it's a
+/// Cascade: any copy, whatever it was renamed to after "cascade" (a test
+/// build beside the installed one), as well as one called `own`.
+fn shell_exe(value: &str, own: &str) -> Option<PathBuf> {
+    let v = value.trim();
+    let at = v.to_ascii_lowercase().find("--shell")?;
+    let exe = v[..at].trim().trim_matches('"');
+    let name = exe.rsplit(['\\', '/']).next()?.to_lowercase();
+    let cascade = name.starts_with("cascade") && name.ends_with(".exe");
+    (cascade || (!own.is_empty() && name == own.to_lowercase())).then(|| PathBuf::from(exe))
+}
+
+fn own_name() -> String {
+    std::env::current_exe()
         .ok()
-        .and_then(|e| e.file_name().map(|n| n.to_string_lossy().to_lowercase()))
-        .unwrap_or_else(|| "cascade.exe".into());
-    let v = value.to_lowercase();
-    v.contains(&name) && v.contains("--shell")
+        .and_then(|e| e.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default()
+}
+
+/// Whether a Shell setting is the one Cascade writes. Not only this copy's:
+/// a copy under another name used to find shell mode "off" while there was no
+/// Explorer either, so nobody made the desktop and the wallpaper was gone.
+fn is_ours(value: &str) -> bool {
+    shell_exe(value, &own_name()).is_some()
+}
+
+/// Whether this is the installed copy (where CascadeSetup puts it).
+fn installed_copy() -> bool {
+    let (Some(local), Ok(exe)) = (std::env::var_os("LOCALAPPDATA"), std::env::current_exe()) else { return false };
+    let dir = PathBuf::from(local).join("Programs").join("Cascade");
+    exe.parent().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(dir.as_os_str()))
 }
 
 /// What Windows is told to start: the guard. Quoted only when the path needs
@@ -907,6 +930,55 @@ unsafe fn cover_screens(desktop: HWND) {
     }
 }
 
+/// Takes being hidden out of a move of the desktop's windows, while the
+/// desktop is up. Programs that clear the screen (Claude's computer use, for
+/// one) hide every window they don't know, and leave out the desktop only when
+/// it's Explorer's. The wallpaper went with them, until something showed it again.
+unsafe fn refuse_hiding(pos: &mut WINDOWPOS, up: bool) {
+    if up && pos.flags.contains(SWP_HIDEWINDOW) {
+        pos.flags &= !SWP_HIDEWINDOW;
+        static SAID: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            *said = Some(Instant::now());
+            config::log("desktop: something tried to hide the wallpaper; it stays");
+        }
+    }
+}
+
+/// Puts the desktop right if anything has upset it: hidden or minimised from
+/// outside, not over every screen, or the wallpaper not as the screens are
+/// (or not read last time). Cheap when nothing has, so it's asked every
+/// couple of seconds and after the PC wakes. Says what it found in the log.
+pub fn keep_desktop() {
+    let (Some(d), Some(wall)) = (desktop(), wallpaper_window()) else { return };
+    unsafe {
+        for (h, what) in [(d, "desktop"), (wall, "wallpaper")] {
+            // (The style, not IsWindowVisible: that says no for a child of a hidden window.)
+            let shown = GetWindowLongW(h, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+            if !shown || IsIconic(h).as_bool() {
+                config::log(&format!("desktop: the {what} window was hidden from outside; showing it again"));
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+        }
+        // The size asked for last, so one Windows won't give isn't asked for over and over.
+        static ASKED: Mutex<Option<RECT>> = Mutex::new(None);
+        let want = virtual_screen();
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let size = window_rect(wall);
+        if (window_rect(d) == want && size == want) || want.right <= want.left || want.bottom <= want.top {
+            *asked = None;
+        } else if *asked != Some(want) {
+            *asked = Some(want);
+            drop(asked);
+            config::log("desktop: it wasn't over every screen; putting it there");
+            cover_screens(d);
+        }
+    }
+    let r = virtual_screen();
+    crate::wallpaper::check(wall, (r.left, r.top));
+}
+
 /// The desktop's own window (Explorer's is "Progman" too).
 unsafe extern "system" fn desktop_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
@@ -924,6 +996,7 @@ unsafe extern "system" fn desktop_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARA
             let pos = &mut *(lp.0 as *mut WINDOWPOS);
             pos.hwndInsertAfter = HWND_BOTTOM;
             pos.flags &= !SWP_NOZORDER;
+            refuse_hiding(pos, desktop() == Some(hwnd));
             LRESULT(0)
         }
         // Gone to the bottom, maybe under windows that were there before
@@ -977,6 +1050,10 @@ unsafe extern "system" fn wallpaper_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPA
         WM_SETCURSOR => {
             SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             LRESULT(1)
+        }
+        WM_WINDOWPOSCHANGING => {
+            refuse_hiding(&mut *(lp.0 as *mut WINDOWPOS), wallpaper_window() == Some(hwnd));
+            LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
@@ -1335,10 +1412,15 @@ fn signal_ready() {
 /// Takes up the shell's jobs. Called once Cascade's own windows exist.
 pub fn init(instance: HINSTANCE, main: HWND) {
     config::log(&format!("shell mode: Cascade is the shell (started {} s after Windows)", shell::uptime_secs()));
-    // Follow the exe if it has moved since shell mode was turned on.
+    // Follow the exe if it has moved since shell mode was turned on. A copy
+    // run beside the installed one (a test build) leaves the setting alone:
+    // it could be gone by the next sign-in, which would then have no shell.
     if let (Some(now), Some(want)) = (shell_value(), command()) {
-        if is_ours(&now) && now != want {
-            set_reg_text(HKEY_CURRENT_USER, WINLOGON, "Shell", &want);
+        if let Some(old) = shell_exe(&now, &own_name()).filter(|_| now != want) {
+            if installed_copy() || !old.is_file() {
+                let ok = set_reg_text(HKEY_CURRENT_USER, WINLOGON, "Shell", &want);
+                config::log(&format!("shell mode: Windows now starts this copy at sign-in (was {now}): {ok}"));
+            }
         }
     }
     hide_minimized(true);
@@ -2738,6 +2820,20 @@ fn run_startup() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_any_cascade_as_the_shell() {
+        let is = |v: &str| shell_exe(v, "notch.exe").map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(is("C:\\Apps\\cascade.exe --shell").as_deref(), Some("C:\\Apps\\cascade.exe"));
+        assert_eq!(is("\"C:\\My Apps\\Cascade.exe\" --shell").as_deref(), Some("C:\\My Apps\\Cascade.exe"));
+        // A renamed copy, and this one under any name.
+        assert!(is("C:\\dev\\cascade-test.exe --shell").is_some());
+        assert!(is("C:\\dev\\notch.exe --shell").is_some());
+        // Not Cascade's.
+        assert!(is("explorer.exe").is_none());
+        assert!(is("C:\\cascade\\other.exe --shell").is_none());
+        assert!(is("C:\\Apps\\cascade.exe").is_none());
+    }
 
     #[test]
     fn splits_startup_commands() {
