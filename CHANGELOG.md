@@ -7,10 +7,7 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-23
 
 **Fixed**
-- **The wallpaper no longer comes and goes by itself in shell mode** (untested on Windows). A few things could take it away, and nothing put it back:
-  - Programs that clear the screen for themselves (Claude's computer use is one) hide every window they don't know. They leave Explorer's desktop alone, but not Cascade's, so the wallpaper and the desktop's icons went with the rest. The desktop now refuses to be hidden, and Cascade checks on it every couple of seconds and after the PC wakes: shown, over every screen, and with a picture for each. Whatever it had to put right is said in `cascade.log`.
-  - A copy of Cascade under another name (a test build, say `cascade-test.exe`) didn't see that shell mode was on, so with no Explorer either there was no desktop at all. Any copy now takes the shell's job. It no longer makes itself the one Windows starts at sign-in, though, unless it's the installed copy or the old one is gone.
-  - If the picture can't be read for a moment (a drive still waking up), the one on screen stays and Cascade tries again, instead of leaving a plain colour.
+- **The auto ducker no longer ducks for a steady hiss** (untested on Windows): with Discord quiet, Opera could still go down every couple of seconds. Cascade's log showed why: Discord's sound was sitting at about -20 dB the whole time (a friend's open mic or background noise, too quiet to notice under Opera), just over the -22 dB **Counts as sound above**, so it kept crossing the line. The ducker now also learns each app's background level over the last few seconds and only counts sound that stands 10 dB above it. Talking dips between words, so it still counts straight away, and a steady hiss or hum never does, however loud it is. "Ducking for..." is noted in the log at most every 30 seconds now, with how many times it ducked in between and the background level, so it no longer pushes everything else out of the log.
 
 ## 2026-12-21
 
