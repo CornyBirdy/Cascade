@@ -924,7 +924,7 @@ pub const FEATURES: [Card; 23] = [
         Art::Pen,
     ),
     card(
-        "clips",
+        "clips_capture",
         "Game clips",
         "Keeps the last minute of a game; a key or the notch saves it as a clip, every app's sound on its own track.",
         5,

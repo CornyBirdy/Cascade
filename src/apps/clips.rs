@@ -462,6 +462,8 @@ struct Clips {
     shot: Option<shots::ShotView>,
     /// The screenshot key, for the empty Screenshots tab's hint.
     shot_key: String,
+    /// Clipping is on (`clips_capture`): off, the empty gallery says so.
+    clipping: bool,
 }
 
 unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -628,6 +630,7 @@ impl Clips {
         let s = crate::config::Config::load().clips;
         self.keys = (s.key.clone(), s.record_key.clone());
         self.shot_key = s.shot_key.clone();
+        self.clipping = s.capture;
         self.timeline = (s.timeline && s.background(), s.timeline_seconds);
         let root = s.folder();
         if root != self.root {
@@ -1681,7 +1684,14 @@ impl Clips {
         let (sx, sy, sw, sh) = sheet(w, h);
         st.sheet(p, sx, sy, sw, sh);
         if cards.is_empty() || self.timeline_tab {
-            let (icon, title, msg) = if self.timeline_tab {
+            let (icon, title, msg) = if !self.clipping && !self.shots_tab && (self.timeline_tab || self.clips.is_empty()) {
+                (
+                    0xE714,
+                    "Clipping is off".to_string(),
+                    "Nothing records while it's off. Turn on Clipping in Clips' settings (the gear); your clips stay here either way."
+                        .to_string(),
+                )
+            } else if self.timeline_tab {
                 if self.timeline.0 {
                     (
                         0xE81C,
@@ -2952,6 +2962,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             shots: Vec::new(),
             shot: None,
             shot_key: s.shot_key.clone(),
+            clipping: s.capture,
         };
         mix::sweep();
         app.refresh();

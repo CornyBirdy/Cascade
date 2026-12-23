@@ -149,6 +149,13 @@ Clips ships inside cascade.exe as a *bundled* package: its manifest is
 `"role": "clips"` that's usable takes over from it; remove it and the bundled
 copy is used again.
 
+A package's switch and its features are separate. The role's switch is the
+package itself (off: as good as uninstalled, managed only on Settings >
+Cascade > Packages); what it does inside is turned on and off by its own
+settings. For Clips, `clips_capture` is clipping: off, nothing records, but
+Clips, the clips already saved and the screenshot key stay. A new package's
+features get settings of their own the same way, never its role switch.
+
 ## Adding a bundled package to Cascade
 
 Most packages never need this. To ship one inside cascade.exe: add its

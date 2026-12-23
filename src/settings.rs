@@ -363,7 +363,7 @@ thread_local! {
 /// pointer precision" however the setting itself is named.
 fn aliases(key: &str) -> &'static str {
     match key {
-        "pg_clips" | "clips" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal steam",
+        "pg_clips" | "clips" | "clips_capture" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal steam",
         "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
         "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
         "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
@@ -2295,13 +2295,15 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_gpu_windowed", "Optimisations for windowed games", "Lower latency for games in a window or borderless.", Toggle),
             row("win_gpu_vrr", "Variable refresh rate", "G-Sync / FreeSync for games that don't turn it on themselves.", Toggle),
             row("win_gpu_autohdr", "Auto HDR", "Brighter colour for older games on an HDR screen.", Toggle),
-            // Cascade's game clips (see `capture`): the switch here; everything else
-            // about them is set in Clips (see `apps::clipset`).
+            // Cascade's game clips (see `capture`): clipping's switch here; everything
+            // else about them is set in Clips (see `apps::clipset`). The Clips package's
+            // own switch (`clips`) is on Settings > Cascade > Packages: turning clipping
+            // off here leaves the package, Clips and its clips where they are.
             heading("h_clips", "Game clips"),
             row(
-                "clips",
-                "Game clips",
-                "Keeps the last moments of a game in memory while you play; a key or the notch saves them as a clip. Off, nothing of it runs.",
+                "clips_capture",
+                "Clipping",
+                "Keeps the last moments of a game in memory while you play; a key or the notch saves them as a clip. Off, nothing records, but Clips and your clips stay.",
                 Toggle,
             ),
             row(
@@ -2544,7 +2546,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     match (section, key) {
         (page::MOTION, "motion_cards") => on("animations"),
         // Turned on, the button to Clips (where its settings are) comes in under the switch.
-        (page::GAMING, "clips_app") => on("clips"),
+        (page::GAMING, "clips_app" | "clips_capture") => on("clips"),
         (page::MOTION, "login_look" | "login_unlock" | "login_try") => on("animations") && on("login_animation"),
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
@@ -4415,7 +4417,7 @@ impl Settings {
             crate::update::status()
         } else if r.key == "update_now" && crate::update::waiting() > 0 {
             format!(
-                "Build {} is downloaded and installs once the game stops recording. Update now restarts into it now (the recording stops).",
+                "Build {} is downloaded and installs once the game stops recording. Update anyway restarts into it now (the recording stops; clips already saved stay).",
                 crate::update::waiting()
             )
         } else if r.key == "update_now" && crate::update::available() > 0 {
@@ -5550,6 +5552,8 @@ impl Settings {
                 }
             }
             Ctl::Button(label) => {
+                // A downloaded build waiting for a recording to end: the button installs it anyway.
+                let label = if r.key == "update_now" && crate::update::waiting() > 0 { "Update anyway" } else { label };
                 // As Windows' buttons: neutral, lighter under the pointer, dimmer held down.
                 let lit = self.glow(Hit::Row(i));
                 let held = self.pressed == Some(Hit::Row(i));
@@ -7649,8 +7653,9 @@ mod tests {
         assert!(matches!(r.ctl, Ctl::Button(_)) && in_clips(r.key));
         assert!(shown(SEARCH, "clips_quality", &on));
         assert!(find_in("clip length", &on).iter().any(|&(_, _, _, k)| k == "clips_seconds"));
-        // The switch itself stays in Settings.
-        assert!(!in_clips("clips") && tree::home_of("clips").is_some());
+        // Clipping's switch stays in Settings too (and is in Clips' settings).
+        assert!(!in_clips("clips_capture") && tree::home_of("clips_capture").is_some());
+        assert!(crate::apps::clipset::has("clips_capture"));
     }
 
     #[test]
@@ -7665,9 +7670,17 @@ mod tests {
         // Apps & gaming has no Game clips page (nor its switch) until it's on again...
         let clips = tree::by_key("pg_clips").unwrap();
         assert!(visible_rows(clips, &off).is_empty() && !shown(tree::APPS, "pg_clips", &off));
-        assert!(visible_rows(clips, &on).iter().any(|r| r.key == "clips") && shown(tree::APPS, "pg_clips", &on));
+        assert!(visible_rows(clips, &on).iter().any(|r| r.key == "clips_capture") && shown(tree::APPS, "pg_clips", &on));
         // ...and the Features page doesn't offer it either.
-        assert!(!shown(page::GAMING, "clips", &off) && shown(page::GAMING, "clips", &on));
+        assert!(!shown(page::GAMING, "clips_capture", &off) && shown(page::GAMING, "clips_capture", &on));
+        // Clipping off is a feature off, not the package: the page stays, with its switch.
+        let off_clipping = |k: &str| match k {
+            "clips" => "true".to_string(),
+            "clips_capture" => "false".to_string(),
+            _ => Config::default().get(k),
+        };
+        assert!(visible_rows(clips, &off_clipping).iter().any(|r| r.key == "clips_capture"));
+        assert!(shown(tree::APPS, "pg_clips", &off_clipping));
         // The Packages page has its list, and is found by search.
         assert!(rows(tree::PACKAGES).iter().any(|r| matches!(r.ctl, Ctl::Packages)));
         search_in("packages", &off);
