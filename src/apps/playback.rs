@@ -354,7 +354,34 @@ impl Video {
         }
     }
 
+    /// The picture's own size in pixels, once it's known: the app shapes
+    /// the window to it, so the picture fills the window edge to edge.
+    pub fn picture_size(&self) -> Option<(u32, u32)> {
+        let (mut w, mut h) = (0u32, 0u32);
+        unsafe {
+            match &self.kind {
+                Kind::Engine { me, ready: true, .. } => {
+                    let _ = me.GetNativeVideoSize(Some(&mut w), Some(&mut h));
+                }
+                Kind::Engine { .. } => {}
+                Kind::Old(mf) => {
+                    let mut size = SIZE::default();
+                    if mf.GetNativeVideoSize(Some(&mut size), None).is_ok() {
+                        (w, h) = (size.cx.max(0) as u32, size.cy.max(0) as u32);
+                    }
+                }
+            }
+        }
+        (w > 0 && h > 0).then_some((w, h))
+    }
+
     /// The window moved, was resized or needs painting: the picture fills it again.
+    ///
+    /// The Media Engine is told to fill the whole window when the window
+    /// already has the picture's shape (`Clips::place` makes it so). Told a
+    /// smaller rectangle inside it, it drew the picture at the window's top
+    /// left and left the rest unpainted, so whatever was there before (the
+    /// gallery's cards) showed beside it.
     pub fn fit(&self) {
         unsafe {
             match &self.kind {
@@ -362,7 +389,10 @@ impl Video {
                     let mut r = RECT::default();
                     let _ = GetClientRect(self.window, &mut r);
                     let black = MFARGB { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbAlpha: 255 };
-                    let _ = me.UpdateVideoStream(None, Some(&fitted(me, r)), Some(&black));
+                    let f = fitted(me, r);
+                    let whole = (f.right - f.left - (r.right - r.left)).abs() <= 2
+                        && (f.bottom - f.top - (r.bottom - r.top)).abs() <= 2;
+                    let _ = me.UpdateVideoStream(None, Some(if whole { &r } else { &f }), Some(&black));
                 }
                 Kind::Engine { .. } => {}
                 Kind::Old(mf) => {

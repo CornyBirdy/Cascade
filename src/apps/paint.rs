@@ -7,8 +7,14 @@
 //! down, Esc drops it), Ctrl+C copies the picture, and the menu at the end
 //! of the bar resizes the canvas (cropping or stretching) and rotates or
 //! flips the picture.
+//!
+//! With a pen or drawing tablet plugged in, a Pen group on the ribbon turns
+//! on pen smoothing for the Pencil, Brush and Eraser (`penstab`), and its
+//! menu sets the style (Smooth or Rope), the strength and the rest. The
+//! settings are kept in Cascade's config (`paint_smooth*`).
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -17,7 +23,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 
-use super::{App, Ctx, Kit, Look, Mouse};
+use super::penstab::{self, Stab, Style};
+use super::{App, Ctx, Kit, Look, Mouse, FRAME};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
 
@@ -34,7 +41,7 @@ enum Tool {
 }
 
 const TOOLS: [(Tool, u32, &str); 8] = [
-    (Tool::Pencil, 0xED63, "Pencil"),
+    (Tool::Pencil, 0xE70F, "Pencil"),
     (Tool::Brush, 0xE771, "Brush"),
     (Tool::Eraser, 0xE75C, "Eraser"),
     (Tool::Fill, 0xE8CF, "Fill"),
@@ -395,6 +402,87 @@ struct Dialog {
     stretch: bool,
 }
 
+/// Pen smoothing's settings, as kept in Cascade's config.
+struct PenSet {
+    on: bool,
+    style: Style,
+    /// 1 to 100.
+    strength: f32,
+    /// Draw the rest of the line to the pen when it lifts.
+    finish: bool,
+    /// Show where the line is being pulled from.
+    guide: bool,
+    /// Smooth the mouse's strokes too.
+    mouse: bool,
+}
+
+impl PenSet {
+    fn load() -> PenSet {
+        let c = crate::config::Config::load();
+        PenSet {
+            on: c.paint_smooth,
+            style: Style::parse(&c.paint_smooth_style),
+            strength: c.paint_smooth_strength,
+            finish: c.paint_smooth_finish,
+            guide: c.paint_smooth_guide,
+            mouse: c.paint_smooth_mouse,
+        }
+    }
+
+    fn put(key: &str, on: bool) {
+        crate::config::Config::set(key, if on { "true" } else { "false" });
+    }
+
+    /// What the status line says while it's on ("Pen smoothing: Rope, 40").
+    fn summary(&self) -> String {
+        let style = match self.style {
+            Style::Smooth => "Smooth",
+            Style::Rope => "Rope",
+        };
+        format!("Pen smoothing: {style}, {:.0}", self.strength)
+    }
+}
+
+/// Whether a pen is plugged in: a tablet Cascade's own driver has connected,
+/// or a pen Windows knows (a Wacom, a pen screen, a laptop's pen).
+fn pen_plugged_in() -> bool {
+    use windows::Win32::UI::Controls::{
+        POINTER_DEVICE_INFO, POINTER_DEVICE_TYPE_EXTERNAL_PEN, POINTER_DEVICE_TYPE_INTEGRATED_PEN,
+    };
+    use windows::Win32::UI::Input::Pointer::GetPointerDevices;
+    if crate::tablet::connected() {
+        return true;
+    }
+    unsafe {
+        let mut n = 0u32;
+        if GetPointerDevices(&mut n, None).is_err() || n == 0 {
+            return false;
+        }
+        let mut list: Vec<POINTER_DEVICE_INFO> = (0..n).map(|_| POINTER_DEVICE_INFO::default()).collect();
+        if GetPointerDevices(&mut n, Some(list.as_mut_ptr())).is_err() {
+            return false;
+        }
+        list.iter().take(n as usize).any(|d| {
+            d.pointerDeviceType == POINTER_DEVICE_TYPE_EXTERNAL_PEN
+                || d.pointerDeviceType == POINTER_DEVICE_TYPE_INTEGRATED_PEN
+        })
+    }
+}
+
+/// Whether the mouse message being handled came from a pen: Windows marks
+/// the ones it makes from pen input (and not touch), and Cascade's tablet
+/// driver marks its own in mouse mode.
+fn from_pen() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo;
+    const MI_WP_SIGNATURE: u32 = 0xFF51_5700;
+    const TOUCH: u32 = 0x80;
+    let extra = unsafe { GetMessageExtraInfo() }.0 as u32;
+    (extra & 0xFFFF_FF00 == MI_WP_SIGNATURE && extra & TOUCH == 0) || extra == crate::tablet::PEN_MOUSE_TAG as u32
+}
+
+/// How often to look whether a pen came or went.
+const PEN_LOOK: Duration = Duration::from_millis(1500);
+
 struct Paint {
     canvas: Canvas,
     undo: Vec<Vec<u32>>,
@@ -420,6 +508,25 @@ struct Paint {
     /// and the brush's outline), and the window's size when last drawn.
     pointer: Option<(f32, f32)>,
     win: (f32, f32),
+    /// Pen smoothing's settings.
+    pen: PenSet,
+    /// A pen is plugged in (the Pen group shows), and when that was looked at.
+    pen_here: bool,
+    pen_looked: Instant,
+    /// A stroke has come marked as the pen's: from now on, unmarked ones are
+    /// the mouse's (before, there's no telling them apart).
+    pen_seen: bool,
+    /// The stroke being smoothed, and when its line last moved.
+    stab: Option<Stab>,
+    stab_at: Instant,
+    /// The Pen smoothing menu is open: where it is (x, y, w, h), where its
+    /// group sits on the ribbon, the strength slider's track (x, y, w) and
+    /// whether the slider is held.
+    pen_menu: bool,
+    pen_rect: (f32, f32, f32, f32),
+    pen_anchor: f32,
+    pen_track: Option<(f32, f32, f32)>,
+    pen_slide: bool,
 }
 
 /// The ribbon along the top (a card, with each group's name under it).
@@ -463,6 +570,16 @@ const T_DLG_CANCEL: u32 = 302;
 const T_DLG_W: u32 = 303;
 const T_DLG_H: u32 = 304;
 const T_DLG_STRETCH: u32 = 305;
+const T_PEN: u32 = 320;
+const T_PEN_MENU: u32 = 321;
+const T_PEN_ON: u32 = 322;
+const T_PEN_SMOOTH: u32 = 323;
+const T_PEN_ROPE: u32 = 324;
+const T_PEN_FINISH: u32 = 325;
+const T_PEN_GUIDE: u32 = 326;
+const T_PEN_MOUSE: u32 = 327;
+/// The Pen smoothing menu's width.
+const PEN_W: f32 = 320.0;
 /// The biggest a side of the canvas can be.
 const MAX_SIDE: i32 = 6000;
 
@@ -474,6 +591,153 @@ impl Paint {
     fn to_canvas(&self, x: f32, y: f32) -> (f32, f32) {
         let (vx, vy, s) = self.view;
         ((x - vx) / s, (y - vy) / s)
+    }
+
+    /// The Pen group shows: a pen is (or was) there, or the mouse is smoothed too.
+    fn pen_group(&self) -> bool {
+        self.pen_here || self.pen_seen || self.pen.mouse
+    }
+
+    /// The paint tools' pen: its radius, colour and whether it's soft.
+    fn ink(&self) -> (f32, u32, bool) {
+        let c = if self.tool == Tool::Eraser { 0xFFFFFF } else { self.colour };
+        (self.size / 2.0, c, self.tool == Tool::Brush)
+    }
+
+    /// Carries the stroke on to `to` (window pixels, where the smoothed line has got to).
+    fn stroke_to(&mut self, to: (f32, f32)) {
+        let Some((from, last)) = self.drag else { return };
+        let at = self.to_canvas(to.0, to.1);
+        let (r, c, soft) = self.ink();
+        self.canvas.stroke(last, at, r, c, soft);
+        self.drag = Some((from, at));
+        self.changed();
+    }
+
+    /// Sets the strength from the slider at window x.
+    fn slide_to(&mut self, x: f32) {
+        if let Some((tx, _, tw)) = self.pen_track {
+            let t = ((x - tx) / tw).clamp(0.0, 1.0);
+            self.pen.strength = (1.0 + t * 99.0).round();
+        }
+    }
+
+    fn pen_press(&mut self, id: u32) {
+        let p = &mut self.pen;
+        match id {
+            T_PEN | T_PEN_ON => {
+                p.on = !p.on;
+                PenSet::put("paint_smooth", p.on);
+            }
+            T_PEN_MENU => self.pen_menu = !self.pen_menu,
+            T_PEN_SMOOTH | T_PEN_ROPE => {
+                p.style = if id == T_PEN_ROPE { Style::Rope } else { Style::Smooth };
+                crate::config::Config::set("paint_smooth_style", p.style.name());
+                // Picking a style means wanting it.
+                if !p.on {
+                    p.on = true;
+                    PenSet::put("paint_smooth", true);
+                }
+            }
+            T_PEN_FINISH => {
+                p.finish = !p.finish;
+                PenSet::put("paint_smooth_finish", p.finish);
+            }
+            T_PEN_GUIDE => {
+                p.guide = !p.guide;
+                PenSet::put("paint_smooth_guide", p.guide);
+            }
+            T_PEN_MOUSE => {
+                p.mouse = !p.mouse;
+                PenSet::put("paint_smooth_mouse", p.mouse);
+            }
+            _ => {}
+        }
+    }
+
+    /// The Pen smoothing menu, dropped from its group on the ribbon.
+    fn draw_pen_menu(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
+        let st = super::style();
+        let pad = 16.0;
+        let iw = PEN_W - 2.0 * pad;
+        let help = match self.pen.style {
+            Style::Smooth => "Evens out a shaky line. It trails the pen a little, more as the strength goes up.",
+            Style::Rope => "The line only moves once the pen pulls it, like a string, so small wobbles never reach it.",
+        };
+        let help_h = p.wrap_height(help, &f.small, iw).ceil() + 2.0;
+        let mh = pad + 32.0 + 10.0 + 32.0 + 6.0 + help_h + 10.0 + 24.0 + 28.0 + 8.0 + 3.0 * 36.0 + 10.0;
+        let x = self.pen_anchor.min(w - PEN_W - EDGE).max(EDGE);
+        let y = BAR - 6.0;
+        self.pen_rect = (x, y, PEN_W, mh);
+        let r = st.r(mh, 10.0);
+        for i in 1..=6 {
+            let g = i as f32 * 2.0;
+            p.rrect(x - g, y - g + 4.0, PEN_W + 2.0 * g, mh + 2.0 * g, r + g, Color(0.0, 0.0, 0.0, 0.04));
+        }
+        p.rrect(x, y, PEN_W, mh, r, st.popup);
+        p.stroke_rrect(x + 0.5, y + 0.5, PEN_W - 1.0, mh - 1.0, r, st.line(), 1.0);
+        let (lx, mut ry) = (x + pad, y + pad);
+        // Title, and the switch for the whole thing.
+        p.text("Pen smoothing", &f.title, lx, ry, iw - 60.0, 32.0, Align::Left, st.ink(0.95));
+        switch(p, x + PEN_W - pad - 40.0, ry + 6.0, self.pen.on);
+        kit.hit(x + PEN_W - pad - 56.0, ry, 56.0, 32.0, T_PEN_ON);
+        ry += 32.0 + 10.0;
+        // Style: two segments.
+        p.text("Style", &f.body, lx, ry, 100.0, 32.0, Align::Left, st.ink(0.85));
+        let (sw, sx) = (88.0, x + PEN_W - pad - 176.0);
+        p.rrect(sx, ry, 2.0 * sw, 32.0, st.r(32.0, 6.0), st.wash(0.06));
+        for (i, (style, label, id)) in
+            [(Style::Smooth, "Smooth", T_PEN_SMOOTH), (Style::Rope, "Rope", T_PEN_ROPE)].iter().enumerate()
+        {
+            let bx = sx + i as f32 * sw;
+            let picked = self.pen.style == *style;
+            let (hot, _) = kit.lit(*id);
+            if picked {
+                p.rrect(bx + 2.0, ry + 2.0, sw - 4.0, 28.0, st.r(28.0, 5.0), st.accent);
+            } else if hot {
+                p.rrect(bx + 2.0, ry + 2.0, sw - 4.0, 28.0, st.r(28.0, 5.0), st.wash(0.07));
+            }
+            let ink = if picked { st.on_accent } else { st.ink(0.88) };
+            p.text(label, &f.body, bx, ry, sw, 32.0, Align::Center, ink);
+            kit.hit(bx, ry, sw, 32.0, *id);
+        }
+        ry += 32.0 + 6.0;
+        p.text_wrap(help, &f.small, lx, ry, iw, help_h, st.ink(0.6));
+        ry += help_h + 10.0;
+        // Strength: what it means in this style, then the slider.
+        let what = match self.pen.style {
+            Style::Smooth => format!("{:.0}", self.pen.strength),
+            Style::Rope => {
+                format!("{:.0} \u{b7} {:.0} px rope", self.pen.strength, penstab::rope_px(self.pen.strength))
+            }
+        };
+        p.text("Strength", &f.body, lx, ry, 120.0, 24.0, Align::Left, st.ink(0.85));
+        p.text(&what, &f.body, lx + 120.0, ry, iw - 120.0, 24.0, Align::Right, st.ink(0.7));
+        ry += 24.0;
+        let (tx, tw, ty) = (lx + 8.0, iw - 16.0, ry + 14.0);
+        let t = ((self.pen.strength - 1.0) / 99.0).clamp(0.0, 1.0);
+        p.rrect(tx, ty - 2.0, tw, 4.0, 2.0, st.wash(0.18));
+        p.rrect(tx, ty - 2.0, tw * t, 4.0, 2.0, st.accent);
+        p.circle(tx + tw * t, ty, if self.pen_slide { 9.0 } else { 8.0 }, st.ink(0.95));
+        p.circle(tx + tw * t, ty, if self.pen_slide { 4.0 } else { 5.0 }, st.accent);
+        self.pen_track = Some((tx, ty, tw));
+        ry += 28.0 + 8.0;
+        p.line(lx, ry - 4.0, lx + iw, ry - 4.0, st.line(), 1.0);
+        // The rest, a switch each.
+        for (label, on, id) in [
+            ("Finish the line at the pen when it lifts", self.pen.finish, T_PEN_FINISH),
+            ("Show where the line is pulled from", self.pen.guide, T_PEN_GUIDE),
+            ("Smooth the mouse too", self.pen.mouse, T_PEN_MOUSE),
+        ] {
+            let (hot, _) = kit.lit(id);
+            if hot {
+                p.rrect(lx - 6.0, ry, iw + 12.0, 36.0, st.r(36.0, 6.0), st.wash(0.05));
+            }
+            p.text(label, &f.body, lx, ry, iw - 52.0, 36.0, Align::Left, st.ink(0.85));
+            switch(p, lx + iw - 40.0, ry + 8.0, on);
+            kit.hit(lx - 6.0, ry, iw + 12.0, 36.0, id);
+            ry += 36.0;
+        }
     }
 
     fn snapshot(&mut self) {
@@ -744,11 +1008,17 @@ impl App for Paint {
         let g0 = x;
         for (i, (t, g, _)) in TOOLS.iter().enumerate() {
             let look = if self.tool == *t { Look::Chosen } else { Look::Plain };
-            // Fill is drawn as a bucket of the colour in use: the icon font has none.
-            let glyph = if *t == Tool::Fill { None } else { Some(*g) };
+            // Fill is drawn as a bucket of the colour in use (the icon font has
+            // none), and Line as the font's dash turned to a slant, so it isn't
+            // read as a minus.
+            let drawn = matches!(*t, Tool::Fill | Tool::Line);
+            let glyph = if drawn { None } else { Some(*g) };
             kit.button(p, f, x, by, 38.0, bh, "", glyph, look, T_TOOL + i as u32);
-            if *t == Tool::Fill {
-                bucket(p, x + 19.0, by + bh / 2.0, colour_of(self.colour), st.ink(0.92));
+            let (cx, cy) = (x + 19.0, by + bh / 2.0);
+            match *t {
+                Tool::Fill => bucket(p, cx, cy, colour_of(self.colour), st.ink(0.92)),
+                Tool::Line => p.rotated(-45.0, cx, cy, || p.glyph_at(*g, cx, cy, 16.0, st.ink(0.92))),
+                _ => {}
             }
             x += 40.0;
         }
@@ -772,6 +1042,19 @@ impl App for Paint {
         group(p, g0, x, &format!("Size {:.0} px", self.size));
         sep(p, x + 5.0);
         x += 12.0;
+        // Pen smoothing, with a pen there: the switch, and its menu.
+        if self.pen_group() {
+            let g0 = x;
+            let look = if self.pen.on { Look::Chosen } else { Look::Plain };
+            kit.button(p, f, x, by, 92.0, bh, "Smooth", Some(0xEDC6), look, T_PEN);
+            let look = if self.pen_menu { Look::Chosen } else { Look::Plain };
+            kit.button(p, f, x + 94.0, by, 26.0, bh, "", Some(0xE70D), look, T_PEN_MENU);
+            self.pen_anchor = x;
+            x += 120.0;
+            group(p, g0, x, "Pen");
+            sep(p, x + 5.0);
+            x += 12.0;
+        }
         // Colours: the one in use, big, then the palette in two rows, then any colour.
         let g0 = x;
         let cur = colour_of(self.colour);
@@ -838,13 +1121,23 @@ impl App for Paint {
         }
         p.stroke_rrect(dx - 0.5, dy - 0.5, dw + 1.0, dh + 1.0, 0.0, Color(0.0, 0.0, 0.0, 0.12), 1.0);
         // The pen's outline where it would land, for the tools that paint.
+        // While smoothing, that's where the line has got to, not the pen.
         if let (Some((px, py)), true) =
             (self.pointer, matches!(self.tool, Tool::Pencil | Tool::Brush | Tool::Eraser) && self.floating.is_none())
         {
-            let (sx, sy) = (dx + px * s, dy + py * s);
+            let (sx, sy) = self.stab.map_or((dx + px * s, dy + py * s), |sb| sb.pos);
             let rr = (self.size / 2.0 * s).max(2.0);
             p.stroke_circle(sx, sy, rr, Color(0.0, 0.0, 0.0, 0.55), 1.0);
             p.stroke_circle(sx, sy, rr + 1.0, Color::white(0.7), 1.0);
+        }
+        // Smoothing: a line from the pen to where it's pulling the line from.
+        if let (Some(sb), true) = (self.stab, self.pen.guide) {
+            if sb.lag() > 1.5 {
+                p.line(sb.pos.0, sb.pos.1, sb.pen.0, sb.pen.1, st.accent.alpha(0.85), 1.5);
+                p.circle(sb.pos.0, sb.pos.1, 2.5, st.accent);
+                p.circle(sb.pen.0, sb.pen.1, 3.5, Color::white(0.9));
+                p.circle(sb.pen.0, sb.pen.1, 2.5, st.accent);
+            }
         }
         p.unclip();
         // A pasted picture, over the canvas, with a dashed edge to say it's loose.
@@ -881,6 +1174,9 @@ impl App for Paint {
             parts.push((0xE7C9, format!("{}, {} px", px.floor() as i32, py.floor() as i32)));
         }
         parts.push((0xE740, format!("{} \u{d7} {} px", self.canvas.w, self.canvas.h)));
+        if self.pen.on && self.pen_group() {
+            parts.push((0xEDC6, self.pen.summary()));
+        }
         if self.floating.is_some() {
             parts.push((
                 0xE7C3,
@@ -901,6 +1197,12 @@ impl App for Paint {
         p.text(&format!("{:.0}%", s * 100.0), &f.small, zx + 30.0, sy, 56.0, STATUS, Align::Center, st.ink(0.8));
         kit.button(p, f, zx + 86.0, sy + 3.0, 30.0, 28.0, "", Some(0xE8A3), Look::Plain, T_ZOOM_IN);
         kit.button(p, f, zx + 120.0, sy + 3.0, 76.0, 28.0, "Fit", Some(0xE9A6), Look::Plain, T_FIT);
+        if self.pen_menu && self.pen_group() {
+            self.draw_pen_menu(p, f, w, kit);
+        } else {
+            self.pen_menu = false;
+            self.pen_track = None;
+        }
         if let Some(d) = &self.dialog {
             self.draw_dialog(p, f, w, h, kit, d);
         }
@@ -926,6 +1228,13 @@ impl App for Paint {
             ctx.redraw();
             return;
         }
+        if (T_PEN..=T_PEN_MOUSE).contains(&id) {
+            self.pen_press(id);
+            ctx.redraw();
+            return;
+        }
+        // Anything else closes the Pen smoothing menu.
+        self.pen_menu = false;
         // A pasted picture is put down before anything else happens (undo drops it).
         if self.floating.is_some()
             && !matches!(
@@ -1020,10 +1329,46 @@ impl App for Paint {
             (None, None) => false,
             _ => true,
         };
-        let r = self.size / 2.0;
-        let c = if self.tool == Tool::Eraser { 0xFFFFFF } else { self.colour };
+        let (r, c, soft) = self.ink();
         if self.dialog.is_some() {
             return false;
+        }
+        // The first stroke marked as a pen's shows the Pen group, if it wasn't.
+        let pen = matches!(ev, Mouse::Down | Mouse::Move) && from_pen();
+        let mut moved = moved;
+        if pen && !self.pen_seen {
+            self.pen_seen = true;
+            moved = true;
+        }
+        // The Pen smoothing menu: its slider, and a click anywhere else closes it.
+        if self.pen_menu {
+            let (mx, my, mw, mh) = self.pen_rect;
+            let on_track = self
+                .pen_track
+                .is_some_and(|(tx, ty, tw)| x >= tx - 10.0 && x <= tx + tw + 10.0 && (y - ty).abs() <= 14.0);
+            match ev {
+                Mouse::Down if on_track => {
+                    self.pen_slide = true;
+                    self.slide_to(x);
+                    return true;
+                }
+                Mouse::Down => {
+                    if !(x >= mx && y >= my && x < mx + mw && y < my + mh) {
+                        self.pen_menu = false;
+                    }
+                    return true;
+                }
+                Mouse::Move if self.pen_slide => {
+                    self.slide_to(x);
+                    return true;
+                }
+                Mouse::Up if self.pen_slide => {
+                    self.pen_slide = false;
+                    crate::config::Config::set("paint_smooth_strength", &format!("{:.0}", self.pen.strength));
+                    return true;
+                }
+                _ => {}
+            }
         }
         // A pasted picture: dragged where it's held; a click elsewhere puts it down.
         let (vx, vy, vs) = self.view;
@@ -1084,7 +1429,13 @@ impl App for Paint {
                         self.before = Some(self.canvas.px.clone());
                         self.drag = Some((at, at));
                         if matches!(self.tool, Tool::Pencil | Tool::Brush | Tool::Eraser) {
-                            self.canvas.dab(at.0, at.1, r, c, self.tool == Tool::Brush);
+                            self.canvas.dab(at.0, at.1, r, c, soft);
+                            // Smoothed: a pen's stroke, or the mouse's if that's asked
+                            // for (or there's a pen but its strokes can't be told
+                            // from the mouse's yet).
+                            let smooth = self.pen.on && (pen || self.pen.mouse || (self.pen_here && !self.pen_seen));
+                            self.stab = smooth.then(|| Stab::new(self.pen.style, self.pen.strength, (x, y)));
+                            self.stab_at = Instant::now();
                         }
                     }
                 }
@@ -1094,8 +1445,16 @@ impl App for Paint {
             Mouse::Move => {
                 let Some((from, last)) = self.drag else { return moved };
                 match self.tool {
+                    Tool::Pencil | Tool::Brush | Tool::Eraser if self.stab.is_some() => {
+                        let dt = self.stab_at.elapsed().as_secs_f32();
+                        self.stab_at = Instant::now();
+                        if let Some(to) = self.stab.as_mut().map(|s| s.feed((x, y), dt)) {
+                            self.stroke_to(to);
+                        }
+                        return true;
+                    }
                     Tool::Pencil | Tool::Brush | Tool::Eraser => {
-                        self.canvas.stroke(last, at, r, c, self.tool == Tool::Brush);
+                        self.canvas.stroke(last, at, r, c, soft);
                         self.drag = Some((from, at));
                     }
                     Tool::Line | Tool::Rect | Tool::Ellipse => {
@@ -1116,6 +1475,12 @@ impl App for Paint {
                 true
             }
             Mouse::Up => {
+                // A smoothed line catches up with the pen, if that's asked for.
+                if let Some(s) = self.stab.take() {
+                    if self.pen.finish && s.lag() > 0.5 {
+                        self.stroke_to(s.pen);
+                    }
+                }
                 self.drag = None;
                 self.before = None;
                 true
@@ -1160,6 +1525,10 @@ impl App for Paint {
                 }
                 _ => {}
             }
+        }
+        if self.pen_menu && vk == VK_ESCAPE.0 {
+            self.pen_menu = false;
+            return true;
         }
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -1213,24 +1582,98 @@ impl App for Paint {
         self.keep_going()
     }
 
+    /// Every frame while a smoothed line is still easing after the pen;
+    /// otherwise now and then, to see whether a pen came or went.
+    fn tick_ms(&self) -> u32 {
+        if self.drag.is_some() && self.stab.is_some_and(|s| s.moving()) {
+            FRAME
+        } else {
+            PEN_LOOK.as_millis() as u32
+        }
+    }
+
+    fn tick(&mut self, _: &Ctx) -> bool {
+        let mut redraw = false;
+        if self.drag.is_some() {
+            if let Some(s) = self.stab.as_mut().filter(|s| s.moving()) {
+                let dt = self.stab_at.elapsed().as_secs_f32();
+                let to = s.settle(dt);
+                self.stab_at = Instant::now();
+                self.stroke_to(to);
+                redraw = true;
+            }
+        }
+        if self.pen_looked.elapsed() >= PEN_LOOK {
+            self.pen_looked = Instant::now();
+            let here = pen_plugged_in();
+            if here != self.pen_here {
+                self.pen_here = here;
+                redraw = true;
+            }
+        }
+        redraw
+    }
+
     fn leave(&mut self) -> bool {
         self.pointer.take().is_some()
     }
 }
 
-/// The Fill tool's icon: a bucket tipped to pour, a drop of the colour in use
-/// coming out of it.
+/// An on/off switch, 40 by 20, as Settings draws them.
+fn switch(p: &Painter, x: f32, y: f32, on: bool) {
+    let st = super::style();
+    let (sw, sh) = (40.0, 20.0);
+    if on {
+        p.rrect(x, y, sw, sh, sh / 2.0, st.accent);
+    } else {
+        p.stroke_rrect(x + 0.5, y + 0.5, sw - 1.0, sh - 1.0, sh / 2.0, st.ink(0.6), 1.0);
+    }
+    let kx = if on { x + sw - sh / 2.0 } else { x + sh / 2.0 };
+    p.circle(kx, y + sh / 2.0, if on { 6.0 } else { 5.0 }, if on { st.on_accent } else { st.ink(0.8) });
+}
+
+/// The Fill tool's icon. Windows' icon font has no paint bucket, so it's
+/// drawn to match the font's outline icons: a bucket tipped to pour, with
+/// its handle over the rim, and a drop of the colour in use falling from it.
 fn bucket(p: &Painter, cx: f32, cy: f32, paint: Color, ink: Color) {
-    p.rotated(20.0, cx - 1.0, cy + 1.0, || {
-        // The handle, an arch over the rim.
-        p.line(cx - 7.5, cy - 4.0, cx - 4.5, cy - 9.5, ink, 1.4);
-        p.line(cx - 4.5, cy - 9.5, cx + 4.5, cy - 9.5, ink, 1.4);
-        p.line(cx + 4.5, cy - 9.5, cx + 7.5, cy - 4.0, ink, 1.4);
-        // The bucket, wider at the rim, with the paint showing in it.
-        p.polygon(&[(cx - 8.5, cy - 4.5), (cx + 8.5, cy - 4.5), (cx + 6.0, cy + 8.0), (cx - 6.0, cy + 8.0)], ink);
-        p.rrect(cx - 7.2, cy - 4.0, 14.4, 2.6, 1.3, paint);
+    // Points round an arc (degrees, clockwise from the right).
+    let arc = |out: &mut Vec<(f32, f32)>, x: f32, y: f32, r: f32, a0: f32, a1: f32, n: usize| {
+        for i in 0..=n {
+            let a = (a0 + (a1 - a0) * i as f32 / n as f32).to_radians();
+            out.push((x + r * a.cos(), y + r * a.sin()));
+        }
+    };
+    let k = 1.08;
+    let (ox, oy) = (cx - 1.3, cy + 1.1);
+    let at = |pts: Vec<(f32, f32)>| pts.into_iter().map(|(x, y)| (ox + x * k, oy + y * k)).collect::<Vec<_>>();
+    let tilt = 38.0f32;
+    p.rotated(tilt, ox, oy, || {
+        // The bucket: the rim across the top, the sides coming in to a rounded foot.
+        let mut body = vec![(-4.6, -2.6)];
+        arc(&mut body, -2.0, 3.0, 1.6, 180.0, 90.0, 6);
+        arc(&mut body, 2.0, 3.0, 1.6, 90.0, 0.0, 6);
+        body.push((4.6, -2.6));
+        p.polyline(&at(body), true, ink, 1.1);
+        // The handle, arched over the rim.
+        let mut handle = Vec::new();
+        arc(&mut handle, 0.0, -2.6, 4.6, 180.0, 360.0, 16);
+        p.polyline(&at(handle), false, ink, 1.1);
     });
-    p.circle(cx + 11.0, cy + 6.5, 2.4, paint);
+    // The drop, under the rim's low end (where the tilt took it).
+    let t = tilt.to_radians();
+    let (lx, ly) = (4.6 * k, -2.6 * k);
+    let (lx, ly) = (ox + lx * t.cos() - ly * t.sin(), oy + lx * t.sin() + ly * t.cos());
+    let (dx, dy) = (lx + 0.6, ly + 4.0);
+    let mut drop = vec![(dx, dy - 3.4)];
+    arc(&mut drop, dx, dy, 1.9, -25.0, 205.0, 12);
+    p.polygon(&drop, paint);
+    // A colour close to the background (white on light, black on dark) gets
+    // a faint edge, so the drop still shows.
+    let lum = 0.2126 * paint.0 + 0.7152 * paint.1 + 0.0722 * paint.2;
+    let ink_lum = 0.2126 * ink.0 + 0.7152 * ink.1 + 0.0722 * ink.2;
+    if (lum - (1.0 - ink_lum)).abs() < 0.25 {
+        p.polyline(&drop, true, ink.alpha(0.6), 0.8);
+    }
 }
 
 /// Windows' colour picker, starting at `c` (0xRRGGBB).
@@ -1273,6 +1716,17 @@ pub fn run(file: Option<String>) {
             dialog: None,
             pointer: None,
             win: (1280.0, 820.0),
+            pen: PenSet::load(),
+            pen_here: pen_plugged_in(),
+            pen_looked: Instant::now(),
+            pen_seen: false,
+            stab: None,
+            stab_at: Instant::now(),
+            pen_menu: false,
+            pen_rect: (0.0, 0.0, 0.0, 0.0),
+            pen_anchor: 0.0,
+            pen_track: None,
+            pen_slide: false,
         };
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             p.open(PathBuf::from(f));

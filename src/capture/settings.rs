@@ -4,8 +4,13 @@
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
-    /// `clips`: the feature itself. Off, nothing of it runs.
+    /// `clips`: the Clips package's own switch (Settings > Cascade >
+    /// Packages). Off, it's as good as uninstalled: nothing of it runs.
     pub on: bool,
+    /// `clips_capture`: clipping, a feature inside the package (on by
+    /// default). Off, nothing records (no helper, no clip keys) but Clips,
+    /// the clips already saved and the screenshot key stay.
+    pub capture: bool,
     /// `clips_mode`: background (the last `seconds` always kept, ready to
     /// save) or manual (only what `record_key` records).
     pub mode: String,
@@ -93,6 +98,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             on: false,
+            capture: true,
             mode: "background".into(),
             key: "Alt+F10".into(),
             record_key: "Alt+F9".into(),
@@ -148,6 +154,7 @@ impl Settings {
         let one_of = |opts: &[&str]| opts.contains(&v).then(|| v.to_string());
         match key {
             "clips" => self.on = parse_bool(v).unwrap_or(self.on),
+            "clips_capture" => self.capture = parse_bool(v).unwrap_or(self.capture),
             "clips_mode" => self.mode = one_of(&["background", "manual"]).unwrap_or(self.mode.clone()),
             "clips_key" => self.key = v.to_string(),
             "clips_record_key" => self.record_key = v.to_string(),
@@ -203,6 +210,7 @@ impl Settings {
     pub fn get(&self, key: &str) -> String {
         match key {
             "clips" => self.on.to_string(),
+            "clips_capture" => self.capture.to_string(),
             "clips_mode" => self.mode.clone(),
             "clips_key" => self.key.clone(),
             "clips_record_key" => self.record_key.clone(),
@@ -259,6 +267,11 @@ impl Settings {
     }
 
     /// Whether the replay buffer is kept (background), or only manual recordings.
+    /// Games are recorded: the package is on and clipping, inside it, too.
+    pub fn clipping(&self) -> bool {
+        self.on && self.capture
+    }
+
     pub fn background(&self) -> bool {
         self.mode != "manual"
     }

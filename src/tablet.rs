@@ -350,6 +350,44 @@ fn set_status(s: impl Into<String>) {
     *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = s.into();
 }
 
+/// Mouse input Cascade sends for the pen (the tablet in mouse mode) carries
+/// this as its extra info, so Paint can tell a pen stroke from the mouse's.
+pub const PEN_MOUSE_TAG: usize = 0x0CA5_CADE;
+
+/// Held while a tablet is connected: Cascade's other windows (Paint, which
+/// runs as a process of its own) look for it to know a pen is there.
+const PRESENT: PCWSTR = windows::core::w!("Local\\CascadePenTablet");
+
+struct Present(HANDLE);
+
+impl Present {
+    fn raise() -> Option<Present> {
+        unsafe { windows::Win32::System::Threading::CreateEventW(None, true, true, PRESENT).ok().map(Present) }
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Whether Cascade's driver has a tablet connected (from any Cascade process).
+pub fn connected() -> bool {
+    use windows::Win32::System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        match OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PRESENT) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
 /// What the driver is doing, for Settings.
 pub fn status() -> String {
     let s = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -804,7 +842,9 @@ fn mouse(flags: MOUSE_EVENT_FLAGS, at: Option<POINT>) {
         }
         let input = INPUT {
             r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 { mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT { dx, dy, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: PEN_MOUSE_TAG },
+            },
         };
         sent_log(SendInput(&[input], std::mem::size_of::<INPUT>() as i32));
     }
@@ -1015,7 +1055,9 @@ fn run() {
         };
         crate::config::log(&format!("tablet: {} connected (tablet mode: {switched})", m.name));
         set_status(format!("{} connected", m.name));
+        let present = Present::raise();
         read(m, h);
+        drop(present);
         unsafe {
             let _ = CloseHandle(h);
         }

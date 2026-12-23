@@ -398,6 +398,18 @@ impl DeskIcons {
         }
     }
 
+    /// Hidden from outside (with every other window, by a program clearing the
+    /// screen): shown again, still under every app.
+    pub fn keep_shown(&self) {
+        unsafe {
+            if self.drawn.is_some() && !IsWindowVisible(self.hwnd).as_bool() {
+                config::log("desktop: the icons were hidden from outside; showing them again");
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                ensure_low(self.hwnd);
+            }
+        }
+    }
+
     pub fn set_items(&mut self, items: Vec<Item>) {
         let keep: Vec<String> = self.selected_paths();
         self.items = items;

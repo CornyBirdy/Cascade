@@ -1119,6 +1119,37 @@ impl Painter<'_> {
         }
     }
 
+    /// A line through `pts` (back to the first, if `closed`), with round
+    /// joins and ends as the icon font's strokes have: for the odd icon the
+    /// font hasn't got, drawn to match it.
+    pub fn polyline(&self, pts: &[(f32, f32)], closed: bool, c: Color, width: f32) {
+        if pts.len() < 2 {
+            return;
+        }
+        let Some(g) = self.path(|s| unsafe {
+            s.BeginFigure(pt(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_HOLLOW);
+            for p in &pts[1..] {
+                s.AddLine(pt(p.0, p.1));
+            }
+            s.EndFigure(if closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN });
+        }) else {
+            return;
+        };
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 1.0,
+            dashStyle: D2D1_DASH_STYLE_SOLID,
+            dashOffset: 0.0,
+        };
+        unsafe {
+            let style = self.gfx.factory.CreateStrokeStyle(&props, None).ok();
+            self.rt.DrawGeometry(&g, self.brush(c), width, style.as_ref());
+        }
+    }
+
     pub fn polygon(&self, pts: &[(f32, f32)], c: Color) {
         if let Some(g) = self.polygon_path(pts) {
             self.fill_geometry(&g, c);

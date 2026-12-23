@@ -249,7 +249,7 @@ impl Watch {
 
     /// The whole screen is recorded (`clips_target = everything`).
     fn everything(&self) -> bool {
-        self.settings.on && self.settings.target == "everything"
+        self.settings.clipping() && self.settings.target == "everything"
     }
 
     /// The settings changed (or were first read).
@@ -259,6 +259,21 @@ impl Watch {
             self.stop();
             self.set_this_key(false);
             self.set_shot_key(false);
+            *self.games.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return;
+        }
+        // The package is on but clipping, inside it, is off: nothing records
+        // and no clip key is taken, but the screenshot key still works (it
+        // takes the window in front without a helper).
+        if !s.capture {
+            self.stop();
+            self.failed = None;
+            self.problem = None;
+            self.set_this_key(false);
+            if old.shot_key != s.shot_key {
+                self.set_shot_key(false);
+            }
+            self.set_shot_key(true);
             *self.games.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return;
         }
@@ -322,7 +337,7 @@ impl Watch {
     /// fullscreen app is in front (the desktop starts again a moment later).
     /// None when nothing would be lost, and with recording by hand only.
     pub fn busy(&mut self) -> Option<String> {
-        if !self.settings.on {
+        if !self.settings.clipping() {
             return None;
         }
         let live = |r: &mut Option<Running>| r.as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None)));
@@ -358,7 +373,7 @@ impl Watch {
 
     /// A window came to the front.
     pub fn on_foreground(&mut self, hwnd: HWND) {
-        if !self.settings.on {
+        if !self.settings.clipping() {
             return;
         }
         let mut pid = 0u32;
@@ -453,7 +468,7 @@ impl Watch {
     /// A helper is running: game clips is recording (the replay buffer, the
     /// whole screen, or a recording by hand), for the notch to show.
     pub fn active(&self) -> bool {
-        self.settings.on && self.running.is_some()
+        self.settings.clipping() && self.running.is_some()
     }
 
     /// The record key's recording is going (not just the replay buffer).
@@ -493,7 +508,7 @@ impl Watch {
     /// The "record this window" key: records the window in front from now on,
     /// whatever it is, and says to add it to the games list so it's found next time.
     pub fn record_this(&mut self, hwnd: HWND) -> This {
-        if !self.settings.on || self.everything() {
+        if !self.settings.clipping() || self.everything() {
             return This::Nothing;
         }
         let mut pid = 0u32;
