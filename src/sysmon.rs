@@ -122,7 +122,7 @@ impl Adapter {
             name: self.name.clone(),
             load: r.load(self.luid),
             vram_used: used.map(|&b| (b / GB) as f32),
-            vram_total: (total > 0).then(|| (total as f64 / GB) as f32),
+            vram_total: (total > 0).then_some((total as f64 / GB) as f32),
             ..Default::default()
         }
     }
