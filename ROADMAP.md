@@ -25,7 +25,7 @@ Game capture and clipping, in the spirit of Segra: instant replay and clips with
 
 ## Built: live-service widgets as packages
 
-Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Packages > **Get more packages** (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes and Discord. They only go online while the widgets panel is open.
+Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Packages > **Get more packages** (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes, Discord and Steam. They only go online while the widgets panel is open.
 
 Still to come: other AI usage meters (ChatGPT and the like, which have no local logs or public usage API), and social feeds and follower counts.
 

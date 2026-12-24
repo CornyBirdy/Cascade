@@ -17,6 +17,7 @@ const LIST: &[&str] = &[
     include_str!("../../packages/claude-code/package.json"),
     include_str!("../../packages/sticky-notes/package.json"),
     include_str!("../../packages/discord/package.json"),
+    include_str!("../../packages/steam/package.json"),
 ];
 
 /// Every package on offer, in the order they're listed.

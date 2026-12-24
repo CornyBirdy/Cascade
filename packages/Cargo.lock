@@ -134,6 +134,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "steam"
+version = "1.0.0"
+dependencies = [
+ "kit",
+ "serde_json",
+ "windows-sys",
+]
+
+[[package]]
 name = "sticky-notes"
 version = "1.0.0"
 dependencies = [

@@ -204,10 +204,16 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Claude Code usage | Today by model, the 5-hour window | Nothing (reads Claude Code's own logs on the PC, offline) |
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
+| Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
 
 Discord's friends card needs the `relationships.read` scope, which Discord
 may only grant to apps it has approved; the call card works for an app's
 owner and its testers.
+
+Steam's friends card needs the friends list public (Steam answers 401
+otherwise) and shows a friend's game only when their game details are
+public. The wishlist comes from `IWishlistService/GetWishlist` and its
+prices from `IStoreBrowseService/GetItems` in the chosen store region.
 
 ## Packaging and installing
 
