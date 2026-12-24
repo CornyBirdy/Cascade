@@ -141,6 +141,9 @@ const TIMER_QUIET: usize = 33;
 /// While the record key's recording runs and the notch shows it: a redraw each
 /// second (the time, the blinking dot).
 const TIMER_REC: usize = 34;
+/// The mixer's level meters, while Controls is open.
+const TIMER_METER: usize = 35;
+const METER_MS: u32 = 33;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -4275,9 +4278,28 @@ impl App {
     fn read_mixer(&mut self) {
         self.outputs_open = false;
         self.mixer = if self.cfg.controls_mixer { Mixer::read() } else { Mixer::default() };
+        if !self.mixer.apps.is_empty() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_METER, METER_MS, None);
+            }
+        }
         // And the Bluetooth tile names what's connected.
         if self.radios.bluetooth == Some(true) {
             bt::send(bt::Cmd::List);
+        }
+    }
+
+    /// Follows the apps' levels, until Controls is no longer showing.
+    fn listen_mixer(&mut self) {
+        if !(self.shown && self.expanded && self.mode == Mode::Controls) || self.mixer.apps.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_METER);
+            }
+            return;
+        }
+        // Not drawn while the Wi-Fi or Bluetooth list covers it.
+        if !(self.wifi_open || self.bt_open) && self.mixer.listen(METER_MS as f32 / 1000.0) {
+            self.dirty = true;
         }
     }
 
@@ -4499,7 +4521,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED, TIMER_REC].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED, TIMER_REC, TIMER_METER].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -4527,6 +4549,7 @@ impl App {
             }
             TIMER_TICK => self.dirty = true,
             TIMER_REC => self.dirty = true,
+            TIMER_METER => self.listen_mixer(),
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
             TIMER_FULLSCREEN => self.check_fullscreen(),
             TIMER_MAXED => self.poll_maxed(),
@@ -8529,13 +8552,11 @@ impl App {
                 Hot::AppBar(i) => {
                     let a = &self.mixer.apps[i];
                     let (x0, x1) = (ox + MIX_SLIDER_X, ox + tw - 60.0);
-                    let track = if hovered || self.dragging == Some(hot) { 8.0 } else { 6.0 };
-                    p.rrect(x0, cy - track / 2.0, x1 - x0, track, track / 2.0, Color::white(0.15 * alpha));
-                    let fill = (x1 - x0) * a.level.clamp(0.0, 1.0);
-                    if fill > 0.5 {
-                        let c = Color::white(if a.muted { 0.35 } else { 0.9 } * alpha);
-                        p.rrect(x0, cy - track / 2.0, fill.max(track), track, track / 2.0, c);
-                    }
+                    let level = a.level.clamp(0.0, 1.0);
+                    let fade = alpha * if a.muted { 0.35 } else { 1.0 };
+                    p.level_track(x0, cy, x1 - x0, level, a.heard, fade);
+                    let held = if hovered || self.dragging == Some(hot) { 1.0 } else { 0.0 };
+                    p.level_knob(x0 + (x1 - x0) * level, cy, 6.0, held, alpha);
                     let pct = format!("{}", (a.level * 100.0).round() as i32);
                     p.text(&pct, &fonts.small, ox + tw - 54.0, y, 36.0, h, Align::Right, dim);
                 }

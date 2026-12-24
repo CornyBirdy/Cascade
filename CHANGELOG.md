@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-24
+
+**Changed**
+- **Sound meters in Discord's style** (untested on Windows): the Auto ducker's **Counts as sound above** slider now shows the live level on the slider itself instead of on a separate bar under it. The track is amber up to the handle and green past it, and the sound heard now is a darker shade that runs along it. The **volume mixer** on the notch's Controls has the same sliders, so each app shows how loud it is while you set its volume.
+
 ## 2026-12-23
 
 **Added**
