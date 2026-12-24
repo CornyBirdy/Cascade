@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-24
+
+**Fixed**
+- **Download video works again** (untested on Windows): getting FFmpeg failed with "github.com answered 404". Its builds have moved, and the new link now falls back to the newest dated build when the usual one is being replaced. YouTube links also need **Deno** (about 45 MB) now, so the tool asks to download it with the others, and the FFmpeg size shown is corrected to about 200 MB.
+- **Transcribe and the PDF tools' first-time downloads** (untested on Windows): the newest whisper.cpp release has no Windows files, so Cascade now takes the newest one that does, and qpdf is picked the same way.
+
 ## 2026-12-23
 
 **Added**
