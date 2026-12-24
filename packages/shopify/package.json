@@ -1,0 +1,41 @@
+{
+  "id": "shopify",
+  "name": "Shopify",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Your Shopify store's sales today and its latest orders.",
+  "icon": "E7BF",
+  "entry": "shopify.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "sales", "name": "Store sales", "icon": "E7BF", "description": "Today's sales and orders, with the last week", "min": [2, 1] },
+    { "id": "orders", "name": "Latest orders", "icon": "E719", "description": "Newest orders and whether they're paid and sent", "min": [2, 1] }
+  ],
+  "options": [
+    {
+      "key": "store",
+      "label": "Store address",
+      "description": "Your store's myshopify.com address, such as my-store.myshopify.com.",
+      "kind": "text"
+    },
+    {
+      "key": "client_id",
+      "label": "App client ID",
+      "description": "Make an app for your store in Shopify's Dev Dashboard with the read_orders scope, install it on the store, then copy its Client ID and Secret here.",
+      "kind": "text",
+      "link": "https://dev.shopify.com/dashboard"
+    },
+    {
+      "key": "client_secret",
+      "label": "App client secret",
+      "description": "Only sent to your store, to get a key that lasts a day.",
+      "kind": "secret"
+    },
+    {
+      "key": "token",
+      "label": "Or: Admin API access token",
+      "description": "Only if you already have an older custom app made in the Shopify admin (a token starting shpat_). Leave the two above empty then.",
+      "kind": "secret"
+    }
+  ]
+}

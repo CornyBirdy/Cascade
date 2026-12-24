@@ -31,6 +31,7 @@ use crate::theme;
 use crate::weather::Lookup;
 
 pub mod tree;
+mod board;
 mod changelog;
 mod packages;
 
@@ -687,7 +688,8 @@ fn row_h(r: &Row) -> f32 {
         Ctl::Heading => HEAD_H,
         Ctl::Gallery => BOARD_HEAD + gallery_rows() as f32 * (SWATCH_H + SWATCH_GAP) - SWATCH_GAP + 16.0,
         Ctl::Accents(_) => BOARD_HEAD + accent_rows() as f32 * (DOT + DOT_GAP) - DOT_GAP + 16.0,
-        Ctl::Board(b) => BOARD_HEAD + b.lanes().len() as f32 * (lane_h(b.rows()) + LANE_GAP) - LANE_GAP + 16.0,
+        // Sized to what its lanes hold in `refit`; this is only a first guess.
+        Ctl::Board(b) => BOARD_HEAD + b.lanes().len() as f32 * 70.0 + 16.0,
         Ctl::Arrange => BOARD_HEAD + ARRANGE_H + 16.0,
         Ctl::PenCurve => BOARD_HEAD + CURVE_H + 16.0,
         Ctl::PenPad => BOARD_HEAD + PAD_H + 16.0,
@@ -745,13 +747,6 @@ struct ScreenDrag {
     at: (f32, f32),
     moved: bool,
 }
-const LANE_H: f32 = 52.0;
-const LANE_GAP: f32 = 6.0;
-/// The lane's name, left of its tiles.
-const LANE_LABEL: f32 = 70.0;
-const TILE_W: f32 = 66.0;
-const TILE_H: f32 = 42.0;
-const TILE_GAP: f32 = 6.0;
 
 /// The theme gallery: columns of samples, each a preview over its name.
 const SWATCH_COLS: usize = 5;
@@ -844,10 +839,11 @@ enum Board {
 }
 
 impl Board {
-    /// (config name, label) of everything on the board.
-    fn items(self) -> &'static [(&'static str, &'static str)] {
+    /// (config name, label) of everything on the board: the panel's
+    /// cards include the widgets of packages that are on.
+    fn items(self) -> Vec<(&'static str, &'static str)> {
         match self {
-            Board::Taskbar => &[
+            Board::Taskbar => vec![
                 ("weather", "Weather"),
                 ("music", "Music"),
                 ("cpu", "CPU"),
@@ -858,38 +854,62 @@ impl Board {
                 ("lang", "Language"),
                 ("widgets", "Widgets"),
             ],
-            Board::Panel => &[
-                ("media", "Media"),
-                ("system", "System"),
-                ("weather", "Weather"),
-                ("calendar", "Calendar"),
-                ("clipboard", "Clipboard"),
-                ("phone", "Phone"),
-                ("focus", "Focus"),
-                ("timer", "Timer"),
-                ("clocks", "Clocks"),
-                ("storage", "Storage"),
-                ("recycle", "Recycle"),
-                ("files", "Files"),
-                ("notes", "Notes"),
-            ],
-            Board::Start => &[("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
+            Board::Panel => {
+                let mut v = vec![
+                    ("media", "Media"),
+                    ("system", "System"),
+                    ("weather", "Weather"),
+                    ("calendar", "Calendar"),
+                    ("clipboard", "Clipboard"),
+                    ("phone", "Phone"),
+                    ("focus", "Focus"),
+                    ("timer", "Timer"),
+                    ("clocks", "Clocks"),
+                    ("storage", "Storage"),
+                    ("recycle", "Recycle Bin"),
+                    ("files", "Recent files"),
+                    ("notes", "Notes"),
+                ];
+                v.extend(crate::widgets::board_items().into_iter().map(|(k, l, _)| (k, l)));
+                v
+            }
+            Board::Start => vec![("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
         }
     }
 
-    /// Rows of tiles in each lane (the panel's cards are many).
-    fn rows(self) -> usize {
+    /// How its lanes sit: the taskbar's two sides either side of its apps.
+    fn shape(self) -> board::Shape {
         match self {
-            Board::Panel | Board::Taskbar => 2,
-            Board::Start => 1,
+            Board::Taskbar => board::Shape::Bar,
+            Board::Panel | Board::Start => board::Shape::Stack,
+        }
+    }
+
+    /// A tile's glyph in Windows' icon font (a package widget's own), if it
+    /// isn't one Cascade draws (see `tile_icon`).
+    fn glyph(self, item: &str) -> Option<u32> {
+        if item.contains('.') {
+            return crate::widgets::board_items().into_iter().find(|(k, _, _)| *k == item).map(|(_, _, g)| g);
+        }
+        tile_glyph(item).map(|c| c as u32)
+    }
+
+    /// The hint beside a lane's name.
+    fn hint(self, j: usize, empty: bool) -> &'static str {
+        let add = j + 1 == self.lanes().len();
+        match (add, empty) {
+            (true, true) => "Everything's on",
+            (true, false) => "Click one to put it on",
+            (false, true) => "Drag one here",
+            (false, false) => "",
         }
     }
 
     fn lanes(self) -> &'static [&'static str] {
         match self {
-            Board::Taskbar => &["Left", "Right", "Hidden"],
-            Board::Panel => &["Shown", "Hidden"],
-            Board::Start => &["Left column", "Left out"],
+            Board::Taskbar => &["Left", "Right", "Add"],
+            Board::Panel => &["On the panel", "Add"],
+            Board::Start => &["Left column", "Add"],
         }
     }
 
@@ -925,8 +945,31 @@ impl Board {
         self.keys().iter().zip(lanes).map(|(key, l)| (*key, l.join(","))).collect()
     }
 
+    /// `changes`, keeping what the setting held that the board doesn't
+    /// list where it was (the panel's Notifications card, which has a
+    /// switch of its own, and the cards of packages that are off).
+    fn changes_kept(self, lanes: &[Vec<&'static str>], get: &dyn Fn(&str) -> String) -> Vec<(&'static str, String)> {
+        let mut out = self.changes(lanes);
+        if self == Board::Panel {
+            let known = self.items();
+            let old = get("widgets_panel");
+            let mut list: Vec<String> = lanes.first().map_or(Vec::new(), |l| l.iter().map(|s| s.to_string()).collect());
+            for (at, name) in old.split(',').map(str::trim).enumerate() {
+                if !name.is_empty() && !known.iter().any(|(k, _)| *k == name) && !list.iter().any(|n| n == name) {
+                    list.insert(at.min(list.len()), name.to_string());
+                }
+            }
+            out = vec![("widgets_panel", list.join(","))];
+        }
+        // Putting Weather on the taskbar turns the weather on (it shows nothing otherwise).
+        if self == Board::Taskbar && lanes[..2].iter().flatten().any(|n| *n == "weather") && get("weather") != "true" {
+            out.push(("weather", "true".to_string()));
+        }
+        out
+    }
+
     fn label(self, item: &str) -> &'static str {
-        self.items().iter().find(|(k, _)| *k == item).map_or("", |(_, l)| *l)
+        self.items().into_iter().find(|(k, _)| *k == item).map_or("", |(_, l)| l)
     }
 
     /// What each lane holds, in order; the hidden lane last. Unknown names
@@ -988,55 +1031,6 @@ struct TileDrag {
     grab: (f32, f32),
     /// Dragged rather than only clicked.
     moved: bool,
-}
-
-/// How tall a lane with `rows` rows of tiles is.
-fn lane_h(rows: usize) -> f32 {
-    LANE_H + rows.saturating_sub(1) as f32 * (TILE_H + TILE_GAP)
-}
-
-/// Lane `j` of a board whose lanes (`rows` rows of tiles each) start at `area`.
-fn lane_rect(area: (f32, f32, f32, f32), j: usize, rows: usize) -> (f32, f32, f32, f32) {
-    let h = lane_h(rows);
-    (area.0, area.1 + j as f32 * (h + LANE_GAP), area.2, h)
-}
-
-/// How many rows of tiles a lane holds, and how many tiles fit in a row.
-fn lane_rows(lane: (f32, f32, f32, f32)) -> usize {
-    ((lane.3 - LANE_H) / (TILE_H + TILE_GAP)).round().max(0.0) as usize + 1
-}
-
-fn per_row(lane: (f32, f32, f32, f32)) -> usize {
-    (((lane.2 - LANE_LABEL + TILE_GAP) / (TILE_W + TILE_GAP)).floor().max(1.0)) as usize
-}
-
-/// Tile slot `k` in a lane: rows fill left to right, then the next row down
-/// (a lane of one row, or its last row, carries on to the right).
-fn tile_rect(lane: (f32, f32, f32, f32), k: usize) -> (f32, f32) {
-    let (rows, per) = (lane_rows(lane), per_row(lane));
-    let (row, col) = if k / per < rows { (k / per, k % per) } else { (rows - 1, k - (rows - 1) * per) };
-    (
-        lane.0 + LANE_LABEL + col as f32 * (TILE_W + TILE_GAP),
-        lane.1 + (LANE_H - TILE_H) / 2.0 + row as f32 * (TILE_H + TILE_GAP),
-    )
-}
-
-/// The lane and slot a tile dropped at (x, y) goes to, given the lanes
-/// without it (each `rows` rows of tiles).
-fn drop_slot(area: (f32, f32, f32, f32), lanes: &[Vec<&'static str>], x: f32, y: f32, rows: usize) -> (usize, usize) {
-    let h = lane_h(rows);
-    let j = ((y - area.1) / (h + LANE_GAP)).floor().clamp(0.0, lanes.len() as f32 - 1.0) as usize;
-    let lane = lane_rect(area, j, rows);
-    let first = lane.1 + (LANE_H - TILE_H) / 2.0;
-    let row = ((y - first + TILE_GAP / 2.0) / (TILE_H + TILE_GAP)).floor().clamp(0.0, rows as f32 - 1.0);
-    let k = (0..lanes[j].len())
-        .filter(|&k| {
-            let (tx, ty) = tile_rect(lane, k);
-            let r = ((ty - first) / (TILE_H + TILE_GAP)).round();
-            r < row || (r == row && tx + TILE_W / 2.0 < x)
-        })
-        .count();
-    (j, k)
 }
 
 /// The little picture on a board tile.
@@ -1196,20 +1190,11 @@ fn tile_glyph(item: &str) -> Option<char> {
         "recycle" => 0xE74D,
         "files" => 0xE8A5,
         "notes" => 0xE70B,
+        "clipboard" => 0xE77F,
+        "notifications" => 0xEA8F,
         _ => return None,
     };
     char::from_u32(code)
-}
-
-/// A board tile: its picture over its name.
-fn draw_tile(p: &Painter, f: &Fonts, item: &str, label: &str, x: f32, y: f32, bg: f32, a: f32) {
-    p.rrect(x, y, TILE_W, TILE_H, 9.0, Color::white(bg));
-    let (cx, cy, c) = (x + TILE_W / 2.0, y + 15.0, Color::white(0.92 * a));
-    match (tile_glyph(item), &f.icons) {
-        (Some(ch), Some(font)) => p.text(&ch.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, Align::Center, c),
-        _ => tile_icon(p, item, cx, cy, c),
-    }
-    p.text(label, &f.small, x, y + 24.0, TILE_W, 16.0, Align::Center, Color::white(0.8 * a));
 }
 
 const GOOD: Color = Color(0.42, 0.84, 0.52, 1.0);
@@ -1506,7 +1491,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "start_board",
                 "Left column",
-                "Drag Pinned, Recent and Tools to put them in order, or into Left out. Click one to show or hide it.",
+                "Drag Pinned, Recent and Tools to put them in order. × takes one out of the column, + puts it back.",
                 Board(self::Board::Start),
             ),
             heading("h_shortcuts", "Your shortcuts"),
@@ -1674,14 +1659,14 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "taskbar_board",
                 "Taskbar widgets",
-                "Drag to arrange, or between sides. Click one to show or hide it.",
+                "Drag to arrange or move between sides. × takes one off, + puts it on. Music shows while something plays.",
                 Board(self::Board::Taskbar),
             ),
             heading("h_panel", "Widgets panel"),
             row(
                 "panel_board",
                 "Panel cards",
-                "Drag to put them in order. Click one to show or hide it.",
+                "Drag to put them in order. × takes one off, + puts it on. Packages can add more.",
                 Board(self::Board::Panel),
             ),
             row(
@@ -4516,10 +4501,15 @@ impl Settings {
                 ) {
                     return self.visual_row_h(r, get);
                 }
+                if let Ctl::Board(b) = r.ctl {
+                    let counts: Vec<usize> = b.read(get).iter().map(Vec::len).collect();
+                    let dragging = self.tile_drag.is_some_and(|d| d.moved && rows.get(d.row).is_some_and(|d| d.key == r.key));
+                    let w = self.content_w() - 36.0;
+                    return BOARD_HEAD + board::height(b.shape(), w, &counts, dragging) + 16.0;
+                }
                 if matches!(
                     r.ctl,
-                    Ctl::Board(_)
-                        | Ctl::Gallery
+                    Ctl::Gallery
                         | Ctl::Arrange
                         | Ctl::Accents(_)
                         | Ctl::PenCurve
@@ -4608,13 +4598,8 @@ impl Settings {
                 self.content_w() - 36.0,
                 accent_rows() as f32 * (DOT + DOT_GAP) - DOT_GAP,
             ),
-            // The lanes, under the title.
-            Ctl::Board(b) => (
-                self.x0() + 18.0,
-                y + BOARD_HEAD,
-                self.content_w() - 36.0,
-                b.lanes().len() as f32 * (lane_h(b.rows()) + LANE_GAP) - LANE_GAP,
-            ),
+            // The lanes, under the title (as tall as `refit` made the row).
+            Ctl::Board(_) => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0)),
             // The screens, under the title.
             Ctl::Arrange => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, ARRANGE_H),
             Ctl::PenCurve => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, CURVE_H),
@@ -4736,6 +4721,19 @@ impl Settings {
         self.edits.iter().filter_map(|(h, _, _)| self.commit_edit(*h)).collect()
     }
 
+    /// The lanes' boxes of the board on row `i`, holding `lanes`.
+    fn board_lanes(&self, i: usize, b: Board, lanes: &[Vec<&'static str>]) -> Vec<board::Rect> {
+        let moving = self.tile_drag.is_some_and(|d| d.row == i && d.moved);
+        self.board_lanes_as(i, b, lanes, moving)
+    }
+
+    /// The same, with room for a tile in each lane (`dragging`) or not.
+    fn board_lanes_as(&self, i: usize, b: Board, lanes: &[Vec<&'static str>], dragging: bool) -> Vec<board::Rect> {
+        let (x, y, w, _) = self.ctl_rect(i, &Ctl::Board(b));
+        let counts: Vec<usize> = lanes.iter().map(Vec::len).collect();
+        board::lanes(b.shape(), (x, y, w), &counts, dragging)
+    }
+
     fn hit(&self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Hit> {
         let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
         // The Apply box takes every click while it's open.
@@ -4829,11 +4827,11 @@ impl Settings {
                 continue;
             }
             if let Ctl::Board(b) = r.ctl {
-                let area = self.ctl_rect(i, &r.ctl);
-                for (j, lane) in b.read(get).iter().enumerate() {
-                    for k in 0..lane.len() {
-                        let (tx, ty) = tile_rect(lane_rect(area, j, b.rows()), k);
-                        if lx >= tx && lx < tx + TILE_W && ly >= ty && ly < ty + TILE_H && ly >= TOP - 8.0 {
+                let lanes = b.read(get);
+                for (j, rect) in self.board_lanes(i, b, &lanes).into_iter().enumerate() {
+                    for k in 0..lanes[j].len() {
+                        let (tx, ty) = board::tile_at(rect, k);
+                        if lx >= tx && lx < tx + board::TILE_W && ly >= ty && ly < ty + board::TILE_H && ly >= TOP - 8.0 {
                             return Some(Hit::Tile(i, j, k));
                         }
                     }
@@ -4891,8 +4889,10 @@ impl Settings {
         if let Some(d) = &mut self.tile_drag {
             let at = (x as f32 / self.k, y as f32 / self.k);
             d.at = at;
-            if (at.0 - d.start.0).hypot(at.1 - d.start.1) > 4.0 {
+            if !d.moved && (at.0 - d.start.0).hypot(at.1 - d.start.1) > 4.0 {
+                // Picked up: each lane it could go to makes room for it.
                 d.moved = true;
+                self.fit_dirty.set(true);
             }
             self.redraw();
             return;
@@ -5006,8 +5006,9 @@ impl Settings {
             Hit::Tile(i, j, k) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let Ctl::Board(b) = r.ctl else { return None };
-                let item = *b.read(get).get(j)?.get(k)?;
-                let (tx, ty) = tile_rect(lane_rect(self.ctl_rect(i, &r.ctl), j, b.rows()), k);
+                let lanes = b.read(get);
+                let item = *lanes.get(j)?.get(k)?;
+                let (tx, ty) = board::tile_at(*self.board_lanes(i, b, &lanes).get(j)?, k);
                 let at = (x as f32 / self.k, y as f32 / self.k);
                 self.tile_drag =
                     Some(TileDrag { row: i, item, lane: j, start: at, at, grab: (at.0 - tx, at.1 - ty), moved: false });
@@ -5196,12 +5197,14 @@ impl Settings {
             let r = self.rows().into_iter().nth(d.row)?;
             let Ctl::Board(b) = r.ctl else { return None };
             let mut lanes = b.read(get);
+            // Where the lanes were while it was carried (with room for it).
+            let rects = self.board_lanes_as(d.row, b, &lanes, d.moved);
             for lane in &mut lanes {
                 lane.retain(|&n| n != d.item);
             }
             let hidden = lanes.len() - 1;
             let (j, k) = if d.moved {
-                drop_slot(self.ctl_rect(d.row, &r.ctl), &lanes, x as f32 / self.k, y as f32 / self.k, b.rows())
+                board::drop_slot(&rects, &lanes, x as f32 / self.k, y as f32 / self.k)
             } else if d.lane == hidden {
                 // A click shows a hidden one, at the end of the last lane...
                 (hidden - 1, lanes[hidden - 1].len())
@@ -5211,7 +5214,9 @@ impl Settings {
             };
             let lane = &mut lanes[j];
             lane.insert(k.min(lane.len()), d.item);
-            return Some(Change::Many(b.changes(&lanes)));
+            // The lanes change size: the rows under the board move.
+            self.fit_dirty.set(true);
+            return Some(Change::Many(b.changes_kept(&lanes, get)));
         }
         let (i, v) = self.drag.take()?;
         unsafe {
@@ -5692,67 +5697,45 @@ impl Settings {
                 }
             }
             Ctl::Board(b) => {
-                let area = (cx, cy, cwid, ch);
                 let mut lanes = b.read(get);
                 let drag = self.tile_drag.filter(|d| d.row == i && d.moved);
+                let rects = self.board_lanes_as(i, b, &lanes, drag.is_some());
                 // While a tile is dragged, the others make room where it would land.
                 let target = drag.map(|d| {
                     for lane in &mut lanes {
                         lane.retain(|&n| n != d.item);
                     }
-                    drop_slot(area, &lanes, d.at.0, d.at.1, b.rows())
+                    board::drop_slot(&rects, &lanes, d.at.0, d.at.1)
                 });
-                let hidden = lanes.len() - 1;
+                let add = lanes.len() - 1;
                 for (j, lane) in lanes.iter().enumerate() {
-                    let lr = lane_rect(area, j, b.rows());
-                    p.rrect(lr.0, lr.1, lr.2, lr.3, 10.0, Color::white(if j == hidden { 0.02 } else { 0.035 }));
-                    p.stroke_rrect(lr.0 + 0.5, lr.1 + 0.5, lr.2 - 1.0, lr.3 - 1.0, 10.0, Color::white(0.06), 1.0);
-                    p.text(
-                        b.lanes()[j],
-                        &f.small,
-                        lr.0 + 14.0,
-                        lr.1,
-                        LANE_LABEL - 14.0,
-                        LANE_H,
-                        Align::Left,
-                        Color::white(0.5),
-                    );
+                    let lr = rects[j];
+                    board::draw_lane(p, f, lr, b.lanes()[j], b.hint(j, lane.is_empty() && target.is_none_or(|t| t.0 != j)), j == add);
                     let mut slot = 0;
                     for (k, &item) in lane.iter().enumerate() {
                         if target == Some((j, k)) {
                             slot += 1;
                         }
-                        let (tx, ty) = tile_rect(lr, slot);
-                        let pressed = self.tile_drag.is_some_and(|d| d.row == i && d.item == item);
-                        let hovered = self.hovered == Some(Hit::Tile(i, j, k));
-                        let bg = if pressed {
-                            0.16
-                        } else if hovered {
-                            0.12
-                        } else {
-                            0.075
-                        };
-                        let a = if j == hidden { 0.45 } else { 1.0 };
-                        draw_tile(p, f, item, b.label(item), tx, ty, bg, a);
+                        let (tx, ty) = board::tile_at(lr, slot);
+                        let hot = drag.is_none() && self.hovered == Some(Hit::Tile(i, j, k));
+                        let drawn = |p: &Painter, x: f32, y: f32, c: Color| tile_icon(p, item, x, y, c);
+                        board::draw_tile(p, f, tx, ty, b.label(item), b.glyph(item), &drawn, j == add, hot, false);
                         slot += 1;
                     }
                     if let Some((_, tk)) = target.filter(|&(tj, _)| tj == j) {
-                        let (tx, ty) = tile_rect(lr, tk);
-                        p.rrect(tx, ty, TILE_W, TILE_H, 9.0, theme::accent().alpha(0.14));
-                        p.stroke_rrect(tx + 0.75, ty + 0.75, TILE_W - 1.5, TILE_H - 1.5, 9.0, theme::accent(), 1.5);
-                    } else if lane.is_empty() {
-                        let hint = if j == hidden { "Nothing hidden" } else { "Drag one here" };
-                        let (tx, _) = tile_rect(lr, 0);
-                        p.text(hint, &f.small, tx, lr.1, 200.0, lr.3, Align::Left, Color::white(0.3));
+                        let (tx, ty) = board::tile_at(lr, tk);
+                        board::draw_slot(p, tx, ty);
                     }
+                }
+                if b.shape() == board::Shape::Bar && rects.len() >= 2 {
+                    board::draw_apps(p, f, rects[0], rects[1]);
                 }
                 // The dragged tile follows the pointer, lifted a little.
                 if let Some(d) = drag {
                     let (tx, ty) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
-                    p.rrect(tx + 2.0, ty + 4.0, TILE_W, TILE_H, 9.0, Color(0.0, 0.0, 0.0, 0.35));
-                    p.rrect(tx, ty, TILE_W, TILE_H, 9.0, Color(0.20, 0.20, 0.22, 1.0));
-                    draw_tile(p, f, d.item, b.label(d.item), tx, ty, 0.06, 1.0);
-                    p.stroke_rrect(tx + 0.75, ty + 0.75, TILE_W - 1.5, TILE_H - 1.5, 9.0, theme::accent(), 1.5);
+                    let item = d.item;
+                    let drawn = |p: &Painter, x: f32, y: f32, c: Color| tile_icon(p, item, x, y, c);
+                    board::draw_tile(p, f, tx, ty, b.label(item), b.glyph(item), &drawn, false, false, true);
                 }
             }
             Ctl::Arrange => {
@@ -7845,40 +7828,5 @@ mod tests {
         assert_eq!(mix(Color::white(0.0), Color::white(1.0), 0.5).3, 0.5);
         assert_eq!(smooth(0.0), 0.0);
         assert_eq!(smooth(1.0), 1.0);
-    }
-
-    #[test]
-    fn tiles_drop_between_others() {
-        let area = (0.0, 0.0, 600.0, 2.0 * LANE_H + LANE_GAP);
-        let lanes = vec![vec!["media", "system"], vec!["weather"]];
-        let (x0, _) = tile_rect(lane_rect(area, 0, 1), 0);
-        // Left of the first tile's middle: first. Past the second: last.
-        assert_eq!(drop_slot(area, &lanes, x0 + 10.0, 10.0, 1), (0, 0));
-        assert_eq!(drop_slot(area, &lanes, x0 + 2.0 * (TILE_W + TILE_GAP), 10.0, 1), (0, 2));
-        // Lower down, the hidden lane; below everything, still the last lane.
-        assert_eq!(drop_slot(area, &lanes, 0.0, LANE_H + 10.0, 1).0, 1);
-        assert_eq!(drop_slot(area, &lanes, 0.0, 999.0, 1).0, 1);
-    }
-
-    #[test]
-    fn tiles_wrap_onto_a_second_row() {
-        // Room for three tiles a row, two rows a lane.
-        let w = LANE_LABEL + 3.0 * (TILE_W + TILE_GAP);
-        let area = (0.0, 0.0, w, 2.0 * lane_h(2) + LANE_GAP);
-        let lane = lane_rect(area, 0, 2);
-        assert_eq!(lane_rows(lane), 2);
-        assert_eq!(per_row(lane), 3);
-        let (x0, y0) = tile_rect(lane, 0);
-        let (x3, y3) = tile_rect(lane, 3);
-        assert_eq!(x3, x0);
-        assert!(y3 > y0);
-        // Past the last row's room, the last row carries on.
-        let (x7, y7) = tile_rect(lane, 7);
-        assert_eq!(y7, y3);
-        assert!(x7 > tile_rect(lane, 5).0);
-        // Dropped on the second row's start: after the first row's three.
-        let lanes = vec![vec!["a", "b", "c", "d"], vec![]];
-        assert_eq!(drop_slot(area, &lanes, x0 + 4.0, y3 + 4.0, 2), (0, 3));
-        assert_eq!(drop_slot(area, &lanes, x0 + 4.0, y0 + 4.0, 2), (0, 0));
     }
 }

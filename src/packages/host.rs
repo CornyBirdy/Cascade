@@ -5,8 +5,18 @@
 //! - `popup <kind>\t<text>[\t<file>]`: a notch pop-up. Kinds: `info`,
 //!   `done`, `recording`, `problem`. A `done` pop-up with a file opens it.
 //! - `log <text>`: a line in cascade.log.
+//! - `card <widget>\t<json>`: what one of its widgets panel cards shows (see `cards`).
 //!
 //! To the package (its stdin):
+//! - `option <key>\t<value>`: each of its options (see `options`), first
+//!   thing and whenever they change, then `refresh` after a change.
+//! - `widgets <id>,<id>`: which of its widgets are on the panel (first
+//!   thing, and when that changes; empty: none).
+//! - `panel open` / `panel closed`: the widgets panel opened or closed.
+//!   Read from the network only while it's open (Cascade's promise: nothing
+//!   runs for what you can't see), and send the cards again when it opens.
+//! - `refresh <widget>`: the card's refresh was clicked.
+//! - `click <widget>\t<action>`: a row with an `action` was clicked.
 //! - `foreground <pid>\t<exe path>`: a window came to the front (only if
 //!   its `host.events` has "foreground").
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
@@ -27,6 +37,11 @@ pub enum Said {
         kind: String,
         text: String,
         file: Option<PathBuf>,
+    },
+    /// What one of its widgets shows now.
+    Card {
+        widget: String,
+        card: Box<super::cards::Card>,
     },
     /// Its process ended (the run's number, see `Run::n`).
     Ended(u32),
@@ -54,6 +69,46 @@ struct Run {
     foreground: bool,
     /// Which start this is, so a late "ended" from an earlier one is ignored.
     n: u32,
+    /// It has widgets, and what it was last told about the panel: its
+    /// widgets on it, and whether it's open.
+    widgets: bool,
+    told: Option<(String, bool)>,
+}
+
+impl Run {
+    fn say(&mut self, line: &str) {
+        let _ = writeln!(self.input, "{line}");
+        let _ = self.input.flush();
+    }
+
+    /// Its options, as lines (see `options`).
+    fn send_options(&mut self, p: &Package) {
+        for (k, v) in super::options::load(&p.m) {
+            let v = v.replace(['\t', '\r', '\n'], " ");
+            self.say(&format!("option {k}\t{v}"));
+        }
+    }
+
+    /// Tells it which of its widgets are on the panel and whether that's
+    /// open, if that's news to it.
+    fn tell_panel(&mut self, open: bool, placed: &[String]) {
+        if !self.widgets {
+            return;
+        }
+        let prefix = format!("{}.", self.id);
+        let mine: Vec<&str> = placed.iter().filter_map(|c| c.strip_prefix(&prefix)).collect();
+        let now = (mine.join(","), open);
+        if self.told.as_ref() == Some(&now) {
+            return;
+        }
+        if self.told.as_ref().map(|t| &t.0) != Some(&now.0) {
+            self.say(&format!("widgets {}", now.0));
+        }
+        if self.told.as_ref().map(|t| t.1) != Some(open) {
+            self.say(if open { "panel open" } else { "panel closed" });
+        }
+        self.told = Some(now);
+    }
 }
 
 /// The host packages running now.
@@ -61,6 +116,9 @@ struct Run {
 pub struct Hosts {
     running: Vec<Run>,
     starts: u32,
+    /// The widgets panel: open, and the package cards on it ("<id>.<widget>").
+    panel_open: bool,
+    placed: Vec<String>,
 }
 
 impl Hosts {
@@ -115,6 +173,8 @@ impl Hosts {
                 let Ok(line) = line else { break };
                 if let Some(text) = line.strip_prefix("log ") {
                     crate::config::log(&format!("{tag}: {text}"));
+                } else if let Some((widget, card)) = super::cards::parse_line(&line) {
+                    post(&tag, Said::Card { widget, card: Box::new(card) });
                 } else if let Some(s) = parse(&line) {
                     post(&tag, s);
                 }
@@ -123,7 +183,39 @@ impl Hosts {
         });
         crate::config::log(&format!("packages: started {id}"));
         let foreground = host.events.iter().any(|e| e == "foreground");
-        self.running.push(Run { id, child, input, foreground, n });
+        let mut run = Run { id, child, input, foreground, n, widgets: !p.m.widgets.is_empty(), told: None };
+        run.send_options(p);
+        run.tell_panel(self.panel_open, &self.placed);
+        self.running.push(run);
+    }
+
+    /// The widgets panel opened or closed, or the package cards on it
+    /// changed ("<id>.<widget>"): the packages with widgets are told.
+    pub fn set_panel(&mut self, open: bool, placed: Vec<String>) {
+        self.panel_open = open;
+        self.placed = placed;
+        for r in &mut self.running {
+            r.tell_panel(open, &self.placed);
+        }
+    }
+
+    /// A package's options changed (its settings window): each running
+    /// package hears its own again, then `refresh`.
+    pub fn resend_options(&mut self) {
+        super::reload();
+        for r in &mut self.running {
+            if let Some(p) = super::get(&r.id).filter(|p| !p.m.options.is_empty()) {
+                r.send_options(&p);
+                r.say("refresh");
+            }
+        }
+    }
+
+    /// A line to package `id`, if it's running (a card's refresh or a row's click).
+    pub fn tell(&mut self, id: &str, line: &str) {
+        if let Some(r) = self.running.iter_mut().find(|r| r.id == id) {
+            r.say(&line.replace(['\r', '\n'], " "));
+        }
     }
 
     /// Tells a package to quit, and ends it if it hasn't in 5 seconds.
@@ -169,8 +261,7 @@ impl Hosts {
         }
         let path = crate::dock::process_path(pid).unwrap_or_default();
         for r in self.running.iter_mut().filter(|r| r.foreground) {
-            let _ = writeln!(r.input, "foreground {pid}\t{path}");
-            let _ = r.input.flush();
+            r.say(&format!("foreground {pid}\t{path}"));
         }
     }
 }

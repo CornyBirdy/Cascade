@@ -1,0 +1,43 @@
+{
+  "id": "discord",
+  "name": "Discord",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Whether you're muted or deafened, who's in the call with you and who's talking, with buttons to mute, deafen or leave. Talks to the Discord app on this PC through Discord's own RPC, with a Discord app you make yourself.",
+  "icon": "E8BD",
+  "entry": "discord.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "voice", "name": "Discord call", "icon": "E8BD", "description": "Mute, deafen, and who's in the call", "min": [2, 1] },
+    { "id": "friends", "name": "Discord friends", "icon": "E716", "description": "Friends as they come online (only if Discord allows it for your app)", "min": [2, 1] }
+  ],
+  "options": [
+    {
+      "key": "client_id",
+      "label": "Application ID",
+      "description": "1. Make an application on Discord's developer site (New Application). 2. Under OAuth2, add http://localhost as a redirect. 3. Copy its Application ID here and its Client Secret below. Only you (and up to 50 testers you add under App Testers) can use it.",
+      "kind": "text",
+      "link": "https://discord.com/developers/applications"
+    },
+    {
+      "key": "client_secret",
+      "label": "Client secret",
+      "description": "From OAuth2 > Client Secret (Reset Secret to see it). Only sent to discord.com, once, to sign in.",
+      "kind": "secret"
+    },
+    {
+      "key": "popups",
+      "label": "Mute and deafen pop-ups",
+      "description": "A pop-up in the notch when you mute, unmute, deafen or undeafen.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "friends",
+      "label": "Friends coming online",
+      "description": "Asks Discord for your friends' status too. Discord may only allow this for apps it has approved: if it says no, the rest still works. Takes effect the next time you connect.",
+      "kind": "toggle",
+      "default": "false"
+    }
+  ]
+}

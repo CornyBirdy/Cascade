@@ -387,6 +387,11 @@ fn main() {
         apps::clips::run(file);
         return;
     }
+    // A package's settings, drawn from its options (see `apps::pkgset`).
+    if let Some(Some(id)) = after("--package-setup") {
+        apps::pkgset::run(&id);
+        return;
+    }
     // Packages are in Settings (Cascade > Packages), on one package if named.
     if let Some(id) = after("--packages") {
         packages::open_page(id.as_deref().unwrap_or(""));

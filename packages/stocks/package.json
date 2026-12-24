@@ -1,0 +1,24 @@
+{
+  "id": "stocks",
+  "name": "Stocks",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "A watchlist of shares and indexes, from Yahoo Finance's public charts. No account needed.",
+  "icon": "E9D2",
+  "entry": "stocks.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "watchlist", "name": "Watchlist", "icon": "E9D2", "description": "Your symbols and how they moved today", "min": [2, 1] },
+    { "id": "ticker", "name": "Stock chart", "icon": "E9D2", "description": "The first of your symbols with today's graph", "min": [2, 1], "max": [4, 3] }
+  ],
+  "options": [
+    {
+      "key": "symbols",
+      "label": "Symbols",
+      "description": "Yahoo Finance symbols with commas between, up to 8. ASX shares end in .AX (CBA.AX); ^AXJO is the ASX 200. Prices can be 20 minutes behind.",
+      "kind": "text",
+      "default": "^AXJO,CBA.AX,BHP.AX,AAPL",
+      "link": "https://finance.yahoo.com/lookup"
+    }
+  ]
+}

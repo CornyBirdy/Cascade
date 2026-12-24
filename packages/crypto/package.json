@@ -1,0 +1,31 @@
+{
+  "id": "crypto",
+  "name": "Crypto prices",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Prices of the coins you pick, from CoinGecko. No account needed.",
+  "icon": "E8C7",
+  "entry": "crypto.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "prices", "name": "Crypto prices", "icon": "E8C7", "description": "Your coins and how they moved today", "min": [2, 1] },
+    { "id": "coin", "name": "Coin chart", "icon": "E9D2", "description": "The first of your coins with its last week", "min": [2, 1], "max": [4, 3] }
+  ],
+  "options": [
+    {
+      "key": "coins",
+      "label": "Coins",
+      "description": "CoinGecko IDs with commas between, such as bitcoin, ethereum, solana. A coin's ID is in its CoinGecko page's address.",
+      "kind": "text",
+      "default": "bitcoin,ethereum,solana",
+      "link": "https://www.coingecko.com/"
+    },
+    {
+      "key": "currency",
+      "label": "Prices in",
+      "kind": "choice",
+      "choices": [["aud", "AUD"], ["usd", "USD"], ["eur", "EUR"], ["gbp", "GBP"], ["nzd", "NZD"]],
+      "default": "aud"
+    }
+  ]
+}

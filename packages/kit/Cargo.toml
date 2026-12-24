@@ -1,0 +1,12 @@
+[package]
+name = "kit"
+version = "1.0.0"
+description = "What Cascade's packages share: talking to Cascade, cards, HTTPS, numbers"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true

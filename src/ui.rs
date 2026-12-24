@@ -630,6 +630,8 @@ struct App {
     cap_note: Option<CapNote>,
     /// Host packages running now (see `packages::host`).
     hosts: crate::packages::host::Hosts,
+    /// What packages' widgets panel cards show, as they last sent it.
+    pkg_cards: crate::packages::cards::Store,
     /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
     pkg_from: Option<String>,
     cap_peek: bool,
@@ -1149,6 +1151,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let b = Box::from_raw(lp.0 as *mut (crate::capture::Event, String));
             let (e, game) = *b;
             with_app(move |a| a.on_capture(e, game));
+            return LRESULT(0);
+        }
+        msg::PACKAGES if wp.0 == crate::packages::install::OPTIONS => {
+            with_app(|a| a.hosts.resend_options());
             return LRESULT(0);
         }
         msg::PACKAGES => {
@@ -1735,6 +1741,7 @@ impl App {
             capture: crate::capture::Watch::new(hwnd),
             cap_note: None,
             hosts: Default::default(),
+            pkg_cards: Default::default(),
             pkg_from: None,
             cap_peek: false,
             rec_since: None,
@@ -3929,6 +3936,13 @@ impl App {
         }
         // A role package's switch is a setting (Clips: `clips`).
         self.reload_config();
+        // Cards of packages turned off or removed go with them.
+        let live: Vec<String> = crate::packages::widgets().into_iter().map(|(p, w)| format!("{p}.{}", w.id)).collect();
+        self.pkg_cards.retain(|(p, w), _| live.contains(&format!("{p}.{w}")));
+        // (Start's package cards come from the packages that are on now.)
+        self.launcher.configure(&self.cfg);
+        self.launcher.set_cards(&self.pkg_cards);
+        self.hosts.set_panel(self.widgets.open, widgets::Widgets::package_cards_in(&self.cfg.widgets_panel));
         self.hosts.sync();
     }
 
@@ -3939,6 +3953,12 @@ impl App {
         let (kind, text, file) = match said {
             Said::Ended(n) => {
                 self.hosts.ended(&id, n);
+                return;
+            }
+            Said::Card { widget, card } => {
+                self.pkg_cards.insert((id, widget), *card);
+                self.widgets.dirty();
+                self.launcher.set_cards(&self.pkg_cards);
                 return;
             }
             Said::Popup { kind, text, file } => (kind, text, file),
@@ -5265,6 +5285,22 @@ impl App {
                 }
             }
             launcher::Action::Close => self.launcher.hide(),
+            launcher::Action::Pkg(click) => match click.resolve(&self.pkg_cards) {
+                Some(widgets::Resolved::Open(url)) => {
+                    self.launcher.hide();
+                    shell::open(&url);
+                }
+                // A note's own window, say: Start goes out of its way.
+                Some(widgets::Resolved::Tell(id, line)) => {
+                    self.launcher.hide();
+                    self.hosts.tell(&id, &line);
+                }
+                Some(widgets::Resolved::Settings(id)) => {
+                    self.launcher.hide();
+                    crate::packages::open_settings(&id);
+                }
+                None => {}
+            },
             launcher::Action::Copy(text) => {
                 clipboard::copy(&text);
                 self.launcher.hide();
@@ -6606,8 +6642,21 @@ impl App {
                             let cfg = &self.cfg;
                             s.sync_edits(&|k: &str| setting_value(cfg, k));
                         }
+                        self.hosts.set_panel(self.widgets.open, self.widgets.package_cards());
                         self.feed_widgets(self.cfg.widgets_notifications);
                     }
+                    Some(widgets::Action::Pkg(click)) => match click.resolve(&self.pkg_cards) {
+                        Some(widgets::Resolved::Open(url)) => {
+                            self.widgets.hide();
+                            shell::open(&url);
+                        }
+                        Some(widgets::Resolved::Tell(id, line)) => self.hosts.tell(&id, &line),
+                        Some(widgets::Resolved::Settings(id)) => {
+                            self.widgets.hide();
+                            crate::packages::open_settings(&id);
+                        }
+                        None => {}
+                    },
                     Some(widgets::Action::Previous) => {
                         let _ = self.media_tx.send(MediaCmd::Previous);
                     }
@@ -7425,6 +7474,7 @@ impl App {
                 pomo: &self.pomo,
                 quick: self.quick_timer.as_ref(),
                 info: &self.panel_info,
+                pkgs: &self.pkg_cards,
             };
             let t = self.perf.start();
             let _ = self.widgets.render(&mut self.gfx, &ctx);
@@ -7433,6 +7483,8 @@ impl App {
         // Stats are read faster while the panel is open.
         if self.widgets.open != self.widgets_seen {
             self.widgets_seen = self.widgets.open;
+            // Packages with cards read only while the panel is open.
+            self.hosts.set_panel(self.widgets.open, self.widgets.package_cards());
             if !self.widgets.open {
                 self.widgets_closed_at = Some(Instant::now());
             }

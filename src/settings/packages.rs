@@ -42,6 +42,8 @@ pub(super) enum PkgPart {
     Settings(usize),
     Update(usize),
     Remove(usize),
+    /// Install one of Cascade's own packages (by its place in `catalog::all`).
+    Get(usize),
 }
 
 /// A part of the page, top to bottom.
@@ -53,6 +55,10 @@ enum Block {
     Status,
     Label,
     Card(usize),
+    /// "Get more packages", and one of Cascade's own not installed yet
+    /// (by its place in `catalog::all`).
+    More,
+    Offer(usize),
 }
 
 impl Block {
@@ -62,6 +68,8 @@ impl Block {
             Block::Status => 28.0,
             Block::Label => 36.0,
             Block::Card(_) => 84.0,
+            Block::More => 36.0,
+            Block::Offer(_) => 72.0,
         }
     }
 }
@@ -165,6 +173,12 @@ impl Settings {
     }
 
     fn pkg_update(&self, id: &str) -> Option<String> {
+        // One of Cascade's own, older than the one beside this build.
+        if let (Some(c), Some(p)) = (packages::catalog::get(id), packages::get(id)) {
+            if !p.bundled() && packages::newer(&c.version, &p.m.version) {
+                return Some(c.version);
+            }
+        }
         let ui = self.pkg.borrow();
         let found = ui.updates.lock().unwrap_or_else(|e| e.into_inner());
         found.as_ref()?.iter().find(|(i, _)| i == id).map(|(_, tag)| tag.clone())
@@ -179,7 +193,22 @@ impl Settings {
         }
         out.push(Block::Label);
         out.extend((0..list.len()).map(Block::Card));
+        let offers = Self::pkg_offers(&list);
+        if !offers.is_empty() {
+            out.push(Block::More);
+            out.extend(offers.into_iter().map(Block::Offer));
+        }
         out
+    }
+
+    /// Cascade's own packages not installed yet: their places in `catalog::all`.
+    fn pkg_offers(installed: &[Package]) -> Vec<usize> {
+        packages::catalog::all()
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !installed.iter().any(|p| p.m.id == m.id))
+            .map(|(k, _)| k)
+            .collect()
     }
 
     /// The Packages row's height.
@@ -240,13 +269,19 @@ impl Settings {
                 if self.pkg_update(&p.m.id).is_some() {
                     add(PkgPart::Update(k), "Update", 92.0);
                 }
-                if on && !p.m.settings.is_empty() {
-                    add(PkgPart::Settings(k), "Settings", 96.0);
+                if on && packages::has_settings(p) {
+                    // Packages that sign in to something are set up here first.
+                    let label = if packages::options::needs_setup(p) { "Set up" } else { "Settings" };
+                    add(PkgPart::Settings(k), label, 96.0);
                 }
                 if on && !p.m.start.is_empty() && p.usable() {
                     add(PkgPart::Open(k), "Open", 80.0);
                 }
                 out
+            }
+            Block::Offer(k) => {
+                let by = y + (h - 32.0) / 2.0;
+                vec![(PkgPart::Get(k), (x + w - 16.0 - 96.0, by, 96.0, 32.0), "Install".into())]
             }
             _ => Vec::new(),
         }
@@ -303,7 +338,7 @@ impl Settings {
         };
         for b in self.pkg_blocks() {
             let h = b.h();
-            if matches!(b, Block::Install | Block::Card(_)) {
+            if matches!(b, Block::Install | Block::Card(_) | Block::Offer(_)) {
                 self.card(p, x, y, w, h, 6.0, 0.0);
                 if !theme::layers() {
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
@@ -349,6 +384,21 @@ impl Settings {
                 }
                 Block::Label => {
                     p.text("Your packages", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                Block::More => {
+                    p.text("Get more packages", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                Block::Offer(k) => {
+                    let Some(m) = packages::catalog::all().into_iter().nth(k) else { continue };
+                    p.circle(x + 30.0, y + h / 2.0, 18.0, Color::white(0.06));
+                    crate::ui::fluent(p, f, packages::glyph(&m.icon), x + 30.0, y + h / 2.0, 16.0, dim, || {});
+                    let tw = (w - 16.0 - 96.0 - 12.0 - 56.0).max(40.0);
+                    p.text(&m.name, &f.body, x + 56.0, y + 10.0, tw, 20.0, Align::Left, white);
+                    p.text(&m.description, &f.small, x + 56.0, y + 31.0, tw, 18.0, Align::Left, dim);
+                    let cards = m.widgets.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
+                    let sign = if m.options.iter().any(|o| o.secret()) { " \u{b7} signs in" } else { "" };
+                    let line = format!("Widgets: {cards}{sign}");
+                    p.text(&line, &f.small, x + 56.0, y + 49.0, tw, 18.0, Align::Left, Color::white(0.45));
                 }
                 Block::Card(k) => {
                     let Some(pk) = pkgs.0.get(k) else { continue };
@@ -407,7 +457,7 @@ impl Settings {
                 let held = self.pressed == Some(hit);
                 let lit = self.glow(hit);
                 let primary = match part {
-                    PkgPart::Install => !busy,
+                    PkgPart::Install | PkgPart::Get(_) => !busy,
                     PkgPart::Update(_) => true,
                     PkgPart::Remove(_) => label.ends_with('?'),
                     _ => false,
@@ -528,6 +578,12 @@ impl Settings {
                     None => Done::Nothing,
                 }
             }),
+            PkgPart::Get(k) => {
+                let m = packages::catalog::all().into_iter().nth(k)?;
+                self.pkg_job(&format!("Installing {}\u{2026}", m.name), move |progress| {
+                    Done::Installed(Box::new(install::from_catalog(&m.id, progress)))
+                });
+            }
             PkgPart::Folder => {
                 let _ = std::fs::create_dir_all(packages::dir());
                 crate::appwin::launch(&["--files", &packages::dir().to_string_lossy()]);
@@ -558,10 +614,7 @@ impl Settings {
                 );
             }
             PkgPart::Open(k) => packages::open_entry(&pick(k)?.m.id, 0),
-            PkgPart::Settings(k) => {
-                let pk = pick(k)?;
-                pk.run(&pk.m.settings);
-            }
+            PkgPart::Settings(k) => packages::open_settings(&pick(k)?.m.id),
             PkgPart::Update(k) => {
                 let pk = pick(k)?;
                 self.pkg_job(&format!("Updating {}\u{2026}", pk.m.name), move |progress| {
@@ -607,7 +660,17 @@ impl Settings {
                     if let Some(found) = self.pkg.borrow().updates.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                         found.retain(|(id, _)| *id != m.id);
                     }
-                    (Some((format!("{} {} is installed.", m.name, m.version), false)), true)
+                    // A package that signs in to something opens its settings straight away.
+                    packages::reload();
+                    if let Some(p) = packages::get(&m.id).filter(packages::options::needs_setup) {
+                        packages::open_settings(&p.m.id);
+                    }
+                    let text = if m.widgets.is_empty() {
+                        format!("{} {} is installed.", m.name, m.version)
+                    } else {
+                        format!("{} {} is installed. Its cards are in the widgets panel's Add widget.", m.name, m.version)
+                    };
+                    (Some((text, false)), true)
                 }
                 Err(e) => (Some((e, true)), false),
             },

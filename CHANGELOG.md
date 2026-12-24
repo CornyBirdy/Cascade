@@ -4,6 +4,25 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-24
+
+**Added**
+- **Live-service widgets as packages** (untested on Windows): cards that sign in to an online service stay out of Cascade itself and come as packages of their own, one per service. **Settings > Cascade > Packages** now has **Get more packages**: each one's name, what it shows and whether it signs in, with **Install**. Once installed its cards are in the widgets panel's **Add widget**. A package that needs a key opens its **Set up** window straight away: a box for each setting, a **Get one** link to the page where you make the key, and switches and choices for the rest. Keys are encrypted to your Windows account and deleted when you remove the package. Packages only go online while the widgets panel is open, and only for the cards on it. The first ones:
+  - **GitHub**: pull requests waiting on your review and your own, and your notifications.
+  - **Linear**: issues assigned to you that aren't done.
+  - **Stripe**: sales today with the last week as a small graph, your balance, and the latest payments (with a restricted key that can only read).
+  - **Shopify**: your store's sales today with the week, and the latest orders, paid and sent or not.
+  - **Crypto prices**: the coins you pick, in AUD unless you choose otherwise, and one coin's week. No account needed.
+  - **Stocks**: a watchlist (ASX shares end in .AX) and one symbol's day. No account needed.
+  - **Claude Code usage**: tokens today by model, and the current 5-hour window with when it resets, read from Claude Code's own logs on the PC. Nothing goes online.
+  - **Sticky notes**: notes that stay on top of the desktop. Drag the strip to move one, its edges to size it, **+** for another, **…** for its colour or to delete it, **×** to close it (it stays in the list; an empty one goes). They hide while a game or full-screen video is in front and come back after. The panel gets a list of your notes (click one to bring it up, or start a new one) and a card showing the note changed last, and the list shows in **Start** too, under the left column. **New sticky note** is in Start's search and Tools.
+  - **Discord**: whether you're muted or deafened (with a pop-up in the notch when it changes), who's in the call with you and who's talking, and rows that mute, deafen or leave the call. It talks to the Discord app on your PC through Discord's own RPC, using a Discord application you make yourself (Set up says how). **Friends coming online** is a switch in Set up: Discord may only allow it for apps it has approved, and if it says no the rest still works.
+- **Package cards in Start**: a package's card can show in Start's left column as well as the panel (Sticky notes' list does).
+
+**Changed**
+- **The Taskbar widgets, Panel cards and Start column boards are smaller and easier** (untested on Windows): every item is now a small chip with its icon, in lanes only as big as what's in them (on the taskbar, Left and Right sit side by side either side of the apps, like the taskbar itself). Drag a chip to put it in order or move it to the other side, **×** on a chip takes it off and **+** puts one from **Add** back on. While you drag, each lane makes room for one more, and dropping goes where the gap shows. Turning the weather on in the taskbar board now also turns on the weather itself, so the chip shows something. Cards the board doesn't know (a package that's off, say) keep their place instead of being lost. The Clipboard card has its icon.
+- **Packages from this repo update from the matching release**: Cascade's own packages update from the release of the build you're on (or of the branch you update from), so they always fit.
+
 ## 2026-12-23
 
 **Added**

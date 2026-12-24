@@ -1,0 +1,22 @@
+{
+  "id": "claude-code",
+  "name": "Claude Code usage",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "How much Claude Code you've used today and in the current 5-hour window, read from its own logs on this PC. Nothing goes online.",
+  "icon": "E99A",
+  "entry": "claude-code.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "usage", "name": "Claude Code today", "icon": "E99A", "description": "Tokens and messages today, by model", "min": [2, 1] },
+    { "id": "block", "name": "Claude Code window", "icon": "E916", "description": "The current 5-hour window and when it resets", "min": [2, 1], "max": [4, 3] }
+  ],
+  "options": [
+    {
+      "key": "folder",
+      "label": "Claude folder",
+      "description": "Only if Claude Code keeps its files somewhere else. Empty reads .claude in your user folder (or CLAUDE_CONFIG_DIR).",
+      "kind": "text"
+    }
+  ]
+}

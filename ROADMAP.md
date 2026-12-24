@@ -23,17 +23,11 @@ Features agreed on but not built yet. Tick them off (and move the notes to `CHAN
 
 Game capture and clipping, in the spirit of Segra: instant replay and clips with a hotkey, a small clip library with trimming, and a light overlay. Like other heavy extras it is meant to be its own package, so Cascade stays debloated, and lives inside Cascade until then. Not built yet; Win+Alt+R screen recording already exists.
 
-## Parked: live-service widgets (for the plugin idea)
+## Built: live-service widgets as packages
 
-Widgets that sign in to an online service are left out of Cascade itself, to keep it debloated. They wait for the plugin / DLC idea, where each customisation option is a separate package you install, so nobody carries code for services they don't use. Not decided yet; noted so they aren't built into the core by mistake:
+Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Packages > **Get more packages** (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes and Discord. They only go online while the widgets panel is open.
 
-- AI usage meters (Claude, ChatGPT and the like)
-- Stripe and Shopify sales
-- GitHub (pull requests, checks) and Linear (issues)
-- Social feeds and follower counts
-- Crypto prices and stocks
-
-Everything the widgets panel has today works offline or with a single free, keyless source (the weather from Open-Meteo, your calendar's own iCal link).
+Still to come: other AI usage meters (ChatGPT and the like, which have no local logs or public usage API), and social feeds and follower counts.
 
 ## Not possible as things stand
 

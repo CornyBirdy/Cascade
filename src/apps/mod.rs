@@ -17,6 +17,7 @@ pub mod clock;
 pub mod notepad;
 pub mod paint;
 pub mod penstab;
+pub mod pkgset;
 pub mod playback;
 pub mod player;
 pub mod soundrec;

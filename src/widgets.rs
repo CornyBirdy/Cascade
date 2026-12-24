@@ -6,8 +6,10 @@
 
 mod grid;
 mod more;
+mod pkg;
 
 pub use more::CLOCKS_MAX;
+pub use pkg::{board_items, PkgClick, Resolved};
 
 use grid::{Cells, Limits, CELL_H, CELL_W, GAP};
 
@@ -73,6 +75,8 @@ enum Card {
     Files,
     /// To-dos and a quick note.
     Notes,
+    /// A package's widget (see `pkg`), by its place in `pkg`'s table.
+    Pkg(u16),
 }
 
 /// The name a card has in the `widgets_panel` setting.
@@ -97,6 +101,7 @@ fn card_name(card: Card) -> &'static str {
         Card::Recycle => "recycle",
         Card::Files => "files",
         Card::Notes => "notes",
+        Card::Pkg(n) => pkg::slot(n).map_or("", |s| s.name),
     }
 }
 
@@ -210,10 +215,11 @@ fn card_info(card: Card) -> (&'static str, &'static str, u32) {
         Card::Recycle => ("Recycle Bin", "Open or empty it", 0xE74D),
         Card::Files => ("Recent files", "Downloads, screenshots", 0xE8A5),
         Card::Notes => ("Notes", "To-dos and a note", 0xE70B),
+        Card::Pkg(n) => pkg::slot(n).map_or(("", "", crate::packages::BOX), |s| (s.title, s.desc, s.glyph)),
     }
 }
 
-/// Every card, in the order the Add widget sheet lists them.
+/// Every card of Cascade's own, in the order the Add widget sheet lists them.
 const ALL_CARDS: [Card; 14] = [
     Card::Notifications,
     Card::Media,
@@ -230,6 +236,14 @@ const ALL_CARDS: [Card; 14] = [
     Card::Files,
     Card::Notes,
 ];
+
+/// Every card the panel can show now: Cascade's own, then the widgets of
+/// packages that are on.
+fn all_cards() -> Vec<Card> {
+    let mut out = ALL_CARDS.to_vec();
+    out.extend(pkg::installed());
+    out
+}
 
 /// The Add widget sheet: its title row, and a tile's height.
 const SHEET_TITLE: f32 = 34.0;
@@ -273,6 +287,7 @@ fn limits(card: Card) -> Limits {
             ((2, 1), (4, 9))
         }
         Card::Phone => ((2, 1), (4, 6)),
+        Card::Pkg(n) => return pkg::slot(n).map_or(Limits { min: (2, 1), max: (4, 6) }, |s| s.limits),
     };
     Limits { min, max }
 }
@@ -333,6 +348,11 @@ fn parse_cards(list: &str) -> Vec<Card> {
             "recycle" | "recycle_bin" | "bin" => Card::Recycle,
             "files" | "recent" | "downloads" => Card::Files,
             "notes" | "todos" | "todo" => Card::Notes,
+            // A package's widget: only while that package is on.
+            n if n.contains('.') => match pkg::by_name(n) {
+                Some(c) => c,
+                None => continue,
+            },
             _ => continue,
         };
         if !out.contains(&card) {
@@ -400,6 +420,12 @@ enum Target {
     TodoClearDone,
     TodoInput,
     NoteArea,
+    /// A package's card (see `pkg`): a row (by its place), its title, its
+    /// Set up button and its refresh.
+    PkgRow(Card, u8),
+    PkgHead(Card),
+    PkgSetup(Card),
+    PkgRefresh(Card),
 }
 
 pub enum Action {
@@ -435,6 +461,8 @@ pub enum Action {
     Open(usize),
     OpenRecycleBin,
     EmptyRecycleBin,
+    /// A package's card was clicked (see `pkg::PkgClick`).
+    Pkg(PkgClick),
 }
 
 /// What the cards show.
@@ -455,6 +483,8 @@ pub struct Ctx<'a> {
     pub quick: Option<&'a QuickTimer>,
     /// The Recycle Bin, recent files, drives and battery (see `panelinfo`).
     pub info: &'a Info,
+    /// What packages' cards show (see `packages::cards`).
+    pub pkgs: &'a crate::packages::cards::Store,
 }
 
 pub struct Widgets {
@@ -670,6 +700,7 @@ fn card_height(card: Card, ctx: &Ctx, cal_rows: usize, clocks: usize) -> f32 {
             36.0 + rows as f32 * more::FILE_ROW + 40.0
         }
         Card::Notes => more::NOTES_H,
+        Card::Pkg(n) => pkg::height(ctx, n),
     }
 }
 
@@ -1015,7 +1046,7 @@ impl Widgets {
 
     /// The cards the Add widget sheet offers: every one not on the panel.
     fn addable(&self) -> Vec<Card> {
-        ALL_CARDS.iter().copied().filter(|c| !self.cards.contains(c)).collect()
+        all_cards().into_iter().filter(|c| !self.cards.contains(c)).collect()
     }
 
     /// The `widgets_panel` setting for the cards as they are.
@@ -1099,6 +1130,17 @@ impl Widgets {
         d.live.then(|| self.order_text())
     }
 
+    /// The package cards on the panel ("<package>.<widget>"), for the
+    /// packages that feed them (see `packages::host`).
+    pub fn package_cards(&self) -> Vec<String> {
+        self.cards.iter().filter(|c| matches!(c, Card::Pkg(_))).map(|&c| card_name(c).to_string()).collect()
+    }
+
+    /// The package cards that would be on the panel with the `widgets_panel` setting `list`.
+    pub fn package_cards_in(list: &str) -> Vec<String> {
+        parse_cards(list).into_iter().filter(|c| matches!(c, Card::Pkg(_))).map(|c| card_name(c).to_string()).collect()
+    }
+
     /// Whether a card is being carried.
     pub fn carrying(&self) -> bool {
         self.drag.as_ref().is_some_and(|d| d.live) || self.resize.is_some()
@@ -1136,8 +1178,15 @@ impl Widgets {
             _ if self.editing => return None,
             _ => {}
         }
-        // The newer cards' own clicks (see `more`).
+        // A package's card (see `pkg`).
         let t = self.hit(x, y);
+        if let Some(a) = t.and_then(|t| self.pkg_click(t)) {
+            if self.typing.is_some() {
+                self.stop_typing();
+            }
+            return Some(a);
+        }
+        // The newer cards' own clicks (see `more`).
         if let Some(done) = t.and_then(|t| self.click_more(t)) {
             return done;
         }
@@ -1719,6 +1768,7 @@ impl Widgets {
             Card::Recycle => self.recycle_card(p, f, ctx, cx, cy, s),
             Card::Files => self.files_card(p, f, ctx, cx, cy, s),
             Card::Notes => self.notes_card(p, f, cx, cy, s),
+            Card::Pkg(_) => self.pkg_card(p, f, ctx, card, cx, cy, s),
         }
         p.unclip();
     }

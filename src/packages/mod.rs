@@ -24,8 +24,11 @@
 //! again (`changed`). A role package's switch is its old setting (`clips`),
 //! so a switch for it anywhere else in Settings is the same switch.
 
+pub mod cards;
+pub mod catalog;
 pub mod host;
 pub mod install;
+pub mod options;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -70,6 +73,65 @@ pub struct Source {
     pub asset: String,
 }
 
+/// A card a host package puts in the widgets panel (see `cards`): Cascade
+/// draws it from what the package sends (`card <id>\t<json>`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Widget {
+    /// Lower-case letters, digits and `-`, unique in the package.
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
+    /// A line on what it shows (the Add widget sheet, Settings).
+    #[serde(default)]
+    pub description: String,
+    /// The smallest and biggest it can be made (cells across, down).
+    #[serde(default)]
+    pub min: Option<[u8; 2]>,
+    #[serde(default)]
+    pub max: Option<[u8; 2]>,
+    /// It can show in Start too (in the left column, under the rest). Start
+    /// doesn't tell the package it's open, so such a card should be sent
+    /// whenever it changes, not only while the panel's open.
+    #[serde(default)]
+    pub start: bool,
+}
+
+/// A setting of a package's that Cascade asks for and keeps (a sign-in
+/// token, a list of things to follow), shown in the package's settings
+/// window (`--package-setup <id>`) and handed to it over its stdin.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Opt {
+    /// Lower-case letters, digits, `-` and `_`.
+    pub key: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// `text` (the default), `secret` (kept encrypted, never shown again),
+    /// `toggle` or `choice`.
+    #[serde(default)]
+    pub kind: String,
+    /// A choice's options: (value, label).
+    #[serde(default)]
+    pub choices: Vec<[String; 2]>,
+    #[serde(default)]
+    pub default: String,
+    /// A web page that helps fill it in (where to make a token), shown as a link.
+    #[serde(default)]
+    pub link: String,
+}
+
+impl Opt {
+    pub fn secret(&self) -> bool {
+        self.kind == "secret"
+    }
+}
+
+/// An option key: lower-case letters, digits, `-` and `_`.
+fn valid_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 48 && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
 /// `package.json`.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Manifest {
@@ -102,6 +164,12 @@ pub struct Manifest {
     pub host: Option<Host>,
     #[serde(default)]
     pub source: Option<Source>,
+    /// Cards for the widgets panel (a host package's; see `cards`).
+    #[serde(default)]
+    pub widgets: Vec<Widget>,
+    /// Settings Cascade keeps for it (see `options`).
+    #[serde(default)]
+    pub options: Vec<Opt>,
 }
 
 impl Manifest {
@@ -117,6 +185,19 @@ impl Manifest {
         }
         if !inside(&m.entry) {
             return Err(format!("Its entry \"{}\" isn't a file inside the package", m.entry));
+        }
+        for (i, w) in m.widgets.iter().enumerate() {
+            if !valid_id(&w.id) || m.widgets[..i].iter().any(|o| o.id == w.id) {
+                return Err(format!("\"{}\" isn't a widget id (lower-case letters, digits and -, once each)", w.id));
+            }
+        }
+        if !m.widgets.is_empty() && m.host.is_none() {
+            return Err("A package with widgets needs \"host\": they're fed while it runs".into());
+        }
+        for (i, o) in m.options.iter().enumerate() {
+            if !valid_key(&o.key) || m.options[..i].iter().any(|p| p.key == o.key) {
+                return Err(format!("\"{}\" isn't an option key (lower-case letters, digits, - and _, once each)", o.key));
+            }
         }
         Ok(m)
     }
@@ -412,6 +493,50 @@ pub fn changed() {
     }
 }
 
+/// The widgets panel's cards from packages that are on and run: each
+/// package's id and its widget.
+pub fn widgets() -> Vec<(String, Widget)> {
+    all()
+        .into_iter()
+        .filter(|p| !p.bundled() && p.m.host.is_some() && p.usable() && p.on())
+        .flat_map(|p| {
+            let id = p.m.id.clone();
+            p.m.widgets.into_iter().map(move |w| (id.clone(), w))
+        })
+        .collect()
+}
+
+/// Opens package `id`'s settings: its own (`settings` in its manifest), or
+/// else the window Cascade draws from its `options`.
+pub fn open_settings(id: &str) {
+    let Some(p) = get(id) else { return };
+    if !p.m.settings.is_empty() {
+        p.run(&p.m.settings);
+    } else if !p.m.options.is_empty() {
+        crate::appwin::launch(&["--package-setup", id]);
+    }
+}
+
+/// Whether package `p` has settings to open (its own or its options).
+pub fn has_settings(p: &Package) -> bool {
+    !p.m.settings.is_empty() || !p.m.options.is_empty()
+}
+
+/// A package's options were changed (from any process): Cascade hands
+/// them to the running packages again.
+pub fn options_changed() {
+    if let Some(main) = crate::helper::main_window() {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(main),
+                crate::msg::PACKAGES,
+                windows::Win32::Foundation::WPARAM(install::OPTIONS),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+    }
+}
+
 /// Folders for Files' sidebar from packages that are on: (glyph, name, path).
 pub fn places() -> Vec<(u32, String, String)> {
     let mut out = Vec::new();
@@ -488,6 +613,39 @@ mod tests {
         assert!(Manifest::parse(r#"{"id":"x","name":"x","version":"1","entry":"..\\x.exe"}"#).is_err());
         assert!(Manifest::parse(r#"{"id":"x","name":"x","version":"1","entry":"C:\\x.exe"}"#).is_err());
         assert!(Manifest::parse(r#"{"id":"x","name":"x","version":"1","entry":"bin\\x.exe"}"#).is_ok());
+    }
+
+    #[test]
+    fn reads_widgets_and_options() {
+        let m = Manifest::parse(
+            r#"{"id":"github","name":"GitHub","version":"1.0.0","entry":"github.exe","host":{},
+                "widgets":[{"id":"prs","name":"Pull requests","min":[2,1]}],
+                "options":[{"key":"token","label":"Token","kind":"secret"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.widgets[0].min, Some([2, 1]));
+        assert!(m.options[0].secret());
+        // Widgets need a host to feed them, and ids and keys must be good and once each.
+        assert!(Manifest::parse(r#"{"id":"x","name":"x","version":"1","entry":"x.exe","widgets":[{"id":"a","name":"A"}]}"#).is_err());
+        assert!(Manifest::parse(
+            r#"{"id":"x","name":"x","version":"1","entry":"x.exe","host":{},"widgets":[{"id":"a","name":"A"},{"id":"a","name":"B"}]}"#
+        )
+        .is_err());
+        assert!(Manifest::parse(r#"{"id":"x","name":"x","version":"1","entry":"x.exe","options":[{"key":"Bad Key","label":"x"}]}"#).is_err());
+    }
+
+    #[test]
+    fn repo_packages_read() {
+        // Every package kept in the repo (packages/<id>/package.json) reads.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("packages");
+        let mut n = 0;
+        for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let Ok(text) = std::fs::read_to_string(e.path().join("package.json")) else { continue };
+            let m = Manifest::parse(&text).unwrap_or_else(|err| panic!("{}: {err}", e.path().display()));
+            assert_eq!(m.id, e.file_name().to_string_lossy());
+            n += 1;
+        }
+        assert!(n >= 1);
     }
 
     #[test]

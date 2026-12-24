@@ -1,0 +1,23 @@
+{
+  "id": "github",
+  "name": "GitHub",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Pull requests waiting on you, your own, and your notifications.",
+  "icon": "E943",
+  "entry": "github.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "prs", "name": "Pull requests", "icon": "E943", "description": "Reviews asked of you, and yours", "min": [2, 1] },
+    { "id": "notifications", "name": "GitHub notifications", "icon": "EA8F", "description": "What GitHub has told you", "min": [2, 1] }
+  ],
+  "options": [
+    {
+      "key": "token",
+      "label": "Personal access token",
+      "description": "A classic token with the repo and notifications scopes. Only sent to api.github.com.",
+      "kind": "secret",
+      "link": "https://github.com/settings/tokens/new?scopes=repo,notifications&description=Cascade%20widgets"
+    }
+  ]
+}

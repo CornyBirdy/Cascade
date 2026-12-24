@@ -15,6 +15,8 @@ use super::{dir, Manifest, Package, Source};
 
 /// `msg::PACKAGES`' wParam asking Cascade to stop what it runs from packages.
 pub const LET_GO: usize = 1;
+/// `msg::PACKAGES`' wParam saying a package's options changed (its settings window).
+pub const OPTIONS: usize = 2;
 
 /// What a link the user pasted points at.
 #[derive(Debug, PartialEq)]
@@ -96,8 +98,21 @@ pub fn from_link(text: &str, progress: &dyn Fn(u64, u64)) -> Result<Manifest, St
     download_and_install(&url, progress)
 }
 
+/// Installs package `id` from Cascade's own list (see `catalog`).
+pub fn from_catalog(id: &str, progress: &dyn Fn(u64, u64)) -> Result<Manifest, String> {
+    let m = download_and_install(&super::catalog::url(id), progress)?;
+    if m.id != id {
+        return Err(format!("The download was a different package ({})", m.id));
+    }
+    Ok(m)
+}
+
 /// Updates `p` from its source.
 pub fn update(p: &Package, progress: &dyn Fn(u64, u64)) -> Result<Manifest, String> {
+    // One of Cascade's own: from beside this build.
+    if p.m.source.as_ref().is_none_or(|s| s.github.is_empty()) && super::catalog::get(&p.m.id).is_some() {
+        return from_catalog(&p.m.id, progress);
+    }
     let s = p.m.source.clone().filter(|s| !s.github.is_empty()).ok_or("It doesn't say where updates come from")?;
     let (_, url) = latest(&s.github, &s.asset)?;
     let m = download_and_install(&url, progress)?;
@@ -186,6 +201,8 @@ pub fn remove(p: &Package) -> Result<(), String> {
     let mut s = super::State::load();
     s.off.retain(|o| *o != p.m.id);
     s.save();
+    // Its sign-ins and settings go with it.
+    super::options::forget(&p.m.id);
     Ok(())
 }
 

@@ -1,0 +1,24 @@
+{
+  "id": "stripe",
+  "name": "Stripe",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Stripe sales today, your balance and the latest payments.",
+  "icon": "E8C7",
+  "entry": "stripe.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "sales", "name": "Stripe sales", "icon": "E9D2", "description": "Today's sales with the last week", "min": [2, 1] },
+    { "id": "balance", "name": "Stripe balance", "icon": "E8C7", "description": "Available and on the way", "min": [2, 1] },
+    { "id": "payments", "name": "Latest payments", "icon": "E8C7", "description": "Newest payments and refunds", "min": [2, 1] }
+  ],
+  "options": [
+    {
+      "key": "key",
+      "label": "Restricted API key",
+      "description": "Make a restricted key with Read on Charges and Balance (nothing else). Only sent to api.stripe.com.",
+      "kind": "secret",
+      "link": "https://dashboard.stripe.com/apikeys/create"
+    }
+  ]
+}
