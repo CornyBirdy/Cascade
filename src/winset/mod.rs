@@ -292,6 +292,24 @@ pub(crate) fn confirm(owner: HWND, text: &str) -> bool {
     unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), w!("Cascade"), MB_YESNO | MB_ICONQUESTION) == IDYES }
 }
 
+/// Answers "no" to a `confirm` question that `owner` is showing, if one is up
+/// (it waits on its own until answered, and everything behind it stands still
+/// meanwhile): Win pressed to close Start mustn't leave the question, and Start
+/// behind it, stuck on screen.
+pub(crate) fn dismiss_question(owner: HWND) {
+    unsafe {
+        let Ok(b) = GetWindow(owner, GW_ENABLEDPOPUP) else { return };
+        if b.is_invalid() || b == owner {
+            return;
+        }
+        let mut class = [0u16; 16];
+        let n = GetClassNameW(b, &mut class) as usize;
+        if String::from_utf16_lossy(&class[..n]) == "#32770" {
+            let _ = PostMessageW(Some(b), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0));
+        }
+    }
+}
+
 /// A message box, from any thread.
 pub(crate) fn tell(text: String) {
     std::thread::spawn(move || unsafe {

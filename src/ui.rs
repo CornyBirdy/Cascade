@@ -890,6 +890,11 @@ fn right_click(hwnd: HWND) {
             };
             with_app(|a| {
                 a.launcher_menu = false;
+                // The question turned Start off while it was up (it can't
+                // be clicked then); it's on again whatever the answer.
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(a.launcher.hwnd, true);
+                }
                 match cmd {
                     PinCmd::Open => a.launcher_action(launcher::Action::Launch(target.clone())),
                     PinCmd::OpenLocation | PinCmd::Properties | PinCmd::CopyPath => {
@@ -5199,6 +5204,18 @@ impl App {
             keyhook::last_lone(),
             crate::helper::foreground_above_us(),
         ));
+        if self.launcher_menu {
+            // An app's right-click menu, or Uninstall's "are you sure?", is up
+            // over Start. Each waits in a loop of its own, and nothing behind
+            // it moves until it's gone, so toggling Start under it left the
+            // menu frozen on screen with the question. Win closes them all.
+            config::log("start: Win pressed over Start's right-click menu or question; closing them with Start");
+            crate::menu::cancel();
+            crate::winset::dismiss_question(self.launcher.hwnd);
+            self.win_closed_at = Some(Instant::now());
+            self.launcher.hide();
+            return;
+        }
         if self.launcher.open {
             self.win_closed_at = Some(Instant::now());
             self.launcher.hide();
