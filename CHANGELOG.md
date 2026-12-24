@@ -5,6 +5,12 @@ published as a release (`build-N`), and its notes are the top section of this fi
 Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-29
+## 2026-12-24
+
+**Fixed**
+- **Start no longer sticks open behind the Uninstall question** (untested on Windows): pressing Win while Start's **Uninstall <app>?** box (or an app's right-click menu in Start) was up left Start frozen on screen until Cascade was restarted. The question waits in a loop of its own and nothing behind it moves until it's answered, so the Win press toggled Start underneath it without anything showing. Win now closes the question (as **No**: nothing is uninstalled) and the right-click menu along with Start, the way it closes Start any other time.
+
+## 2026-12-23
 
 **Added**
 - **Cascade's own Run box**: Win+R opens it instead of Windows', folders typed there open in Files, and Settings > Start menu can add or remove Start's shortcuts.

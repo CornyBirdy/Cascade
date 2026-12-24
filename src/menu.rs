@@ -941,6 +941,17 @@ thread_local! {
     /// A menu is up (a second one waits for it to go).
     static OPEN: Cell<bool> = const { Cell::new(false) };
     static LAST: RefCell<Option<Instant>> = const { RefCell::new(None) };
+    /// The open menu is to go without a pick (see `cancel`).
+    static CANCEL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Closes the menu that's up, as Esc would, without a pick. For something
+/// that happens while it waits (it runs its own loop), such as Win closing
+/// the Start menu it came from.
+pub fn cancel() {
+    if OPEN.with(|o| o.get()) {
+        CANCEL.with(|c| c.set(true));
+    }
 }
 
 /// Shows `entries` and waits for a pick: its id, or 0 when the menu was
@@ -949,8 +960,10 @@ pub fn show(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
     if entries.is_empty() || OPEN.with(|o| o.replace(true)) {
         return 0;
     }
+    CANCEL.with(|c| c.set(false));
     let picked = run(owner, entries, place);
     OPEN.with(|o| o.set(false));
+    CANCEL.with(|c| c.set(false));
     LAST.with(|l| *l.borrow_mut() = Some(Instant::now()));
     picked
 }
@@ -1039,6 +1052,10 @@ fn run(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
         }
         // Another window took over (Alt+Tab, a click on another app).
         if focused && !st.done && unsafe { GetForegroundWindow() } != root {
+            st.done = true;
+        }
+        if CANCEL.with(|c| c.replace(false)) {
+            st.picked = 0;
             st.done = true;
         }
     }
