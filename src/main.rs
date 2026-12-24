@@ -42,6 +42,7 @@ mod fileindex;
 mod files;
 mod filesio;
 mod fmp4;
+mod gestures;
 mod gfx;
 mod glass;
 mod glassmath;
@@ -237,6 +238,9 @@ pub mod msg {
     pub const PACKAGES: u32 = WM_APP + 61;
     /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
     pub const PACKAGE_SAID: u32 = WM_APP + 62;
+    /// A touchpad gesture asks for something of Cascade's (wParam: one of
+    /// `gestures::ask`; lParam 1 for right or up).
+    pub const GESTURE: u32 = WM_APP + 63;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 

@@ -33,6 +33,7 @@ use crate::weather::Lookup;
 pub mod tree;
 mod changelog;
 mod packages;
+mod winrows;
 
 use packages::PkgPart;
 
@@ -414,6 +415,30 @@ fn aliases(key: &str) -> &'static str {
         "win_file_ext" | "win_hidden" | "win_full_path" | "win_compact_view" | "win_recent_items" => {
             "file explorer folder options"
         }
+        k if k.starts_with("win_gesture") => "touchpad trackpad gestures swipe three four fingers tap task view desktops",
+        k if k.starts_with("win_tp_") => "touchpad trackpad laptop tap click scroll zoom pinch gestures",
+        k if k.starts_with("win_wu_") || k == "win_update" => "windows update pause active hours restart patch",
+        "win_brightness" => "screen brightness dim monitor backlight",
+        "win_app_notifs" => "notifications per app turn off toasts",
+        "win_sense_when" | "win_sense_bin" | "win_sense_downloads" => "storage sense clean recycle bin downloads temporary files",
+        "win_dev_mode" | "win_sudo" | "win_terminal" | "win_ps_scripts" | "win_long_paths" => {
+            "for developers developer mode sudo terminal powershell execution policy long paths"
+        }
+        "win_hand" | "win_pen_effects" | "win_pen_cursor" => "pen windows ink stylus handedness left right",
+        "win_usb_errors" | "win_usb_weak" => "usb notifications charging",
+        "win_net_profile" | "win_net_discovery" | "win_net_files" => {
+            "network profile public private discovery file printer sharing advanced sharing settings"
+        }
+        "win_region" | "win_format" => "country region locale regional format language",
+        "win_dst" => "daylight saving summer time",
+        "win_type_suggest" | "win_type_multi" | "win_type_autocorrect" | "win_type_spelling" | "win_type_insights" => {
+            "typing text suggestions autocorrect spelling keyboard"
+        }
+        "win_sound_flash" => "hearing deaf visual notifications sound sentry flash",
+        "win_mouse_keys" => "mouse keys number pad numpad",
+        "win_dynamic_lock" | "win_restart_apps" => "sign-in options lock phone bluetooth",
+        "win_search_history" | "win_search_msa" | "win_search_aad" => "search permissions history cloud bing",
+        "win_bitlocker" => "bitlocker encryption",
         _ => "",
     }
 }
@@ -1798,7 +1823,8 @@ fn rows(section: usize) -> Vec<Row> {
             ),
         ],
         7 => vec![],
-        8 => vec![],
+        // Windows' settings added since (see `winrows`).
+        8 => winrows::rows(),
         9 => vec![],
         // The pages people go to most come first; the looks follow in one
         // slim row (on Home, see `compact_looks`), not two rows of big cards.
