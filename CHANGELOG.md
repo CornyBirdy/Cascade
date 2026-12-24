@@ -21,7 +21,13 @@ Settings > Cascade > What's new shows the latest.
 
 **Changed**
 - **The Taskbar widgets, Panel cards and Start column boards are smaller and easier** (untested on Windows): every item is now a small chip with its icon, in lanes only as big as what's in them (on the taskbar, Left and Right sit side by side either side of the apps, like the taskbar itself). Drag a chip to put it in order or move it to the other side, **×** on a chip takes it off and **+** puts one from **Add** back on. While you drag, each lane makes room for one more, and dropping goes where the gap shows. Turning the weather on in the taskbar board now also turns on the weather itself, so the chip shows something. Cards the board doesn't know (a package that's off, say) keep their place instead of being lost. The Clipboard card has its icon.
+- **The widgets panel stays on the screen** (untested on Windows): it used to run down over the taskbar when its cards were taller than the room above it. It's now never taller than that, and the cards that don't fit scroll under its header (the mouse wheel anywhere but a list that's still scrolling, with a thin bar at the side to say where you are).
+- **Resize the whole widgets panel** (untested on Windows): in edit mode (the pencil), the panel's own free corner (the one away from the taskbar) has a handle. Drag it out or in to make the panel a column wider or narrower (one to four, as the screen allows) and taller or shorter. Pulled out past its cards, it goes back to being as tall as they need. **Panel columns** in Settings goes up to four too.
+- **Cards resize from any corner** in edit mode, not only the two on the side the panel grows to.
 - **Packages from this repo update from the matching release**: Cascade's own packages update from the release of the build you're on (or of the branch you update from), so they always fit.
+
+**Removed**
+- **The Notes card** (to-dos and a quick note) is gone from the widgets panel: the **Sticky notes** package does notes now, on the desktop, in the panel and in Start. The first time Sticky notes starts it brings your to-dos (as one note, ticked ones marked) and your quick note in as sticky notes. The old card's files (todos.txt and note.txt in Cascade's folder) are left where they were.
 
 ## 2026-12-23
 

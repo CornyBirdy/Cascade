@@ -69,10 +69,78 @@ fn file() -> PathBuf {
 }
 
 fn load() -> Vec<Note> {
-    std::fs::read(file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let mut read = std::fs::read(file());
+    // Busy for a moment (a backup or a sync), say: try again before giving up.
+    for _ in 0..5 {
+        match &read {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                read = std::fs::read(file());
+            }
+            _ => break,
+        }
+    }
+    match read {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
+            // Unreadable: kept aside, so starting afresh never loses it.
+            let _ = std::fs::copy(file(), file().with_extension("json.bad"));
+            Vec::new()
+        }),
+        // Still can't read it: leave it be (nothing is saved over it this run).
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+            Vec::new()
+        }
+        // The first time: bring in what the widgets panel's old Notes card
+        // kept (its files stay where they are).
+        Err(_) => {
+            let dir = file().parent().and_then(|d| d.parent()).map(PathBuf::from).unwrap_or_default();
+            let todos = std::fs::read_to_string(dir.join("todos.txt")).unwrap_or_default();
+            let note = std::fs::read_to_string(dir.join("note.txt")).unwrap_or_default();
+            let notes = from_old_card(&todos, &note, now());
+            if !notes.is_empty() {
+                save(&notes);
+            }
+            notes
+        }
+    }
 }
 
+/// The old Notes card's to-dos ("[ ] thing", "[x] thing" a line) and note
+/// as sticky notes: one for the to-dos (ticked ones marked done), one for the note.
+fn from_old_card(todos: &str, note: &str, at: u64) -> Vec<Note> {
+    let mut out = Vec::new();
+    let list: Vec<String> = todos
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (done, rest) = match l.get(..3) {
+                Some("[x]" | "[X]") => (true, &l[3..]),
+                Some("[ ]") => (false, &l[3..]),
+                _ => (false, l),
+            };
+            let rest = rest.trim();
+            (!rest.is_empty()).then(|| format!("{} {rest}", if done { "\u{2611}" } else { "\u{2610}" }))
+        })
+        .collect();
+    if !list.is_empty() {
+        let text = format!("To-dos\r\n{}", list.join("\r\n"));
+        out.push(Note { id: at * 1000 + 1, text, shown: true, changed: at, ..Default::default() });
+    }
+    if !note.trim().is_empty() {
+        let text = note.trim_end().replace("\r\n", "\n").replace('\n', "\r\n");
+        out.push(Note { id: at * 1000 + 2, text, colour: 1, shown: true, changed: at, ..Default::default() });
+    }
+    out
+}
+
+/// The notes file was there but couldn't be read: never written over.
+static UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn save(notes: &[Note]) {
+    if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let path = file();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -975,6 +1043,15 @@ mod tests {
         assert_eq!(texts, ["Call Sam", "Book flights"]);
         assert_eq!(c.rows[0].action, "show 2");
         assert_eq!(latest_card(&[]).rows[0].action, "new");
+    }
+
+    #[test]
+    fn the_old_cards_notes_come_along() {
+        let n = from_old_card("[ ] Milk\n[x] Eggs\n\n", "Call Sam\nTuesday", 5);
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0].text, "To-dos\r\n\u{2610} Milk\r\n\u{2611} Eggs");
+        assert_eq!(n[1].text, "Call Sam\r\nTuesday");
+        assert!(from_old_card("", "  ", 5).is_empty());
     }
 
     #[test]

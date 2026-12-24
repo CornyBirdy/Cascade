@@ -868,7 +868,6 @@ impl Board {
                     ("storage", "Storage"),
                     ("recycle", "Recycle Bin"),
                     ("files", "Recent files"),
-                    ("notes", "Notes"),
                 ];
                 v.extend(crate::widgets::board_items().into_iter().map(|(k, l, _)| (k, l)));
                 v
@@ -1728,7 +1727,12 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("more_widgets", "More options", "Panel columns, the desktops widget, graphics cards, how often stats refresh, what clicking the weather opens, and the calendar countdown.", More),
             heading("h_panel_more", "Panel and taskbar"),
-            row("widgets_columns", "Panel columns", "Cards side by side.", Choice(&[("1", "One"), ("2", "Two")])),
+            row(
+                "widgets_columns",
+                "Panel columns",
+                "Cards side by side. In the panel's edit mode you can also drag its free corner to make it wider, narrower or shorter.",
+                Choice(&[("1", "One"), ("2", "Two"), ("3", "Three"), ("4", "Four")]),
+            ),
             row(
                 "desktops_style",
                 "Desktops widget",
@@ -7491,7 +7495,7 @@ mod tests {
             lanes,
             vec![
                 vec!["system", "calendar"],
-                vec!["media", "weather", "clipboard", "phone", "focus", "timer", "clocks", "storage", "recycle", "files", "notes"]
+                vec!["media", "weather", "clipboard", "phone", "focus", "timer", "clocks", "storage", "recycle", "files"]
             ]
         );
     }

@@ -321,15 +321,18 @@ taskbar_right = music,cpu,ram,desktops,widgets
 # The panel's cards, in order (remove one to hide it): notifications, media, system, weather, calendar,
 # phone (your Android phone's notifications through Phone Link, and a way into it), timer (the focus
 # timer and a quick countdown), clocks (world clocks), storage (your drives), recycle (the Recycle
-# Bin), files (the newest in Downloads and Screenshots) and notes (to-dos and a quick note).
+# Bin), and files (the newest in Downloads and Screenshots). Packages can add more (sticky notes, say).
 # Cards left out read nothing at all.
 widgets_panel = media,system,weather,calendar
 # Each card's size and corners, set in the panel's edit mode (card:scale:shape).
 widgets_style =
 # Windows' notifications as a card at the top of the panel (also opened by the clock).
 widgets_notifications = true
-# 1 or 2 columns of cards.
+# 1 to 4 columns of cards (dragged in the panel's edit mode, by its free corner).
 widgets_columns = 1
+# How tall the panel may be (pixels at 100% scale; 0 = as tall as its cards,
+# up to the screen). Taller cards than that scroll.
+widgets_height = 0
 # The taskbar's desktops widget: dots, or numbers (one box per desktop).
 desktops_style = dots
 # NVIDIA cards: which to show (all, or 1, 2... for one of them), on the taskbar
@@ -720,6 +723,7 @@ pub struct Config {
     pub widgets_panel: String,
     pub widgets_style: String,
     pub widgets_columns: u32,
+    pub widgets_height: u32,
     pub gpu_cards: String,
     pub gpu_temp: bool,
     pub gpu_value: String,
@@ -946,6 +950,7 @@ impl Default for Config {
             widgets_panel: "media,system,weather,calendar".into(),
             widgets_style: String::new(),
             widgets_columns: 1,
+            widgets_height: 0,
             gpu_cards: "all".into(),
             gpu_temp: true,
             gpu_value: "load".into(),
@@ -1342,7 +1347,8 @@ impl Config {
                 "taskbar_right" => c.taskbar_right = v.trim_matches('"').to_string(),
                 "widgets_panel" => c.widgets_panel = v.trim_matches('"').to_string(),
                 "widgets_style" => c.widgets_style = v.trim_matches('"').to_string(),
-                "widgets_columns" => set_u(&mut c.widgets_columns, 1.0, 2.0),
+                "widgets_columns" => set_u(&mut c.widgets_columns, 1.0, 4.0),
+                "widgets_height" => set_u(&mut c.widgets_height, 0.0, 4000.0),
                 "gpu_cards" if v == "all" || matches!(v.parse::<u32>(), Ok(1..=8)) => c.gpu_cards = v.into(),
                 "gpu_temp" => set_b(&mut c.gpu_temp),
                 "gpu_value" if matches!(v, "load" | "memory" | "power") => c.gpu_value = v.into(),
@@ -1573,6 +1579,7 @@ impl Config {
             "widgets_panel" => self.widgets_panel.clone(),
             "widgets_style" => self.widgets_style.clone(),
             "widgets_columns" => self.widgets_columns.to_string(),
+            "widgets_height" => self.widgets_height.to_string(),
             "gpu_cards" => self.gpu_cards.clone(),
             "gpu_temp" => b(self.gpu_temp),
             "gpu_value" => self.gpu_value.clone(),

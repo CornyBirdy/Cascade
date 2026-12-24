@@ -1,7 +1,6 @@
 //! The widgets panel's newer cards: Timers (the focus timer and a quick
 //! countdown), World clocks, Storage, the Recycle Bin, Recent files
-//! (Downloads and Screenshots) and Notes (to-dos and a quick note), with the
-//! typing the Notes card takes.
+//! (Downloads and Screenshots).
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +10,6 @@ use windows::Win32::Globalization::{GetTimeFormatEx, TIME_NOSECONDS};
 
 use super::{Action, Card, Ctx, Sz, Target, Widgets, GREEN, ORANGE};
 use crate::gfx::{Align, Color, Fonts, Painter};
-use crate::notes::{self, Todo};
 use crate::panelinfo::{self, Needs};
 use crate::theme;
 
@@ -24,23 +22,12 @@ pub(super) const RECYCLE_H: f32 = 128.0;
 pub(super) const CLOCK_ROW: f32 = 44.0;
 pub(super) const DRIVE_ROW: f32 = 42.0;
 pub(super) const FILE_ROW: f32 = 36.0;
-pub(super) const TODO_ROW: f32 = 28.0;
-pub(super) const TODO_SHOWN: usize = 6;
-pub(super) const NOTES_H: f32 = 34.0 + TODO_SHOWN as f32 * TODO_ROW + 44.0;
 /// Clocks the World clocks card shows at most.
 pub const CLOCKS_MAX: usize = 6;
 /// The quick timer's choices (minutes).
 const QUICK: [u32; 5] = [1, 5, 10, 15, 30];
 /// How long the Recycle Bin's Empty stays armed for its second click.
 const ARMED: Duration = Duration::from_secs(4);
-const LINE_H: f32 = 18.0;
-
-/// Where typing goes on the Notes card.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Typing {
-    Todo,
-    Note,
-}
 
 /// A glyph of Windows' icon font, centred on (cx, cy).
 fn glyph(p: &Painter, f: &Fonts, code: u32, cx: f32, cy: f32, c: Color) {
@@ -57,14 +44,6 @@ fn time_text(t: &SYSTEMTIME) -> String {
         return format!("{:02}:{:02}", t.wHour, t.wMinute);
     }
     String::from_utf16_lossy(&buf[..(n - 1) as usize])
-}
-
-/// The order to-dos are listed in: still to do first, then the done ones,
-/// each in the order they were added. Indexes into the list.
-pub(super) fn todo_order(todos: &[Todo]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..todos.len()).filter(|&i| !todos[i].done).collect();
-    order.extend((0..todos.len()).filter(|&i| todos[i].done));
-    order
 }
 
 impl Widgets {
@@ -88,112 +67,9 @@ impl Widgets {
                 || self.cards.contains(&Card::Clocks))
     }
 
-    /// Reads the to-dos and the note, when the Notes card is in the panel.
-    pub(super) fn load_notes(&mut self) {
-        if self.cards.contains(&Card::Notes) {
-            self.todos = notes::load_todos();
-            self.note = notes::load_note();
-        }
-        self.typing = None;
-        self.draft.clear();
-    }
-
-    /// Typing stops (the panel closed, or a click went elsewhere): a to-do
-    /// half written is kept, and the note is saved.
-    pub(super) fn stop_typing(&mut self) {
-        match self.typing.take() {
-            Some(Typing::Todo) => self.add_draft(),
-            Some(Typing::Note) => notes::save_note(&self.note),
-            None => {}
-        }
-        self.dirty = true;
-    }
-
-    fn add_draft(&mut self) {
-        let text = self.draft.trim().to_string();
-        self.draft.clear();
-        if !text.is_empty() {
-            self.todos.push(Todo { text, done: false });
-            notes::save_todos(&self.todos);
-        }
-    }
-
-    /// A character typed while the panel is in front. True if it was taken.
-    pub fn on_char(&mut self, ch: char) -> bool {
-        let Some(typing) = self.typing else { return false };
-        if ch.is_control() && ch != '\r' && ch != '\n' {
-            return true;
-        }
-        match typing {
-            Typing::Todo => {
-                if ch == '\r' || ch == '\n' {
-                    self.add_draft();
-                } else if self.draft.chars().count() < notes::TODO_MAX {
-                    self.draft.push(ch);
-                }
-            }
-            Typing::Note => {
-                let ch = if ch == '\r' { '\n' } else { ch };
-                if self.note.chars().count() < notes::NOTE_MAX {
-                    self.note.push(ch);
-                }
-            }
-        }
-        self.dirty = true;
-        true
-    }
-
-    /// A key pressed while the panel is in front (Backspace, Escape, Ctrl+V).
-    /// True if it was taken; Escape with nothing being typed is left to close
-    /// the panel.
-    pub fn on_key(&mut self, vk: u16, ctrl: bool) -> bool {
-        const VK_BACK: u16 = 0x08;
-        const VK_ESCAPE: u16 = 0x1B;
-        const VK_V: u16 = 0x56;
-        let Some(typing) = self.typing else { return false };
-        match vk {
-            VK_BACK => {
-                match typing {
-                    Typing::Todo => notes::backspace(&mut self.draft, ctrl),
-                    Typing::Note => notes::backspace(&mut self.note, ctrl),
-                }
-                self.dirty = true;
-                true
-            }
-            VK_ESCAPE => {
-                self.stop_typing();
-                true
-            }
-            VK_V if ctrl => {
-                let text = crate::tools::win::clipboard_text().unwrap_or_default();
-                for ch in text.chars() {
-                    match typing {
-                        // One line for a to-do.
-                        Typing::Todo if ch == '\n' || ch == '\r' => self.draft.push(' '),
-                        Typing::Note if ch == '\r' => {}
-                        _ => {
-                            let _ = self.on_char(ch);
-                        }
-                    }
-                }
-                self.dirty = true;
-                true
-            }
-            _ => false,
-        }
-    }
-
     /// The new cards' own clicks (tabs, to-dos, typing, the bin's Empty),
     /// and the actions the app does for them. None when it isn't one of theirs.
     pub(super) fn click_more(&mut self, t: Target) -> Option<Option<Action>> {
-        // A click anywhere but the box being typed in ends the typing.
-        let keeps = matches!(
-            (t, self.typing),
-            (Target::TodoInput, Some(Typing::Todo)) | (Target::NoteArea, Some(Typing::Note))
-        );
-        if self.typing.is_some() && !keeps {
-            self.stop_typing();
-        }
         if t != Target::BinEmpty {
             self.bin_armed = None;
         }
@@ -221,45 +97,6 @@ impl Widgets {
             }
             Target::FilesTab(i) => {
                 self.files_tab = i;
-                self.dirty = true;
-                return Some(None);
-            }
-            Target::NotesTab(i) => {
-                self.notes_tab = i;
-                self.dirty = true;
-                return Some(None);
-            }
-            Target::TodoToggle(i) => {
-                if let Some(todo) = self.todos.get_mut(i) {
-                    todo.done = !todo.done;
-                    notes::save_todos(&self.todos);
-                }
-                self.dirty = true;
-                return Some(None);
-            }
-            Target::TodoRemove(i) => {
-                if i < self.todos.len() {
-                    self.todos.remove(i);
-                    notes::save_todos(&self.todos);
-                }
-                self.hovered = None;
-                self.dirty = true;
-                return Some(None);
-            }
-            Target::TodoClearDone => {
-                self.todos.retain(|t| !t.done);
-                notes::save_todos(&self.todos);
-                self.hovered = None;
-                self.dirty = true;
-                return Some(None);
-            }
-            Target::TodoInput => {
-                self.typing = Some(Typing::Todo);
-                self.dirty = true;
-                return Some(None);
-            }
-            Target::NoteArea => {
-                self.typing = Some(Typing::Note);
                 self.dirty = true;
                 return Some(None);
             }
@@ -764,163 +601,5 @@ impl Widgets {
         if dir.is_some() && !short {
             self.pill(p, f, Target::Open(1000), x + 14.0, y + h - 32.0, 110.0, 24.0, "Open folder", Color::white(0.09));
         }
-    }
-
-    /// Notes: to-dos (click one to tick it, × to remove it, type in the box
-    /// to add one) and a quick note (click it and type). One row tall there
-    /// are no tabs: the first to-do and the box to add one.
-    pub(super) fn notes_card(&mut self, p: &Painter, f: &Fonts, x: f32, y: f32, s: Sz) {
-        let (wd, h) = (s.w, s.h);
-        let short = s.short();
-        if !short {
-            p.text("Notes", &f.label, x + 14.0, y + 6.0, 200.0, 26.0, Align::Left, Color::white(0.9));
-            self.tabs(
-                p,
-                f,
-                x + wd - 10.0 - 150.0,
-                y + 8.0,
-                150.0,
-                ["To-dos", "Note"],
-                self.notes_tab,
-                Target::NotesTab,
-            );
-        }
-        let caret = |text: &str, on: bool| if on { format!("{text}\u{258F}") } else { text.to_string() };
-        if self.notes_tab == 1 && !short {
-            let (ax, ay, aw, ah) = (x + 12.0, y + 36.0, wd - 24.0, h - 36.0 - 12.0);
-            let typing = self.typing == Some(Typing::Note);
-            let lit = typing || self.hovered == Some(Target::NoteArea);
-            p.rrect(ax, ay, aw, ah, 8.0, Color::white(if lit { 0.09 } else { 0.05 }));
-            if typing {
-                p.stroke_rrect(ax + 0.5, ay + 0.5, aw - 1.0, ah - 1.0, 8.0, theme::accent().alpha(0.8), 1.0);
-            }
-            if self.note.is_empty() && !typing {
-                p.text(
-                    "Click to write a quick note",
-                    &f.body,
-                    ax + 10.0,
-                    ay + 8.0,
-                    aw - 20.0,
-                    LINE_H,
-                    Align::Left,
-                    Color::white(0.4),
-                );
-            } else {
-                // The end of a long note stays in sight.
-                let text = caret(&self.note, typing);
-                let tw = aw - 20.0;
-                let lines: f32 = text.split('\n').map(|line| (p.measure(line, &f.body) / tw).ceil().max(1.0)).sum();
-                let tall = lines * LINE_H;
-                let room = ah - 16.0;
-                let shift = (tall - room).max(0.0);
-                p.clip(ax, ay + 4.0, aw, ah - 8.0);
-                p.text_wrap(&text, &f.body, ax + 10.0, ay + 8.0 - shift, tw, tall + LINE_H, Color::white(0.92));
-                p.unclip();
-            }
-            self.hits.push((Target::NoteArea, ax, ay, aw, ah));
-            return;
-        }
-        let order = todo_order(&self.todos);
-        let top = if short { y + 2.0 } else { y + 36.0 };
-        // The rows have what's above the new to-do's box (and its 42 below the list).
-        let fit = if short { 1 } else { (((h - 36.0 - 42.0) / TODO_ROW).floor() as usize).max(1) };
-        if self.todos.is_empty() {
-            let area = if short { 26.0 } else { TODO_ROW * 2.0 };
-            p.text("Nothing to do", &f.body, x, top, wd, area, Align::Center, Color::white(0.45));
-        }
-        let more = order.len().saturating_sub(fit);
-        let shown = if more > 0 && fit > 1 { fit - 1 } else { order.len().min(fit) };
-        let more = order.len() - shown;
-        for (row, &i) in order.iter().take(shown).enumerate() {
-            let todo = &self.todos[i];
-            let ry = top + row as f32 * TODO_ROW;
-            let (toggle, remove) = (Target::TodoToggle(i), Target::TodoRemove(i));
-            let hot = matches!(self.hovered, Some(t) if t == toggle || t == remove);
-            if hot {
-                p.rrect(x + 6.0, ry, wd - 12.0, TODO_ROW - 2.0, 7.0, Color::white(0.06));
-            }
-            let (bx, by) = (x + 16.0, ry + (TODO_ROW - 2.0) / 2.0 - 7.0);
-            if todo.done {
-                p.rrect(bx, by, 14.0, 14.0, 3.5, theme::accent());
-                let ink = Color(0.03, 0.08, 0.14, 1.0);
-                p.line(bx + 3.0, by + 7.5, bx + 6.0, by + 10.5, ink, 1.6);
-                p.line(bx + 6.0, by + 10.5, bx + 11.0, by + 4.0, ink, 1.6);
-            } else {
-                p.stroke_rrect(bx + 0.5, by + 0.5, 13.0, 13.0, 3.5, Color::white(0.6), 1.2);
-            }
-            let tw = wd - 40.0 - 36.0;
-            let a = if todo.done { 0.4 } else { 0.92 };
-            p.text(&todo.text, &f.body, x + 40.0, ry, tw, TODO_ROW - 2.0, Align::Left, Color::white(a));
-            if todo.done {
-                let lw = p.measure(&todo.text, &f.body).min(tw);
-                let ly = ry + (TODO_ROW - 2.0) / 2.0;
-                p.line(x + 40.0, ly, x + 40.0 + lw, ly, Color::white(0.4), 1.0);
-            }
-            if hot {
-                let (cx, cy) = (x + wd - 24.0, ry + (TODO_ROW - 2.0) / 2.0);
-                if self.hovered == Some(remove) {
-                    p.circle(cx, cy, 10.0, Color::white(0.12));
-                }
-                let c = Color::white(0.7);
-                p.line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, c, 1.3);
-                p.line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, c, 1.3);
-            }
-            self.hits.push((remove, x + wd - 36.0, ry, 24.0, TODO_ROW - 2.0));
-            self.hits.push((toggle, x + 6.0, ry, wd - 12.0, TODO_ROW - 2.0));
-        }
-        if more > 0 && !short {
-            let ry = top + shown as f32 * TODO_ROW;
-            let msg = format!("{more} more");
-            p.text(&msg, &f.small, x + 40.0, ry, 200.0, TODO_ROW - 2.0, Align::Left, Color::white(0.45));
-        }
-        // The box a new to-do is typed into, and Clear done beside it.
-        let any_done = self.todos.iter().any(|t| t.done) && !short;
-        let clear_w = if any_done { 78.0 } else { 0.0 };
-        let (ix, iy, iw, ih) = (x + 12.0, y + h - 38.0, wd - 24.0 - clear_w, 28.0);
-        let typing = self.typing == Some(Typing::Todo);
-        let lit = typing || self.hovered == Some(Target::TodoInput);
-        p.rrect(ix, iy, iw, ih, 8.0, Color::white(if lit { 0.10 } else { 0.06 }));
-        if typing {
-            p.stroke_rrect(ix + 0.5, iy + 0.5, iw - 1.0, ih - 1.0, 8.0, theme::accent().alpha(0.8), 1.0);
-        }
-        glyph(p, f, 0xE710, ix + 16.0, iy + ih / 2.0, Color::white(0.6));
-        if self.draft.is_empty() && !typing {
-            p.text("Add a to-do", &f.body, ix + 32.0, iy, iw - 40.0, ih, Align::Left, Color::white(0.4));
-        } else {
-            // The end of a long one stays in sight.
-            let text = caret(&self.draft, typing);
-            let room = iw - 40.0;
-            let over = (p.measure(&text, &f.body) - room).max(0.0);
-            p.clip(ix + 30.0, iy, room + 2.0, ih);
-            p.text(&text, &f.body, ix + 32.0 - over, iy, room + over + 4.0, ih, Align::Left, Color::white(0.95));
-            p.unclip();
-        }
-        self.hits.push((Target::TodoInput, ix, iy, iw, ih));
-        if any_done {
-            let cx = ix + iw + 6.0;
-            self.pill(
-                p,
-                f,
-                Target::TodoClearDone,
-                cx,
-                iy + 2.0,
-                clear_w - 6.0,
-                ih - 4.0,
-                "Clear done",
-                Color::white(0.07),
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn done_todos_sink() {
-        let t = |text: &str, done| Todo { text: text.into(), done };
-        let todos = vec![t("a", true), t("b", false), t("c", true), t("d", false)];
-        assert_eq!(todo_order(&todos), vec![1, 3, 0, 2]);
     }
 }

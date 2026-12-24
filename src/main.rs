@@ -71,7 +71,6 @@ mod mixer;
 mod mouseedge;
 mod mousehook;
 mod notchpop;
-mod notes;
 mod notifications;
 mod nvml;
 mod openwith;

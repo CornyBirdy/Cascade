@@ -6527,10 +6527,10 @@ impl App {
             anchor.room() - (8.0 * k) as i32
         };
         let notifications = self.cfg.widgets_notifications;
-        let (panel, columns) = (&self.cfg.widgets_panel, self.cfg.widgets_columns);
+        let (panel, columns, height) = (&self.cfg.widgets_panel, self.cfg.widgets_columns, self.cfg.widgets_height);
         let clocks = &self.cfg.world_clocks;
         self.widgets.set_motion(self.cfg.animations && crate::snapanim::windows_animates());
-        self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, anchor, max_h, k);
+        self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, height, anchor, max_h, k);
         self.feed_widgets(notifications);
     }
 
@@ -6562,16 +6562,10 @@ impl App {
 
     fn handle_widgets(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
-            WM_CHAR => {
-                if let Some(c) = char::from_u32(wp.0 as u32) {
-                    self.widgets.on_char(c);
-                }
-            }
             WM_KEYDOWN => {
-                let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
-                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B && !self.widgets.on_escape() {
-                    // Escape with nothing being typed, and no edit mode or
-                    // Add widget sheet to back out of, closes the panel.
+                if wp.0 == 0x1B && !self.widgets.on_escape() {
+                    // Escape with no edit mode or Add widget sheet to back
+                    // out of closes the panel.
                     self.widgets.hide();
                 }
             }
@@ -6614,6 +6608,17 @@ impl App {
                 // A card's corner let go: its new size is kept.
                 if let Some(style) = self.widgets.finish_resize() {
                     self.apply_change(Change::Many(vec![("widgets_style", style)]));
+                }
+                // The panel's own corner let go: its columns and height are kept.
+                if let Some((columns, height)) = self.widgets.finish_panel_resize() {
+                    self.apply_change(Change::Many(vec![
+                        ("widgets_columns", columns.to_string()),
+                        ("widgets_height", height.to_string()),
+                    ]));
+                    if let Some(s) = &mut self.settings {
+                        let cfg = &self.cfg;
+                        s.sync_edits(&|k: &str| setting_value(cfg, k));
+                    }
                 }
                 // Put down: the new order is kept.
                 if let Some(order) = self.widgets.on_up() {
