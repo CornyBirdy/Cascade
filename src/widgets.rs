@@ -2124,7 +2124,7 @@ fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
         color: Color(0.70, 0.55, 1.0, 1.0),
         bar: None,
     });
-    // Each NVIDIA card on a row of its own (see `gpu_rows`), or Windows' figure.
+    // Each graphics card on a row of its own (see `gpu_rows`), or Windows' figure.
     if gpus.is_empty() {
         if let Some(g) = st.gpu {
             rows.push(SysRow {

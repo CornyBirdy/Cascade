@@ -581,7 +581,7 @@ struct App {
     /// System stats, sampled only while a stats widget is on screen.
     /// The latest stats readings, from the reader thread (see `sysmon`).
     sysmon: Readings,
-    /// Which NVIDIA card the shown readings start at (see `gpu_cards`).
+    /// Which graphics card the shown readings start at (see `gpu_cards`).
     gpu_first: usize,
     stats_tx: Sender<StatsCmd>,
     /// How the reader was last started (its pace in ms, and whether it reads

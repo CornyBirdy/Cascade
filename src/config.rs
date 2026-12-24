@@ -332,7 +332,7 @@ widgets_notifications = true
 widgets_columns = 1
 # The taskbar's desktops widget: dots, or numbers (one box per desktop).
 desktops_style = dots
-# NVIDIA cards: which to show (all, or 1, 2... for one of them), on the taskbar
+# Graphics cards: which to show (all, or 1, 2... for one of them), on the taskbar
 # and in the panel.
 gpu_cards = all
 # The GPU widget on the taskbar: the temperature over each card's figure, what
