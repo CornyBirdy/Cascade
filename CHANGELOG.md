@@ -73,6 +73,11 @@ Settings > Cascade > What's new shows the latest.
 **Fixed**
 - **Start no longer sticks open behind the Uninstall question** (untested on Windows): pressing Win while Start's **Uninstall <app>?** box (or an app's right-click menu in Start) was up left Start frozen on screen until Cascade was restarted. The question waits in a loop of its own and nothing behind it moves until it's answered, so the Win press toggled Start underneath it without anything showing. Win now closes the question (as **No**: nothing is uninstalled) and the right-click menu along with Start, the way it closes Start any other time.
 
+## 2026-12-24
+
+**Fixed**
+- **The GPU widget works on laptops** (untested on Windows): the taskbar's GPU widget and the panel's System card used to know only NVIDIA cards, through NVIDIA's driver, so on a gaming laptop they missed the built-in Intel or AMD graphics that run the desktop, and showed a dash for the NVIDIA chip whenever the driver gave no figure (often when it's asleep to save battery). Now every graphics card Windows lists gets its own column, read the way Task Manager reads them (load, and memory in use), built-in graphics included; NVIDIA cards still add temperature, power, clock and fan, and use Windows' figure for anything their driver leaves out. A sleeping laptop chip reads 0% instead of a dash, and Cascade looks for NVIDIA's driver again every couple of minutes if it wasn't there at sign-in. **Settings > Widgets > Graphics cards** picks which cards show, as before (on a laptop GPU 1 is the NVIDIA chip, GPU 2 the built-in one).
+
 ## 2026-12-23
 
 **Added**

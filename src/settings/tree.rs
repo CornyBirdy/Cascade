@@ -267,7 +267,7 @@ pub const PAGES: &[Page] = &[
         "link_meeting_focus",
         "link_focus_music",
     ]),
-    part("pg_gpu", "Graphics cards", "NVIDIA cards on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
+    part("pg_gpu", "Graphics cards", "Every graphics card (built-in too) on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
         "gpu_cards",
         "gpu_temp",
         "gpu_value",

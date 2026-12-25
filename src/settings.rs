@@ -1770,7 +1770,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "Seconds between readings (only while one is on screen).",
                 slider(1.0, 10.0, 1.0, Unit::Seconds),
             ),
-            heading("h_gpu", "Graphics cards (NVIDIA)"),
+            heading("h_gpu", "Graphics cards"),
             row(
                 "gpu_cards",
                 "Cards",
