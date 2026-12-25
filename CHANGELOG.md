@@ -4,6 +4,13 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-25
+
+**Fixed**
+- **Tray icons of apps that have quit go straight away** (untested on Windows): an app that closed without taking its icon away (Discord was one: still in the hidden icons with nothing left in Task Manager) kept a dead icon until something else made the taskbar look again, and sometimes for good. Cascade now waits on the process behind each icon, so the moment an app ends, its icons go. A dead icon you click is cleared instead of doing nothing, an app that restarts and re-adds its icon gets its clicks again, and the hidden-icons flyout redraws when icons come and go while it's open (it used to keep showing the old list, or the wrong icons). Each icon dropped this way is noted in `cascade.log`.
+- **The hidden-icons flyout stays open under an icon's menu** (untested on Windows): clicking an icon in the flyout (left or right) let its app open its menu, which took the focus and closed the flyout behind it. It now stays put while the menu is up and closes on your next click outside it (picking from the menu counts), or when an app window comes to the front, as in Windows.
+- **Tray icons update without waiting on Explorer**: Cascade passes every tray message on to Explorer's own tray too, and used to wait for Explorer's answer before showing the change itself. Its own copy now goes first.
+
 ## 2026-12-23
 
 **Added**

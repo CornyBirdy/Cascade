@@ -1225,8 +1225,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let e = Box::from_raw(lp.0 as *mut systray::Event);
             with_app(move |a| {
                 if a.systray.apply(*e) {
-                    a.dock.dirty = true;
-                    a.flyout.dirty = true;
+                    a.tray_changed();
+                }
+            });
+            return LRESULT(0);
+        }
+        msg::TRAY_GONE => {
+            with_app(|a| {
+                if a.systray.process_ended(wp.0 as u32) {
+                    a.tray_changed();
                 }
             });
             return LRESULT(0);
@@ -4684,6 +4691,12 @@ impl App {
             if pid != 0 && pid != std::process::id() {
                 self.hosts.on_foreground(pid);
             }
+            // An app window came to the front (say a tray icon's app opened
+            // its window): the hidden-icons flyout goes, as in Windows. Its
+            // menus aren't app windows, so they leave it open.
+            if self.flyout.open && pid != std::process::id() && dock::is_app_window(hwnd, std::process::id()) {
+                self.flyout.hide();
+            }
         }
         // A window began moving: in shell mode, it can be snapped by dragging it to an edge.
         if event == EVENT_SYSTEM_MOVESIZESTART {
@@ -4894,7 +4907,10 @@ impl App {
         }
         if hwnd == self.flyout.hwnd {
             if let Some(i) = self.flyout.hovered() {
-                self.systray.click(i, true);
+                self.flyout.clicked();
+                if self.systray.click(i, true) {
+                    self.tray_changed();
+                }
             }
             return RightClick::Nothing;
         }
@@ -4904,7 +4920,9 @@ impl App {
         if let Some(di) = on_dock {
             let hovered = self.dock_ref(di).hovered;
             if let Some(dock::Hot::TrayIcon(i)) = hovered {
-                self.systray.click(i, true);
+                if self.systray.click(i, true) {
+                    self.tray_changed();
+                }
                 return RightClick::Nothing;
             }
             // Right-clicking Start opens the Win+X menu, as in Windows.
@@ -5705,7 +5723,7 @@ impl App {
                     match wp.0 {
                         TIMER_SCAN | TIMER_SCAN2 => {
                             if self.systray.prune() {
-                                self.dock.dirty = true;
+                                self.tray_changed();
                             }
                             self.scan_docks();
                             self.refresh_preview();
@@ -6127,7 +6145,11 @@ impl App {
                 }
             }
             DockHot::Tray => self.toggle_flyout(),
-            DockHot::TrayIcon(i) => self.systray.click(i, false),
+            DockHot::TrayIcon(i) => {
+                if self.systray.click(i, false) {
+                    self.tray_changed();
+                }
+            }
             DockHot::Chip(dock::Chip::Desktops) => self.toggle_task_view(),
             DockHot::Chip(dock::Chip::Lang) => {
                 if let Some(name) = crate::lang::next() {
@@ -6778,6 +6800,18 @@ impl App {
         }
     }
 
+    /// Tray icons came, went or changed: redraw where they show.
+    fn tray_changed(&mut self) {
+        self.dock.dirty = true;
+        if let Some(t) = &mut self.top_bar {
+            t.dirty = true;
+        }
+        if self.flyout.open {
+            self.flyout.refresh(self.systray.overflow());
+        }
+        self.flyout.dirty = true;
+    }
+
     /// The hidden tray icons, above the ^ button.
     fn toggle_flyout(&mut self) {
         if self.just_closed() {
@@ -6801,8 +6835,12 @@ impl App {
     fn handle_flyout(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
             WM_ACTIVATE => {
-                // Clicking anywhere else (or an app opening its menu) closes it.
-                if wp.0 & 0xFFFF == 0 {
+                // Clicking anywhere else closes it. Not an icon's app taking
+                // the focus to open its menu: the flyout stays under the menu
+                // (the mouse hook closes it on the next click outside, and an
+                // app window coming to the front closes it, see
+                // `on_win_event`).
+                if wp.0 & 0xFFFF == 0 && !self.flyout.just_clicked() {
                     self.flyout.hide();
                 }
                 return None;
@@ -6816,7 +6854,10 @@ impl App {
                 let (x, y) = lparam_xy(lp);
                 self.flyout.on_move(x, y);
                 if let Some(i) = self.flyout.hovered() {
-                    self.systray.click(i, false);
+                    self.flyout.clicked();
+                    if self.systray.click(i, false) {
+                        self.tray_changed();
+                    }
                 }
             }
             _ => return None,

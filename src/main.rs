@@ -237,6 +237,8 @@ pub mod msg {
     pub const PACKAGES: u32 = WM_APP + 61;
     /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
     pub const PACKAGE_SAID: u32 = WM_APP + 62;
+    /// A process with tray icons ended (wParam: its id): drop its icons.
+    pub const TRAY_GONE: u32 = WM_APP + 64;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
