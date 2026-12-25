@@ -68,6 +68,11 @@ Settings > Cascade > What's new shows the latest.
   - **Accessibility**: mouse keys, flash the screen for alerts, the touch indicator, Magnifier's zoom steps and inverted colours, the Narrator shortcut, and Voice access.
   - **Privacy**: Search permissions (search history, your Microsoft and work accounts), voice activation, call history and generative AI permissions; **Choose where to get apps**; **Open Game Bar with a controller**; **Enhance video automatically**; **Fonts**.
 
+## 2026-12-24
+
+**Fixed**
+- **Start no longer sticks open behind the Uninstall question** (untested on Windows): pressing Win while Start's **Uninstall <app>?** box (or an app's right-click menu in Start) was up left Start frozen on screen until Cascade was restarted. The question waits in a loop of its own and nothing behind it moves until it's answered, so the Win press toggled Start underneath it without anything showing. Win now closes the question (as **No**: nothing is uninstalled) and the right-click menu along with Start, the way it closes Start any other time.
+
 ## 2026-12-23
 
 **Added**
