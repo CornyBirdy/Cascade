@@ -379,10 +379,15 @@ impl App {
     fn watch_layout(&mut self) {
         let mut cards: Vec<String> = Vec::new();
         for t in self.layout["tiles"].as_array().into_iter().flatten() {
-            if t["kind"] == "card" {
-                if let Some(c) = t["card"].as_str().filter(|c| !cards.iter().any(|x| x == c)) {
-                    cards.push(c.to_string());
-                }
+            // A package's card, or one of Cascade's own panel cards
+            // (`cascade.<kind>`, which Cascade makes only while watched).
+            let card = match t["kind"].as_str() {
+                Some("card") => t["card"].as_str().map(str::to_string),
+                Some(k) if BUILTIN.contains(&k) => Some(format!("cascade.{k}")),
+                _ => None,
+            };
+            if let Some(c) = card.filter(|c| !cards.contains(c)) {
+                cards.push(c);
             }
         }
         if cards != self.watching {
@@ -658,7 +663,33 @@ fn default_layout() -> Value {
     })
 }
 
+/// The tiles the page draws itself (from `media`, `stats` and `weather`).
 const KINDS: &[&str] = &["clock", "media", "stats", "cpu", "gpu", "ram", "net", "weather", "card", "blank"];
+
+/// Cascade's own widgets panel cards, by their panel names: Cascade sends
+/// them as `cascade.<name>` cards.
+const BUILTIN: &[&str] =
+    &["notifications", "phone", "calendar", "focus", "timer", "clocks", "storage", "recycle", "files", "clipboard"];
+
+/// A tile's own settings (`opts`), kept small: at most 12, plain values only.
+fn clean_opts(o: &Value) -> Option<Value> {
+    let map = o.as_object()?;
+    let kept: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(k, v)| {
+            k.len() <= 24
+                && match v {
+                    Value::Bool(_) => true,
+                    Value::Number(n) => n.as_f64().is_some_and(|f| f.abs() < 1e6),
+                    Value::String(s) => s.len() <= 80,
+                    _ => false,
+                }
+        })
+        .take(12)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
 
 /// A layout from the page, kept to what the page can draw.
 fn clean_layout(l: &Value) -> Value {
@@ -674,13 +705,16 @@ fn clean_layout(l: &Value) -> Value {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k)))
+        .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k) || BUILTIN.contains(&k)))
         .take(24)
         .map(|t| {
             let n = |k: &str, max: u64| t[k].as_u64().unwrap_or(1).clamp(1, max);
             let mut o = json!({"kind": t["kind"], "w": n("w", 4), "h": n("h", 4)});
             if let Some(c) = t["card"].as_str().filter(|c| c.len() < 80) {
                 o["card"] = c.into();
+            }
+            if let Some(opts) = clean_opts(&t["opts"]) {
+                o["opts"] = opts;
             }
             o
         })
@@ -800,6 +834,19 @@ mod tests {
         assert_eq!(l["tiles"][0]["h"], 1);
         assert_eq!(l["tiles"][1]["card"], "discord.voice");
         assert_eq!(clean_layout(&default_layout()), default_layout());
+    }
+
+    #[test]
+    fn tiles_keep_their_settings_and_cascades_cards() {
+        let l = clean_layout(&json!({"tiles": [
+            {"kind": "timer", "w": 2, "h": 2},
+            {"kind": "clock", "opts": {"seconds": true, "date": false, "zone": "x", "deep": {"a": 1}, "n": 2}},
+        ]}));
+        assert_eq!(l["tiles"][0]["kind"], "timer");
+        assert_eq!(l["tiles"][1]["opts"], json!({"seconds": true, "date": false, "zone": "x", "n": 2}));
+        assert!(clean_layout(&json!({"tiles": [{"kind": "clock", "opts": {"deep": []}}]}))["tiles"][0]
+            .get("opts")
+            .is_none());
     }
 
     #[test]

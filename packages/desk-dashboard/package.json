@@ -3,7 +3,7 @@
   "name": "Desk dashboard",
   "version": "1.0.0",
   "publisher": "Cascade",
-  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather and other packages' cards, with its screen going on and off with the PC. Over USB with adb: no app on the phone, no root.",
+  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB with adb: no app on the phone, no root.",
   "icon": "E8EA",
   "entry": "desk-dashboard.exe",
   "host": { "args": [], "events": ["power", "media", "stats", "weather", "cards"] },

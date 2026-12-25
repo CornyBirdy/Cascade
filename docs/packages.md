@@ -113,6 +113,15 @@ you watch that their widgets are on an open panel, so they read them. Say
 `showing off` when nobody can see it (Desk dashboard does when its page
 goes hidden, the phone's screen off) and it all stops.
 
+Cascade's own widgets panel cards can be watched the same way, under the
+name `cascade`: `cascade.notifications`, `cascade.phone`, `cascade.calendar`,
+`cascade.focus`, `cascade.timer`, `cascade.clocks`, `cascade.storage`,
+`cascade.recycle`, `cascade.files` and `cascade.clipboard`. They come as
+`card-of` lines like any card, made only while you're `showing` and watch
+them, and their rows' actions (`toggle`, `start:5`, `open:<id>`, `empty`…)
+go back with `press`, doing what the same click in the panel does. What's
+playing, the weather and stats come as their own lines instead.
+
 The JSON, field by field:
 
 ```json
@@ -261,8 +270,9 @@ in its browser. It talks to adb's server in its own protocol (no adb.exe
 per command), turns the phone's screen on and off with `power` lines
 (`input keyevent 224` / `223`, `svc power stayon usb` so it doesn't time
 out), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
-memory, network, weather, other packages' cards) is changed at
-`http://localhost:8777/?edit` and kept in
+memory, network, weather, Cascade's own panel cards, other packages'
+cards, each with a few settings of its own in `opts`) is changed on the
+phone by holding a tile, or at `http://localhost:8777/?edit`, and kept in
 `%APPDATA%\Cascade\desk-dashboard\layout.json`. The CPU's temperature
 comes from LibreHardwareMonitor's web server when that's turned on, as
 Windows gives it to no program.

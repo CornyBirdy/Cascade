@@ -156,7 +156,7 @@ A closed stdin means Cascade went away: quit then too.
 | `stats <json>` | cpu, ram, ram_used, ram_total, gpu, disk, down, up (bytes/s), gpus [name, load, temp, mem_used, mem_total, power, fan]: each second while the package says `showing on` |
 | `weather <json>` | temp, high, low, code, describe, day, place, unit ("C"/"F"), days [weekday 0 = Monday, high, low, code] |
 | `cards-list <json>` | Other packages' widgets: [{id: "<pkg>.<widget>", name, icon, description, package}] |
-| `card-of <pkg>.<widget>\t<json>` | A card the package `watch`es, as its package last sent it |
+| `card-of <pkg>.<widget>\t<json>` | A card the package `watch`es, as its package last sent it. Cascade's own panel cards are `cascade.notifications`, `.phone`, `.calendar`, `.focus`, `.timer`, `.clocks`, `.storage`, `.recycle`, `.files`, `.clipboard` |
 
 And to Cascade: `showing on` / `showing off` (its own screen is on show:
 stats are read and watched cards are read as if the panel were open, only
