@@ -61,7 +61,7 @@ const BATTERY_PCT_W: f32 = 32.0;
 /// Space between floating islands.
 const ISLAND_GAP: f32 = 8.0;
 const CHIP_STAT_W: f32 = 48.0;
-/// Each NVIDIA card's column on the GPU widget (its load and temperature),
+/// Each graphics card's column on the GPU widget (its load and temperature),
 /// and with the card's name over it (`gpu_label = name`).
 const CHIP_GPU_W: f32 = 66.0;
 const CHIP_GPU_NAMED_W: f32 = 92.0;
@@ -290,7 +290,7 @@ fn parse_chips(list: &str) -> Vec<Chip> {
 /// What the taskbar widgets show.
 pub struct WidgetData<'a> {
     pub stats: &'a Stats,
-    /// Each NVIDIA card's own readings (the GPU widget shows one column each).
+    /// Each graphics card's own readings (the GPU widget shows one column each).
     pub gpus: &'a [Gpu],
     /// The first shown card's place among all of them (0 unless `gpu_cards`
     /// picks a later one), so "GPU 2" stays GPU 2 shown alone.
@@ -940,7 +940,7 @@ pub fn start_logo(p: &Painter, cx: f32, cy: f32, size: f32, alpha: f32) {
 
 /// How wide a widget is, or None if it has nothing to show right now. The
 /// music and weather widgets fit what they show (`music` and `weather`), and
-/// the GPU widget has a column for each of the `gpus` NVIDIA cards.
+/// the GPU widget has a column for each of the `gpus` graphics cards.
 /// `gpu_col` is one card's column.
 /// The language button's width.
 const CHIP_LANG_W: f32 = 44.0;
@@ -1337,7 +1337,7 @@ impl Dock {
     /// Applies config and screen geometry, and reserves screen space when the
     /// taskbar is always shown. Visibility is separate (`set_visible`) so a
     /// fullscreen game never changes the work area of other windows.
-    /// One NVIDIA card's column on the GPU widget.
+    /// One graphics card's column on the GPU widget.
     fn gpu_col(&self) -> f32 {
         if self.gpu_names {
             CHIP_GPU_NAMED_W
@@ -3070,7 +3070,7 @@ impl Dock {
                     }
                     Chip::Cpu => two("CPU", &format!("{:.0}%", st.cpu), grey, white, &f.label),
                     Chip::Ram => two("RAM", &format!("{:.0}%", st.ram), grey, white, &f.label),
-                    // One column per NVIDIA card: its figure (load, memory or
+                    // One column per graphics card: its figure (load, memory or
                     // power), under its number (or name) and temperature.
                     Chip::Gpu if !wd.gpus.is_empty() => {
                         let n = wd.gpus.len();
@@ -3312,7 +3312,7 @@ impl Dock {
             }
             Chip::Cpu => two("CPU", &format!("{:.0}%", st.cpu), grey, white, s.x),
             Chip::Ram => two("RAM", &format!("{:.0}%", st.ram), grey, white, s.x),
-            // One block per NVIDIA card, stacked: its number over its figure.
+            // One block per graphics card, stacked: its number over its figure.
             Chip::Gpu if !wd.gpus.is_empty() => {
                 let n = wd.gpus.len();
                 for (i, g) in wd.gpus.iter().enumerate() {

@@ -1259,6 +1259,24 @@ pub fn choose_file(title: &str, filters: &[(&str, &str)]) -> Option<std::path::P
     }
 }
 
+/// Windows' folder picker. None if cancelled. Blocks while it's open, so
+/// call it from a thread of its own (with COM started there).
+pub fn choose_folder(title: &str) -> Option<std::path::PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let _ = dialog.SetTitle(&HSTRING::from(title));
+        if let Ok(options) = dialog.GetOptions() {
+            let _ = dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+        }
+        dialog.Show(None).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const _));
+        path.map(std::path::PathBuf::from)
+    }
+}
+
 /// Puts `text` on the clipboard.
 pub fn copy_text(text: &str) {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};

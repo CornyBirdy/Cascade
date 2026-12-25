@@ -72,6 +72,21 @@ fn tag_for(branch: &str) -> String {
     format!("branch-{slug}")
 }
 
+/// The download link of a file attached to the release this Cascade
+/// updates from (packages' zips sit beside cascade.exe): the branch picked
+/// in Settings > Updates, else the one this exe came from, else this
+/// build's own release (or, for a local build, the newest).
+pub fn asset_url(name: &str) -> String {
+    let picked = setup().0;
+    let channel = if picked.is_empty() { running_channel().to_string() } else { picked };
+    let tag = match (channel.as_str(), current()) {
+        ("", 0) => return format!("https://github.com/{REPO}/releases/latest/download/{name}"),
+        ("", n) => format!("build-{n}"),
+        (c, _) => tag_for(c),
+    };
+    format!("https://github.com/{REPO}/releases/download/{tag}/{name}")
+}
+
 /// `<branch> (build N)`, a branch release's name, split.
 fn parse_branch_name(name: &str) -> Option<(String, u32)> {
     let at = name.rfind(" (build ")?;

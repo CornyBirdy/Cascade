@@ -6,8 +6,10 @@
 
 mod grid;
 mod more;
+mod pkg;
 
 pub use more::CLOCKS_MAX;
+pub use pkg::{board_items, PkgClick, Resolved};
 
 use grid::{Cells, Limits, CELL_H, CELL_W, GAP};
 
@@ -27,7 +29,6 @@ use crate::clipboard::{self, Clips};
 use crate::gfx::{Align, Color, Fonts, Gfx, Layer, Painter};
 use crate::ics::{self, Event, DAY};
 use crate::media::MediaInfo;
-use crate::notes::Todo;
 use crate::notifications::{Access, Snapshot};
 use crate::panelinfo::Info;
 use crate::pomodoro::{Pomodoro, QuickTimer};
@@ -72,7 +73,8 @@ enum Card {
     /// The newest files in Downloads and Screenshots.
     Files,
     /// To-dos and a quick note.
-    Notes,
+    /// A package's widget (see `pkg`), by its place in `pkg`'s table.
+    Pkg(u16),
 }
 
 /// The name a card has in the `widgets_panel` setting.
@@ -96,7 +98,7 @@ fn card_name(card: Card) -> &'static str {
         Card::Storage => "storage",
         Card::Recycle => "recycle",
         Card::Files => "files",
-        Card::Notes => "notes",
+        Card::Pkg(n) => pkg::slot(n).map_or("", |s| s.name),
     }
 }
 
@@ -127,6 +129,16 @@ struct Resize {
     cells: Cells,
 }
 
+/// The panel's own free corner being dragged (edit mode): wider or narrower
+/// a column at a time, and shorter or taller (its cards scroll when they
+/// don't fit). `from` is where the pointer went down (screen px); `size` the
+/// panel's columns and height (layout units) then.
+struct PanelResize {
+    from: (i32, i32),
+    columns: usize,
+    height: f32,
+}
+
 /// A corner handle's grab area, how far in from the card's corner its
 /// bracket sits, and how long each of its arms is.
 const HANDLE_HIT: f32 = 30.0;
@@ -143,6 +155,30 @@ fn corner_cells(cells: Cells, left: bool, top: bool, dx: f32, dy: f32) -> (i32, 
         w + if left { -step(dx, CELL_W) } else { step(dx, CELL_W) },
         h + if top { -step(dy, CELL_H) } else { step(dy, CELL_H) },
     )
+}
+
+/// A corner handle: a bracket hugging the corner at `at` (its point, on the
+/// card's `left` or right and `top` or bottom), round by `rad` like the
+/// corner it sits in, outlined dark so it shows on any card.
+fn bracket(p: &Painter, at: (f32, f32), corner: (bool, bool), rad: f32, big: bool, colour: Color) {
+    let ((kx, ky), (left, top)) = (at, corner);
+    let (sx, sy) = (if left { -1.0 } else { 1.0 }, if top { -1.0 } else { 1.0 });
+    let arm = HANDLE_ARM + if big { 4.0 } else { 0.0 };
+    let a0 = match (left, top) {
+        (true, true) => std::f32::consts::PI,
+        (false, true) => std::f32::consts::PI * 1.5,
+        (false, false) => 0.0,
+        (true, false) => std::f32::consts::FRAC_PI_2,
+    };
+    let (acx, acy) = (kx - sx * rad, ky - sy * rad);
+    let dark = Color(0.08, 0.08, 0.09, 0.92);
+    for (c, width) in [(dark, if big { 7.0 } else { 6.0 }), (colour, if big { 4.0 } else { 3.0 })] {
+        if rad > 0.5 {
+            p.arc(acx, acy, rad, a0, a0 + std::f32::consts::FRAC_PI_2, c, width);
+        }
+        p.line(kx, ky - sy * rad, kx, ky - sy * (rad + arm), c, width);
+        p.line(kx - sx * rad, ky, kx - sx * (rad + arm), ky, c, width);
+    }
 }
 
 /// The spring cards and the panel's size move on (the same as panels
@@ -209,12 +245,12 @@ fn card_info(card: Card) -> (&'static str, &'static str, u32) {
         Card::Storage => ("Storage", "Drives and free space", 0xEDA2),
         Card::Recycle => ("Recycle Bin", "Open or empty it", 0xE74D),
         Card::Files => ("Recent files", "Downloads, screenshots", 0xE8A5),
-        Card::Notes => ("Notes", "To-dos and a note", 0xE70B),
+        Card::Pkg(n) => pkg::slot(n).map_or(("", "", crate::packages::BOX), |s| (s.title, s.desc, s.glyph)),
     }
 }
 
-/// Every card, in the order the Add widget sheet lists them.
-const ALL_CARDS: [Card; 14] = [
+/// Every card of Cascade's own, in the order the Add widget sheet lists them.
+const ALL_CARDS: [Card; 13] = [
     Card::Notifications,
     Card::Media,
     Card::System,
@@ -228,8 +264,15 @@ const ALL_CARDS: [Card; 14] = [
     Card::Storage,
     Card::Recycle,
     Card::Files,
-    Card::Notes,
 ];
+
+/// Every card the panel can show now: Cascade's own, then the widgets of
+/// packages that are on.
+fn all_cards() -> Vec<Card> {
+    let mut out = ALL_CARDS.to_vec();
+    out.extend(pkg::installed());
+    out
+}
 
 /// The Add widget sheet: its title row, and a tile's height.
 const SHEET_TITLE: f32 = 34.0;
@@ -269,10 +312,11 @@ fn limits(card: Card) -> Limits {
         Card::Media | Card::Weather | Card::Focus | Card::Timer | Card::Recycle => ((1, 1), (4, 6)),
         Card::Calendar => ((1, 1), (4, 8)),
         Card::System => ((1, 1), (4, 9)),
-        Card::Notifications | Card::Clipboard | Card::Storage | Card::Files | Card::Notes | Card::Clocks => {
+        Card::Notifications | Card::Clipboard | Card::Storage | Card::Files | Card::Clocks => {
             ((2, 1), (4, 9))
         }
         Card::Phone => ((2, 1), (4, 6)),
+        Card::Pkg(n) => return pkg::slot(n).map_or(Limits { min: (2, 1), max: (4, 6) }, |s| s.limits),
     };
     Limits { min, max }
 }
@@ -332,7 +376,13 @@ fn parse_cards(list: &str) -> Vec<Card> {
             "storage" | "drives" => Card::Storage,
             "recycle" | "recycle_bin" | "bin" => Card::Recycle,
             "files" | "recent" | "downloads" => Card::Files,
-            "notes" | "todos" | "todo" => Card::Notes,
+            // The Notes card (to-dos and a note) went: Sticky notes, a
+            // package, does notes now. Its files stay where they were.
+            // A package's widget: only while that package is on.
+            n if n.contains('.') => match pkg::by_name(n) {
+                Some(c) => c,
+                None => continue,
+            },
             _ => continue,
         };
         if !out.contains(&card) {
@@ -352,6 +402,8 @@ enum Target {
     Shape(Card),
     Remove(Card),
     Corner(Card, bool, bool),
+    /// Edit mode's handle on the panel's own free corner (see `PanelResize`).
+    PanelCorner,
     /// Edit mode's Add widget (opens and closes the sheet), and a card on the sheet.
     AddOpen,
     AddCard(Card),
@@ -392,14 +444,12 @@ enum Target {
     BinEmpty,
     /// The Recent files card's tabs (0 Downloads, 1 Screenshots).
     FilesTab(u8),
-    /// The Notes card: its tabs (0 to-dos, 1 note), a to-do (by its place in
-    /// the list) and its ×, Clear done, the new to-do box and the note.
-    NotesTab(u8),
-    TodoToggle(usize),
-    TodoRemove(usize),
-    TodoClearDone,
-    TodoInput,
-    NoteArea,
+    /// A package's card (see `pkg`): a row (by its place), its title, its
+    /// Set up button and its refresh.
+    PkgRow(Card, u8),
+    PkgHead(Card),
+    PkgSetup(Card),
+    PkgRefresh(Card),
 }
 
 pub enum Action {
@@ -435,6 +485,8 @@ pub enum Action {
     Open(usize),
     OpenRecycleBin,
     EmptyRecycleBin,
+    /// A package's card was clicked (see `pkg::PkgClick`).
+    Pkg(PkgClick),
 }
 
 /// What the cards show.
@@ -455,6 +507,8 @@ pub struct Ctx<'a> {
     pub quick: Option<&'a QuickTimer>,
     /// The Recycle Bin, recent files, drives and battery (see `panelinfo`).
     pub info: &'a Info,
+    /// What packages' cards show (see `packages::cards`).
+    pub pkgs: &'a crate::packages::cards::Store,
 }
 
 pub struct Widgets {
@@ -485,6 +539,17 @@ pub struct Widgets {
     drag: Option<Drag>,
     /// A card's corner being dragged (see `Resize`).
     resize: Option<Resize>,
+    /// The panel's own corner being dragged, and the tallest it was asked to
+    /// be (layout units; 0: as tall as its cards, up to the screen).
+    panel_resize: Option<PanelResize>,
+    height_cap: f32,
+    /// How far its cards are scrolled when they don't all fit (layout units),
+    /// and how much further they could go.
+    scroll: Spring,
+    scroll_max: f32,
+    /// How tall its cards are, and the panel (layout units), as last laid out.
+    content_h: f32,
+    shown_h: f32,
     /// Edit mode's Add widget sheet: open, and how far it has come in.
     picker: bool,
     picker_in: Spring,
@@ -544,15 +609,8 @@ pub struct Widgets {
     clip_shown: usize,
     /// The World clocks card's places (from `world_clocks`).
     clocks: Vec<crate::worldclock::Clock>,
-    /// The tab picked on the Recent files and Notes cards.
+    /// The tab picked on the Recent files card.
     files_tab: u8,
-    notes_tab: u8,
-    /// The Notes card's to-dos and note, what's being typed and where,
-    /// and the to-do being written.
-    todos: Vec<Todo>,
-    note: String,
-    typing: Option<more::Typing>,
-    draft: String,
     /// When the Recycle Bin's Empty was clicked once (a second click empties).
     bin_armed: Option<Instant>,
 }
@@ -669,7 +727,7 @@ fn card_height(card: Card, ctx: &Ctx, cal_rows: usize, clocks: usize) -> f32 {
             let rows = ctx.info.downloads.len().max(ctx.info.screenshots.len()).clamp(1, crate::panelinfo::RECENT_MAX);
             36.0 + rows as f32 * more::FILE_ROW + 40.0
         }
-        Card::Notes => more::NOTES_H,
+        Card::Pkg(n) => pkg::height(ctx, n),
     }
 }
 
@@ -722,6 +780,12 @@ impl Widgets {
             size_h: glide_spring(0.0),
             slots: Vec::new(),
             leaving: Vec::new(),
+            panel_resize: None,
+            height_cap: 0.0,
+            scroll: Spring::new(0.0, 420.0, 40.0),
+            scroll_max: 0.0,
+            content_h: 0.0,
+            shown_h: 0.0,
             hovered: None,
             tracking: false,
             hits: Vec::new(),
@@ -744,11 +808,6 @@ impl Widgets {
             clip_shown: CLIP_MAX,
             clocks: Vec::new(),
             files_tab: 0,
-            notes_tab: 0,
-            todos: Vec::new(),
-            note: String::new(),
-            typing: None,
-            draft: String::new(),
             bin_armed: None,
         }
     }
@@ -775,6 +834,7 @@ impl Widgets {
         clocks: &str,
         notifications: bool,
         columns: u32,
+        height: u32,
         anchor: crate::edges::Anchor,
         max_h: i32,
         k: f32,
@@ -792,7 +852,9 @@ impl Widgets {
         } else if !self.cards.contains(&Card::Notifications) {
             self.cards.insert(0, Card::Notifications);
         }
-        self.columns = columns.clamp(1, 2) as usize;
+        self.columns = columns.clamp(1, 4) as usize;
+        self.height_cap = height as f32;
+        self.panel_resize = None;
         self.max_h = max_h as f32 / k;
         self.anchor = anchor;
         self.k = k;
@@ -805,11 +867,11 @@ impl Widgets {
         self.leaving.clear();
         self.fresh = true;
         if !self.visible {
+            self.scroll.snap(0.0);
             self.editing = false;
             self.picker = false;
             self.picker_in.snap(0.0);
             self.bin_armed = None;
-            self.load_notes();
             // Opened afresh: back to today on the calendar.
             self.cal_month = 0;
             self.cal_day = None;
@@ -828,9 +890,6 @@ impl Widgets {
 
     pub fn hide(&mut self) {
         crate::mousehook::set_rect(2, None);
-        if self.typing.is_some() {
-            self.stop_typing();
-        }
         if self.open {
             self.open = false;
             self.reveal.set(0.0);
@@ -906,6 +965,41 @@ impl Widgets {
         }
     }
 
+    /// The panel takes the size its free corner has been dragged to: a column
+    /// (two cells) wider or narrower at a time, as wide as the screen allows,
+    /// and any height from one row of cards to the screen's. Measured on the
+    /// screen, since the panel moves as it grows (see `resize_to`).
+    fn panel_resize_to(&mut self, x: i32, y: i32) {
+        let Some(r) = &self.panel_resize else { return };
+        let (columns, height) = (r.columns, r.height);
+        let (sx, sy) = self.screen_at(x, y);
+        let (dx, dy) = ((sx - r.from.0) as f32 / self.k, (sy - r.from.1) as f32 / self.k);
+        let (dx, dy) = (if self.grows_left { -dx } else { dx }, if self.grows_up { -dy } else { dy });
+        let column = 2.0 * (CELL_W + GAP);
+        let b = self.anchor.bounds;
+        let room = ((b.right - b.left) as f32 / self.k - 2.0 * PAD - 16.0 + GAP) / column;
+        let most = (room.floor() as usize).clamp(1, 4);
+        let cols = ((columns as f32 + dx / column).round().max(1.0) as usize).min(most);
+        let tall = (height + dy).clamp(HEADER + CELL_H + PAD, self.max_h.max(HEADER + CELL_H + PAD));
+        if cols != self.columns || (tall - self.height_cap).abs() >= 1.0 {
+            self.columns = cols;
+            self.height_cap = tall;
+            self.dirty = true;
+        }
+    }
+
+    /// The panel's corner was let go: its columns and height for the
+    /// `widgets_columns` and `widgets_height` settings (0: as tall as its
+    /// cards, when it was pulled out to fit them all).
+    pub fn finish_panel_resize(&mut self) -> Option<(u32, u32)> {
+        self.panel_resize.take()?;
+        self.dirty = true;
+        if self.height_cap >= self.content_h - 2.0 || self.height_cap >= self.max_h - 2.0 {
+            self.height_cap = 0.0;
+        }
+        Some((self.columns as u32, self.height_cap.round() as u32))
+    }
+
     /// The corner was let go: the card's new size for the `widgets_style` setting.
     pub fn finish_resize(&mut self) -> Option<String> {
         self.resize.take().map(|_| {
@@ -936,6 +1030,11 @@ impl Widgets {
         }
         if self.resize.is_some() {
             self.resize_to(x, y);
+            self.hovered = None;
+            return;
+        }
+        if self.panel_resize.is_some() {
+            self.panel_resize_to(x, y);
             self.hovered = None;
             return;
         }
@@ -979,10 +1078,16 @@ impl Widgets {
     pub fn on_down(&mut self, x: i32, y: i32) -> bool {
         self.drag = None;
         self.resize = None;
+        self.panel_resize = None;
         if !self.editing || self.picker {
             return false;
         }
         let hit = self.hit(x, y);
+        // The panel's own corner: dragged to make it wider, narrower, shorter.
+        if hit == Some(Target::PanelCorner) {
+            self.panel_resize = Some(PanelResize { from: self.screen_at(x, y), columns: self.columns, height: self.shown_h });
+            return true;
+        }
         // A card's corner: dragged to resize it.
         if let Some(Target::Corner(card, left, top)) = hit {
             if let Some(&(_, _, _, w, h)) = self.rects.iter().find(|r| r.0 == card) {
@@ -998,7 +1103,8 @@ impl Widgets {
             | Target::AddCard(_)
             | Target::Shape(_)
             | Target::Remove(_)
-            | Target::Corner(..),
+            | Target::Corner(..)
+            | Target::PanelCorner,
         ) = hit
         {
             return false;
@@ -1015,7 +1121,7 @@ impl Widgets {
 
     /// The cards the Add widget sheet offers: every one not on the panel.
     fn addable(&self) -> Vec<Card> {
-        ALL_CARDS.iter().copied().filter(|c| !self.cards.contains(c)).collect()
+        all_cards().into_iter().filter(|c| !self.cards.contains(c)).collect()
     }
 
     /// The `widgets_panel` setting for the cards as they are.
@@ -1029,10 +1135,8 @@ impl Widgets {
             return None;
         }
         self.cards.push(card);
-        match card {
-            Card::Clocks => self.clocks = crate::worldclock::clocks(&self.clocks_cfg, CLOCKS_MAX),
-            Card::Notes => self.load_notes(),
-            _ => {}
+        if card == Card::Clocks {
+            self.clocks = crate::worldclock::clocks(&self.clocks_cfg, CLOCKS_MAX);
         }
         self.picker = false;
         self.picker_in.set(0.0);
@@ -1046,9 +1150,6 @@ impl Widgets {
     fn remove_card(&mut self, card: Card) -> Option<Action> {
         let at = self.cards.iter().position(|&c| c == card)?;
         self.cards.remove(at);
-        if self.typing.is_some() {
-            self.stop_typing();
-        }
         if self.motion {
             if let Some(s) = self.slots.iter().find(|s| s.card == card) {
                 let mut life = Spring::reveal(s.life.value.min(1.0));
@@ -1099,9 +1200,20 @@ impl Widgets {
         d.live.then(|| self.order_text())
     }
 
+    /// The package cards on the panel ("<package>.<widget>"), for the
+    /// packages that feed them (see `packages::host`).
+    pub fn package_cards(&self) -> Vec<String> {
+        self.cards.iter().filter(|c| matches!(c, Card::Pkg(_))).map(|&c| card_name(c).to_string()).collect()
+    }
+
+    /// The package cards that would be on the panel with the `widgets_panel` setting `list`.
+    pub fn package_cards_in(list: &str) -> Vec<String> {
+        parse_cards(list).into_iter().filter(|c| matches!(c, Card::Pkg(_))).map(|c| card_name(c).to_string()).collect()
+    }
+
     /// Whether a card is being carried.
     pub fn carrying(&self) -> bool {
-        self.drag.as_ref().is_some_and(|d| d.live) || self.resize.is_some()
+        self.drag.as_ref().is_some_and(|d| d.live) || self.resize.is_some() || self.panel_resize.is_some()
     }
 
     /// Forgets the hovered button (its item just went away).
@@ -1136,13 +1248,14 @@ impl Widgets {
             _ if self.editing => return None,
             _ => {}
         }
-        // The newer cards' own clicks (see `more`).
+        // A package's card (see `pkg`).
         let t = self.hit(x, y);
+        if let Some(a) = t.and_then(|t| self.pkg_click(t)) {
+            return Some(a);
+        }
+        // The newer cards' own clicks (see `more`).
         if let Some(done) = t.and_then(|t| self.click_more(t)) {
             return done;
-        }
-        if t.is_none() && self.typing.is_some() {
-            self.stop_typing();
         }
         // The calendar card works by itself.
         match self.hit(x, y)? {
@@ -1202,6 +1315,7 @@ impl Widgets {
                 || !self.cal_ev.settled()
                 || !self.notif_top.settled()
                 || !self.clip_top.settled()
+                || !self.scroll.settled()
                 || !self.picker_in.settled()
                 || !self.size_w.settled()
                 || !self.size_h.settled()
@@ -1211,7 +1325,7 @@ impl Widgets {
 
     pub fn step(&mut self, dt: f32) -> bool {
         let calendar = self.cal_in.step(dt) | self.cal_ev.step(dt);
-        let lists = self.notif_top.step(dt) | self.clip_top.step(dt);
+        let lists = self.notif_top.step(dt) | self.clip_top.step(dt) | self.scroll.step(dt);
         let mut moving = self.picker_in.step(dt) | self.size_w.step(dt) | self.size_h.step(dt);
         for s in &mut self.slots {
             for sp in s.springs() {
@@ -1226,29 +1340,40 @@ impl Widgets {
     }
 
     /// The mouse wheel at (x, y) (window pixels): scrolls the Notifications
-    /// or Clipboard card under it, a row per notch.
+    /// or Clipboard card under it, a row per notch, or else the panel's
+    /// cards when there are more than fit.
     pub fn on_wheel(&mut self, x: i32, y: i32, delta: i16) {
         let (lx, ly) = (x as f32 / self.k, y as f32 / self.k);
-        let Some(card) = self
+        let card = self
             .rects
             .iter()
             .find(|(_, cx, cy, cw, ch)| lx >= *cx && lx < cx + cw && ly >= *cy && ly < cy + ch)
-            .map(|r| r.0)
-        else {
-            return;
-        };
+            .map(|r| r.0);
         let rows = -(delta as f32) / 120.0;
-        let (top, count, shown) = match card {
-            Card::Notifications => (&mut self.notif_top, self.notif_count, self.notif_shown),
-            Card::Clipboard => (&mut self.clip_top, self.clip_count, self.clip_shown),
-            _ => return,
+        let list = match card {
+            Some(Card::Notifications) => Some((&mut self.notif_top, self.notif_count, self.notif_shown)),
+            Some(Card::Clipboard) => Some((&mut self.clip_top, self.clip_count, self.clip_shown)),
+            _ => None,
         };
-        let last = count.saturating_sub(shown) as f32;
-        let to = (top.target.round() + rows.signum() * rows.abs().max(1.0).round()).clamp(0.0, last);
-        if to != top.target {
-            top.set(to);
-            self.hovered = None;
-            self.dirty = true;
+        if let Some((top, count, shown)) = list {
+            let last = count.saturating_sub(shown) as f32;
+            let to = (top.target.round() + rows.signum() * rows.abs().max(1.0).round()).clamp(0.0, last);
+            if to != top.target {
+                top.set(to);
+                self.hovered = None;
+                self.dirty = true;
+                return;
+            }
+        }
+        // Anywhere else (or a list already at its end): the panel's cards
+        // scroll, when there are more than fit.
+        if self.scroll_max > 0.5 {
+            let to = (self.scroll.target + rows * 60.0).clamp(0.0, self.scroll_max);
+            if to != self.scroll.target {
+                self.scroll.set(to);
+                self.hovered = None;
+                self.dirty = true;
+            }
         }
     }
 
@@ -1347,12 +1472,26 @@ impl Widgets {
         let addable = self.addable();
         let sheet_h = self.sheet_height(addable.len(), grid.0);
         let h = if self.picker { h.max(HEADER + sheet_h + PAD) } else { h };
+        // No taller than the screen leaves room for (or than it was sized
+        // to): cards that don't fit scroll under the header.
+        let floor = HEADER + CELL_H + PAD;
+        let mut cap = self.max_h.max(floor);
+        if self.height_cap > 0.0 && !self.picker {
+            cap = cap.min(self.height_cap.max(floor));
+        }
+        let shown = h.min(cap);
+        self.content_h = h;
+        self.shown_h = shown;
+        self.scroll_max = (h - shown).max(0.0);
+        if self.scroll.target > self.scroll_max {
+            self.scroll.set(self.scroll_max);
+        }
         // Things ease into place once it's open (not as it first comes in,
         // when its data is still arriving and cards would wobble about).
         let animate = self.motion && !self.fresh && (self.editing || !self.settling());
         self.fresh = false;
         ease(&mut self.size_w, w, animate);
-        ease(&mut self.size_h, h, animate);
+        ease(&mut self.size_h, shown, animate);
         let (aw, ah) = (self.size_w.value.max(1.0), self.size_h.value.max(1.0));
         let (pw, ph) = ((aw * k).ceil() as i32, (ah * k).ceil() as i32);
         let slide = ((1.0 - self.reveal.value.clamp(0.0, 1.0)) * 16.0 * k) as i32;
@@ -1377,6 +1516,10 @@ impl Widgets {
         // the window as it is this frame (see `Slot`).
         let (ox, oy) = (if left { w } else { 0.0 }, if up { h } else { 0.0 });
         let (bx, by) = (if left { aw } else { 0.0 }, if up { ah } else { 0.0 });
+        // Scrolled: the cards move up under the header (one that grows up
+        // keeps its bottom in place, so the hidden part starts at the top).
+        let scroll = self.scroll.value.clamp(0.0, self.scroll_max);
+        let by = by + if up { self.scroll_max - scroll } else { -scroll };
 
         self.hits.clear();
         gfx.begin(&mut self.layer, pw, ph, k)?;
@@ -1394,6 +1537,8 @@ impl Widgets {
                 };
                 p.text(hint, &f.small, PAD + 4.0, HEADER, aw - 2.0 * PAD, 40.0, Align::Left, Color::white(0.5));
             }
+            // The cards stay below the header (they scroll under it).
+            p.clip(0.0, HEADER - 4.0, aw, (ah - HEADER + 4.0).max(0.0));
             // While a card is resized the grid shows, so each corner has cells to snap to.
             if self.resize.is_some() {
                 let r = 6.0;
@@ -1475,6 +1620,23 @@ impl Widgets {
                         }
                     });
                 });
+            }
+            p.unclip();
+            // Only what's in view can be clicked or picked up.
+            let body = (HEADER, ah);
+            self.hits.retain(|&(t, _, hy, _, hh)| {
+                matches!(t, Target::Edit | Target::Gear | Target::AddOpen) || (hy + hh > body.0 && hy < body.1)
+            });
+            self.rects.retain(|&(_, _, ry, _, rh)| ry + rh > body.0 && ry < body.1);
+            if self.scroll_max > 0.5 {
+                // Where in its cards it is.
+                let (ty, tl) = (HEADER + 2.0, (ah - HEADER - 10.0).max(10.0));
+                let thumb = (tl * (ah - HEADER) / (self.content_h - HEADER).max(1.0)).clamp(24.0, tl);
+                let at = ty + (tl - thumb) * scroll / self.scroll_max;
+                p.rrect(aw - 6.0, at, 3.0, thumb, 1.5, Color::white(0.28));
+            }
+            if self.editing && !self.picker {
+                self.panel_corner(&p, f, aw, ah, up, left);
             }
             // The card being carried follows the pointer, over the others.
             if let Some((card, cx, cy, cw, ch)) = lifted {
@@ -1651,35 +1813,41 @@ impl Widgets {
                 self.hits.insert(0, (target, bx, by, size, size));
             }
         }
-        // The corner handles: a bracket hugging each corner on the side the
-        // panel grows to (its top when it grows up from the taskbar), bigger
-        // when the pointer is on one or it's being dragged.
-        let top = self.grows_up;
+        // The corner handles: a bracket hugging each of its four corners,
+        // bigger when the pointer is on one or it's being dragged.
         let rad = st.radius().min(12.0);
-        for left in [true, false] {
+        for (left, top) in [(true, true), (false, true), (true, false), (false, false)] {
             let handle = Target::Corner(card, left, top);
-            let held = self.resize.as_ref().is_some_and(|r| r.card == card && r.left == left);
+            let held = self.resize.as_ref().is_some_and(|r| r.card == card && r.left == left && r.top == top);
             let big = held || self.hovered == Some(handle);
-            let (sx, sy) = (if left { -1.0 } else { 1.0 }, if top { -1.0 } else { 1.0 });
             let kx = if left { cx + HANDLE_IN } else { cx + cw - HANDLE_IN };
             let ky = if top { cy + HANDLE_IN } else { cy + ch - HANDLE_IN };
-            let arm = HANDLE_ARM + if big { 4.0 } else { 0.0 };
-            let a0 = match (left, top) {
-                (true, true) => std::f32::consts::PI,
-                (false, true) => std::f32::consts::PI * 1.5,
-                (false, false) => 0.0,
-                (true, false) => std::f32::consts::FRAC_PI_2,
-            };
-            let (acx, acy) = (kx - sx * rad, ky - sy * rad);
-            for (c, width) in [(dark, if big { 7.0 } else { 6.0 }), (accent, if big { 4.0 } else { 3.0 })] {
-                if rad > 0.5 {
-                    p.arc(acx, acy, rad, a0, a0 + std::f32::consts::FRAC_PI_2, c, width);
-                }
-                p.line(kx, ky - sy * rad, kx, ky - sy * (rad + arm), c, width);
-                p.line(kx - sx * rad, ky, kx - sx * (rad + arm), ky, c, width);
-            }
+            bracket(p, (kx, ky), (left, top), rad, big, accent);
+            let (sx, sy) = (if left { -1.0 } else { 1.0 }, if top { -1.0 } else { 1.0 });
             let (hx, hy) = (kx - sx * 6.0 - HANDLE_HIT / 2.0, ky - sy * 6.0 - HANDLE_HIT / 2.0);
             self.hits.insert(0, (handle, hx, hy, HANDLE_HIT, HANDLE_HIT));
+        }
+    }
+
+    /// Edit mode's handle on the panel's own free corner (the one away from
+    /// the taskbar), dragged to make the whole panel wider or narrower and
+    /// shorter or taller (see `PanelResize`).
+    fn panel_corner(&mut self, p: &Painter, f: &Fonts, aw: f32, ah: f32, top: bool, left: bool) {
+        let handle = Target::PanelCorner;
+        let big = self.panel_resize.is_some() || self.hovered == Some(handle);
+        let kx = if left { HANDLE_IN + 1.0 } else { aw - HANDLE_IN - 1.0 };
+        let ky = if top { HANDLE_IN + 1.0 } else { ah - HANDLE_IN - 1.0 };
+        bracket(p, (kx, ky), (left, top), self.radius.clamp(4.0, 14.0), big, Color::white(0.85));
+        let (sx, sy) = (if left { -1.0 } else { 1.0 }, if top { -1.0 } else { 1.0 });
+        let (hx, hy) = (kx - sx * 6.0 - HANDLE_HIT / 2.0, ky - sy * 6.0 - HANDLE_HIT / 2.0);
+        self.hits.insert(0, (handle, hx, hy, HANDLE_HIT, HANDLE_HIT));
+        if self.panel_resize.is_some() {
+            // What it's being made, while it's dragged.
+            let label = format!("{} column{}", self.columns, if self.columns == 1 { "" } else { "s" });
+            let (lw, lh) = (96.0, 26.0);
+            let (lx, ly) = (if left { 14.0 } else { aw - 14.0 - lw }, if top { HEADER + 4.0 } else { ah - 14.0 - lh });
+            p.rrect(lx, ly, lw, lh, lh / 2.0, Color(0.08, 0.08, 0.09, 0.92));
+            p.text(&label, &f.label, lx, ly, lw, lh, Align::Center, Color::white(0.95));
         }
     }
 
@@ -1718,7 +1886,7 @@ impl Widgets {
             Card::Storage => self.storage_card(p, f, ctx, cx, cy, s),
             Card::Recycle => self.recycle_card(p, f, ctx, cx, cy, s),
             Card::Files => self.files_card(p, f, ctx, cx, cy, s),
-            Card::Notes => self.notes_card(p, f, cx, cy, s),
+            Card::Pkg(_) => self.pkg_card(p, f, ctx, card, cx, cy, s),
         }
         p.unclip();
     }
@@ -2124,7 +2292,7 @@ fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
         color: Color(0.70, 0.55, 1.0, 1.0),
         bar: None,
     });
-    // Each NVIDIA card on a row of its own (see `gpu_rows`), or Windows' figure.
+    // Each graphics card on a row of its own (see `gpu_rows`), or Windows' figure.
     if gpus.is_empty() {
         if let Some(g) = st.gpu {
             rows.push(SysRow {

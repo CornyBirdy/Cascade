@@ -1,0 +1,31 @@
+{
+  "id": "sticky-notes",
+  "name": "Sticky notes",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Notes that stay on top of your desktop, with a list of them in the widgets panel and Start. Kept on this PC only.",
+  "icon": "E70B",
+  "entry": "sticky-notes.exe",
+  "host": { "args": [] },
+  "start": [{ "name": "New sticky note", "icon": "E70B", "args": ["--new"] }],
+  "widgets": [
+    { "id": "notes", "name": "Sticky notes", "icon": "E70B", "description": "Your notes: open one, or start a new one", "min": [2, 2], "start": true },
+    { "id": "latest", "name": "Latest note", "icon": "E70B", "description": "The note you changed last, as you wrote it", "min": [2, 1], "max": [4, 6] }
+  ],
+  "options": [
+    {
+      "key": "on_top",
+      "label": "Keep notes on top",
+      "description": "Notes stay above other windows. Off: they're windows like any other.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "game_hide",
+      "label": "Hide notes during games and full-screen video",
+      "description": "They come back when the full-screen app goes.",
+      "kind": "toggle",
+      "default": "true"
+    }
+  ]
+}

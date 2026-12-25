@@ -1,0 +1,45 @@
+{
+  "id": "steam",
+  "name": "Steam",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Friends online and what they're playing, your recent games with a Play button, downloads and updates in progress, and wishlist games on sale. Downloads are read from Steam on this PC; the rest comes from Steam's Web API with a key you make yourself.",
+  "icon": "E7FC",
+  "entry": "steam.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "friends", "name": "Steam friends", "icon": "E716", "description": "Friends online, and what they're playing", "min": [2, 1] },
+    { "id": "recent", "name": "Recently played", "icon": "E7FC", "description": "Your last games, their hours, and Play", "min": [2, 1], "start": true },
+    { "id": "downloads", "name": "Steam downloads", "icon": "E896", "description": "Downloads and updates in progress on this PC", "min": [2, 1] },
+    { "id": "wishlist", "name": "Wishlist sales", "icon": "E719", "description": "Games on your wishlist that are on sale", "min": [2, 1] }
+  ],
+  "options": [
+    {
+      "key": "key",
+      "label": "Web API key",
+      "description": "Free from Steam: sign in, type any domain name (localhost is fine) and copy the key. The friends and recent games cards need it. Only sent to api.steampowered.com.",
+      "kind": "secret",
+      "link": "https://steamcommunity.com/dev/apikey"
+    },
+    {
+      "key": "account",
+      "label": "Steam account",
+      "description": "Leave empty for the account signed in to Steam on this PC. Or your profile link, SteamID64 or custom URL name.",
+      "kind": "text"
+    },
+    {
+      "key": "region",
+      "label": "Store prices from",
+      "kind": "choice",
+      "choices": [["AU", "Australia (AUD)"], ["NZ", "New Zealand (NZD)"], ["US", "United States (USD)"], ["GB", "United Kingdom (GBP)"], ["CA", "Canada (CAD)"], ["DE", "Europe (EUR)"]],
+      "default": "AU"
+    },
+    {
+      "key": "popups",
+      "label": "Download finished pop-ups",
+      "description": "A pop-up in the notch when a game finishes downloading or updating. Reads Steam's files on this PC every few seconds while something downloads, and never goes online for it.",
+      "kind": "toggle",
+      "default": "true"
+    }
+  ]
+}

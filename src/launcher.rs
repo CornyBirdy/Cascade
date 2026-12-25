@@ -47,6 +47,9 @@ const TOP: f32 = 76.0;
 const LIST_ROW: f32 = 34.0;
 const RESULT_ROW: f32 = 46.0;
 const RECENT_ROW: f32 = 46.0;
+/// A package card's row in the left column, and the most it shows.
+const CARD_ROW: f32 = 40.0;
+const CARD_ROWS: usize = 5;
 const SIDE_ROW: f32 = 38.0;
 /// The Tools page: a tile's size, and where its grid starts (under the chips).
 const TILE_W: f32 = 96.0;
@@ -729,14 +732,22 @@ pub enum Target {
     Tool(usize),
     /// A row of the open tool's answers.
     ToolRow(usize),
+    /// A package's card in the left column (see `Launcher::cards`): its
+    /// title, and its rows.
+    CardHead(usize),
+    CardRow(usize, usize),
 }
 
 pub enum Action {
     Launch(String),
     /// Put this text on the clipboard (a sum's answer).
     Copy(String),
+    /// Start a timer or set an alarm ("timer 10 min" typed in search).
+    Clock(crate::clockdata::Ask),
     Settings,
     Power(Power),
+    /// A package card's title or row (see `widgets::PkgClick`).
+    Pkg(crate::widgets::PkgClick),
     Close,
 }
 
@@ -887,6 +898,11 @@ pub struct Launcher {
     scanned: Option<Instant>,
     /// Pinned dock apps: (target, name), refreshed on open.
     pinned: Vec<(String, String)>,
+    /// Package cards made for Start (`"start": true` in their manifest),
+    /// under the left column's sections: (package, widget, glyph), and what
+    /// each one sent last.
+    card_slots: Vec<(String, String, u32)>,
+    cards: Vec<Option<crate::packages::cards::Card>>,
     recent: Vec<RecentFile>,
     /// More of them, for search to look through.
     recent_all: Vec<RecentFile>,
@@ -1001,6 +1017,8 @@ impl Launcher {
             rows: Vec::new(),
             scanned: None,
             pinned: Vec::new(),
+            card_slots: Vec::new(),
+            cards: Vec::new(),
             recent: Vec::new(),
             recent_all: Vec::new(),
             recent_hits: Vec::new(),
@@ -1058,6 +1076,16 @@ impl Launcher {
         self.radius = cfg.corner_radius();
         self.geo = Geo::new(cfg);
         self.web = cfg.start_web_search.clone();
+        let slots: Vec<(String, String, u32)> = crate::packages::widgets()
+            .into_iter()
+            .filter(|(_, w)| w.start)
+            .map(|(p, w)| (p, w.id, crate::packages::glyph(&w.icon)))
+            .collect();
+        if slots != self.card_slots {
+            self.card_slots = slots;
+            self.cards = vec![None; self.card_slots.len()];
+            self.dirty = true;
+        }
         let hidden = crate::packages::hidden_flags();
         if hidden != self.hidden {
             self.hidden = hidden;
@@ -1218,6 +1246,16 @@ impl Launcher {
         }
         self.reveal.set(1.0);
         self.dirty = true;
+    }
+
+    /// What the packages' cards say now (Cascade's window keeps them): the
+    /// ones made for Start are taken.
+    pub fn set_cards(&mut self, store: &crate::packages::cards::Store) {
+        let now: Vec<_> = self.card_slots.iter().map(|(p, w, _)| store.get(&(p.clone(), w.clone())).cloned()).collect();
+        if now != self.cards {
+            self.cards = now;
+            self.dirty = true;
+        }
     }
 
     /// The recent files, read in the background (see `spawn_recent`).
@@ -1794,6 +1832,7 @@ impl Launcher {
     fn answer_action(&self, j: usize) -> Option<Action> {
         Some(match &self.answers.get(j)?.run {
             smart::Run::Copy(text) => Action::Copy(text.clone()),
+            smart::Run::Clock(ask) => Action::Clock(ask.clone()),
             smart::Run::Open(target) => Action::Launch(target.clone()),
             smart::Run::Tool(_) => return None,
             smart::Run::Power(p) => Action::Power(match *p {
@@ -2084,6 +2123,19 @@ impl Launcher {
                 None
             }
             Target::Pinned(i) => self.pinned.get(i).map(|p| self.launch(p.0.clone())),
+            Target::CardHead(n) => {
+                let (pkg, w, _) = self.card_slots.get(n)?;
+                let c = self.cards.get(n)?.as_ref()?;
+                Some(Action::Pkg(if c.setup && !c.error.is_empty() {
+                    crate::widgets::PkgClick::Settings(pkg.clone())
+                } else {
+                    crate::widgets::PkgClick::Link(pkg.clone(), w.clone())
+                }))
+            }
+            Target::CardRow(n, i) => {
+                let (pkg, w, _) = self.card_slots.get(n)?;
+                Some(Action::Pkg(crate::widgets::PkgClick::Row(pkg.clone(), w.clone(), i)))
+            }
             Target::App(i) => self.apps.get(i).map(|a| self.launch(a.target.clone())),
             Target::Answer(j) => self.pick_answer(j),
             Target::ToolsButton => {
@@ -2595,6 +2647,10 @@ impl Launcher {
                         _ => {}
                     }
                 }
+                if g.mid && !self.cards.is_empty() {
+                    let bottom = g.h - PAD - if g.show_side { 0.0 } else { 40.0 };
+                    self.draw_cards(&p, f, sy, bottom);
+                }
 
                 if g.show_all {
                     // All apps, A to Z.
@@ -2882,6 +2938,9 @@ impl Launcher {
         let pin_rows = self.pinned.len().div_ceil(g.cols.max(1)).clamp(1, g.prows.max(1)) as f32;
         let pinned_h = if g.show_pinned { 28.0 + pin_rows * CELL_H + 10.0 } else { 0.0 };
         let flex = (bottom - TOP - pinned_h).max(0.0);
+        let cards: f32 = self.card_heights().iter().sum();
+        let cards = if g.show_recent || g.tools_col { cards.min(flex * 0.6) } else { cards.min(flex) };
+        let flex = flex - cards;
         let (recent_h, tools_h) = match (g.show_recent, g.tools_col) {
             (true, true) => {
                 let need = 28.0 + self.recent.len().max(1) as f32 * RECENT_ROW + 10.0;
@@ -2893,6 +2952,101 @@ impl Launcher {
             (false, false) => (0.0, 0.0),
         };
         (pinned_h, recent_h, tools_h)
+    }
+
+    /// How tall each package card in the left column is (0 for one that
+    /// hasn't said anything yet): its title and up to `CARD_ROWS` rows.
+    fn card_heights(&self) -> Vec<f32> {
+        if !self.geo.mid {
+            return vec![0.0; self.cards.len()];
+        }
+        self.cards
+            .iter()
+            .map(|c| match c {
+                None => 0.0,
+                Some(c) if c.is_blank() => 0.0,
+                Some(c) => {
+                    let lines = if !c.error.is_empty() { 1 } else { c.rows.len().clamp(1, CARD_ROWS) };
+                    28.0 + lines as f32 * CARD_ROW + 10.0
+                }
+            })
+            .collect()
+    }
+
+    /// The package cards under the left column's sections, from `y` down to
+    /// `bottom`: each one's title (its link), and its rows (a page, or its
+    /// action told to the package), squeezed to what fits.
+    fn draw_cards(&mut self, p: &Painter, f: &crate::gfx::Fonts, mut y: f32, bottom: f32) {
+        let g = self.geo;
+        let w = g.cols as f32 * CELL_W;
+        let heights = self.card_heights();
+        for (n, h) in heights.into_iter().enumerate() {
+            if h <= 0.0 || y + 28.0 + CARD_ROW > bottom + 1.0 {
+                continue;
+            }
+            let Some(c) = self.cards[n].clone() else { continue };
+            let glyph = self.card_slots[n].2;
+            let title = if c.title.is_empty() { self.card_slots[n].1.clone() } else { c.title.clone() };
+            let head = Target::CardHead(n);
+            let lit = self.hovered == Some(head);
+            if lit {
+                p.rrect(g.mx, y - 2.0, w, 26.0, 6.0, Color::white(0.05));
+            }
+            p.glyph_at(glyph, g.mx + 12.0, y + 11.0, 14.0, Color::white(0.75));
+            p.text(&title, &f.label, g.mx + 26.0, y, w - 90.0, 22.0, Align::Left, Color::white(0.9));
+            if !c.badge.is_empty() {
+                p.text(&c.badge, &f.small, g.mx + w - 80.0, y, 72.0, 22.0, Align::Right, Color::white(0.55));
+            }
+            if !c.link.is_empty() || (c.setup && !c.error.is_empty()) {
+                self.hits.push((head, g.mx, y - 2.0, w, 26.0));
+            }
+            let mut ry = y + 28.0;
+            if !c.error.is_empty() {
+                let msg = if c.setup { format!("{} Click the title to set it up.", c.error) } else { c.error.clone() };
+                p.text_wrap(&msg, &f.small, g.mx + 8.0, ry + 2.0, w - 16.0, CARD_ROW - 4.0, Color::white(0.7));
+            } else if c.rows.is_empty() {
+                let msg = if !c.value.is_empty() { format!("{}  {}", c.value, c.sub) } else { c.empty.clone() };
+                p.text(&msg, &f.small, g.mx + 8.0, ry, w - 16.0, CARD_ROW - 4.0, Align::Left, Color::white(0.55));
+            } else {
+                let fits = (((bottom - ry) / CARD_ROW).max(0.0) as usize).min(CARD_ROWS);
+                for (i, r) in c.rows.iter().take(fits).enumerate() {
+                    let t = Target::CardRow(n, i);
+                    let click = !r.url.is_empty() || !r.action.is_empty();
+                    if click && self.hovered == Some(t) {
+                        p.rrect(g.mx, ry, w, CARD_ROW - 4.0, 6.0, Color::white(0.07));
+                    }
+                    let icon = if r.icon.is_empty() { 0 } else { crate::packages::glyph(&r.icon) };
+                    let tx = if icon != 0 {
+                        p.glyph_at(icon, g.mx + 20.0, ry + (CARD_ROW - 4.0) / 2.0, 15.0, Color::white(0.8));
+                        g.mx + 40.0
+                    } else {
+                        g.mx + 10.0
+                    };
+                    let vw = if r.value.is_empty() { 0.0 } else { (p.measure(&r.value, &f.small) + 6.0).min(w * 0.35) };
+                    let tw = (g.mx + w - 10.0 - vw - tx).max(10.0);
+                    if r.sub.is_empty() {
+                        p.text(&r.text, &f.body, tx, ry, tw, CARD_ROW - 4.0, Align::Left, Color::white(0.92));
+                    } else {
+                        p.text(&r.text, &f.body, tx, ry + 2.0, tw, 20.0, Align::Left, Color::white(0.92));
+                        p.text(&r.sub, &f.small, tx, ry + 19.0, tw, 16.0, Align::Left, Color::white(0.5));
+                    }
+                    if vw > 0.0 {
+                        let col = match r.tone.as_str() {
+                            "good" => Color(0.40, 0.85, 0.50, 1.0),
+                            "bad" => Color(1.0, 0.42, 0.42, 1.0),
+                            "warn" => Color(1.0, 0.65, 0.30, 1.0),
+                            _ => Color::white(0.6),
+                        };
+                        p.text(&r.value, &f.small, g.mx + w - 10.0 - vw, ry, vw, CARD_ROW - 4.0, Align::Right, col);
+                    }
+                    if click {
+                        self.hits.push((t, g.mx, ry, w, CARD_ROW - 4.0));
+                    }
+                    ry += CARD_ROW;
+                }
+            }
+            y += h;
+        }
     }
 
     /// The left column's Tools section at `y`, `h` tall: its heading, a
@@ -3307,6 +3461,12 @@ fn answer_glyph(p: &Painter, kind: smart::Kind, cx: f32, cy: f32, c: Color) {
         }
         smart::Kind::Setting | smart::Kind::Tool => {
             draw_glyph(p, Glyph::Gear, cx, cy, c);
+        }
+        smart::Kind::Clock => {
+            // A clock face at ten past ten.
+            p.stroke_circle(cx, cy, 9.0, c, 1.4);
+            p.line(cx, cy, cx - 3.5, cy - 4.5, c, 1.6);
+            p.line(cx, cy, cx + 5.0, cy - 2.5, c, 1.4);
         }
         smart::Kind::Web => {
             // A globe.

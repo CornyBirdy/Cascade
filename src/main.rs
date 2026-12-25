@@ -22,6 +22,8 @@ mod clipboard;
 mod clipimport;
 mod clipexport;
 mod clips;
+mod clockdata;
+mod clockhost;
 mod config;
 mod deskicons;
 mod deskosd;
@@ -42,6 +44,7 @@ mod fileindex;
 mod files;
 mod filesio;
 mod fmp4;
+mod gestures;
 mod gfx;
 mod glass;
 mod glassmath;
@@ -59,6 +62,7 @@ mod lens;
 mod lensmath;
 mod library;
 mod lockscreen;
+mod maker;
 mod media;
 mod menu;
 mod netstate;
@@ -71,7 +75,6 @@ mod mixer;
 mod mouseedge;
 mod mousehook;
 mod notchpop;
-mod notes;
 mod notifications;
 mod nvml;
 mod openwith;
@@ -123,6 +126,7 @@ mod wifi;
 mod winset;
 mod wobble;
 mod worldclock;
+mod worldmap;
 
 /// Messages worker threads post to the main (notch) window.
 pub mod msg {
@@ -237,6 +241,14 @@ pub mod msg {
     pub const PACKAGES: u32 = WM_APP + 61;
     /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
     pub const PACKAGE_SAID: u32 = WM_APP + 62;
+    /// A touchpad gesture asks for something of Cascade's (wParam: one of
+    /// `gestures::ask`; lParam 1 for right or up).
+    pub const GESTURE: u32 = WM_APP + 63;
+    /// A process with tray icons ended (wParam: its id): drop its icons.
+    pub const TRAY_GONE: u32 = WM_APP + 64;
+    /// Clock (another process) changed clock.json, or wants the focus timer
+    /// played, reset or skipped (wParam: one of `clockdata::POKE_*`).
+    pub const CLOCK: u32 = WM_APP + 70;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -385,6 +397,11 @@ fn main() {
             }
         }
         apps::clips::run(file);
+        return;
+    }
+    // A package's settings, drawn from its options (see `apps::pkgset`).
+    if let Some(Some(id)) = after("--package-setup") {
+        apps::pkgset::run(&id);
         return;
     }
     // Packages are in Settings (Cascade > Packages), on one package if named.

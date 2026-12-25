@@ -1,0 +1,11 @@
+[package]
+name = "stripe"
+version = "1.0.0"
+description = "Stripe's cards for Cascade's widgets panel"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit.workspace = true
+serde_json.workspace = true

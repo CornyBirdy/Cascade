@@ -1,0 +1,17 @@
+{
+  "id": "__ID__",
+  "name": "__NAME__",
+  "version": "0.1.0",
+  "publisher": "__PUBLISHER__",
+  "description": "A card in the widgets panel.",
+  "icon": "E8BD",
+  "entry": "__ID__.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "main", "name": "__NAME__", "icon": "E8BD", "description": "Says hello and counts clicks", "min": [2, 1], "max": [4, 4] }
+  ],
+  "options": [
+    { "key": "name", "label": "Your name", "description": "Who the card says hello to.", "kind": "text", "default": "there" }
+  ],
+  "source": { "github": "__REPO__", "asset": "__ID__.zip" }
+}

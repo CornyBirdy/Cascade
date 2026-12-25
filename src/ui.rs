@@ -131,8 +131,6 @@ const TIMER_EMOJI: usize = 29;
 /// While the widgets panel is open with its Timers or World clocks card: a
 /// redraw each second (nothing while it's closed).
 const TIMER_WIDGETS: usize = 30;
-/// While the Timers card's quick timer runs: checks each second whether it's done.
-const TIMER_QUICK: usize = 31;
 /// Looks for a maximised window on each screen, for the taskbar that turns
 /// full width then (`taskbar_auto_full`). Only runs with that on.
 const TIMER_MAXED: usize = 32;
@@ -141,6 +139,12 @@ const TIMER_QUIET: usize = 33;
 /// While the record key's recording runs and the notch shows it: a redraw each
 /// second (the time, the blinking dot).
 const TIMER_REC: usize = 34;
+/// The mixer's level meters, while Controls is open.
+const TIMER_METER: usize = 35;
+const METER_MS: u32 = 33;
+/// Clock's alarms and timers (see `clockhost`): a look each second while
+/// one runs or rings, else every few seconds for Clock's edits.
+const TIMER_ALARMS: usize = 36;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -199,6 +203,9 @@ enum PeekKind {
     Power,
     /// Game clips: recording started, a clip saved, or a problem (`App::cap_note`).
     Capture,
+    /// An alarm or timer of Clock's ringing (see `clockhost`): Snooze (or
+    /// Restart) and Dismiss; it stays until one is clicked.
+    Ring,
 }
 
 /// The surfaces `perf_log` times.
@@ -507,8 +514,15 @@ struct App {
     armed: bool,
     bt_open: bool,
     pomo: Pomodoro,
-    /// The widgets panel's quick timer, while one is set.
+    /// The widgets panel's Timer card's timer: Clock's front timer (see
+    /// `clockdata::Data::front_timer`), as the card draws it.
     quick_timer: Option<QuickTimer>,
+    /// Clock's alarms and timers, watched and rung here.
+    clock: crate::clockhost::ClockHost,
+    /// What the resting notch shows for Clock (a running timer, an alarm soon).
+    clock_line: Option<crate::clockhost::Live>,
+    /// The ring pop-up's part under the pointer: 0 Snooze, 1 Dismiss.
+    ring_hot: Option<u8>,
     /// The widgets panel's Recycle Bin, recent files, drives and battery,
     /// read when it opens (see `panelinfo`).
     panel_info: crate::panelinfo::Info,
@@ -581,7 +595,7 @@ struct App {
     /// System stats, sampled only while a stats widget is on screen.
     /// The latest stats readings, from the reader thread (see `sysmon`).
     sysmon: Readings,
-    /// Which NVIDIA card the shown readings start at (see `gpu_cards`).
+    /// Which graphics card the shown readings start at (see `gpu_cards`).
     gpu_first: usize,
     stats_tx: Sender<StatsCmd>,
     /// How the reader was last started (its pace in ms, and whether it reads
@@ -630,6 +644,8 @@ struct App {
     cap_note: Option<CapNote>,
     /// Host packages running now (see `packages::host`).
     hosts: crate::packages::host::Hosts,
+    /// What packages' widgets panel cards show, as they last sent it.
+    pkg_cards: crate::packages::cards::Store,
     /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
     pkg_from: Option<String>,
     cap_peek: bool,
@@ -890,6 +906,11 @@ fn right_click(hwnd: HWND) {
             };
             with_app(|a| {
                 a.launcher_menu = false;
+                // The question turned Start off while it was up (it can't
+                // be clicked then); it's on again whatever the answer.
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(a.launcher.hwnd, true);
+                }
                 match cmd {
                     PinCmd::Open => a.launcher_action(launcher::Action::Launch(target.clone())),
                     PinCmd::OpenLocation | PinCmd::Properties | PinCmd::CopyPath => {
@@ -1031,6 +1052,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| a.on_shortcut(wp.0 as u8));
             return LRESULT(0);
         }
+        msg::GESTURE => {
+            with_app(|a| a.on_gesture(wp.0, lp.0 != 0));
+            return LRESULT(0);
+        }
         msg::OPEN_SETTINGS => {
             with_app(|a| a.open_settings());
             return LRESULT(0);
@@ -1151,9 +1176,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(move |a| a.on_capture(e, game));
             return LRESULT(0);
         }
+        msg::PACKAGES if wp.0 == crate::packages::install::OPTIONS => {
+            with_app(|a| a.hosts.resend_options());
+            return LRESULT(0);
+        }
+        msg::PACKAGES if wp.0 == crate::packages::dev::RELOAD => {
+            let n = lp.0.max(0) as usize;
+            with_app(move |a| a.on_dev_reload(n));
+            return LRESULT(0);
+        }
         msg::PACKAGES => {
             let let_go = wp.0 == crate::packages::install::LET_GO;
             with_app(move |a| a.on_packages(let_go));
+            return LRESULT(0);
+        }
+        msg::CLOCK => {
+            let what = wp.0;
+            with_app(move |a| a.on_clock_msg(what));
             return LRESULT(0);
         }
         msg::PACKAGE_SAID => {
@@ -1225,8 +1264,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let e = Box::from_raw(lp.0 as *mut systray::Event);
             with_app(move |a| {
                 if a.systray.apply(*e) {
-                    a.dock.dirty = true;
-                    a.flyout.dirty = true;
+                    a.tray_changed();
+                }
+            });
+            return LRESULT(0);
+        }
+        msg::TRAY_GONE => {
+            with_app(|a| {
+                if a.systray.process_ended(wp.0 as u32) {
+                    a.tray_changed();
                 }
             });
             return LRESULT(0);
@@ -1674,6 +1720,9 @@ impl App {
             armed: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
             quick_timer: None,
+            clock: crate::clockhost::ClockHost::new(),
+            clock_line: None,
+            ring_hot: None,
             panel_info: crate::panelinfo::Info::default(),
             weather: None,
             visualizer: Visualizer::default(),
@@ -1735,6 +1784,7 @@ impl App {
             capture: crate::capture::Watch::new(hwnd),
             cap_note: None,
             hosts: Default::default(),
+            pkg_cards: Default::default(),
             pkg_from: None,
             cap_peek: false,
             rec_since: None,
@@ -1786,6 +1836,8 @@ impl App {
         }
         shell::ensure_shortcuts();
         crate::winset::start();
+        self.share_focus();
+        self.clock_tick();
         self.capture.configure(&self.cfg.clips);
         self.hosts.sync();
         launcher::spawn_scan();
@@ -2835,13 +2887,13 @@ impl App {
     /// event coming up, or clips recording. The recording shows whatever
     /// Live activity says: it's how you know you're being recorded.
     fn live_any(&self) -> bool {
-        self.others_live() || self.rec_live()
+        self.others_live() || self.rec_live() || self.clock_line.is_some()
     }
 
     /// Whether the resting notch shows the recording on its own: nothing
     /// else is live (else it's a dot in the corner).
     fn rec_alone(&self) -> bool {
-        self.rec_live() && !self.others_live()
+        self.rec_live() && !self.others_live() && self.clock_line.is_none()
     }
 
     /// How long the record key's recording has gone, as "1:05" or "1:02:03".
@@ -2920,6 +2972,7 @@ impl App {
             View::Peek if matches!(self.peek, Some(PeekKind::Message | PeekKind::Power)) => {
                 (iw + 190.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
+            View::Peek if self.peek == Some(PeekKind::Ring) => (iw + 300.0, ih + 12.0, (ih + 12.0) * 0.4),
             View::Peek if self.peek == Some(PeekKind::Capture) && self.cap_two_lines() => {
                 (iw + 250.0, ih + 30.0, (ih + 12.0) * 0.4)
             }
@@ -3061,7 +3114,12 @@ impl App {
         let value = match kind {
             PeekKind::Volume => self.vol.0,
             PeekKind::Brightness => self.brightness as f32 / 100.0,
-            PeekKind::Timer | PeekKind::Message | PeekKind::Device | PeekKind::Power | PeekKind::Capture => 0.0,
+            PeekKind::Timer
+            | PeekKind::Message
+            | PeekKind::Device
+            | PeekKind::Power
+            | PeekKind::Capture
+            | PeekKind::Ring => 0.0,
         };
         let again = self.peek == Some(kind) && self.view == View::Peek;
         if self.peek != Some(kind) {
@@ -3074,6 +3132,8 @@ impl App {
                 PeekKind::Timer | PeekKind::Message | PeekKind::Power => 4000,
                 PeekKind::Device => 6000,
                 PeekKind::Capture => self.cap_note.as_ref().map_or(4000, |n| n.ms),
+                // Until it's dismissed, or Clock counts it as missed.
+                PeekKind::Ring => self.clock.data.settings.ring_minutes.max(1) as u32 * 60_000 + 5000,
                 _ => PEEK_MS,
             };
             SetTimer(Some(self.hwnd), TIMER_PEEK, ms, None);
@@ -3341,6 +3401,7 @@ impl App {
             msg::BRIGHTNESS => {
                 self.brightness = wp.0 as u32;
                 self.brightness_ok = true;
+                brightness::remember(self.brightness);
                 let in_controls = self.expanded && self.mode == Mode::Controls;
                 if in_controls {
                     self.dirty = true;
@@ -3929,7 +3990,36 @@ impl App {
         }
         // A role package's switch is a setting (Clips: `clips`).
         self.reload_config();
+        // Cards of packages turned off or removed go with them.
+        let live: Vec<String> = crate::packages::widgets().into_iter().map(|(p, w)| format!("{p}.{}", w.id)).collect();
+        self.pkg_cards.retain(|(p, w), _| live.contains(&format!("{p}.{w}")));
+        // (Start's package cards come from the packages that are on now.)
+        self.launcher.configure(&self.cfg);
+        self.launcher.set_cards(&self.pkg_cards);
+        self.hosts.set_panel(self.widgets.open, widgets::Widgets::package_cards_in(&self.cfg.widgets_panel));
         self.hosts.sync();
+    }
+
+    /// Linked packages (Developer mode) to start again from their newest
+    /// build: package `n - 1` of `packages::all()`, or all of them for 0.
+    fn on_dev_reload(&mut self, n: usize) {
+        crate::packages::reload();
+        let list = crate::packages::all();
+        let ids: Vec<(String, String)> = list
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| p.dev.is_some() && p.m.host.is_some() && (n == 0 || *i + 1 == n))
+            .map(|(_, p)| (p.m.id.clone(), p.m.name.clone()))
+            .collect();
+        for (id, name) in ids {
+            let text = if self.hosts.restart(&id) {
+                format!("{name} reloaded")
+            } else {
+                format!("{name} didn't start: see cascade.log")
+            };
+            crate::config::log(&format!("packages: {text}"));
+            self.notify(text, theme::accent(), true);
+        }
     }
 
     /// A host package said something: a pop-up in the notch, in Clips'
@@ -3939,6 +4029,12 @@ impl App {
         let (kind, text, file) = match said {
             Said::Ended(n) => {
                 self.hosts.ended(&id, n);
+                return;
+            }
+            Said::Card { widget, card } => {
+                self.pkg_cards.insert((id, widget), *card);
+                self.widgets.dirty();
+                self.launcher.set_cards(&self.pkg_cards);
                 return;
             }
             Said::Popup { kind, text, file } => (kind, text, file),
@@ -4168,6 +4264,15 @@ impl App {
                 self.tracking = TrackMouseEvent(&mut t).is_ok();
             }
             let _ = KillTimer(Some(self.hwnd), TIMER_COLLAPSE);
+            if self.peek == Some(PeekKind::Ring) && !self.expanded {
+                // The ring pop-up stays as it is; its chips light up.
+                let hot = self.ring_chip_at(x);
+                if hot != self.ring_hot {
+                    self.ring_hot = hot;
+                    self.dirty = true;
+                }
+                return;
+            }
             if self.peek == Some(PeekKind::Capture) && !self.expanded {
                 // A clip pop-up stays while pointed at, to be clicked.
                 let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
@@ -4209,6 +4314,11 @@ impl App {
     fn on_mouse_leave(&mut self) {
         self.tracking = false;
         if self.dragging.is_some() {
+            return;
+        }
+        if self.peek == Some(PeekKind::Ring) && !self.expanded {
+            self.ring_hot = None;
+            self.dirty = true;
             return;
         }
         if self.peek == Some(PeekKind::Capture) && !self.expanded {
@@ -4275,9 +4385,28 @@ impl App {
     fn read_mixer(&mut self) {
         self.outputs_open = false;
         self.mixer = if self.cfg.controls_mixer { Mixer::read() } else { Mixer::default() };
+        if !self.mixer.apps.is_empty() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_METER, METER_MS, None);
+            }
+        }
         // And the Bluetooth tile names what's connected.
         if self.radios.bluetooth == Some(true) {
             bt::send(bt::Cmd::List);
+        }
+    }
+
+    /// Follows the apps' levels, until Controls is no longer showing.
+    fn listen_mixer(&mut self) {
+        if !(self.shown && self.expanded && self.mode == Mode::Controls) || self.mixer.apps.is_empty() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_METER);
+            }
+            return;
+        }
+        // Not drawn while the Wi-Fi or Bluetooth list covers it.
+        if !(self.wifi_open || self.bt_open) && self.mixer.listen(METER_MS as f32 / 1000.0) {
+            self.dirty = true;
         }
     }
 
@@ -4347,6 +4476,27 @@ impl App {
             unsafe {
                 let _ = ReleaseCapture();
             }
+            return;
+        }
+        if self.peek == Some(PeekKind::Ring) && !self.expanded {
+            match self.ring_chip_at(x) {
+                Some(0) => self.clock.snooze(),
+                Some(_) => self.clock.dismiss(),
+                // Elsewhere on it: Clock, to see what's ringing.
+                None => crate::appwin::launch(&["--clock"]),
+            }
+            if self.clock.ring().is_some() && self.ring_chip_at(x).is_none() {
+                return;
+            }
+            self.ring_hot = None;
+            self.cap_peek = false;
+            self.peek = None;
+            self.retarget();
+            // Another one still ringing: its pop-up next.
+            if self.clock.ring().is_some() && !self.clock.hushed {
+                self.show_ring();
+            }
+            self.clock_tick();
             return;
         }
         if self.peek == Some(PeekKind::Capture) && !self.expanded {
@@ -4499,7 +4649,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED, TIMER_REC].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_ALARMS, TIMER_QUIET, TIMER_MAXED, TIMER_REC, TIMER_METER].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -4524,9 +4674,14 @@ impl App {
                 self.cap_peek = false;
                 self.peek = None;
                 self.retarget();
+                // A pop-up came in over a ring: the ring's back once it's gone.
+                if self.clock.ring().is_some() && !self.clock.hushed {
+                    self.show_ring();
+                }
             }
             TIMER_TICK => self.dirty = true,
             TIMER_REC => self.dirty = true,
+            TIMER_METER => self.listen_mixer(),
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
             TIMER_FULLSCREEN => self.check_fullscreen(),
             TIMER_MAXED => self.poll_maxed(),
@@ -4570,24 +4725,7 @@ impl App {
                     }
                 }
             }
-            TIMER_QUICK => {
-                if self.quick_timer.as_ref().is_some_and(|q| q.done()) {
-                    self.quick_timer = None;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
-                        let _ = MessageBeep(MB_ICONASTERISK);
-                    }
-                    self.notify("Timer done".to_string(), theme::accent(), true);
-                }
-                if self.quick_timer.is_none() {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
-                    }
-                }
-                if self.widgets.open {
-                    self.widgets.dirty = true;
-                }
-            }
+            TIMER_ALARMS => self.clock_tick(),
             TIMER_CAL => {
                 self.announce_events();
                 self.retarget();
@@ -4634,8 +4772,12 @@ impl App {
             TIMER_SWITCH => {
                 self.switcher.show_now();
                 // Alt let go without the hook seeing it (an admin window took the
-                // keys): finish the switch rather than leave the panel up.
-                if self.switcher.active && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 == 0 {
+                // keys): finish the switch rather than leave the panel up. (Opened
+                // by a touchpad swipe there's no Alt: lifting the fingers finishes it.)
+                if self.switcher.active
+                    && !crate::gestures::switching()
+                    && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 == 0
+                {
                     self.finish_switch();
                 }
             }
@@ -4645,6 +4787,12 @@ impl App {
                         let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
                         let _ = MessageBeep(MB_ICONASTERISK);
                     }
+                    // A focus session ran its length: it counts towards
+                    // today's goal on Clock's Focus page.
+                    if !self.pomo.focus {
+                        crate::clockdata::log_focus((self.pomo.focus_len.as_secs() / 60) as u32);
+                    }
+                    self.share_focus();
                     self.show_peek(PeekKind::Timer);
                     // A focus session ended: the break pauses the music, if asked to.
                     if self.cfg.link_focus_music && !self.pomo.focus && self.playing() {
@@ -4683,6 +4831,12 @@ impl App {
             }
             if pid != 0 && pid != std::process::id() {
                 self.hosts.on_foreground(pid);
+            }
+            // An app window came to the front (say a tray icon's app opened
+            // its window): the hidden-icons flyout goes, as in Windows. Its
+            // menus aren't app windows, so they leave it open.
+            if self.flyout.open && pid != std::process::id() && dock::is_app_window(hwnd, std::process::id()) {
+                self.flyout.hide();
             }
         }
         // A window began moving: in shell mode, it can be snapped by dragging it to an edge.
@@ -4894,7 +5048,10 @@ impl App {
         }
         if hwnd == self.flyout.hwnd {
             if let Some(i) = self.flyout.hovered() {
-                self.systray.click(i, true);
+                self.flyout.clicked();
+                if self.systray.click(i, true) {
+                    self.tray_changed();
+                }
             }
             return RightClick::Nothing;
         }
@@ -4904,7 +5061,9 @@ impl App {
         if let Some(di) = on_dock {
             let hovered = self.dock_ref(di).hovered;
             if let Some(dock::Hot::TrayIcon(i)) = hovered {
-                self.systray.click(i, true);
+                if self.systray.click(i, true) {
+                    self.tray_changed();
+                }
                 return RightClick::Nothing;
             }
             // Right-clicking Start opens the Win+X menu, as in Windows.
@@ -5070,6 +5229,7 @@ impl App {
             }
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
+        self.share_focus();
         crate::superdrag::configure(self.cfg.super_drag);
         crate::minanim::configure(
             self.cfg.min_animation && self.cfg.animations,
@@ -5199,6 +5359,18 @@ impl App {
             keyhook::last_lone(),
             crate::helper::foreground_above_us(),
         ));
+        if self.launcher_menu {
+            // An app's right-click menu, or Uninstall's "are you sure?", is up
+            // over Start. Each waits in a loop of its own, and nothing behind
+            // it moves until it's gone, so toggling Start under it left the
+            // menu frozen on screen with the question. Win closes them all.
+            config::log("start: Win pressed over Start's right-click menu or question; closing them with Start");
+            crate::menu::cancel();
+            crate::winset::dismiss_question(self.launcher.hwnd);
+            self.win_closed_at = Some(Instant::now());
+            self.launcher.hide();
+            return;
+        }
         if self.launcher.open {
             self.win_closed_at = Some(Instant::now());
             self.launcher.hide();
@@ -5265,9 +5437,32 @@ impl App {
                 }
             }
             launcher::Action::Close => self.launcher.hide(),
+            launcher::Action::Pkg(click) => match click.resolve(&self.pkg_cards) {
+                Some(widgets::Resolved::Open(url)) => {
+                    self.launcher.hide();
+                    shell::open(&url);
+                }
+                // A note's own window, say: Start goes out of its way.
+                Some(widgets::Resolved::Tell(id, line)) => {
+                    self.launcher.hide();
+                    self.hosts.tell(&id, &line);
+                }
+                Some(widgets::Resolved::Settings(id)) => {
+                    self.launcher.hide();
+                    crate::packages::open_settings(&id);
+                }
+                None => {}
+            },
             launcher::Action::Copy(text) => {
                 clipboard::copy(&text);
                 self.launcher.hide();
+            }
+            launcher::Action::Clock(ask) => {
+                self.launcher.hide();
+                let line = crate::clockdata::run_ask(&ask);
+                self.clock.reload();
+                self.clock_tick();
+                self.notify(line, theme::accent(), false);
             }
             launcher::Action::Settings => {
                 self.launcher.hide();
@@ -5342,6 +5537,15 @@ impl App {
         }
         match change {
             Change::Set("autostart", v) => shell::set_autostart(v == "true"),
+            // Settings > Display's slider: through the notch's own setter (laptop panel and DDC/CI screens).
+            Change::Set("win_brightness", v) => {
+                if let Ok(x) = v.parse::<f32>() {
+                    let level = x.round().clamp(0.0, 100.0) as u32;
+                    self.brightness = level;
+                    brightness::remember(level);
+                    let _ = self.brightness_tx.send(level);
+                }
+            }
             Change::Set(key, v) if key.starts_with("win_") => crate::winset::set(key, &v),
             // Run once this handler has returned: pickers and some buttons wait for an answer.
             Change::Action(key)
@@ -5456,6 +5660,7 @@ impl App {
             }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
+            Change::Action("maker") => shell::open(crate::maker::URL),
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
             Change::Action("defender_exclude") => {
                 std::thread::spawn(|| {
@@ -5705,7 +5910,7 @@ impl App {
                     match wp.0 {
                         TIMER_SCAN | TIMER_SCAN2 => {
                             if self.systray.prune() {
-                                self.dock.dirty = true;
+                                self.tray_changed();
                             }
                             self.scan_docks();
                             self.refresh_preview();
@@ -6127,7 +6332,11 @@ impl App {
                 }
             }
             DockHot::Tray => self.toggle_flyout(),
-            DockHot::TrayIcon(i) => self.systray.click(i, false),
+            DockHot::TrayIcon(i) => {
+                if self.systray.click(i, false) {
+                    self.tray_changed();
+                }
+            }
             DockHot::Chip(dock::Chip::Desktops) => self.toggle_task_view(),
             DockHot::Chip(dock::Chip::Lang) => {
                 if let Some(name) = crate::lang::next() {
@@ -6410,6 +6619,7 @@ impl App {
     /// The focus timer's play / pause (the notch's and the Timers card's).
     fn pomo_toggle(&mut self) {
         self.pomo.toggle();
+        self.share_focus();
         unsafe {
             if self.pomo.running() {
                 SetTimer(Some(self.hwnd), TIMER_POMODORO, 1000, None);
@@ -6428,6 +6638,7 @@ impl App {
 
     fn pomo_reset(&mut self) {
         self.pomo.reset();
+        self.share_focus();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
         }
@@ -6437,6 +6648,7 @@ impl App {
 
     fn pomo_skip(&mut self) {
         self.pomo.skip();
+        self.share_focus();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
         }
@@ -6444,16 +6656,161 @@ impl App {
         self.widgets.dirty = true;
     }
 
-    /// The quick timer's check runs only while it's running.
-    fn arm_quick(&mut self) {
-        unsafe {
-            if self.quick_timer.as_ref().is_some_and(|q| q.running()) {
-                SetTimer(Some(self.hwnd), TIMER_QUICK, 1000, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
+    /// The focus timer as it is now, written for Clock's Focus page.
+    fn share_focus(&self) {
+        let now = crate::clockdata::now_ms();
+        let left = self.pomo.remaining().as_millis() as u64;
+        crate::clockdata::write_focus(&crate::clockdata::Focus {
+            focus: self.pomo.focus,
+            ends_at: self.pomo.running().then_some(now + left as i64),
+            left_ms: left,
+            focus_ms: self.pomo.focus_len.as_millis() as u64,
+            break_ms: self.pomo.break_len.as_millis() as u64,
+        });
+    }
+
+    /// Clock asked (`msg::CLOCK`): read clock.json again, or play, reset or
+    /// skip the focus timer from its Focus page.
+    fn on_clock_msg(&mut self, what: usize) {
+        match what {
+            crate::clockdata::POKE_FOCUS_TOGGLE => self.pomo_toggle(),
+            crate::clockdata::POKE_FOCUS_RESET => self.pomo_reset(),
+            crate::clockdata::POKE_FOCUS_SKIP => self.pomo_skip(),
+            _ => {
+                self.clock.reload();
+                self.clock_tick();
             }
         }
-        self.widgets.dirty = true;
+    }
+
+    /// A look at Clock's alarms and timers: what's due rings (the notch's
+    /// ring pop-up, or held in Quiet hours), a dismissed ring goes away, the
+    /// resting notch's line and the Timer card follow.
+    fn clock_tick(&mut self) {
+        use crate::clockhost::Event;
+        let events = self.clock.poll(self.quiet());
+        for e in events {
+            match e {
+                Event::Ring { title } => {
+                    if self.clock.hushed {
+                        crate::notifications::add_own("Clock", &title, "Rang silently during Quiet hours", "");
+                        self.hold_line(title);
+                    } else {
+                        self.show_ring();
+                    }
+                }
+                Event::Quiet => {
+                    if self.peek == Some(PeekKind::Ring) {
+                        self.peek = None;
+                        self.cap_peek = false;
+                        self.ring_hot = None;
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+                        }
+                        self.retarget();
+                    }
+                }
+                Event::Missed(title) => {
+                    crate::notifications::add_own("Clock", &format!("Missed: {title}"), "Nobody dismissed it", "");
+                    if self.clock.ring().is_none() && self.peek == Some(PeekKind::Ring) {
+                        self.peek = None;
+                        self.cap_peek = false;
+                        self.retarget();
+                    }
+                }
+            }
+        }
+        let line = self.clock.live();
+        let changed = line.is_some() != self.clock_line.is_some();
+        self.clock_line = line;
+        if changed {
+            self.retarget();
+        } else if self.clock_line.is_some() && self.view == View::Live {
+            self.dirty = true;
+        }
+        let now = crate::clockdata::now_ms();
+        let had = self.quick_timer.is_some();
+        self.quick_timer =
+            self.clock.data.front_timer(now).map(|t| QuickTimer::view(t.total_ms, t.left(now), t.running()));
+        if self.widgets.open && (had || self.quick_timer.is_some()) {
+            self.widgets.dirty = true;
+        }
+        let ms = if self.clock.busy() || self.clock_line.is_some() { 1000 } else { 5000 };
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ALARMS, ms, None);
+        }
+    }
+
+    /// The Timer card's buttons act on Clock's front timer.
+    fn front_timer(&mut self, f: impl FnOnce(&mut crate::clockdata::Data, u64, i64)) {
+        let now = crate::clockdata::now_ms();
+        let Some(id) = self.clock.data.front_timer(now).map(|t| t.id) else { return };
+        self.clock.change(|d| f(d, id, now));
+        self.clock_tick();
+    }
+
+    /// Something of Clock's rings: the notch's ring pop-up, over a game in
+    /// fullscreen too and with the notch turned off (it was asked for). With
+    /// no notch at all, Clock opens and rings in its window.
+    fn show_ring(&mut self) {
+        self.ring_hot = None;
+        self.cap_peek = true;
+        self.retarget();
+        if !self.shown {
+            self.cap_peek = false;
+            crate::appwin::launch(&["--clock"]);
+            return;
+        }
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Ring);
+    }
+
+    /// The ring pop-up's chips, Snooze (or Restart) and Dismiss: (x, width)
+    /// each, x in the notch's drawing units.
+    fn ring_chips(&self) -> [(f32, f32); 2] {
+        let (tw, _, _) = self.size_of(View::Peek);
+        let f = &self.gfx.fonts;
+        let first = if self.clock.ring().is_some_and(|r| r.alarm) { "Snooze" } else { "Restart" };
+        let w1 = self.gfx.measure(first, &f.small) + 24.0;
+        let w2 = self.gfx.measure("Dismiss", &f.small) + 24.0;
+        let x2 = self.origin + tw - 12.0 - w2;
+        [(x2 - 8.0 - w1, w1), (x2, w2)]
+    }
+
+    /// Which ring chip is at `x` (window pixels).
+    fn ring_chip_at(&self, x: i32) -> Option<u8> {
+        let lx = x as f32 / self.k;
+        self.ring_chips().iter().position(|(cx, w)| lx >= *cx && lx < cx + w).map(|i| i as u8)
+    }
+
+    fn draw_ring_peek(&self, p: &Painter, alpha: f32) {
+        let Some(r) = self.clock.ring() else { return };
+        let (_, th, _) = self.size_of(View::Peek);
+        let fonts = &self.gfx.fonts;
+        let (ox, cy) = (self.origin, th / 2.0);
+        let x = ox + 22.0;
+        let c = theme::accent().alpha(alpha);
+        // A gentle pulse while it rings.
+        let since = (crate::clockdata::now_ms() - r.since).max(0) as f32 / 1000.0;
+        let pulse = 0.65 + 0.35 * (since * std::f32::consts::TAU * 0.8).cos().abs();
+        let glyph = if r.alarm { 0xEA8F } else { 0xE916 };
+        fluent(p, fonts, glyph, x, cy, 16.0, c.alpha(alpha * pulse), || p.stroke_circle(x, cy, 6.5, c, 1.8));
+        let title = self.clock.data.ring_title(r, crate::clockdata::h24(&self.clock.data.settings));
+        let [(x1, w1), (x2, w2)] = self.ring_chips();
+        p.text(&title, &fonts.label, ox + 36.0, 0.0, x1 - 8.0 - (ox + 36.0), th, Align::Left, Color::white(0.95 * alpha));
+        let ch = 24.0;
+        let first = if r.alarm { "Snooze" } else { "Restart" };
+        let soft = Color::white(if self.ring_hot == Some(0) { 0.26 } else { 0.16 } * alpha);
+        p.rrect(x1, cy - ch / 2.0, w1, ch, ch / 2.0, soft);
+        p.text(first, &fonts.small, x1, cy - ch / 2.0, w1, ch, Align::Center, Color::white(alpha));
+        let bg = if self.ring_hot == Some(1) { theme::accent_hover() } else { theme::accent() };
+        p.rrect(x2, cy - ch / 2.0, w2, ch, ch / 2.0, bg.alpha(alpha));
+        p.text("Dismiss", &fonts.small, x2, cy - ch / 2.0, w2, ch, Align::Center, Color::white(alpha));
     }
 
     /// A calendar event just started: what the cross-widget links in
@@ -6491,10 +6848,10 @@ impl App {
             anchor.room() - (8.0 * k) as i32
         };
         let notifications = self.cfg.widgets_notifications;
-        let (panel, columns) = (&self.cfg.widgets_panel, self.cfg.widgets_columns);
+        let (panel, columns, height) = (&self.cfg.widgets_panel, self.cfg.widgets_columns, self.cfg.widgets_height);
         let clocks = &self.cfg.world_clocks;
         self.widgets.set_motion(self.cfg.animations && crate::snapanim::windows_animates());
-        self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, anchor, max_h, k);
+        self.widgets.show(panel, &self.cfg.widgets_style, clocks, notifications, columns, height, anchor, max_h, k);
         self.feed_widgets(notifications);
     }
 
@@ -6526,16 +6883,10 @@ impl App {
 
     fn handle_widgets(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
-            WM_CHAR => {
-                if let Some(c) = char::from_u32(wp.0 as u32) {
-                    self.widgets.on_char(c);
-                }
-            }
             WM_KEYDOWN => {
-                let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
-                if !self.widgets.on_key(wp.0 as u16, ctrl) && wp.0 == 0x1B && !self.widgets.on_escape() {
-                    // Escape with nothing being typed, and no edit mode or
-                    // Add widget sheet to back out of, closes the panel.
+                if wp.0 == 0x1B && !self.widgets.on_escape() {
+                    // Escape with no edit mode or Add widget sheet to back
+                    // out of closes the panel.
                     self.widgets.hide();
                 }
             }
@@ -6579,6 +6930,17 @@ impl App {
                 if let Some(style) = self.widgets.finish_resize() {
                     self.apply_change(Change::Many(vec![("widgets_style", style)]));
                 }
+                // The panel's own corner let go: its columns and height are kept.
+                if let Some((columns, height)) = self.widgets.finish_panel_resize() {
+                    self.apply_change(Change::Many(vec![
+                        ("widgets_columns", columns.to_string()),
+                        ("widgets_height", height.to_string()),
+                    ]));
+                    if let Some(s) = &mut self.settings {
+                        let cfg = &self.cfg;
+                        s.sync_edits(&|k: &str| setting_value(cfg, k));
+                    }
+                }
                 // Put down: the new order is kept.
                 if let Some(order) = self.widgets.on_up() {
                     self.apply_change(Change::Many(vec![("widgets_panel", order)]));
@@ -6606,8 +6968,21 @@ impl App {
                             let cfg = &self.cfg;
                             s.sync_edits(&|k: &str| setting_value(cfg, k));
                         }
+                        self.hosts.set_panel(self.widgets.open, self.widgets.package_cards());
                         self.feed_widgets(self.cfg.widgets_notifications);
                     }
+                    Some(widgets::Action::Pkg(click)) => match click.resolve(&self.pkg_cards) {
+                        Some(widgets::Resolved::Open(url)) => {
+                            self.widgets.hide();
+                            shell::open(&url);
+                        }
+                        Some(widgets::Resolved::Tell(id, line)) => self.hosts.tell(&id, &line),
+                        Some(widgets::Resolved::Settings(id)) => {
+                            self.widgets.hide();
+                            crate::packages::open_settings(&id);
+                        }
+                        None => {}
+                    },
                     Some(widgets::Action::Previous) => {
                         let _ = self.media_tx.send(MediaCmd::Previous);
                     }
@@ -6695,24 +7070,29 @@ impl App {
                     Some(widgets::Action::PomoReset) => self.pomo_reset(),
                     Some(widgets::Action::PomoSkip) => self.pomo_skip(),
                     Some(widgets::Action::QuickStart(minutes)) => {
-                        self.quick_timer = Some(QuickTimer::start(minutes));
-                        self.arm_quick();
+                        let now = crate::clockdata::now_ms();
+                        self.clock.change(|d| {
+                            let mut t = crate::clockdata::Timer::new("", minutes as u64 * 60_000);
+                            t.quick = true;
+                            t.start(now);
+                            d.timers.push(t);
+                        });
+                        self.clock_tick();
                     }
-                    Some(widgets::Action::QuickToggle) => {
-                        if let Some(q) = &mut self.quick_timer {
-                            q.toggle();
+                    Some(widgets::Action::QuickToggle) => self.front_timer(|d, id, now| {
+                        if d.timer(id).is_some_and(|t| t.done_at.is_some()) {
+                            d.snooze(false, id, now);
+                        } else if let Some(t) = d.timer_mut(id) {
+                            t.toggle(now);
                         }
-                        self.arm_quick();
-                    }
-                    Some(widgets::Action::QuickMore) => {
-                        if let Some(q) = &mut self.quick_timer {
-                            q.add_minute();
+                    }),
+                    Some(widgets::Action::QuickMore) => self.front_timer(|d, id, now| {
+                        d.ringing.retain(|r| r.alarm || r.id != id);
+                        if let Some(t) = d.timer_mut(id) {
+                            t.add_minute(now);
                         }
-                    }
-                    Some(widgets::Action::QuickCancel) => {
-                        self.quick_timer = None;
-                        self.arm_quick();
-                    }
+                    }),
+                    Some(widgets::Action::QuickCancel) => self.front_timer(|d, id, _| d.finish_timer(id)),
                     Some(widgets::Action::OpenClock) => {
                         self.widgets.hide();
                         crate::appwin::launch(&["--clock"]);
@@ -6778,6 +7158,18 @@ impl App {
         }
     }
 
+    /// Tray icons came, went or changed: redraw where they show.
+    fn tray_changed(&mut self) {
+        self.dock.dirty = true;
+        if let Some(t) = &mut self.top_bar {
+            t.dirty = true;
+        }
+        if self.flyout.open {
+            self.flyout.refresh(self.systray.overflow());
+        }
+        self.flyout.dirty = true;
+    }
+
     /// The hidden tray icons, above the ^ button.
     fn toggle_flyout(&mut self) {
         if self.just_closed() {
@@ -6801,8 +7193,12 @@ impl App {
     fn handle_flyout(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
             WM_ACTIVATE => {
-                // Clicking anywhere else (or an app opening its menu) closes it.
-                if wp.0 & 0xFFFF == 0 {
+                // Clicking anywhere else closes it. Not an icon's app taking
+                // the focus to open its menu: the flyout stays under the menu
+                // (the mouse hook closes it on the next click outside, and an
+                // app window coming to the front closes it, see
+                // `on_win_event`).
+                if wp.0 & 0xFFFF == 0 && !self.flyout.just_clicked() {
                     self.flyout.hide();
                 }
                 return None;
@@ -6816,7 +7212,10 @@ impl App {
                 let (x, y) = lparam_xy(lp);
                 self.flyout.on_move(x, y);
                 if let Some(i) = self.flyout.hovered() {
-                    self.systray.click(i, false);
+                    self.flyout.clicked();
+                    if self.systray.click(i, false) {
+                        self.tray_changed();
+                    }
                 }
             }
             _ => return None,
@@ -6840,6 +7239,20 @@ impl App {
                 Some(c) if c.open => c.hide(),
                 _ => self.open_clips(),
             },
+            _ => {}
+        }
+    }
+
+    /// A touchpad gesture (see `gestures`) asked for one of Cascade's parts.
+    fn on_gesture(&mut self, what: usize, forward: bool) {
+        use crate::gestures::ask;
+        match what {
+            ask::TASK_VIEW => self.on_shortcut(b'\t'),
+            ask::DESKTOP => shellmode::show_desktop(),
+            ask::START if self.cfg.launcher => self.toggle_launcher(),
+            ask::WIDGETS => self.on_shortcut(b'N'),
+            ask::CONTROLS => self.on_shortcut(b'A'),
+            ask::DESKTOPS => crate::vdesk::step(forward),
             _ => {}
         }
     }
@@ -7425,6 +7838,7 @@ impl App {
                 pomo: &self.pomo,
                 quick: self.quick_timer.as_ref(),
                 info: &self.panel_info,
+                pkgs: &self.pkg_cards,
             };
             let t = self.perf.start();
             let _ = self.widgets.render(&mut self.gfx, &ctx);
@@ -7433,6 +7847,8 @@ impl App {
         // Stats are read faster while the panel is open.
         if self.widgets.open != self.widgets_seen {
             self.widgets_seen = self.widgets.open;
+            // Packages with cards read only while the panel is open.
+            self.hosts.set_panel(self.widgets.open, self.widgets.package_cards());
             if !self.widgets.open {
                 self.widgets_closed_at = Some(Instant::now());
             }
@@ -7665,6 +8081,7 @@ impl App {
                     }
                     View::Peek if self.peek == Some(PeekKind::Device) => self.draw_device_peek(&p, alpha),
                     View::Peek if self.peek == Some(PeekKind::Capture) => self.draw_capture_peek(&p, alpha),
+                    View::Peek if self.peek == Some(PeekKind::Ring) => self.draw_ring_peek(&p, alpha),
                     View::Peek if self.peek == Some(PeekKind::Power) => self.draw_power_peek(&p, alpha),
                     View::Peek => {
                         self.draw_level_row(&p, self.origin + 16.0, th / 2.0, tw - 32.0, self.peek, alpha);
@@ -7798,6 +8215,26 @@ impl App {
             let text = self.rec_time().unwrap_or_else(|| "Clips".into());
             let fonts = &self.gfx.fonts;
             p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
+        } else if let Some(l) = &self.clock_line {
+            // Clock: a timer running down (its ring and time left, red past
+            // zero), or an alarm in the next hour (its bell and time).
+            let (cx, cy, r) = (ox + 22.0, th / 2.0, (th / 2.0 - 6.0).max(5.0));
+            let red = Color(1.0, 0.36, 0.32, alpha);
+            if l.alarm {
+                let amber = Color(1.0, 0.76, 0.2, alpha);
+                fluent(p, &self.gfx.fonts, 0xEA8F, cx, cy, 14.0, amber, || p.circle(cx, cy, 4.0, amber));
+            } else {
+                p.stroke_circle(cx, cy, r, Color::white(0.18 * alpha), 2.5);
+                let a = l.progress.clamp(0.0, 0.999) * std::f32::consts::TAU;
+                let c = if l.over { red } else { theme::accent().alpha(alpha) };
+                if l.over {
+                    p.stroke_circle(cx, cy, r, c, 2.5);
+                } else if a > 0.01 {
+                    p.arc(cx, cy, r, -std::f32::consts::FRAC_PI_2, a - std::f32::consts::FRAC_PI_2, c, 2.5);
+                }
+            }
+            let ink = if l.over { red } else { Color::white(0.95 * alpha) };
+            p.text(&l.text, &self.gfx.fonts.num, ox + 38.0, 0.0, tw - 38.0 - 14.0, th, Align::Right, ink);
         } else if self.playing() {
             let s = (th - 10.0).max(10.0);
             self.draw_art(p, ox + 12.0, (th - s) / 2.0, s, alpha);
@@ -7863,6 +8300,23 @@ impl App {
         if self.rec_alone() {
             // Clips recording, alone: a red line (blinking while by hand).
             line(lw, self.rec_red(0.9 * alpha));
+        } else if let Some(l) = &self.clock_line {
+            // Clock: a timer's line running down (red past zero), or an
+            // alarm in the next hour filling up in amber as it nears.
+            line(lw, Color::white(0.14 * alpha));
+            let c = if l.over {
+                Color(1.0, 0.36, 0.32, alpha)
+            } else if l.alarm {
+                Color(1.0, 0.76, 0.2, alpha)
+            } else {
+                theme::accent().alpha(alpha)
+            };
+            let done = if l.alarm { lw * l.progress } else { lw * (1.0 - l.progress) };
+            if l.over {
+                line(lw, c);
+            } else if done > 0.5 {
+                line(done.clamp(t, lw), c);
+            }
         } else if self.playing() && self.cfg.lip_visualizer {
             // Solid lines reaching out from the middle with the music, over a
             // faint one the whole length: the whole mix, and the bass on top.
@@ -8529,13 +8983,11 @@ impl App {
                 Hot::AppBar(i) => {
                     let a = &self.mixer.apps[i];
                     let (x0, x1) = (ox + MIX_SLIDER_X, ox + tw - 60.0);
-                    let track = if hovered || self.dragging == Some(hot) { 8.0 } else { 6.0 };
-                    p.rrect(x0, cy - track / 2.0, x1 - x0, track, track / 2.0, Color::white(0.15 * alpha));
-                    let fill = (x1 - x0) * a.level.clamp(0.0, 1.0);
-                    if fill > 0.5 {
-                        let c = Color::white(if a.muted { 0.35 } else { 0.9 } * alpha);
-                        p.rrect(x0, cy - track / 2.0, fill.max(track), track, track / 2.0, c);
-                    }
+                    let level = a.level.clamp(0.0, 1.0);
+                    let fade = alpha * if a.muted { 0.35 } else { 1.0 };
+                    p.level_track(x0, cy, x1 - x0, level, a.heard, fade);
+                    let held = if hovered || self.dragging == Some(hot) { 1.0 } else { 0.0 };
+                    p.level_knob(x0 + (x1 - x0) * level, cy, 6.0, held, alpha);
                     let pct = format!("{}", (a.level * 100.0).round() as i32);
                     p.text(&pct, &fonts.small, ox + tw - 54.0, y, 36.0, h, Align::Right, dim);
                 }

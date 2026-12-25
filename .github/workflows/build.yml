@@ -29,6 +29,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          workspaces: |
+            . -> target
+            setup -> target
+            packages -> target
       - name: Clippy
         run: cargo clippy --release -- -D warnings
       - name: Test
@@ -45,17 +49,42 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --manifest-path setup/Cargo.toml
           exit $LASTEXITCODE
+      # Cascade's own packages (packages/Cargo.toml): each one's exe and
+      # package.json zipped as <id>.zip, offered in Settings > Packages. The
+      # same workspace builds the SDK's cascade-pkg.exe (packages/sdk, no
+      # package.json, so not zipped), attached to the release as it is.
+      - name: Packages
+        shell: pwsh
+        run: |
+          cargo clippy --release --manifest-path packages/Cargo.toml --workspace -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release --manifest-path packages/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --manifest-path packages/Cargo.toml --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force packages/dist | Out-Null
+          foreach ($dir in Get-ChildItem packages -Directory) {
+            $manifest = Join-Path $dir.FullName "package.json"
+            $exe = "packages/target/release/$($dir.Name).exe"
+            # Bundled ones (Clips) are part of cascade.exe and have no exe of their own.
+            if (!(Test-Path $manifest) -or !(Test-Path $exe)) { continue }
+            Compress-Archive -Force -Path $manifest, $exe -DestinationPath "packages/dist/$($dir.Name).zip"
+            "{0}.zip: {1:N0} KB" -f $dir.Name, ((Get-Item "packages/dist/$($dir.Name).zip").Length / 1KB)
+          }
       - name: Size
         shell: pwsh
         run: |
           "cascade.exe: {0:N0} KB" -f ((Get-Item target/release/cascade.exe).Length / 1KB)
           "CascadeSetup.exe: {0:N0} KB" -f ((Get-Item setup/target/release/CascadeSetup.exe).Length / 1KB)
+          "cascade-pkg.exe: {0:N0} KB" -f ((Get-Item packages/target/release/cascade-pkg.exe).Length / 1KB)
       - uses: actions/upload-artifact@v4
         with:
           name: cascade
           path: |
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
+            packages/dist/*.zip
+            packages/target/release/cascade-pkg.exe
       # The release notes are the newest section of CHANGELOG.md.
       - name: Release notes
         shell: bash
@@ -72,6 +101,8 @@ jobs:
           files: |
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
+            packages/dist/*.zip
+            packages/target/release/cascade-pkg.exe
           make_latest: true
           body_path: release-notes.md
       # Every other branch keeps one pre-release, replaced on each push, that
@@ -101,6 +132,8 @@ jobs:
           files: |
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
+            packages/dist/*.zip
+            packages/target/release/cascade-pkg.exe
           prerelease: true
           draft: false
           make_latest: false

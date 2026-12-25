@@ -1,5 +1,9 @@
 # Making a Cascade package
 
+To get started quickly (templates, a pretend Cascade to test against, zipping
+and Developer mode), read the SDK guide, [sdk.md](sdk.md). This page is the
+reference.
+
 A package is an optional part of Cascade with its own program. Cascade finds it
 by its folder, shows it in Settings > Cascade > Packages, Start's Tools and
 Files' sidebar, and starts it only while it's on. A package that's off is as
@@ -57,9 +61,14 @@ you don't use:
 | `files` | Folders in Files' sidebar (`%VAR%` allowed) |
 | `settings` | Arguments that open your own settings (the Settings button on the Packages page) |
 | `host` | Run in the background while on, talking to Cascade (see below) |
+| `widgets` | Cards it adds to the widgets panel (see "Widgets" below). Needs `host` |
+| `options` | Settings Cascade asks for and keeps for it, such as a sign-in key (see "Options" below) |
 | `source` | Where Update looks: a GitHub repo's latest release and the zip asset in it |
 
-Cascade starts your exe with `CASCADE_PACKAGE=<id>` set, in your folder.
+Cascade starts your exe with `CASCADE_PACKAGE=<id>` and
+`CASCADE_PACKAGE_DIR=<its folder>` set, in that folder. Find your own files
+through those, not the exe's own path: in Developer mode the exe that runs is
+a copy (see [sdk.md](sdk.md)).
 
 ## Talking to Cascade (host packages)
 
@@ -73,6 +82,12 @@ are ignored.
 | You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages page. `info` and `recording` wait for Quiet hours to end |
 | You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
 | Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
+| You to Cascade | `card <widget>\t<json>` | What one of your widgets shows now (see "Widgets") |
+| Cascade to you | `option <key>\t<value>` | One of your options, sent when you start and whenever it changes (secrets decrypted) |
+| Cascade to you | `widgets <a>,<b>` | Which of your widgets are on the panel now (empty: none) |
+| Cascade to you | `panel open` / `panel closed` | The widgets panel opened or closed |
+| Cascade to you | `refresh [<widget>]` | Read again now (the refresh button, or new options) |
+| Cascade to you | `click <widget>\t<action>` | A row with an `action` was clicked |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
 
 When you're off, you're not running: no process, thread, timer or hotkey.
@@ -117,7 +132,102 @@ With this `package.json`:
 Build it as a Windows-subsystem exe (`#![windows_subsystem = "windows"]`) if
 it opens windows, so no console flashes.
 
+## Widgets
+
+A host package can add cards to the widgets panel. List them in `widgets`:
+
+```json
+"widgets": [
+  { "id": "prs", "name": "Pull requests", "icon": "E943", "description": "Reviews asked of you",
+    "min": [2, 1], "max": [4, 6], "start": false }
+]
+```
+
+`min` and `max` are the smallest and biggest the card can be made (cells
+across, down; at most 4 by 9). They show up in the panel's **Add widget** and
+on Settings' **Panel cards** board as `<package>.<widget>`. With `"start": true`
+the card can show in Start too, under the left column (Sticky notes' list does).
+
+A card is JSON, every field optional:
+
+```json
+{ "title": "Stripe sales", "badge": "3", "value": "A$1,240.00", "delta": "+12%", "tone": "good",
+  "sub": "8 payments today", "spark": [3, 5, 2, 8], "link": "https://dashboard.stripe.com",
+  "rows": [{ "text": "Jo Smith", "sub": "Paid · 5m", "value": "A$40.00", "tone": "good",
+             "icon": "E8C7", "url": "https://…", "action": "" }],
+  "empty": "No payments yet", "error": "", "setup": false, "updated": 1766540000 }
+```
+
+`tone` is `good`, `bad` or `warn`. A row opens its `url` (https only) or, with
+an `action`, Cascade sends you `click <widget>\t<action>`. `error` shows a
+problem, and with `setup: true` a **Set up** button that opens your options.
+Twelve rows at most.
+
+**The debloated promise:** packages that go online should only do so while
+the panel is open (`panel open`), and only for the widgets on it. Cascade's
+own packages use `packages/kit` (cascade-kit, the SDK's Rust library), which does this for you: implement
+`kit::Service` (`read` a widget's card; `tick` for one that pushes cards as
+things happen, like Discord or Sticky notes) and call `kit::run`.
+
+## Options
+
+```json
+"options": [
+  { "key": "token", "label": "Personal access token", "description": "…",
+    "kind": "secret", "link": "https://github.com/settings/tokens/new" },
+  { "key": "currency", "label": "Prices in", "kind": "choice",
+    "choices": [["aud", "AUD"], ["usd", "USD"]], "default": "aud" }
+]
+```
+
+`kind` is `text`, `secret`, `toggle` (`true`/`false`) or `choice`. Cascade
+draws the settings window from them (the **Set up** / **Settings** button on
+the Packages page, or `cascade.exe --package-setup <id>`) unless you have your
+own `settings`. Values are kept in `packages\.options\<id>.json`; secrets are
+encrypted to the Windows account (DPAPI) and only decrypted to send them to
+you. A package that's installed with a secret not set yet opens its settings
+straight away. Removing the package deletes its options, and anything it kept
+with `kit::seal` (`packages\.secrets\<id>.*`).
+
+## Cascade's own packages
+
+`packages/` in this repo is a cargo workspace of its own (`packages/Cargo.toml`):
+`kit` (cascade-kit: talking to Cascade, cards, WinHTTP, DPAPI, numbers),
+`manifest` (cascade-manifest: package.json and the checks Install makes,
+used by cascade.exe too), `sdk` (cascade-pkg, the SDK's tool) and one crate
+per package, the folder named after the package's id. CI builds each into
+`<id>.zip` (its exe and `package.json`) on the same release as `cascade.exe`,
+and `src/packages/catalog.rs` lists their manifests, so Settings > Packages
+offers them under **Get more packages** and installs them from the release
+that matches the Cascade running. To add one: make the crate, add it to the
+workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
+
+| Package | Cards | Signs in with |
+| --- | --- | --- |
+| GitHub | Pull requests, notifications | A personal access token |
+| Linear | My issues | A personal API key |
+| Stripe | Sales (with the week), balance, latest payments | A restricted key (read Charges and Balance) |
+| Shopify | Sales (with the week), latest orders | A Dev Dashboard app's client ID and secret, or an older `shpat_` token |
+| Crypto prices | Prices, one coin's week | Nothing (CoinGecko's free API) |
+| Stocks | Watchlist, one symbol's day | Nothing (Yahoo Finance's public charts) |
+| Claude Code usage | Today by model, the 5-hour window | Nothing (reads Claude Code's own logs on the PC, offline) |
+| Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
+| Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
+| Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
+
+Discord's friends card needs the `relationships.read` scope, which Discord
+may only grant to apps it has approved; the call card works for an app's
+owner and its testers.
+
+Steam's friends card needs the friends list public (Steam answers 401
+otherwise) and shows a friend's game only when their game details are
+public. The wishlist comes from `IWishlistService/GetWishlist` and its
+prices from `IStoreBrowseService/GetItems` in the chosen store region.
+
 ## Packaging and installing
+
+`cascade-pkg pack` does all of this and checks the zip (see [sdk.md](sdk.md)).
+By hand:
 
 1. Zip `package.json` and your files, either at the top of the zip or in one
    folder inside it.
@@ -130,7 +240,22 @@ it opens windows, so no console flashes.
 
 The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked
 (the JSON reads, the id is valid, the entry is inside and there,
-`min_cascade` fits), then swapped in for the old copy, which is stopped first.
+`min_cascade` fits: `cascade_manifest::check_folder`, which `cascade-pkg
+check` and `pack` run too), then swapped in for the old copy, which is
+stopped first.
+
+## Developer mode
+
+Settings > Cascade > Packages > **Make your own** has a Developer mode
+switch; while it's on, **Load a folder…** runs a package straight from the
+folder it's made in (`cascade-pkg link` does the same). The links are kept in
+`packages\state.json` as `dev` (`{ "dir": "...", "target": "..." }`, where
+`target` is a cargo target folder outside the package's own) and only count
+while `dev_mode` is true. A loaded package stands in for an installed one
+with the same id, runs from a copy of its newest build in
+`packages\.dev\<id>\`, and is restarted when it's rebuilt (`msg::PACKAGES`
+with wParam 3: lParam is its place in `packages::all()` plus one, or 0 for
+all). Unload forgets the link; Cascade never deletes a loaded folder.
 
 ## Roles
 

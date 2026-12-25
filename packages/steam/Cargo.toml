@@ -1,0 +1,12 @@
+[package]
+name = "steam"
+version = "1.0.0"
+description = "Steam's cards for Cascade's widgets panel: friends, recent games, downloads and wishlist sales"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

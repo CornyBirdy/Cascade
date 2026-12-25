@@ -15,6 +15,8 @@ use super::{dir, Manifest, Package, Source};
 
 /// `msg::PACKAGES`' wParam asking Cascade to stop what it runs from packages.
 pub const LET_GO: usize = 1;
+/// `msg::PACKAGES`' wParam saying a package's options changed (its settings window).
+pub const OPTIONS: usize = 2;
 
 /// What a link the user pasted points at.
 #[derive(Debug, PartialEq)]
@@ -76,6 +78,9 @@ pub fn latest(repo: &str, asset: &str) -> Result<(String, String), String> {
 
 /// A newer version for `p`, if its source has one: (the release's tag).
 pub fn check(p: &Package) -> Result<Option<String>, String> {
+    if p.dev.is_some() {
+        return Ok(None);
+    }
     let Some(Source { github, asset }) = p.m.source.clone().filter(|s| !s.github.is_empty()) else {
         return Ok(None);
     };
@@ -96,8 +101,24 @@ pub fn from_link(text: &str, progress: &dyn Fn(u64, u64)) -> Result<Manifest, St
     download_and_install(&url, progress)
 }
 
+/// Installs package `id` from Cascade's own list (see `catalog`).
+pub fn from_catalog(id: &str, progress: &dyn Fn(u64, u64)) -> Result<Manifest, String> {
+    let m = download_and_install(&super::catalog::url(id), progress)?;
+    if m.id != id {
+        return Err(format!("The download was a different package ({})", m.id));
+    }
+    Ok(m)
+}
+
 /// Updates `p` from its source.
 pub fn update(p: &Package, progress: &dyn Fn(u64, u64)) -> Result<Manifest, String> {
+    if p.dev.is_some() {
+        return Err("It's loaded from a folder in Developer mode: rebuild it instead".into());
+    }
+    // One of Cascade's own: from beside this build.
+    if p.m.source.as_ref().is_none_or(|s| s.github.is_empty()) && super::catalog::get(&p.m.id).is_some() {
+        return from_catalog(&p.m.id, progress);
+    }
     let s = p.m.source.clone().filter(|s| !s.github.is_empty()).ok_or("It doesn't say where updates come from")?;
     let (_, url) = latest(&s.github, &s.asset)?;
     let m = download_and_install(&url, progress)?;
@@ -123,31 +144,10 @@ pub fn from_zip(zip: &Path) -> Result<Manifest, String> {
     let r = (|| {
         crate::tools::fetch::tar(&["-x".as_ref(), "-f".as_ref(), zip.as_os_str(), "-C".as_ref(), work.as_os_str()])
             .map_err(|e| format!("The zip couldn't be unpacked ({e})"))?;
-        // package.json at the top, or in the one folder that's there.
-        let root = if work.join("package.json").is_file() {
-            work.clone()
-        } else {
-            let dirs: Vec<PathBuf> = std::fs::read_dir(&work)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .collect();
-            match dirs.as_slice() {
-                [one] if one.join("package.json").is_file() => one.clone(),
-                _ => return Err("There's no package.json in it, so it isn't a Cascade package".to_string()),
-            }
-        };
-        let text = std::fs::read_to_string(root.join("package.json")).map_err(|e| e.to_string())?;
-        let m = Manifest::parse(&text)?;
-        let build = crate::update::current();
-        if build != 0 && m.min_cascade > build {
-            return Err(format!("{} needs Cascade build {} or later (this is {build})", m.name, m.min_cascade));
-        }
-        if !root.join(&m.entry).is_file() {
-            return Err(format!("{} isn't in the package", m.entry));
-        }
+        // package.json at the top, or in the one folder that's there; the same
+        // checks as `cascade-pkg check` (the cascade-manifest crate).
+        let root = cascade_manifest::find_root(&work)?;
+        let m = cascade_manifest::check_folder(&root, crate::update::current())?;
         swap(&root, &m.id)?;
         Ok(m)
     })();
@@ -177,6 +177,10 @@ fn swap(from: &Path, id: &str) -> Result<(), String> {
 
 /// Removes an installed package: stops it, deletes its folder and forgets its switch.
 pub fn remove(p: &Package) -> Result<(), String> {
+    // A developer's folder is never deleted: it's only unloaded.
+    if p.dev.is_some() {
+        return Err("It's loaded from a folder in Developer mode: Unload it instead".into());
+    }
     let Some(d) = &p.dir else { return Err("It's part of Cascade: it can only be turned off".into()) };
     stop_in(d);
     let gone = dir().join(format!(".old-{}", p.m.id));
@@ -186,6 +190,8 @@ pub fn remove(p: &Package) -> Result<(), String> {
     let mut s = super::State::load();
     s.off.retain(|o| *o != p.m.id);
     s.save();
+    // Its sign-ins and settings go with it.
+    super::options::forget(&p.m.id);
     Ok(())
 }
 

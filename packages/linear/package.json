@@ -1,0 +1,22 @@
+{
+  "id": "linear",
+  "name": "Linear",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Linear issues assigned to you that aren't done yet.",
+  "icon": "E9D5",
+  "entry": "linear.exe",
+  "host": { "args": [] },
+  "widgets": [
+    { "id": "issues", "name": "My issues", "icon": "E9D5", "description": "Assigned to you and still open", "min": [2, 1] }
+  ],
+  "options": [
+    {
+      "key": "key",
+      "label": "Personal API key",
+      "description": "Make one under Settings > Security & access > Personal API keys. Read access is enough. Only sent to api.linear.app.",
+      "kind": "secret",
+      "link": "https://linear.app/settings/account/security"
+    }
+  ]
+}

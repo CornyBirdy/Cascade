@@ -131,11 +131,28 @@ pub unsafe fn power_setting_level(wp: WPARAM, lp: LPARAM) -> Option<u32> {
     if s.PowerSetting != CURRENT_BRIGHTNESS || s.DataLength < 4 {
         return None;
     }
-    let level = std::ptr::read_unaligned(s.Data.as_ptr() as *const u32);
-    Some(level.min(100))
+    let level = std::ptr::read_unaligned(s.Data.as_ptr() as *const u32).min(100);
+    if known().is_some() {
+        remember(level);
+    }
+    Some(level)
 }
 
 // -------------------------------------------------------------- setting --
+
+/// The level last known (-1: none yet, or it can't be controlled), for
+/// Settings > Display's Brightness slider.
+static KNOWN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// The brightness last known, if it can be controlled.
+pub fn known() -> Option<u32> {
+    u32::try_from(KNOWN.load(std::sync::atomic::Ordering::Relaxed)).ok()
+}
+
+/// Notes the level now (read, or just set).
+pub fn remember(level: u32) {
+    KNOWN.store(level.min(100) as i32, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Starts the setter. It first reports the current level (or that brightness
 /// can't be controlled) with `msg::BRIGHTNESS_LEVEL`.
@@ -145,6 +162,9 @@ pub fn spawn_setter() -> Sender<u32> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let wmi = connect().ok();
         let current = wmi.as_ref().and_then(|s| wmi_get(s)).or_else(|| ddc_get());
+        if let Some(l) = current {
+            remember(l);
+        }
         msg::post(msg::BRIGHTNESS_LEVEL, current.unwrap_or(0) as usize, current.is_some() as isize);
         while let Ok(mut level) = rx.recv() {
             // A slider drag queues many values; only the latest matters.
