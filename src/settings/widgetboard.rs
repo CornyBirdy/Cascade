@@ -357,6 +357,9 @@ impl Placed {
 /// x, y, width, height (layout units).
 pub type Rect = (f32, f32, f32, f32);
 
+/// Each placed widget's box as drawn and as aimed at (see `Settings::wb_ease`).
+pub type Slides = std::collections::HashMap<String, ([f32; 4], [f32; 4])>;
+
 fn inside(r: Rect, x: f32, y: f32, grow: f32) -> bool {
     x >= r.0 - grow && x < r.0 + r.2 + grow && y >= r.1 - grow && y < r.1 + r.3 + grow
 }
@@ -441,7 +444,8 @@ impl Layout {
         if homes & PANEL != 0 && inside(self.panel, x, y, 10.0) {
             return Some(Dest::Panel);
         }
-        if homes & DASH != 0 && self.phone.is_some_and(|r| inside(r, x, y, 10.0)) {
+        // The phone is small: near it counts (its caption under it too).
+        if homes & DASH != 0 && self.phone.is_some_and(|r| inside(r, x, y, 18.0)) {
             return Some(Dest::Dash);
         }
         None
@@ -515,6 +519,49 @@ pub fn dash_pack(tiles: &[Slot], portrait: bool) -> (Vec<(usize, usize)>, usize,
         let cols = grid::rows_used(&sizes, &at);
         (at.into_iter().map(|(r, c)| (c, r)).collect(), cols, 2)
     }
+}
+
+/// Where the dashboard's tiles go on the phone's `screen`: each one's box,
+/// and the cells across and down (whole pages of four).
+pub fn dash_rects(screen: Rect, tiles: &[Slot], portrait: bool) -> (Vec<Rect>, (usize, usize)) {
+    let (at, cols, rows) = dash_pack(tiles, portrait);
+    let (cols, rows) = if portrait { (2, rows.max(4)) } else { (cols.max(4), 2) };
+    let (sx, sy, sw, sh) = screen;
+    let cell_w = (sw - 2.0 * DASH_PAD - (cols - 1) as f32 * DASH_GAP) / cols as f32;
+    let cell_h = (sh - 2.0 * DASH_PAD - (rows - 1) as f32 * DASH_GAP) / rows as f32;
+    let rects = tiles
+        .iter()
+        .zip(&at)
+        .map(|(t, &(c, r))| {
+            let (tw, th) = if portrait { (t.w.min(2), t.h) } else { (t.w, t.h.min(2)) };
+            (
+                sx + DASH_PAD + c as f32 * (cell_w + DASH_GAP),
+                sy + DASH_PAD + r as f32 * (cell_h + DASH_GAP),
+                tw as f32 * cell_w + (tw - 1) as f32 * DASH_GAP,
+                th as f32 * cell_h + (th - 1) as f32 * DASH_GAP,
+            )
+        })
+        .collect();
+    (rects, (cols, rows))
+}
+
+/// Where in the dashboard's `tiles` a tile `s` dropped at (x, y) goes: the
+/// place that packs it nearest the pointer, so it lands where it's let go
+/// and the others make room (the page packs tiles into gaps, so the nearest
+/// neighbour alone doesn't say).
+pub fn dash_insert_at(screen: Rect, tiles: &[Slot], s: &Slot, portrait: bool, x: f32, y: f32) -> usize {
+    let score = |k: usize| {
+        let mut with = tiles.to_vec();
+        with.insert(k, s.clone());
+        let (rects, _) = dash_rects(screen, &with, portrait);
+        let r = rects[k];
+        let dx = (r.0 - x).max(x - (r.0 + r.2)).max(0.0);
+        let dy = (r.1 - y).max(y - (r.1 + r.3)).max(0.0);
+        let (cx, cy) = (r.0 + r.2 / 2.0, r.1 + r.3 / 2.0);
+        // Inside the box beats near it; then the nearer centre.
+        (dx * dx + dy * dy) * 100.0 + (cx - x).powi(2) + (cy - y).powi(2)
+    };
+    (0..=tiles.len()).min_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap_or(0)
 }
 
 /// The whole picture and the bank, at (x, y), `w` wide. `label_w` is a
@@ -617,21 +664,9 @@ pub fn layout(
         let phone = (px, py, pw, ph);
         l.phone = Some(phone);
         l.screen = (px + PHONE_BEZEL, py + PHONE_BEZEL, pw - 2.0 * PHONE_BEZEL, ph - 2.0 * PHONE_BEZEL);
-        let tiles = placed.list(Dest::Dash);
-        let (at, cols, rows) = dash_pack(tiles, look.portrait);
-        let (cols, rows) = if look.portrait { (2, rows.max(4)) } else { (cols.max(4), 2) };
-        l.dash_grid = (cols, rows);
-        let (sx, sy, sw, sh) = l.screen;
-        let cell_w = (sw - 2.0 * DASH_PAD - (cols - 1) as f32 * DASH_GAP) / cols as f32;
-        let cell_h = (sh - 2.0 * DASH_PAD - (rows - 1) as f32 * DASH_GAP) / rows as f32;
-        for (k, (t, &(c, r))) in tiles.iter().zip(&at).enumerate() {
-            let (tw, th) = if look.portrait { (t.w.min(2), t.h) } else { (t.w, t.h.min(2)) };
-            let rect = (
-                sx + DASH_PAD + c as f32 * (cell_w + DASH_GAP),
-                sy + DASH_PAD + r as f32 * (cell_h + DASH_GAP),
-                tw as f32 * cell_w + (tw - 1) as f32 * DASH_GAP,
-                th as f32 * cell_h + (th - 1) as f32 * DASH_GAP,
-            );
+        let (rects, grid) = dash_rects(l.screen, placed.list(Dest::Dash), look.portrait);
+        l.dash_grid = grid;
+        for (k, rect) in rects.into_iter().enumerate() {
             l.items.push((Dest::Dash, k, rect, rect.2 < 70.0 || rect.3 < 30.0));
         }
         let cap_y = py + ph + 4.0;
@@ -865,7 +900,6 @@ impl Settings {
             // Off the picture: a placed one is taken off, one from the bank stays there.
             return (if d.from.is_some() { base } else { placed.clone() }, None);
         };
-        let k = l.insert_at(dest, d.at.0, d.at.1);
         let moved = match (held, d.from) {
             // Moved within the panel or the dashboard: it keeps its size (and its own settings).
             (Some(s), Some((f, _))) if f == dest => s,
@@ -877,6 +911,29 @@ impl Settings {
                 };
                 slot(&w.id, size)
             }
+        };
+        let k = match dest {
+            Dest::Dash => {
+                // A widget already there moves: it's placed among the others.
+                let others: Vec<Slot> =
+                    base.list(Dest::Dash).iter().filter(|t| t.id != moved.id || t.id == "blank").cloned().collect();
+                let k = dash_insert_at(l.screen, &others, &moved, look.portrait, d.at.0, d.at.1);
+                // Back to an index in the full list (`with` takes the old one out).
+                let mut seen = 0;
+                let mut full = base.list(Dest::Dash).len();
+                for (i, t) in base.list(Dest::Dash).iter().enumerate() {
+                    if t.id == moved.id && t.id != "blank" {
+                        continue;
+                    }
+                    if seen == k {
+                        full = i;
+                        break;
+                    }
+                    seen += 1;
+                }
+                full
+            }
+            _ => l.insert_at(dest, d.at.0, d.at.1),
         };
         let (now, k) = base.with(dest, k, moved);
         (now, Some((dest, k)))
@@ -944,6 +1001,44 @@ impl Settings {
         self.invalidate();
         let changes = now.changes(get);
         (!changes.is_empty()).then_some(Change::Many(changes))
+    }
+
+    /// Where each of `l.items` is drawn this frame: easing to its place from
+    /// where it was drawn last (kept from the row's corner, so scrolling the
+    /// page moves nothing). A widget new to its place starts there.
+    fn wb_ease(&self, area: (f32, f32, f32, f32), l: &Layout, shown: &Placed) -> Vec<Rect> {
+        let mut slides = self.wb_slides.borrow_mut();
+        let mut seen: Vec<String> = Vec::with_capacity(l.items.len());
+        let mut moving = false;
+        let out = l
+            .items
+            .iter()
+            .map(|&(d, k, r, _)| {
+                let id = shown.list(d).get(k).map_or("", |s| s.id.as_str());
+                // The taskbar's two sides are one place; a blank is told
+                // apart from the others by how many come before it.
+                let place = match d {
+                    Dest::Left | Dest::Right => 0,
+                    d => d.n(),
+                };
+                let nth = shown.list(d)[..k.min(shown.list(d).len())].iter().filter(|s| s.id == id).count();
+                let key = format!("{place}/{id}/{nth}");
+                let to = [r.0 - area.0, r.1 - area.1, r.2, r.3];
+                let e = slides.entry(key.clone()).or_insert((to, to));
+                if e.1 != to {
+                    e.1 = to;
+                    moving = true;
+                }
+                seen.push(key);
+                (e.0[0] + area.0, e.0[1] + area.1, e.0[2], e.0[3])
+            })
+            .collect();
+        slides.retain(|k, _| seen.contains(k));
+        drop(slides);
+        if moving {
+            self.redraw();
+        }
+        out
     }
 
     /// Draws the widgets row.
@@ -1090,8 +1185,10 @@ impl Settings {
             }
         }
 
-        // The placed widgets.
-        for &(d, k, r, compact) in &l.items {
+        // The placed widgets, each sliding from where it was to where it is
+        // now (so the others move aside as one is carried in).
+        let eased = self.wb_ease(area, &l, &shown);
+        for (&(d, k, _, compact), &r) in l.items.iter().zip(&eased) {
             let Some(s) = shown.list(d).get(k) else { continue };
             let ghosted = is_ghost(d, k);
             let hot = hovered(WPart::Placed(d, k)) || hovered(WPart::Remove(d, k));
@@ -1255,6 +1352,23 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dashboard_drops_land_under_the_pointer() {
+        let screen = (0.0, 0.0, 400.0, 180.0);
+        let tiles = vec![slot("clock", (2, 1)), slot("cpu", (1, 1)), slot("ram", (1, 1))];
+        let new = slot("gpu", (1, 1));
+        // Top left: first, the rest move along.
+        assert_eq!(dash_insert_at(screen, &tiles, &new, false, 10.0, 10.0), 0);
+        // Bottom right of the first page: after the others.
+        assert_eq!(dash_insert_at(screen, &tiles, &new, false, 390.0, 170.0), 3);
+        // Wherever it goes, it's drawn where it's put.
+        let k = dash_insert_at(screen, &tiles, &new, false, 250.0, 40.0);
+        let mut with = tiles.clone();
+        with.insert(k, new.clone());
+        let r = dash_rects(screen, &with, false).0[k];
+        assert!(inside(r, 250.0, 40.0, 0.0), "{r:?}");
+    }
 
     fn get(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> String {
         move |k: &str| pairs.iter().find(|(n, _)| *n == k).map_or(String::new(), |(_, v)| v.to_string())

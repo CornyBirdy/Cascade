@@ -3006,6 +3006,10 @@ pub struct Settings {
     /// Segmented buttons' highlight sliding to the picked option: where
     /// it's drawn and where it's going (option numbers).
     slides: RefCell<HashMap<&'static str, (f32, f32)>>,
+    /// Personalisation > Widgets: each placed widget's box on the picture
+    /// (from the row's corner), drawn and aimed at, so widgets slide aside
+    /// when one is carried in or moved (see `widgetboard`).
+    wb_slides: RefCell<widgetboard::Slides>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
     /// The PIN being typed for a Bluetooth pairing that asks for one.
@@ -3698,6 +3702,14 @@ impl Settings {
                 *pos = *to;
             }
         }
+        for (pos, to) in self.wb_slides.borrow_mut().values_mut() {
+            for (p, t) in pos.iter_mut().zip(to.iter()) {
+                *p += (*t - *p) * (1.0 - (-dt * 16.0).exp());
+                if !motion || (*t - *p).abs() < 0.3 {
+                    *p = *t;
+                }
+            }
+        }
         let sliding = self.page_sliding();
         let growing = motion && self.appear.borrow().values().any(|t| t.elapsed().as_secs_f32() < GROW_S);
         if !growing {
@@ -3737,6 +3749,7 @@ impl Settings {
             || self.knobs.borrow().values().any(|(p, t)| p != t)
             || self.fades.borrow().values().any(|(p, t)| p != t)
             || self.slides.borrow().values().any(|(p, t)| p != t)
+            || self.wb_slides.borrow().values().any(|(p, t)| p != t)
             || self.pen_drag.is_some()
             || self.flash.is_some()
             || growing;
@@ -3925,6 +3938,7 @@ impl Settings {
                 motion: Cell::new(true),
                 fades: RefCell::default(),
                 slides: RefCell::default(),
+                wb_slides: RefCell::default(),
                 pressed: None,
                 bt_pin: String::new(),
                 bt_remove: None,
