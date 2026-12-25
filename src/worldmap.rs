@@ -143,10 +143,16 @@ mod tests {
 
     #[test]
     fn some_land_some_sea() {
-        // London (51.5 N, 0) is land; the middle of the Pacific isn't.
+        // Central England, the Sahara and Siberia are land; the middle of
+        // the Pacific and Atlantic aren't. (London's own 2° cell is mostly
+        // the North Sea and Channel.)
         let cell = |lat: f32, lon: f32| (((TOP - lat) / STEP) as usize, ((lon + 180.0) / STEP) as usize);
-        let (r, c) = cell(52.0, 0.5);
-        assert!(land(r, c));
+        for (lat, lon) in [(53.0, -1.5), (20.0, 10.0), (60.0, 90.0)] {
+            let (r, c) = cell(lat, lon);
+            assert!(land(r, c), "{lat}, {lon}");
+        }
+        let (r, c) = cell(30.0, -40.0);
+        assert!(!land(r, c));
         let (r, c) = cell(0.0, -150.0);
         assert!(!land(r, c));
         // At noon UTC near the March equinox the sun's over Greenwich.
