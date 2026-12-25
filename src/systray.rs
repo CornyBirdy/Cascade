@@ -4,7 +4,9 @@
 //! "Shell_TrayWnd". Cascade keeps a hidden window of that class in front of
 //! Explorer's, reads the icons from it, and passes every message on to
 //! Explorer so its own tray stays complete. Nothing is injected into
-//! Explorer, and it all runs on events (no polling).
+//! Explorer, and it all runs on events (no polling): an app that quits
+//! without removing its icon (a crash, a kill, some Electron apps) is
+//! noticed by waiting on its process, so its icon goes at once.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -17,6 +19,9 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{
+    OpenProcess, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, PROCESS_SYNCHRONIZE, WT_EXECUTEONLYONCE,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -165,19 +170,21 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
     match m {
         WM_COPYDATA => {
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
-            let answer = forward(m, wp, lp);
             if cds.dwData == 1 {
                 // Never touches the app state here: SHAppBarMessage and
                 // Shell_NotifyIcon calls from Cascade itself land here too.
+                // Our copy goes first: Explorer's tray can take a while to
+                // answer, and ours shouldn't wait on it.
                 if let Some(e) = parse(cds) {
                     let ptr = Box::into_raw(Box::new(e));
                     if !msg::post(msg::TRAY_ICON, 0, ptr as isize) {
                         drop(Box::from_raw(ptr));
                     }
                 }
+                forward(m, wp, lp);
                 return LRESULT(1);
             }
-            answer
+            forward(m, wp, lp)
         }
         // Private messages some apps send the taskbar.
         WM_COMMAND => forward(m, wp, lp),
@@ -257,6 +264,8 @@ pub fn set_rect(hwnd: HWND, r: RECT) {
 
 pub struct TrayIcon {
     hwnd: u32,
+    /// The process that owns `hwnd`, read when the icon was added.
+    pid: u32,
     uid: u32,
     guid: Option<GUID>,
     callback: u32,
@@ -284,6 +293,27 @@ pub struct Systray {
     /// From the registry: (exe path, uid, promoted).
     settings: Option<Vec<(String, Option<u32>, bool)>>,
     last_click: Option<(usize, bool, Instant)>,
+    /// One wait per process with icons: (pid, process handle, wait handle).
+    watches: Vec<(u32, HANDLE, HANDLE)>,
+}
+
+impl Drop for Systray {
+    fn drop(&mut self) {
+        while let Some(&(pid, _, _)) = self.watches.first() {
+            self.unwatch(pid);
+        }
+    }
+}
+
+/// Runs on a thread-pool thread when a process with tray icons ends.
+unsafe extern "system" fn process_ended(ctx: *mut c_void, _timed_out: bool) {
+    msg::post(msg::TRAY_GONE, ctx as usize, 0);
+}
+
+fn window_pid(hwnd: u32) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as usize as *mut c_void), Some(&mut pid)) };
+    pid
 }
 
 /// Expands a `{known-folder-guid}\rest` path from the registry.
@@ -390,7 +420,8 @@ impl Systray {
         let found = self.find(&e);
         match (e.op, found) {
             (NIM_DELETE, Some(i)) => {
-                self.icons.remove(i);
+                let pid = self.icons.remove(i).pid;
+                self.unwatch_unused(pid);
                 true
             }
             (NIM_SETVERSION, Some(i)) => {
@@ -398,6 +429,17 @@ impl Systray {
                 false
             }
             (NIM_ADD | NIM_MODIFY, Some(i)) => {
+                // Found by GUID, from a new window: the app restarted (or
+                // moved the icon to another window). Clicks go to the new one.
+                if self.icons[i].hwnd != e.hwnd && e.hwnd != 0 {
+                    let pid = window_pid(e.hwnd);
+                    if pid != 0 {
+                        let old = std::mem::replace(&mut self.icons[i].pid, pid);
+                        self.icons[i].hwnd = e.hwnd;
+                        self.watch(pid);
+                        self.unwatch_unused(old);
+                    }
+                }
                 let icon = &mut self.icons[i];
                 if e.flags & NIF_MESSAGE != 0 {
                     icon.callback = e.callback;
@@ -418,9 +460,16 @@ impl Systray {
                 true
             }
             (NIM_ADD, None) => {
+                let pid = window_pid(e.hwnd);
+                if pid == 0 {
+                    // Its window is already gone.
+                    return false;
+                }
                 let promoted = self.promoted(e.hwnd, e.uid);
+                self.watch(pid);
                 self.icons.push(TrayIcon {
                     hwnd: e.hwnd,
+                    pid,
                     uid: e.uid,
                     guid: e.guid,
                     callback: if e.flags & NIF_MESSAGE != 0 { e.callback } else { 0 },
@@ -438,11 +487,77 @@ impl Systray {
         }
     }
 
-    /// Drops icons whose app has gone away without removing them.
+    /// Drops icons whose app has gone away without removing them: the
+    /// window's gone, or its handle now belongs to another process.
     pub fn prune(&mut self) -> bool {
+        let gone: Vec<usize> = (0..self.icons.len())
+            .filter(|&n| {
+                let i = &self.icons[n];
+                !unsafe { IsWindow(Some(i.window())).as_bool() } || window_pid(i.hwnd) != i.pid
+            })
+            .collect();
+        for &n in gone.iter().rev() {
+            let icon = self.icons.remove(n);
+            crate::config::log(&format!("tray: dropped \"{}\" (its window is gone)", icon.tip));
+            self.unwatch_unused(icon.pid);
+        }
+        !gone.is_empty()
+    }
+
+    /// Process `pid` ended: its icons go. True if any did.
+    pub fn process_ended(&mut self, pid: u32) -> bool {
         let before = self.icons.len();
-        self.icons.retain(|i| unsafe { IsWindow(Some(i.window())).as_bool() });
+        for i in self.icons.iter().filter(|i| i.pid == pid) {
+            crate::config::log(&format!("tray: dropped \"{}\" (its app quit without removing it)", i.tip));
+        }
+        self.icons.retain(|i| i.pid != pid);
+        self.unwatch(pid);
         self.icons.len() != before
+    }
+
+    /// Starts waiting for `pid` to end, once per process.
+    fn watch(&mut self, pid: u32) {
+        if self.watches.iter().any(|w| w.0 == pid) {
+            return;
+        }
+        unsafe {
+            // Works for elevated apps too: SYNCHRONIZE crosses integrity levels.
+            let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return };
+            let mut wait = HANDLE::default();
+            let ctx = pid as usize as *const c_void;
+            if RegisterWaitForSingleObject(
+                &mut wait,
+                process,
+                Some(process_ended),
+                Some(ctx),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+            .is_ok()
+            {
+                self.watches.push((pid, process, wait));
+            } else {
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+
+    fn unwatch(&mut self, pid: u32) {
+        if let Some(n) = self.watches.iter().position(|w| w.0 == pid) {
+            let (_, process, wait) = self.watches.remove(n);
+            unsafe {
+                // Doesn't wait for a callback that's running: it only posts.
+                let _ = UnregisterWaitEx(wait, None);
+                let _ = CloseHandle(process);
+            }
+        }
+    }
+
+    /// Stops waiting on `pid` once none of its icons are left.
+    fn unwatch_unused(&mut self, pid: u32) {
+        if !self.icons.iter().any(|i| i.pid == pid) {
+            self.unwatch(pid);
+        }
     }
 
     /// Icons shown on the taskbar itself.
@@ -478,9 +593,14 @@ impl Systray {
         Some(b)
     }
 
-    /// Tells the app its icon was clicked, the way Explorer does.
-    pub fn click(&mut self, i: usize, right: bool) {
-        let Some(icon) = self.icons.get(i) else { return };
+    /// Tells the app its icon was clicked, the way Explorer does. Returns
+    /// true if, instead, dead icons were found and dropped (the list moved).
+    pub fn click(&mut self, i: usize, right: bool) -> bool {
+        if self.prune() {
+            // The icon under the pointer may have been a dead one.
+            return true;
+        }
+        let Some(icon) = self.icons.get(i) else { return false };
         let now = Instant::now();
         let double_ms = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u128;
         let double = !right
@@ -514,6 +634,7 @@ impl Systray {
                 let _ = PostMessageW(Some(hwnd), icon.callback, wp, lp);
             }
         }
+        false
     }
 }
 
@@ -542,6 +663,9 @@ pub struct Flyout {
     opacity: f32,
     radius: f32,
     pub dirty: bool,
+    /// When an icon in it was last clicked: the app's menu or window takes
+    /// the focus right after, which mustn't close the flyout under it.
+    clicked_at: Option<Instant>,
 }
 
 impl Flyout {
@@ -562,6 +686,7 @@ impl Flyout {
             opacity: 0.55,
             radius: 8.0,
             dirty: false,
+            clicked_at: None,
         }
     }
 
@@ -590,7 +715,31 @@ impl Flyout {
         self.dirty = true;
     }
 
+    /// Icons came or went while it's open: show the new list (the old one
+    /// is positions in the tray's list, which have moved).
+    pub fn refresh(&mut self, items: Vec<usize>) {
+        if items.is_empty() {
+            self.hide();
+        } else if self.open {
+            self.items = items;
+            self.hovered = None;
+            self.dirty = true;
+        }
+    }
+
+    /// An icon in it was clicked.
+    pub fn clicked(&mut self) {
+        self.clicked_at = Some(Instant::now());
+    }
+
+    /// Whether losing the focus now is most likely the clicked icon's app
+    /// opening its menu (or window) rather than a click elsewhere.
+    pub fn just_clicked(&self) -> bool {
+        self.clicked_at.is_some_and(|t| t.elapsed().as_millis() < 1500)
+    }
+
     pub fn hide(&mut self) {
+        self.clicked_at = None;
         crate::mousehook::set_rect(1, None);
         if self.open {
             self.open = false;

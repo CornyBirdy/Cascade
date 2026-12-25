@@ -978,7 +978,10 @@ impl App for ToolWin {
             let what: Vec<&str> = self.needs.iter().map(|n| n.what()).collect();
             let msg = format!(
                 "This tool uses {}: {}. Cascade downloads it once into its own folder (%LOCALAPPDATA%\\Cascade\\Tools); nothing else on your PC changes, and you can delete that folder any time.",
-                names.join(" and "),
+                match names.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                    _ => names.concat(),
+                },
                 what.join("; ")
             );
             let lines = (p.measure(&msg, &f.body) / (cw - 24.0)).ceil().max(1.0) + 1.0;

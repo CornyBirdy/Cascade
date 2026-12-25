@@ -18,6 +18,7 @@ pub mod audio;
 pub mod debloat;
 pub mod defaults;
 pub mod display;
+pub mod extra;
 pub mod gaming;
 pub mod input;
 pub mod look;
@@ -28,6 +29,8 @@ pub mod power;
 pub mod quick;
 pub mod quiet;
 pub mod system;
+pub mod touchpad;
+pub mod update;
 
 /// The pages' own modules, each answering for its own keys (`None`: not
 /// one of mine). Asked before the rows handled here.
@@ -41,6 +44,9 @@ macro_rules! each_page {
             .or_else(|| power::$f($($a),*))
             .or_else(|| system::$f($($a),*))
             .or_else(|| debloat::$f($($a),*))
+            .or_else(|| touchpad::$f($($a),*))
+            .or_else(|| update::$f($($a),*))
+            .or_else(|| extra::$f($($a),*))
     };
 }
 
@@ -104,6 +110,28 @@ pub(crate) fn set_reg_dword(root: HKEY, key: &str, value: &str, v: u32) -> bool 
             4,
         ) == ERROR_SUCCESS
     }
+}
+
+/// A list of strings (REG_MULTI_SZ), empty if there's none.
+pub(crate) fn reg_multi(root: HKEY, key: &str, value: &str) -> Vec<String> {
+    let mut buf = vec![0u16; 4096];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            root,
+            &HSTRING::from(key),
+            &HSTRING::from(value),
+            RRF_RT_REG_MULTI_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut size),
+        )
+    } == ERROR_SUCCESS;
+    if !ok {
+        return Vec::new();
+    }
+    let n = (size as usize / 2).min(buf.len());
+    String::from_utf16_lossy(&buf[..n]).split('\0').filter(|s| !s.is_empty()).map(str::to_string).collect()
 }
 
 /// Deletes a value (Windows then uses its default).
@@ -290,6 +318,24 @@ pub(crate) fn pick(owner: HWND, options: &[String], current: Option<usize>) -> O
 /// Asks a yes/no question; true for yes.
 pub(crate) fn confirm(owner: HWND, text: &str) -> bool {
     unsafe { MessageBoxW(Some(owner), &HSTRING::from(text), w!("Cascade"), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+/// Answers "no" to a `confirm` question that `owner` is showing, if one is up
+/// (it waits on its own until answered, and everything behind it stands still
+/// meanwhile): Win pressed to close Start mustn't leave the question, and Start
+/// behind it, stuck on screen.
+pub(crate) fn dismiss_question(owner: HWND) {
+    unsafe {
+        let Ok(b) = GetWindow(owner, GW_ENABLEDPOPUP) else { return };
+        if b.is_invalid() || b == owner {
+            return;
+        }
+        let mut class = [0u16; 16];
+        let n = GetClassNameW(b, &mut class) as usize;
+        if String::from_utf16_lossy(&class[..n]) == "#32770" {
+            let _ = PostMessageW(Some(b), WM_COMMAND, WPARAM(IDNO.0 as usize), LPARAM(0));
+        }
+    }
 }
 
 /// A message box, from any thread.
@@ -522,6 +568,7 @@ pub fn set_dnd(on: bool) {
 pub fn start() {
     quiet::start();
     night::start();
+    crate::gestures::start();
 }
 
 /// Puts back what Cascade changed for as long as it runs (night light's tint).
@@ -545,7 +592,13 @@ pub fn page_for(uri: &str) -> Option<usize> {
         tree::PROXY
     } else if has(&["network", "datausage"]) {
         tree::NETWORK
-    } else if has(&["mousetouchpad", "devices-touchpad"]) {
+    } else if has(&["devices-touchpad"]) {
+        tree::TOUCHPAD
+    } else if has(&["pen"]) {
+        tree::PEN
+    } else if has(&["usb"]) {
+        tree::USB
+    } else if has(&["mousetouchpad"]) {
         tree::MOUSE
     } else if has(&["bluetooth", "connecteddevices", "printers"]) {
         tree::BLUETOOTH
@@ -573,6 +626,8 @@ pub fn page_for(uri: &str) -> Option<usize> {
         tree::ACCESS
     } else if has(&["notifications", "quiethours", "focus"]) {
         tree::NOTIFICATIONS
+    } else if has(&["search-permissions", "privacy-search", "cortana-windowssearch"]) {
+        tree::SEARCH_PERM
     } else if has(&["privacy"]) {
         tree::PRIVACY
     } else if has(&["storagesense"]) {
@@ -580,7 +635,7 @@ pub fn page_for(uri: &str) -> Option<usize> {
     } else if has(&["multitasking", "clipboard"]) {
         tree::MULTITASK
     } else if has(&["windowsupdate"]) {
-        tree::UPDATES
+        tree::WINUPDATE
     } else if has(&["recovery", "remotedesktop"]) {
         tree::ADVANCED
     } else if has(&["about", "otherusers", "yourinfo", "signinoptions"]) {

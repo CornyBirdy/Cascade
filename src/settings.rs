@@ -34,6 +34,7 @@ pub mod tree;
 mod board;
 mod changelog;
 mod packages;
+mod winrows;
 
 use packages::PkgPart;
 
@@ -415,6 +416,30 @@ fn aliases(key: &str) -> &'static str {
         "win_file_ext" | "win_hidden" | "win_full_path" | "win_compact_view" | "win_recent_items" => {
             "file explorer folder options"
         }
+        k if k.starts_with("win_gesture") => "touchpad trackpad gestures swipe three four fingers tap task view desktops",
+        k if k.starts_with("win_tp_") => "touchpad trackpad laptop tap click scroll zoom pinch gestures",
+        k if k.starts_with("win_wu_") || k == "win_update" => "windows update pause active hours restart patch",
+        "win_brightness" => "screen brightness dim monitor backlight",
+        "win_app_notifs" => "notifications per app turn off toasts",
+        "win_sense_when" | "win_sense_bin" | "win_sense_downloads" => "storage sense clean recycle bin downloads temporary files",
+        "win_dev_mode" | "win_sudo" | "win_terminal" | "win_ps_scripts" | "win_long_paths" => {
+            "for developers developer mode sudo terminal powershell execution policy long paths"
+        }
+        "win_hand" | "win_pen_effects" | "win_pen_cursor" => "pen windows ink stylus handedness left right",
+        "win_usb_errors" | "win_usb_weak" => "usb notifications charging",
+        "win_net_profile" | "win_net_discovery" | "win_net_files" => {
+            "network profile public private discovery file printer sharing advanced sharing settings"
+        }
+        "win_region" | "win_format" => "country region locale regional format language",
+        "win_dst" => "daylight saving summer time",
+        "win_type_suggest" | "win_type_multi" | "win_type_autocorrect" | "win_type_spelling" | "win_type_insights" => {
+            "typing text suggestions autocorrect spelling keyboard"
+        }
+        "win_sound_flash" => "hearing deaf visual notifications sound sentry flash",
+        "win_mouse_keys" => "mouse keys number pad numpad",
+        "win_dynamic_lock" | "win_restart_apps" => "sign-in options lock phone bluetooth",
+        "win_search_history" | "win_search_msa" | "win_search_aad" => "search permissions history cloud bing",
+        "win_bitlocker" => "bitlocker encryption",
         _ => "",
     }
 }
@@ -627,6 +652,8 @@ enum Ctl {
     /// A pad to try the pen on.
     PenPad,
     Note,
+    /// The maker's mark: small and grey, opens their page.
+    Maker,
     /// A group title with no control.
     Heading,
     /// A choice made from drawn pictures (see `library::Picker`).
@@ -693,7 +720,7 @@ fn row_h(r: &Row) -> f32 {
         Ctl::Arrange => BOARD_HEAD + ARRANGE_H + 16.0,
         Ctl::PenCurve => BOARD_HEAD + CURVE_H + 16.0,
         Ctl::PenPad => BOARD_HEAD + PAD_H + 16.0,
-        Ctl::Note => ROW_H,
+        Ctl::Note | Ctl::Maker => ROW_H,
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
@@ -1745,7 +1772,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "Seconds between readings (only while one is on screen).",
                 slider(1.0, 10.0, 1.0, Unit::Seconds),
             ),
-            heading("h_gpu", "Graphics cards (NVIDIA)"),
+            heading("h_gpu", "Graphics cards"),
             row(
                 "gpu_cards",
                 "Cards",
@@ -1787,7 +1814,8 @@ fn rows(section: usize) -> Vec<Row> {
             ),
         ],
         7 => vec![],
-        8 => vec![],
+        // Windows' settings added since (see `winrows`).
+        8 => winrows::rows(),
         9 => vec![],
         // The pages people go to most come first; the looks follow in one
         // slim row (on Home, see `compact_looks`), not two rows of big cards.
@@ -2442,7 +2470,7 @@ fn rows(section: usize) -> Vec<Row> {
         ],
         page::SYSTEM => vec![
             heading("h_about", "About"),
-            row("about", "Cascade", "A tiny native notch, taskbar and Start menu for Windows.", Note),
+            row("about", "Cascade", "A tiny native notch, taskbar and Start menu for Windows.", Maker),
             row("win_about", "This PC", "Its name, Windows and hardware.", Note),
             row("resources", "Cascade's resource use", "", Note),
             heading("h_cascade_files", "Cascade's files"),
@@ -4587,6 +4615,7 @@ impl Settings {
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
             }
             Ctl::Button(_) => (x1 - 130.0, y + (h - 32.0) / 2.0, 130.0, 32.0),
+            Ctl::Maker => (x1 - 104.0, y + (h - 24.0) / 2.0, 104.0, 24.0),
             Ctl::Pick => (x1 - 260.0, y + (h - 32.0) / 2.0, 260.0, 32.0),
             // The samples, under the title.
             Ctl::Gallery => (
@@ -5088,6 +5117,7 @@ impl Settings {
                         Some(done) => done,
                         None => Some(Change::Action(r.key)),
                     },
+                    Ctl::Maker => Some(Change::Action("maker")),
                     Ctl::More => {
                         self.fold(get);
                         None
@@ -5519,23 +5549,18 @@ impl Settings {
                 };
                 let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
                 let ty = cy + ch / 2.0;
-                let knob = 7.5 + 1.5 * self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
-                p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
-                p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
+                let held = self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
                 if r.key == "ducker_threshold" {
-                    // The trigger app's level now, on the same scale, under the
-                    // track: it turns the accent colour once it's past the cutoff.
-                    let (my, mh) = (ty + 11.0, 5.0);
-                    p.rrect(cx, my, cwid, mh, 2.5, Color::white(0.07));
-                    if let Some(db) = self.duck_db {
-                        let l = ((db - min) / (max - min)).clamp(0.0, 1.0);
-                        if l > 0.0 {
-                            let col = if db > v { theme::accent() } else { Color::white(0.45) };
-                            p.rrect(cx, my, (cwid * l).max(mh), mh, 2.5, col);
-                        }
-                    }
+                    // Discord's input sensitivity: the trigger app's level now
+                    // runs along the slider's own track, on the same scale.
+                    let level = self.duck_db.map_or(0.0, |db| (db - min) / (max - min));
+                    p.level_track(cx, ty, cwid, t, level, 1.0);
+                    p.level_knob(cx + cwid * t, ty, 8.0, held, 1.0);
+                } else {
+                    p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
+                    p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
+                    p.circle(cx + cwid * t, ty, 7.5 + 1.5 * held, Color::white(1.0));
                 }
-                p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
             Ctl::Text { .. } => {
@@ -5570,6 +5595,11 @@ impl Settings {
                 p.rrect(cx, cy, cwid, ch, 5.0, Color::white(fill));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
                 p.text(label, &f.body, cx, cy, cwid, ch, Align::Center, Color::white(if held { 0.75 } else { 0.95 }));
+            }
+            Ctl::Maker => {
+                let c = Color::white(0.45 + 0.35 * self.glow(Hit::Row(i)));
+                crate::maker::draw(p, cx, cy + (ch - crate::maker::height(20.0)) / 2.0, 20.0, c);
+                p.text("by CornyBirdy", &f.small, cx + 24.0, cy, cwid - 24.0, ch, Align::Right, c);
             }
             Ctl::Pick => {
                 // As Windows' drop-down boxes.
