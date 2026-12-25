@@ -25,10 +25,10 @@
 
 use std::collections::HashMap;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// A line on a card.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Row {
     #[serde(default)]
     pub text: String,
@@ -50,7 +50,7 @@ pub struct Row {
 }
 
 /// What a package's card shows.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct Card {
     /// Over the card (else the widget's name from the manifest).
     #[serde(default)]

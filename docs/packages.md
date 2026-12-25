@@ -92,6 +92,45 @@ are ignored.
 
 When you're off, you're not running: no process, thread, timer or hotkey.
 
+### Sharing: Cascade somewhere else
+
+A package that shows Cascade somewhere else (Desk dashboard shows it on a
+phone beside the PC) can ask for more in `host.events`. Each event lets it
+hear some lines and send others; Cascade ignores the rest. Settings >
+Packages says on each card what its package can see.
+
+| Event | Cascade to you | You to Cascade |
+| --- | --- | --- |
+| `power` | `power <what>`: `sleep`, `wake`, `shutdown`, `lock`, `unlock`, `display-off`, `display-on` | `power done` once you've acted on `sleep` or `shutdown` (Cascade waits up to 2 seconds for it, then Windows goes on) |
+| `media` | `media <json>` on each change (`{}`: nothing playing), and before it `art <key>\t<w>\t<h>\t<base64>` once per album art (straight RGBA) | `media play-pause`, `next`, `previous`, `source` |
+| `stats` | `stats <json>` each second, only while you're `showing` | `showing on` / `showing off` |
+| `weather` | `weather <json>`, each new reading (every 30 minutes) | |
+| `cards` | `cards-list <json>` (other packages' widgets, at the start and when packages change), `card-of <pkg>.<widget>\t<json>` (a card you watch, now and on each change) | `watch <pkg>.<widget>,…`, `press <pkg>.<widget>\t<action>` (a row's action on a watched card, as if clicked in the panel; only actions that card offers), `showing on` / `showing off` |
+
+`showing` is the debloated promise again: while you say your own screen is
+on show, Cascade reads stats each second and tells the packages whose cards
+you watch that their widgets are on an open panel, so they read them. Say
+`showing off` when nobody can see it (Desk dashboard does when its page
+goes hidden, the phone's screen off) and it all stops.
+
+The JSON, field by field:
+
+```json
+media:   { "title": "Midnight City", "artist": "M83", "playing": true, "position": 83.2, "duration": 243.0,
+           "source": "Spotify.exe", "phone": false, "sources": 1, "art": "9f3c…" }
+stats:   { "cpu": 21.5, "ram": 46.2, "ram_used": 14.8, "ram_total": 32.0, "gpu": 12.0, "disk": 3.0,
+           "down": 1200000, "up": 80000,
+           "gpus": [{ "name": "RTX 5070 Ti", "load": 40.0, "temp": 61.0, "mem_used": 6.2, "mem_total": 16.0, "power": 180.0, "fan": 40 }] }
+weather: { "temp": 27.4, "high": 31, "low": 19, "code": 2, "describe": "Partly cloudy", "day": true, "place": "Melbourne",
+           "unit": "C", "days": [{ "weekday": 4, "high": 31, "low": 19, "code": 2 }] }
+cards-list: [{ "id": "discord.voice", "name": "Discord call", "icon": "E8BD", "description": "…", "package": "Discord" }]
+```
+
+`code` is Open-Meteo's weather code; `weekday` 0 is Monday. cascade-kit
+reads all of these (`Said::Power`, `Said::Media`, `Said::Art`, …) and has
+`kit::showing`, `kit::watch`, `kit::press`, `kit::media` and
+`kit::power_done`.
+
 ### A minimal host package
 
 ```rust
@@ -214,6 +253,19 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
+| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB with USB debugging on; adb comes from Google the first time) |
+
+Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
+and passes it to the phone over USB with `adb reverse`; the phone opens it
+in its browser. It talks to adb's server in its own protocol (no adb.exe
+per command), turns the phone's screen on and off with `power` lines
+(`input keyevent 224` / `223`, `svc power stayon usb` so it doesn't time
+out), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
+memory, network, weather, other packages' cards) is changed at
+`http://localhost:8777/?edit` and kept in
+`%APPDATA%\Cascade\desk-dashboard\layout.json`. The CPU's temperature
+comes from LibreHardwareMonitor's web server when that's turned on, as
+Windows gives it to no program.
 
 Discord's friends card needs the `relationships.read` scope, which Discord
 may only grant to apps it has approved; the call card works for an app's

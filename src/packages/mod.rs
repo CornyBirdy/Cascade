@@ -30,6 +30,7 @@ pub mod dev;
 pub mod host;
 pub mod install;
 pub mod options;
+pub mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

@@ -94,7 +94,10 @@ Other fields:
   E7FC (game), E895 (sync), E72C (refresh), E7E7 (light).
 - `min_cascade`: the lowest Cascade build it needs; 0 means any.
 - `host.args`: arguments Cascade starts the exe with in the background.
-  `host.events`: only `"foreground"` exists.
+  `host.events`: `"foreground"`, plus what a package that shows Cascade
+  somewhere else needs: `"power"`, `"media"`, `"stats"`, `"weather"`,
+  `"cards"` (see "Sharing" below). Ask only for what it uses: the Packages
+  page shows what each package can see.
 - Widget `min`/`max`: the smallest and biggest the card can be, in cells
   [across, down], from [1, 1] up to [4, 9]. `"start": true` lets the card
   show in Start too; Start doesn't say when it's open, so such a card should
@@ -142,6 +145,23 @@ From Cascade (stdin):
 | `quit` | Stop now. After 5 seconds the package is ended |
 
 A closed stdin means Cascade went away: quit then too.
+
+**Sharing** (only for the events in `host.events`; JSON on one line):
+
+| Line | Meaning |
+| --- | --- |
+| `power <what>` | `sleep`, `wake`, `shutdown`, `lock`, `unlock`, `display-off`, `display-on`. After `sleep` or `shutdown`, act quickly and answer `power done` (Cascade waits up to 2 s) |
+| `media <json>` | What's playing: title, artist, playing, position, duration (seconds), source, phone, sources, art (`{}` when nothing) |
+| `art <key>\t<w>\t<h>\t<base64>` | The album art a `media` line's `art` names, straight RGBA. Sent once per picture, before that `media` line |
+| `stats <json>` | cpu, ram, ram_used, ram_total, gpu, disk, down, up (bytes/s), gpus [name, load, temp, mem_used, mem_total, power, fan]: each second while the package says `showing on` |
+| `weather <json>` | temp, high, low, code, describe, day, place, unit ("C"/"F"), days [weekday 0 = Monday, high, low, code] |
+| `cards-list <json>` | Other packages' widgets: [{id: "<pkg>.<widget>", name, icon, description, package}] |
+| `card-of <pkg>.<widget>\t<json>` | A card the package `watch`es, as its package last sent it |
+
+And to Cascade: `showing on` / `showing off` (its own screen is on show:
+stats are read and watched cards are read as if the panel were open, only
+then), `watch <pkg>.<widget>,…`, `press <pkg>.<widget>\t<action>` (a row's
+button on a watched card), `media play-pause|next|previous|source`.
 
 **The debloated promise:** go online only while the panel is open, and only
 for the widgets on it. Something that happens by itself (a message, a timer

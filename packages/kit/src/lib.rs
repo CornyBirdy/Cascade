@@ -189,6 +189,27 @@ pub enum Said {
     /// A window came to the front: its process id and exe path (only with
     /// `"events": ["foreground"]` in the manifest's `host`).
     Foreground(u32, String),
+    /// The PC's power (`"power"`): sleep, wake, shutdown, lock, unlock,
+    /// display-off, display-on. Answer `power_done()` after sleep or shutdown.
+    Power(String),
+    /// What's playing, as JSON (`"media"`; `{}` for nothing).
+    Media(String),
+    /// Album art named by a `Media`'s `art`: its key, width, height and
+    /// straight RGBA pixels, base64.
+    Art {
+        key: String,
+        w: u32,
+        h: u32,
+        rgba64: String,
+    },
+    /// The PC's stats, as JSON (`"stats"`, while you're `showing`).
+    Stats(String),
+    /// The weather, as JSON (`"weather"`).
+    Weather(String),
+    /// Other packages' widgets, as a JSON list (`"cards"`).
+    CardsList(String),
+    /// Another package's card you `watch`: `<pkg>.<widget>` and its JSON.
+    CardOf(String, String),
     Quit,
 }
 
@@ -222,7 +243,62 @@ pub fn parse(line: &str) -> Option<Said> {
         let (w, a) = rest.split_once('\t').unwrap_or((rest, ""));
         return Some(Said::Click(w.trim().to_string(), a.to_string()));
     }
+    if let Some(rest) = line.strip_prefix("power ") {
+        return Some(Said::Power(rest.trim().to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("media ") {
+        return Some(Said::Media(rest.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("art ") {
+        let mut p = rest.splitn(4, '\t');
+        let (key, w, h, data) = (p.next()?, p.next()?, p.next()?, p.next()?);
+        return Some(Said::Art {
+            key: key.to_string(),
+            w: w.parse().ok()?,
+            h: h.parse().ok()?,
+            rgba64: data.to_string(),
+        });
+    }
+    if let Some(rest) = line.strip_prefix("stats ") {
+        return Some(Said::Stats(rest.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("weather ") {
+        return Some(Said::Weather(rest.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("cards-list ") {
+        return Some(Said::CardsList(rest.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("card-of ") {
+        let (c, j) = rest.split_once('\t')?;
+        return Some(Said::CardOf(c.trim().to_string(), j.to_string()));
+    }
     None
+}
+
+/// Your own screen is on show now, or not (needs `"stats"` or `"cards"` in
+/// `host.events`): Cascade reads stats and the cards you `watch` only while it is.
+pub fn showing(on: bool) {
+    say(if on { "showing on" } else { "showing off" });
+}
+
+/// The other packages' cards you show (`<pkg>.<widget>`; needs `"cards"`).
+pub fn watch(cards: &[String]) {
+    say(&format!("watch {}", cards.join(",")));
+}
+
+/// Clicks a row's `action` on another package's card (needs `"cards"`).
+pub fn press(card: &str, action: &str) {
+    say(&format!("press {card}\t{}", action.replace(['\r', '\n'], " ")));
+}
+
+/// A media key: play-pause, next, previous or source (needs `"media"`).
+pub fn media(key: &str) {
+    say(&format!("media {key}"));
+}
+
+/// You've done what a `power sleep` or `power shutdown` needed.
+pub fn power_done() {
+    say("power done");
 }
 
 /// Cascade's lines, read on a thread of their own: a closed stdin (Cascade
@@ -303,7 +379,15 @@ pub fn run<S: Service>(mut s: S) {
                     force.push(w);
                 }
             }
-            Ok(Said::Foreground(..)) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Said::Foreground(..))
+            | Ok(Said::Power(_))
+            | Ok(Said::Media(_))
+            | Ok(Said::Art { .. })
+            | Ok(Said::Stats(_))
+            | Ok(Said::Weather(_))
+            | Ok(Said::CardsList(_))
+            | Ok(Said::CardOf(..))
+            | Err(RecvTimeoutError::Timeout) => {}
         }
         if opts_dirty {
             s.options_changed(&ctx);
@@ -347,6 +431,15 @@ mod tests {
         assert_eq!(parse("quit"), Some(Said::Quit));
         assert_eq!(parse("foreground 12\tC:\\x.exe"), Some(Said::Foreground(12, "C:\\x.exe".into())));
         assert_eq!(parse("hello"), None);
+        assert_eq!(parse("power sleep"), Some(Said::Power("sleep".into())));
+        assert_eq!(parse("media {\"title\":\"x\"}"), Some(Said::Media("{\"title\":\"x\"}".into())));
+        assert_eq!(
+            parse("art k1\t2\t3\tAAAA"),
+            Some(Said::Art { key: "k1".into(), w: 2, h: 3, rgba64: "AAAA".into() })
+        );
+        assert_eq!(parse("art k1\tx\t3\tAAAA"), None);
+        assert_eq!(parse("card-of discord.voice\t{}"), Some(Said::CardOf("discord.voice".into(), "{}".into())));
+        assert_eq!(parse("cards-list []"), Some(Said::CardsList("[]".into())));
     }
 
     #[test]

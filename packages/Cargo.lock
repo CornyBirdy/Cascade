@@ -100,6 +100,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "desk-dashboard"
+version = "1.0.0"
+dependencies = [
+ "cascade-kit",
+ "serde_json",
+]
+
+[[package]]
 name = "discord"
 version = "1.0.0"
 dependencies = [

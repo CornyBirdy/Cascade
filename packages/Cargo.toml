@@ -3,7 +3,7 @@
 # workspace of its own, so `cargo build` at the top builds only Cascade.
 [workspace]
 resolver = "2"
-members = ["manifest", "kit", "sdk", "github", "linear", "stripe", "shopify", "crypto", "stocks", "claude-code", "sticky-notes", "discord", "steam"]
+members = ["manifest", "kit", "sdk", "github", "linear", "stripe", "shopify", "crypto", "stocks", "claude-code", "sticky-notes", "discord", "steam", "desk-dashboard"]
 
 [workspace.package]
 edition = "2021"

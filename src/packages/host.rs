@@ -22,12 +22,22 @@
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
 //!
 //! Lines either side doesn't know are ignored, so more can be added later.
+//!
+//! A package can ask for more in `host.events`: what's playing, stats, the
+//! weather, power events and other packages' cards (see `share`).
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use super::share::{self, Ask, MediaKey};
 use super::Package;
+use crate::media::MediaInfo;
+use crate::sysmon::Readings;
+use crate::weather::Weather;
 
 /// What a host package said (posted to Cascade's window as `msg::PACKAGE_SAID`,
 /// boxed with the package's id).
@@ -43,8 +53,19 @@ pub enum Said {
         widget: String,
         card: Box<super::cards::Card>,
     },
+    /// It asked for something of Cascade's (see `share`), allowed by its `host.events`.
+    Ask(Ask),
     /// Its process ended (the run's number, see `Run::n`).
     Ended(u32),
+}
+
+/// What Cascade does about a package's `Ask` (`Hosts::ask`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Then {
+    Nothing,
+    Media(MediaKey),
+    /// A line to another package (a press on its card).
+    Tell(String, String),
 }
 
 /// One line of a host package's output.
@@ -66,7 +87,14 @@ struct Run {
     id: String,
     child: Child,
     input: ChildStdin,
-    foreground: bool,
+    /// What it asked to hear about (`host.events`).
+    events: Vec<String>,
+    /// Its own screen is on show (`showing on`), and the other packages'
+    /// cards it shows (`watch`).
+    showing: bool,
+    watch: Vec<String>,
+    /// Counts its `power done` lines (its reader thread adds to it).
+    power_done: Arc<AtomicU32>,
     /// Which start this is, so a late "ended" from an earlier one is ignored.
     n: u32,
     /// It has widgets, and what it was last told about the panel: its
@@ -76,6 +104,10 @@ struct Run {
 }
 
 impl Run {
+    fn has(&self, event: &str) -> bool {
+        self.events.iter().any(|e| e == event)
+    }
+
     fn say(&mut self, line: &str) {
         let _ = writeln!(self.input, "{line}");
         let _ = self.input.flush();
@@ -119,6 +151,11 @@ pub struct Hosts {
     /// The widgets panel: open, and the package cards on it ("<id>.<widget>").
     panel_open: bool,
     placed: Vec<String>,
+    /// The last `media`, `art` (its key and line) and `weather` lines, for
+    /// a package that starts later.
+    media: String,
+    art: Option<(String, String)>,
+    weather: Option<String>,
 }
 
 impl Hosts {
@@ -138,6 +175,7 @@ impl Hosts {
                 self.start(&p);
             }
         }
+        self.tell_cards_list();
         // Linked packages (Developer mode) restart when they're rebuilt.
         super::dev::watch();
     }
@@ -181,6 +219,9 @@ impl Hosts {
         let n = self.starts;
         let id = p.m.id.clone();
         let tag = id.clone();
+        let events = host.events.clone();
+        let power_done = Arc::new(AtomicU32::new(0));
+        let done = power_done.clone();
         crate::named("package reader", move || {
             for line in std::io::BufReader::new(output).lines() {
                 let Ok(line) = line else { break };
@@ -190,16 +231,71 @@ impl Hosts {
                     post(&tag, Said::Card { widget, card: Box::new(card) });
                 } else if let Some(s) = parse(&line) {
                     post(&tag, s);
+                } else if let Some(ask) = share::parse(&line).filter(|a| share::allowed(a, &events)) {
+                    // Counted here: Cascade may be waiting for it (`power`).
+                    if ask == Ask::PowerDone {
+                        done.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        post(&tag, Said::Ask(ask));
+                    }
                 }
             }
             post(&tag, Said::Ended(n));
         });
         crate::config::log(&format!("packages: started {id}"));
-        let foreground = host.events.iter().any(|e| e == "foreground");
-        let mut run = Run { id, child, input, foreground, n, widgets: !p.m.widgets.is_empty(), told: None };
+        let mut run = Run {
+            id,
+            child,
+            input,
+            events: host.events.clone(),
+            showing: false,
+            watch: Vec::new(),
+            power_done,
+            n,
+            widgets: !p.m.widgets.is_empty(),
+            told: None,
+        };
         run.send_options(p);
-        run.tell_panel(self.panel_open, &self.placed);
+        // What it asked to hear about, as it is now.
+        if run.has(share::CARDS) {
+            run.say(&format!("cards-list {}", share::cards_list(&run.id)));
+        }
+        if run.has(share::MEDIA) {
+            if let Some((_, line)) = &self.art {
+                run.say(line);
+            }
+            if !self.media.is_empty() {
+                run.say(&format!("media {}", self.media));
+            }
+        }
+        if let Some(w) = self.weather.as_ref().filter(|_| run.has(share::WEATHER)) {
+            run.say(&format!("weather {w}"));
+        }
         self.running.push(run);
+        self.retell();
+    }
+
+    /// The panel as each package should hear of it: open, or a package's
+    /// own screen showing cards it watches, and the cards on either.
+    fn retell(&mut self) {
+        let mut dash: Vec<String> = Vec::new();
+        for r in self.running.iter().filter(|r| r.showing && r.has(share::CARDS)) {
+            for c in &r.watch {
+                if !dash.contains(c) {
+                    dash.push(c.clone());
+                }
+            }
+        }
+        let open = self.panel_open || !dash.is_empty();
+        let mut placed = if self.panel_open { self.placed.clone() } else { Vec::new() };
+        for c in dash {
+            if !placed.contains(&c) {
+                placed.push(c);
+            }
+        }
+        for r in &mut self.running {
+            r.tell_panel(open, &placed);
+        }
     }
 
     /// The widgets panel opened or closed, or the package cards on it
@@ -207,8 +303,141 @@ impl Hosts {
     pub fn set_panel(&mut self, open: bool, placed: Vec<String>) {
         self.panel_open = open;
         self.placed = placed;
-        for r in &mut self.running {
-            r.tell_panel(open, &self.placed);
+        self.retell();
+    }
+
+    /// Packages changed: the ones that show other packages' cards hear the new list.
+    fn tell_cards_list(&mut self) {
+        for r in self.running.iter_mut().filter(|r| r.has(share::CARDS)) {
+            let line = format!("cards-list {}", share::cards_list(&r.id));
+            r.say(&line);
+        }
+    }
+
+    /// A package asked for something (see `share`): what Cascade does about it.
+    /// `store` holds every package card, for a `watch` (sent the ones it has
+    /// straight away) and a `press` (only an action the card offers).
+    pub fn ask(&mut self, id: &str, ask: Ask, store: &super::cards::Store) -> Then {
+        match ask {
+            Ask::Showing(on) => {
+                let Some(r) = self.running.iter_mut().find(|r| r.id == id) else { return Then::Nothing };
+                if r.showing != on {
+                    r.showing = on;
+                    crate::config::log(&format!("packages: {id} is {}showing", if on { "" } else { "not " }));
+                    self.retell();
+                }
+                Then::Nothing
+            }
+            Ask::Watch(list) => {
+                let Some(r) = self.running.iter_mut().find(|r| r.id == id) else { return Then::Nothing };
+                let list: Vec<String> = list.into_iter().filter(|c| !c.starts_with(&format!("{id}."))).collect();
+                let new: Vec<String> = list.iter().filter(|c| !r.watch.contains(c)).cloned().collect();
+                for c in &new {
+                    if let Some((p, w)) = c.split_once('.') {
+                        if let Some(card) = store.get(&(p.to_string(), w.to_string())) {
+                            if let Ok(json) = serde_json::to_string(card) {
+                                r.say(&format!("card-of {c}\t{json}"));
+                            }
+                        }
+                    }
+                }
+                r.watch = list;
+                self.retell();
+                Then::Nothing
+            }
+            Ask::Press(p, w, action) => {
+                let offered = store
+                    .get(&(p.clone(), w.clone()))
+                    .is_some_and(|c| c.rows.iter().any(|r| r.action == action));
+                if !offered || p == id {
+                    return Then::Nothing;
+                }
+                Then::Tell(p, format!("click {w}\t{action}"))
+            }
+            Ask::Media(key) => Then::Media(key),
+            Ask::PowerDone => Then::Nothing,
+        }
+    }
+
+    /// A package sent a card: the packages watching it hear it too.
+    pub fn card(&mut self, pkg: &str, widget: &str, card: &super::cards::Card) {
+        let key = format!("{pkg}.{widget}");
+        let mut json = None;
+        for r in self.running.iter_mut().filter(|r| r.has(share::CARDS) && r.watch.contains(&key)) {
+            let j = json.get_or_insert_with(|| serde_json::to_string(card).unwrap_or_default());
+            if !j.is_empty() {
+                let line = format!("card-of {key}\t{j}");
+                r.say(&line);
+            }
+        }
+    }
+
+    /// What's playing changed.
+    pub fn media(&mut self, m: Option<&MediaInfo>) {
+        let (json, key) = share::media_json(m);
+        let mut art_line = None;
+        if !key.is_empty() && self.art.as_ref().map(|a| &a.0) != Some(&key) {
+            if let Some(a) = m.and_then(|m| m.art.as_ref()) {
+                let line = share::art_line(&key, a.width, a.height, &a.pixels);
+                self.art = Some((key, line.clone()));
+                art_line = Some(line);
+            }
+        }
+        if json == self.media && art_line.is_none() {
+            return;
+        }
+        self.media = json;
+        let line = format!("media {}", self.media);
+        for r in self.running.iter_mut().filter(|r| r.has(share::MEDIA)) {
+            if let Some(a) = &art_line {
+                r.say(a);
+            }
+            r.say(&line);
+        }
+    }
+
+    /// Whether a package showing its screen wants stats (`arm_stats` reads them then).
+    pub fn wants_stats(&self) -> bool {
+        self.running.iter().any(|r| r.showing && r.has(share::STATS))
+    }
+
+    /// A stats reading.
+    pub fn stats(&mut self, readings: &Readings) {
+        if !self.wants_stats() {
+            return;
+        }
+        let line = format!("stats {}", share::stats_json(readings));
+        for r in self.running.iter_mut().filter(|r| r.showing && r.has(share::STATS)) {
+            r.say(&line);
+        }
+    }
+
+    /// A new weather reading.
+    pub fn weather(&mut self, w: &Weather) {
+        let json = share::weather_json(w);
+        if self.weather.as_ref() == Some(&json) {
+            return;
+        }
+        let line = format!("weather {json}");
+        self.weather = Some(json);
+        for r in self.running.iter_mut().filter(|r| r.has(share::WEATHER)) {
+            r.say(&line);
+        }
+    }
+
+    /// The PC is going to sleep, waking, shutting down, locking and so on
+    /// (see `share`). With `wait`, Cascade waits (up to then) for each
+    /// package told to say `power done`: the PC goes on regardless.
+    pub fn power(&mut self, what: &str, wait: Option<Duration>) {
+        let mut waiting: Vec<(Arc<AtomicU32>, u32)> = Vec::new();
+        for r in self.running.iter_mut().filter(|r| r.has(share::POWER)) {
+            waiting.push((r.power_done.clone(), r.power_done.load(Ordering::Acquire)));
+            r.say(&format!("power {what}"));
+        }
+        let Some(wait) = wait.filter(|_| !waiting.is_empty()) else { return };
+        let until = Instant::now() + wait;
+        while Instant::now() < until && waiting.iter().any(|(c, was)| c.load(Ordering::Acquire) == *was) {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -235,6 +464,9 @@ impl Hosts {
     fn stop(&mut self, id: &str) {
         let Some(i) = self.running.iter().position(|r| r.id == id) else { return };
         let mut r = self.running.remove(i);
+        if r.showing {
+            self.retell();
+        }
         let _ = writeln!(r.input, "quit");
         let _ = r.input.flush();
         drop(r.input);
@@ -264,16 +496,19 @@ impl Hosts {
             let mut r = self.running.remove(i);
             let _ = r.child.wait();
             crate::config::log(&format!("packages: {id} stopped"));
+            if r.showing {
+                self.retell();
+            }
         }
     }
 
     /// A window came to the front: told to the packages that asked.
     pub fn on_foreground(&mut self, pid: u32) {
-        if !self.running.iter().any(|r| r.foreground) {
+        if !self.running.iter().any(|r| r.has("foreground")) {
             return;
         }
         let path = crate::dock::process_path(pid).unwrap_or_default();
-        for r in self.running.iter_mut().filter(|r| r.foreground) {
+        for r in self.running.iter_mut().filter(|r| r.has("foreground")) {
             r.say(&format!("foreground {pid}\t{path}"));
         }
     }
