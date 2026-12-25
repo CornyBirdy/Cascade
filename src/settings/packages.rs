@@ -13,6 +13,12 @@
 //! switch for it is the same switch. Off, a package is as good as
 //! uninstalled: its page in Apps & gaming goes, Start stops listing it,
 //! and only this page can turn it back on (see `packages`).
+//!
+//! At the bottom, "Make your own packages": Copy AI prompt (the SDK's
+//! prompt, docs/sdk-prompt.md, for any AI chat), the SDK guide, and the
+//! Developer mode switch, which adds Load a folder… (see `packages::dev`).
+//! A loaded package's card has Reload and Unload instead of Update and
+//! Remove: its folder is the developer's and is never deleted.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -44,7 +50,20 @@ pub(super) enum PkgPart {
     Remove(usize),
     /// Install one of Cascade's own packages (by its place in `catalog::all`).
     Get(usize),
+    /// Make your own: the Developer mode switch, Copy AI prompt, the guide,
+    /// Load a folder…, and a loaded package's Reload and Unload.
+    DevSwitch,
+    CopyPrompt,
+    Guide,
+    LoadFolder,
+    Reload(usize),
+    Unload(usize),
 }
+
+/// The prompt that teaches an AI chat to make a package (cascade-pkg prompt prints the same).
+const PROMPT: &str = include_str!("../../docs/sdk-prompt.md");
+/// The SDK's guide.
+const GUIDE: &str = "https://github.com/CornyBirdy/Cascade/blob/beta/docs/sdk.md";
 
 /// A part of the page, top to bottom.
 #[derive(Clone, Copy, PartialEq)]
@@ -59,6 +78,11 @@ enum Block {
     /// (by its place in `catalog::all`).
     More,
     Offer(usize),
+    /// "Make your own", its card (AI prompt, guide, Developer mode), and
+    /// Load a folder… while Developer mode is on.
+    MakeLabel,
+    Make,
+    Load,
 }
 
 impl Block {
@@ -70,6 +94,9 @@ impl Block {
             Block::Card(_) => 84.0,
             Block::More => 36.0,
             Block::Offer(_) => 72.0,
+            Block::MakeLabel => 36.0,
+            Block::Make => 84.0,
+            Block::Load => 72.0,
         }
     }
 }
@@ -90,6 +117,8 @@ const CONFIRM_S: u64 = 4;
 /// What a job on the thread came back with.
 enum Done {
     Installed(Box<Result<packages::Manifest, String>>),
+    /// A folder loaded in Developer mode.
+    Loaded(Box<Result<packages::Manifest, String>>),
     Removed(String, Result<(), String>),
     /// Nothing to do (a file box closed without a file).
     Nothing,
@@ -148,7 +177,7 @@ impl Settings {
             ui.looked = true;
             let with_source: Vec<Package> = packages::all()
                 .into_iter()
-                .filter(|p| p.m.source.as_ref().is_some_and(|s| !s.github.is_empty()))
+                .filter(|p| p.dev.is_none() && p.m.source.as_ref().is_some_and(|s| !s.github.is_empty()))
                 .collect();
             if !with_source.is_empty() {
                 let found = ui.updates.clone();
@@ -173,6 +202,10 @@ impl Settings {
     }
 
     fn pkg_update(&self, id: &str) -> Option<String> {
+        // A developer's copy is updated by building it.
+        if packages::get(id).is_some_and(|p| p.dev.is_some()) {
+            return None;
+        }
         // One of Cascade's own, older than the one beside this build.
         if let (Some(c), Some(p)) = (packages::catalog::get(id), packages::get(id)) {
             if !p.bundled() && packages::newer(&c.version, &p.m.version) {
@@ -197,6 +230,10 @@ impl Settings {
         if !offers.is_empty() {
             out.push(Block::More);
             out.extend(offers.into_iter().map(Block::Offer));
+        }
+        out.extend([Block::MakeLabel, Block::Make]);
+        if packages::dev::on() {
+            out.push(Block::Load);
         }
         out
     }
@@ -257,7 +294,12 @@ impl Settings {
                     out.push((part, (rx, by, bw, 32.0), label.to_string()));
                     rx -= 8.0;
                 };
-                if !p.bundled() {
+                if p.dev.is_some() {
+                    add(PkgPart::Unload(k), "Unload", 92.0);
+                    if on && p.m.host.is_some() {
+                        add(PkgPart::Reload(k), "Reload", 92.0);
+                    }
+                } else if !p.bundled() {
                     let armed = self
                         .pkg
                         .borrow()
@@ -283,6 +325,19 @@ impl Settings {
                 let by = y + (h - 32.0) / 2.0;
                 vec![(PkgPart::Get(k), (x + w - 16.0 - 96.0, by, 96.0, 32.0), "Install".into())]
             }
+            Block::Make => {
+                // Right to left from the Developer mode switch.
+                let by = y + (h - 32.0) / 2.0;
+                let gx = x + w - 16.0 - 40.0 - 20.0 - 80.0;
+                vec![
+                    (PkgPart::Guide, (gx, by, 80.0, 32.0), "Guide".into()),
+                    (PkgPart::CopyPrompt, (gx - 8.0 - 140.0, by, 140.0, 32.0), "Copy AI prompt".into()),
+                ]
+            }
+            Block::Load => {
+                let by = y + (h - 32.0) / 2.0;
+                vec![(PkgPart::LoadFolder, (x + w - 16.0 - 136.0, by, 136.0, 32.0), "Load a folder\u{2026}".into())]
+            }
             _ => Vec::new(),
         }
     }
@@ -296,6 +351,13 @@ impl Settings {
     fn pkg_state(&self, p: &Package) -> (String, bool) {
         if !p.fits() {
             return (format!("Needs Cascade build {} or later", p.m.min_cascade), true);
+        }
+        if let (Some(link), false) = (&p.dev, p.usable()) {
+            return (format!("No build of {} in {} yet: build it (cargo build)", p.m.entry, link.dir), true);
+        }
+        if let Some(link) = &p.dev {
+            let again = if p.m.host.is_some() { " \u{b7} restarts when you rebuild it" } else { "" };
+            return (format!("Developer copy {} from {}{again}", p.m.version, link.dir), false);
         }
         if !p.bundled() && !p.usable() {
             return (format!("{} is missing: install it again", p.m.entry), true);
@@ -338,7 +400,7 @@ impl Settings {
         };
         for b in self.pkg_blocks() {
             let h = b.h();
-            if matches!(b, Block::Install | Block::Card(_) | Block::Offer(_)) {
+            if matches!(b, Block::Install | Block::Card(_) | Block::Offer(_) | Block::Make | Block::Load) {
                 self.card(p, x, y, w, h, 6.0, 0.0);
                 if !theme::layers() {
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
@@ -387,6 +449,62 @@ impl Settings {
                 }
                 Block::More => {
                     p.text("Get more packages", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                Block::MakeLabel => {
+                    p.text("Make your own", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                Block::Make => {
+                    let dev = packages::dev::on();
+                    p.circle(x + 30.0, y + h / 2.0, 18.0, Color::white(0.06));
+                    crate::ui::fluent(p, f, 0xE943, x + 30.0, y + h / 2.0, 16.0, if dev { accent } else { dim }, || {});
+                    let left = self
+                        .pkg_buttons(b, &pkgs, x, y, w, get)
+                        .iter()
+                        .map(|(_, (bx, ..), _)| *bx)
+                        .fold(x + w - 16.0 - 40.0 - 20.0, f32::min);
+                    let tw = (left - 12.0 - (x + 56.0)).max(40.0);
+                    p.text("Make your own packages", &f.body, x + 56.0, y + 12.0, tw, 20.0, Align::Left, white);
+                    p.text(
+                        "Copy the AI prompt into any AI chat and say what you want, or build one with the SDK.",
+                        &f.small,
+                        x + 56.0,
+                        y + 33.0,
+                        tw,
+                        18.0,
+                        Align::Left,
+                        dim,
+                    );
+                    let mode = if dev {
+                        "Developer mode is on"
+                    } else {
+                        "Developer mode: load packages from your own folders"
+                    };
+                    p.text(mode, &f.small, x + 56.0, y + 53.0, tw, 18.0, Align::Left, Color::white(0.45));
+                    let (sx, sy, ..) = Self::pkg_switch(x, y, w);
+                    let tt = {
+                        let mut knobs = self.knobs.borrow_mut();
+                        let e = knobs.entry("packages_dev").or_insert((dev as u8 as f32, dev as u8 as f32));
+                        e.1 = dev as u8 as f32;
+                        ease(e.0)
+                    };
+                    let hit = Hit::Pkg(i, PkgPart::DevSwitch);
+                    let held = self.fade("packages_dev", FADE_KNOB, self.pressed == Some(hit));
+                    draw_switch(p, sx, sy, tt, self.glow(hit), held);
+                }
+                Block::Load => {
+                    crate::ui::fluent(p, f, 0xE8B7, x + 30.0, y + h / 2.0, 16.0, white, || {});
+                    let tw = (w - 16.0 - 136.0 - 12.0 - 56.0).max(40.0);
+                    p.text("Load a package's folder", &f.body, x + 56.0, y + 14.0, tw, 20.0, Align::Left, white);
+                    p.text(
+                        "Runs it from where you build it, with no zip, and restarts it each time you rebuild it.",
+                        &f.small,
+                        x + 56.0,
+                        y + 37.0,
+                        tw,
+                        18.0,
+                        Align::Left,
+                        dim,
+                    );
                 }
                 Block::Offer(k) => {
                     let Some(m) = packages::catalog::all().into_iter().nth(k) else { continue };
@@ -457,7 +575,7 @@ impl Settings {
                 let held = self.pressed == Some(hit);
                 let lit = self.glow(hit);
                 let primary = match part {
-                    PkgPart::Install | PkgPart::Get(_) => !busy,
+                    PkgPart::Install | PkgPart::Get(_) | PkgPart::LoadFolder => !busy,
                     PkgPart::Update(_) => true,
                     PkgPart::Remove(_) => label.ends_with('?'),
                     _ => false,
@@ -497,10 +615,15 @@ impl Settings {
                     return Some(Hit::Pkg(i, part));
                 }
             }
-            if let Block::Card(k) = b {
+            let switch = match b {
+                Block::Card(k) => Some(PkgPart::Switch(k)),
+                Block::Make => Some(PkgPart::DevSwitch),
+                _ => None,
+            };
+            if let Some(part) = switch {
                 let (sx, sy, sw, sh) = Self::pkg_switch(area.0, y, area.2);
                 if inside((sx - 6.0, sy - 8.0, sw + 12.0, sh + 16.0)) {
-                    return Some(Hit::Pkg(i, PkgPart::Switch(k)));
+                    return Some(Hit::Pkg(i, part));
                 }
             }
             y += b.h() + GAP;
@@ -621,6 +744,54 @@ impl Settings {
                     Done::Installed(Box::new(install::update(&pk, progress)))
                 });
             }
+            PkgPart::DevSwitch => {
+                let on = !packages::dev::on();
+                packages::dev::set_on(on);
+                packages::changed();
+                self.pkg.borrow_mut().list = None;
+                self.pkg_say(
+                    if on {
+                        "Developer mode is on: Load a folder\u{2026} runs a package straight from where you build it."
+                            .into()
+                    } else {
+                        "Developer mode is off: packages loaded from folders don't run until it's on again.".into()
+                    },
+                    false,
+                );
+            }
+            PkgPart::CopyPrompt => {
+                crate::shell::copy_text(PROMPT);
+                self.pkg_say(
+                    "Copied the AI prompt. Paste it into any AI chat (Claude, ChatGPT, \u{2026}) and say what the package should do."
+                        .into(),
+                    false,
+                );
+            }
+            PkgPart::Guide => crate::shell::open(GUIDE),
+            PkgPart::LoadFolder => self.pkg_job("Loading a folder\u{2026}", |_| {
+                let _ = unsafe {
+                    windows::Win32::System::Com::CoInitializeEx(
+                        None,
+                        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                    )
+                };
+                match crate::shell::choose_folder("Load a package's folder") {
+                    Some(dir) => Done::Loaded(Box::new(packages::dev::load(&dir))),
+                    None => Done::Nothing,
+                }
+            }),
+            PkgPart::Reload(k) => {
+                let pk = pick(k)?;
+                packages::dev::reload(Some(&pk));
+                self.pkg_say(format!("Restarting {} from its newest build.", pk.m.name), false);
+            }
+            PkgPart::Unload(k) => {
+                let pk = pick(k)?;
+                packages::dev::unload(&pk);
+                packages::changed();
+                self.pkg.borrow_mut().list = None;
+                self.pkg_say(format!("{} is unloaded. Its folder is left as it is.", pk.m.name), false);
+            }
             PkgPart::Remove(k) => {
                 let pk = pick(k)?;
                 let armed = self
@@ -654,6 +825,18 @@ impl Settings {
         };
         let Some(done) = done else { return };
         let (status, installed) = match done {
+            Done::Loaded(r) => match *r {
+                Ok(m) => {
+                    self.pkg.borrow_mut().lit = Some((m.id.clone(), Instant::now()));
+                    packages::reload();
+                    if let Some(p) = packages::get(&m.id).filter(packages::options::needs_setup) {
+                        packages::open_settings(&p.m.id);
+                    }
+                    let again = if m.host.is_some() { " It restarts each time you rebuild it." } else { "" };
+                    (Some((format!("{} is loaded from its folder.{again}", m.name), false)), false)
+                }
+                Err(e) => (Some((e, true)), false),
+            },
             Done::Installed(r) => match *r {
                 Ok(m) => {
                     self.pkg.borrow_mut().lit = Some((m.id.clone(), Instant::now()));

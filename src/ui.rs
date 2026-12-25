@@ -1157,6 +1157,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| a.hosts.resend_options());
             return LRESULT(0);
         }
+        msg::PACKAGES if wp.0 == crate::packages::dev::RELOAD => {
+            let n = lp.0.max(0) as usize;
+            with_app(move |a| a.on_dev_reload(n));
+            return LRESULT(0);
+        }
         msg::PACKAGES => {
             let let_go = wp.0 == crate::packages::install::LET_GO;
             with_app(move |a| a.on_packages(let_go));
@@ -3944,6 +3949,28 @@ impl App {
         self.launcher.set_cards(&self.pkg_cards);
         self.hosts.set_panel(self.widgets.open, widgets::Widgets::package_cards_in(&self.cfg.widgets_panel));
         self.hosts.sync();
+    }
+
+    /// Linked packages (Developer mode) to start again from their newest
+    /// build: package `n - 1` of `packages::all()`, or all of them for 0.
+    fn on_dev_reload(&mut self, n: usize) {
+        crate::packages::reload();
+        let list = crate::packages::all();
+        let ids: Vec<(String, String)> = list
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| p.dev.is_some() && p.m.host.is_some() && (n == 0 || *i + 1 == n))
+            .map(|(_, p)| (p.m.id.clone(), p.m.name.clone()))
+            .collect();
+        for (id, name) in ids {
+            let text = if self.hosts.restart(&id) {
+                format!("{name} reloaded")
+            } else {
+                format!("{name} didn't start: see cascade.log")
+            };
+            crate::config::log(&format!("packages: {text}"));
+            self.notify(text, theme::accent(), true);
+        }
     }
 
     /// A host package said something: a pop-up in the notch, in Clips'

@@ -3,7 +3,7 @@
 # workspace of its own, so `cargo build` at the top builds only Cascade.
 [workspace]
 resolver = "2"
-members = ["kit", "github", "linear", "stripe", "shopify", "crypto", "stocks", "claude-code", "sticky-notes", "discord", "steam"]
+members = ["manifest", "kit", "sdk", "github", "linear", "stripe", "shopify", "crypto", "stocks", "claude-code", "sticky-notes", "discord", "steam"]
 
 [workspace.package]
 edition = "2021"
@@ -11,7 +11,8 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-kit = { path = "kit" }
+kit = { path = "kit", package = "cascade-kit" }
+cascade-manifest = { path = "manifest" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.59", features = [
@@ -22,6 +23,10 @@ windows-sys = { version = "0.59", features = [
 	"Win32_System_SystemInformation",
 	"Win32_System_Time",
 	"Win32_System_Memory",
+	"Win32_System_Console",
+	"Win32_UI_WindowsAndMessaging",
+	"Win32_Graphics_Gdi",
+	"Win32_System_LibraryLoader",
 ] }
 
 [profile.release]

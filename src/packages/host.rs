@@ -138,6 +138,19 @@ impl Hosts {
                 self.start(&p);
             }
         }
+        // Linked packages (Developer mode) restart when they're rebuilt.
+        super::dev::watch();
+    }
+
+    /// Stops package `id` and starts it again from its newest build (a
+    /// linked package was rebuilt, or its Reload was clicked); true if it runs.
+    pub fn restart(&mut self, id: &str) -> bool {
+        self.stop(id);
+        let Some(p) = super::get(id).filter(|p| p.m.host.is_some() && !p.bundled() && p.usable() && p.on()) else {
+            return false;
+        };
+        self.start(&p);
+        self.running.iter().any(|r| r.id == id)
     }
 
     fn start(&mut self, p: &Package) {
@@ -145,7 +158,7 @@ impl Hosts {
         let mut cmd = Command::new(&exe);
         cmd.args(&host.args).env(super::GUARD, &p.m.id);
         if let Some(d) = &p.dir {
-            cmd.current_dir(d);
+            cmd.current_dir(d).env(super::DIR_VAR, d);
         }
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         {

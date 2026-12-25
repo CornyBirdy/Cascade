@@ -375,7 +375,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
         "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",
         "clips_seconds" | "clips_limits" | "clips_ram_mb" => "clip length memory ram limit space calculator how long automatic advanced",
-        "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
+        "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional make your own sdk developer mode ai prompt load folder",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",

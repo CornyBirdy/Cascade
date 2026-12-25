@@ -1,5 +1,9 @@
 # Making a Cascade package
 
+To get started quickly (templates, a pretend Cascade to test against, zipping
+and Developer mode), read the SDK guide, [sdk.md](sdk.md). This page is the
+reference.
+
 A package is an optional part of Cascade with its own program. Cascade finds it
 by its folder, shows it in Settings > Cascade > Packages, Start's Tools and
 Files' sidebar, and starts it only while it's on. A package that's off is as
@@ -61,7 +65,10 @@ you don't use:
 | `options` | Settings Cascade asks for and keeps for it, such as a sign-in key (see "Options" below) |
 | `source` | Where Update looks: a GitHub repo's latest release and the zip asset in it |
 
-Cascade starts your exe with `CASCADE_PACKAGE=<id>` set, in your folder.
+Cascade starts your exe with `CASCADE_PACKAGE=<id>` and
+`CASCADE_PACKAGE_DIR=<its folder>` set, in that folder. Find your own files
+through those, not the exe's own path: in Developer mode the exe that runs is
+a copy (see [sdk.md](sdk.md)).
 
 ## Talking to Cascade (host packages)
 
@@ -158,7 +165,7 @@ Twelve rows at most.
 
 **The debloated promise:** packages that go online should only do so while
 the panel is open (`panel open`), and only for the widgets on it. Cascade's
-own packages use `packages/kit`, which does this for you: implement
+own packages use `packages/kit` (cascade-kit, the SDK's Rust library), which does this for you: implement
 `kit::Service` (`read` a widget's card; `tick` for one that pushes cards as
 things happen, like Discord or Sticky notes) and call `kit::run`.
 
@@ -185,8 +192,10 @@ with `kit::seal` (`packages\.secrets\<id>.*`).
 ## Cascade's own packages
 
 `packages/` in this repo is a cargo workspace of its own (`packages/Cargo.toml`):
-`kit` (talking to Cascade, cards, WinHTTP, DPAPI, numbers) and one crate per
-package, the folder named after the package's id. CI builds each into
+`kit` (cascade-kit: talking to Cascade, cards, WinHTTP, DPAPI, numbers),
+`manifest` (cascade-manifest: package.json and the checks Install makes,
+used by cascade.exe too), `sdk` (cascade-pkg, the SDK's tool) and one crate
+per package, the folder named after the package's id. CI builds each into
 `<id>.zip` (its exe and `package.json`) on the same release as `cascade.exe`,
 and `src/packages/catalog.rs` lists their manifests, so Settings > Packages
 offers them under **Get more packages** and installs them from the release
@@ -217,6 +226,9 @@ prices from `IStoreBrowseService/GetItems` in the chosen store region.
 
 ## Packaging and installing
 
+`cascade-pkg pack` does all of this and checks the zip (see [sdk.md](sdk.md)).
+By hand:
+
 1. Zip `package.json` and your files, either at the top of the zip or in one
    folder inside it.
 2. Install it: Settings > Cascade > Packages > **From a file…**, or attach the zip to a
@@ -228,7 +240,22 @@ prices from `IStoreBrowseService/GetItems` in the chosen store region.
 
 The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked
 (the JSON reads, the id is valid, the entry is inside and there,
-`min_cascade` fits), then swapped in for the old copy, which is stopped first.
+`min_cascade` fits: `cascade_manifest::check_folder`, which `cascade-pkg
+check` and `pack` run too), then swapped in for the old copy, which is
+stopped first.
+
+## Developer mode
+
+Settings > Cascade > Packages > **Make your own** has a Developer mode
+switch; while it's on, **Load a folder…** runs a package straight from the
+folder it's made in (`cascade-pkg link` does the same). The links are kept in
+`packages\state.json` as `dev` (`{ "dir": "...", "target": "..." }`, where
+`target` is a cargo target folder outside the package's own) and only count
+while `dev_mode` is true. A loaded package stands in for an installed one
+with the same id, runs from a copy of its newest build in
+`packages\.dev\<id>\`, and is restarted when it's rebuilt (`msg::PACKAGES`
+with wParam 3: lParam is its place in `packages::all()` plus one, or 0 for
+all). Unload forgets the link; Cascade never deletes a loaded folder.
 
 ## Roles
 

@@ -1,0 +1,31 @@
+# Push a tag like v0.2.0 (the same as package.json's version) and this
+# builds the package and attaches __ID__.zip to a GitHub release. Cascade's
+# Update button looks for it there (package.json's "source").
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Zip
+        shell: pwsh
+        run: |
+          $m = Get-Content package.json -Raw | ConvertFrom-Json
+          if ("v$($m.version)" -ne "${{ github.ref_name }}") {
+            throw "package.json says $($m.version) but the tag is ${{ github.ref_name }}"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $files = @("package.json", "target/release/$($m.entry)")
+          if (Test-Path assets) { $files += "assets" }
+          Compress-Archive -Force -Path $files -DestinationPath "dist/__ID__.zip"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/__ID__.zip

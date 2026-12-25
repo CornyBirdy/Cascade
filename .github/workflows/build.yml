@@ -50,7 +50,9 @@ jobs:
           cargo build --release --manifest-path setup/Cargo.toml
           exit $LASTEXITCODE
       # Cascade's own packages (packages/Cargo.toml): each one's exe and
-      # package.json zipped as <id>.zip, offered in Settings > Packages.
+      # package.json zipped as <id>.zip, offered in Settings > Packages. The
+      # same workspace builds the SDK's cascade-pkg.exe (packages/sdk, no
+      # package.json, so not zipped), attached to the release as it is.
       - name: Packages
         shell: pwsh
         run: |
@@ -74,6 +76,7 @@ jobs:
         run: |
           "cascade.exe: {0:N0} KB" -f ((Get-Item target/release/cascade.exe).Length / 1KB)
           "CascadeSetup.exe: {0:N0} KB" -f ((Get-Item setup/target/release/CascadeSetup.exe).Length / 1KB)
+          "cascade-pkg.exe: {0:N0} KB" -f ((Get-Item packages/target/release/cascade-pkg.exe).Length / 1KB)
       - uses: actions/upload-artifact@v4
         with:
           name: cascade
@@ -81,6 +84,7 @@ jobs:
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
             packages/dist/*.zip
+            packages/target/release/cascade-pkg.exe
       # The release notes are the newest section of CHANGELOG.md.
       - name: Release notes
         shell: bash
@@ -98,6 +102,7 @@ jobs:
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
             packages/dist/*.zip
+            packages/target/release/cascade-pkg.exe
           make_latest: true
           body_path: release-notes.md
       # Every other branch keeps one pre-release, replaced on each push, that
@@ -128,6 +133,7 @@ jobs:
             target/release/cascade.exe
             setup/target/release/CascadeSetup.exe
             packages/dist/*.zip
+            packages/target/release/cascade-pkg.exe
           prerelease: true
           draft: false
           make_latest: false

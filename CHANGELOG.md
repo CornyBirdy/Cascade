@@ -4,6 +4,21 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-25
+
+**Added**
+- **Make your own packages** (untested on Windows): the bottom of **Settings > Cascade > Packages** has a new **Make your own** card.
+  - **Copy AI prompt** copies one text that teaches any AI chat (Claude, ChatGPT and so on) how Cascade packages work. Paste it, say what you want, and it writes every file and tells you how to build it.
+  - **Guide** opens the SDK guide.
+  - **Developer mode** is a switch. While it's on, **Load a folder…** runs a package straight from the folder you're making it in, with no zip or install. A loaded package's card says **Developer copy**, and it restarts by itself each time you rebuild it (with a pop-up in the notch). **Reload** and **Unload** take the place of Update and Remove, and Unload never touches your folder.
+- **The package SDK**: `cascade-pkg.exe` comes with each release.
+  - `new` starts a package from a template (a widget card, a background helper or a window from Start).
+  - `check` runs the same checks as Install.
+  - `dev` runs a package against a pretend Cascade in the terminal, drawing its cards as text and letting you open the panel and click rows.
+  - `pack` makes the zip, and `link` loads a folder into Cascade.
+  - `prompt` prints the AI prompt.
+  - cascade-kit, the Rust library Cascade's own packages use, is the SDK's library. New packages come with a GitHub workflow that publishes a release, so Cascade's Update button finds new versions. See `docs/sdk.md`.
+
 ## 2026-12-24
 
 **Added**

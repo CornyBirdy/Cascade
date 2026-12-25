@@ -868,6 +868,7 @@ fn on_said(s: Said) {
             }
             _ => {}
         },
+        Said::Foreground(..) => {}
     }
 }
 

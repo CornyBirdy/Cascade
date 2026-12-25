@@ -1,4 +1,7 @@
-//! What Cascade's packages share (see docs/packages.md): talking to Cascade
+//! cascade-kit, the Cascade package SDK for Rust (see docs/sdk.md and
+//! docs/packages.md). Cascade's own packages use it too.
+//!
+//! What Cascade's packages share: talking to Cascade
 //! over stdin and stdout, the cards they put in the widgets panel, HTTPS
 //! through Windows' own WinHTTP, and numbers and times written the way the
 //! cards show them.
@@ -183,6 +186,9 @@ pub enum Said {
     /// Read again: one widget, or all of them.
     Refresh(Option<String>),
     Click(String, String),
+    /// A window came to the front: its process id and exe path (only with
+    /// `"events": ["foreground"]` in the manifest's `host`).
+    Foreground(u32, String),
     Quit,
 }
 
@@ -207,6 +213,10 @@ pub fn parse(line: &str) -> Option<Said> {
     }
     if let Some(rest) = line.strip_prefix("panel ") {
         return Some(Said::Panel(rest.trim() == "open"));
+    }
+    if let Some(rest) = line.strip_prefix("foreground ") {
+        let (pid, path) = rest.split_once('\t').unwrap_or((rest, ""));
+        return Some(Said::Foreground(pid.trim().parse().unwrap_or(0), path.to_string()));
     }
     if let Some(rest) = line.strip_prefix("click ") {
         let (w, a) = rest.split_once('\t').unwrap_or((rest, ""));
@@ -293,7 +303,7 @@ pub fn run<S: Service>(mut s: S) {
                     force.push(w);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Said::Foreground(..)) | Err(RecvTimeoutError::Timeout) => {}
         }
         if opts_dirty {
             s.options_changed(&ctx);
@@ -335,7 +345,8 @@ mod tests {
         assert_eq!(parse("refresh prs"), Some(Said::Refresh(Some("prs".into()))));
         assert_eq!(parse("click prs\tgo"), Some(Said::Click("prs".into(), "go".into())));
         assert_eq!(parse("quit"), Some(Said::Quit));
-        assert_eq!(parse("foreground 12\tC:\\x.exe"), None);
+        assert_eq!(parse("foreground 12\tC:\\x.exe"), Some(Said::Foreground(12, "C:\\x.exe".into())));
+        assert_eq!(parse("hello"), None);
     }
 
     #[test]

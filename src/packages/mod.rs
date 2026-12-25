@@ -26,6 +26,7 @@
 
 pub mod cards;
 pub mod catalog;
+pub mod dev;
 pub mod host;
 pub mod install;
 pub mod options;
@@ -35,196 +36,20 @@ use std::sync::Mutex;
 
 use serde::Deserialize;
 
-/// A Start entry (Start's Tools and search): its name, glyph and arguments.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Entry {
-    pub name: String,
-    #[serde(default)]
-    pub icon: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
+// What package.json says and the checks it must pass live in the
+// `cascade-manifest` crate (packages/manifest), which the SDK's cascade-pkg
+// uses too, so `cascade-pkg check` and Install always agree.
+pub use cascade_manifest::{valid_id, Manifest, Opt, Source, Widget};
 
-/// A folder for Files' sidebar (`%VAR%` expanded).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Place {
-    pub name: String,
-    #[serde(default)]
-    pub icon: String,
-    pub path: String,
-}
-
-/// How a host package runs in the background (see `host`).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Host {
-    #[serde(default)]
-    pub args: Vec<String>,
-    /// What it wants to hear about: "foreground".
-    #[serde(default)]
-    pub events: Vec<String>,
-}
-
-/// Where updates come from: a GitHub repo's releases, and the asset (a zip) in them.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Source {
-    #[serde(default)]
-    pub github: String,
-    #[serde(default)]
-    pub asset: String,
-}
-
-/// A card a host package puts in the widgets panel (see `cards`): Cascade
-/// draws it from what the package sends (`card <id>\t<json>`).
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Widget {
-    /// Lower-case letters, digits and `-`, unique in the package.
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub icon: String,
-    /// A line on what it shows (the Add widget sheet, Settings).
-    #[serde(default)]
-    pub description: String,
-    /// The smallest and biggest it can be made (cells across, down).
-    #[serde(default)]
-    pub min: Option<[u8; 2]>,
-    #[serde(default)]
-    pub max: Option<[u8; 2]>,
-    /// It can show in Start too (in the left column, under the rest). Start
-    /// doesn't tell the package it's open, so such a card should be sent
-    /// whenever it changes, not only while the panel's open.
-    #[serde(default)]
-    pub start: bool,
-}
-
-/// A setting of a package's that Cascade asks for and keeps (a sign-in
-/// token, a list of things to follow), shown in the package's settings
-/// window (`--package-setup <id>`) and handed to it over its stdin.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Opt {
-    /// Lower-case letters, digits, `-` and `_`.
-    pub key: String,
-    pub label: String,
-    #[serde(default)]
-    pub description: String,
-    /// `text` (the default), `secret` (kept encrypted, never shown again),
-    /// `toggle` or `choice`.
-    #[serde(default)]
-    pub kind: String,
-    /// A choice's options: (value, label).
-    #[serde(default)]
-    pub choices: Vec<[String; 2]>,
-    #[serde(default)]
-    pub default: String,
-    /// A web page that helps fill it in (where to make a token), shown as a link.
-    #[serde(default)]
-    pub link: String,
-}
-
-impl Opt {
-    pub fn secret(&self) -> bool {
-        self.kind == "secret"
-    }
-}
-
-/// An option key: lower-case letters, digits, `-` and `_`.
-fn valid_key(k: &str) -> bool {
-    !k.is_empty() && k.len() <= 48 && k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-/// `package.json`.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-pub struct Manifest {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    #[serde(default)]
-    pub publisher: String,
-    #[serde(default)]
-    pub description: String,
-    /// A glyph of Windows' icon font, as hex ("E714").
-    #[serde(default)]
-    pub icon: String,
-    /// The lowest Cascade build it works with (0: any).
-    #[serde(default)]
-    pub min_cascade: u32,
-    /// Its exe, inside its folder.
-    pub entry: String,
-    /// A slot of Cascade's it fills ("clips"), if any.
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub start: Vec<Entry>,
-    #[serde(default)]
-    pub files: Vec<Place>,
-    /// Arguments that open its own settings.
-    #[serde(default)]
-    pub settings: Vec<String>,
-    #[serde(default)]
-    pub host: Option<Host>,
-    #[serde(default)]
-    pub source: Option<Source>,
-    /// Cards for the widgets panel (a host package's; see `cards`).
-    #[serde(default)]
-    pub widgets: Vec<Widget>,
-    /// Settings Cascade keeps for it (see `options`).
-    #[serde(default)]
-    pub options: Vec<Opt>,
-}
-
-impl Manifest {
-    /// Reads and checks a `package.json`.
-    pub fn parse(text: &str) -> Result<Manifest, String> {
-        let m: Manifest = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-            .map_err(|e| format!("package.json can't be read ({e})"))?;
-        if !valid_id(&m.id) {
-            return Err(format!("\"{}\" isn't a package id (lower-case letters, digits and -)", m.id));
-        }
-        if m.name.trim().is_empty() || m.version.trim().is_empty() {
-            return Err("package.json needs a name and a version".into());
-        }
-        if !inside(&m.entry) {
-            return Err(format!("Its entry \"{}\" isn't a file inside the package", m.entry));
-        }
-        for (i, w) in m.widgets.iter().enumerate() {
-            if !valid_id(&w.id) || m.widgets[..i].iter().any(|o| o.id == w.id) {
-                return Err(format!("\"{}\" isn't a widget id (lower-case letters, digits and -, once each)", w.id));
-            }
-        }
-        if !m.widgets.is_empty() && m.host.is_none() {
-            return Err("A package with widgets needs \"host\": they're fed while it runs".into());
-        }
-        for (i, o) in m.options.iter().enumerate() {
-            if !valid_key(&o.key) || m.options[..i].iter().any(|p| p.key == o.key) {
-                return Err(format!("\"{}\" isn't an option key (lower-case letters, digits, - and _, once each)", o.key));
-            }
-        }
-        Ok(m)
-    }
-}
-
-/// Lower-case letters, digits and `-`; not empty, not too long, not hidden.
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 48
-        && !id.starts_with('-')
-        && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
-
-/// A relative path that stays inside its folder ("bin\\app.exe", not "..\\x" or "C:\\x").
-pub fn inside(rel: &str) -> bool {
-    let rel = rel.trim();
-    !rel.is_empty()
-        && !rel.contains(':')
-        && !rel.starts_with(['\\', '/'])
-        && rel.split(['\\', '/']).all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-/// A package Cascade knows: installed (its folder) or bundled (none).
+/// A package Cascade knows: installed (its folder) or bundled (none), or
+/// a developer's copy loaded from where it's being made (`dev`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Package {
     pub m: Manifest,
     pub dir: Option<PathBuf>,
+    /// Loaded from a folder in Developer mode (see `dev`): never deleted,
+    /// updated or zipped, run from a copy of its newest build.
+    pub dev: Option<dev::Link>,
 }
 
 /// Glyph for a package that names none: a box.
@@ -235,8 +60,11 @@ impl Package {
         self.dir.is_none()
     }
 
-    /// The exe that runs it.
+    /// The exe that runs it (a developer's copy: a copy of its newest build).
     pub fn exe(&self) -> Option<PathBuf> {
+        if let Some(link) = &self.dev {
+            return dev::exe(self, link);
+        }
         match &self.dir {
             Some(d) => Some(d.join(&self.m.entry)),
             None => std::env::current_exe().ok(),
@@ -273,7 +101,7 @@ impl Package {
         let mut cmd = std::process::Command::new(&exe);
         cmd.args(args).env(GUARD, &self.m.id);
         if let Some(d) = &self.dir {
-            cmd.current_dir(d);
+            cmd.current_dir(d).env(DIR_VAR, d);
         }
         cmd.spawn().is_ok()
     }
@@ -281,24 +109,32 @@ impl Package {
 
 /// A glyph from hex ("E714", "0xE714"), or the box.
 pub fn glyph(hex: &str) -> u32 {
-    let h = hex.trim().trim_start_matches("0x").trim_start_matches("0X");
-    u32::from_str_radix(h, 16).ok().filter(|&g| (0xE000..=0xF8FF).contains(&g)).unwrap_or(BOX)
+    cascade_manifest::glyph(hex).unwrap_or(BOX)
 }
 
 /// Set in a package's environment when Cascade starts it, so a package that
 /// is a copy of cascade.exe doesn't hand the job straight back to itself.
 pub const GUARD: &str = "CASCADE_PACKAGE";
 
+/// Set to a package's folder when Cascade starts it (a developer's copy
+/// runs from elsewhere, so the exe's own folder isn't it).
+pub const DIR_VAR: &str = "CASCADE_PACKAGE_DIR";
+
 /// Where installed packages live.
 pub fn dir() -> PathBuf {
     crate::config::dir().join("packages")
 }
 
-/// What Cascade keeps about packages (not in their folders): which are off.
+/// What Cascade keeps about packages (not in their folders): which are
+/// off, and Developer mode with the folders it loaded (see `dev`).
 #[derive(Default, serde::Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
     pub off: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dev_mode: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dev: Vec<dev::Link>,
 }
 
 impl State {
@@ -384,7 +220,7 @@ fn bundled() -> Vec<Package> {
     BUNDLED
         .iter()
         .filter_map(|text| match Manifest::parse(text) {
-            Ok(m) => Some(Package { m, dir: None }),
+            Ok(m) => Some(Package { m, dir: None, dev: None }),
             Err(e) => {
                 crate::config::log(&format!("packages: a bundled manifest is broken ({e})"));
                 None
@@ -404,7 +240,7 @@ fn read_installed() -> Vec<Package> {
         }
         let Ok(text) = std::fs::read_to_string(path.join("package.json")) else { continue };
         match Manifest::parse(&text) {
-            Ok(m) if m.id == name => out.push(Package { m, dir: Some(path) }),
+            Ok(m) if m.id == name => out.push(Package { m, dir: Some(path), dev: None }),
             Ok(m) => crate::config::log(&format!("packages: {name} says it's {}, so it's skipped", m.id)),
             Err(e) => crate::config::log(&format!("packages: {name}: {e}")),
         }
@@ -424,6 +260,11 @@ pub fn all() -> Vec<Package> {
         return list.clone();
     }
     let mut list = read_installed();
+    // A developer's copy stands in for an installed one with its id.
+    for d in dev::read() {
+        list.retain(|p| p.m.id != d.m.id);
+        list.push(d);
+    }
     for b in bundled() {
         if !list.iter().any(|p| p.m.id == b.m.id || (!b.m.role.is_empty() && p.m.role == b.m.role)) {
             list.push(b);
@@ -653,6 +494,13 @@ mod tests {
         let b = bundled();
         assert_eq!(b.len(), BUNDLED.len());
         assert!(b.iter().all(|p| p.m.role.is_empty() || role(&p.m.role).is_some()));
+    }
+
+    #[test]
+    fn roles_match_the_manifest_crate() {
+        // cascade-pkg warns about a role Cascade doesn't know from this list.
+        let names: Vec<&str> = ROLES.iter().map(|r| r.name).collect();
+        assert_eq!(names, cascade_manifest::ROLES);
     }
 
     #[test]
