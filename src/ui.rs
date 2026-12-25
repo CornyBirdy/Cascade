@@ -5660,6 +5660,7 @@ impl App {
             }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
+            Change::Action("maker") => shell::open(crate::maker::URL),
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
             Change::Action("defender_exclude") => {
                 std::thread::spawn(|| {

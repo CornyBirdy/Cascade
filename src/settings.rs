@@ -652,6 +652,8 @@ enum Ctl {
     /// A pad to try the pen on.
     PenPad,
     Note,
+    /// The maker's mark: small and grey, opens their page.
+    Maker,
     /// A group title with no control.
     Heading,
     /// A choice made from drawn pictures (see `library::Picker`).
@@ -718,7 +720,7 @@ fn row_h(r: &Row) -> f32 {
         Ctl::Arrange => BOARD_HEAD + ARRANGE_H + 16.0,
         Ctl::PenCurve => BOARD_HEAD + CURVE_H + 16.0,
         Ctl::PenPad => BOARD_HEAD + PAD_H + 16.0,
-        Ctl::Note => ROW_H,
+        Ctl::Note | Ctl::Maker => ROW_H,
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
@@ -2468,7 +2470,7 @@ fn rows(section: usize) -> Vec<Row> {
         ],
         page::SYSTEM => vec![
             heading("h_about", "About"),
-            row("about", "Cascade", "A tiny native notch, taskbar and Start menu for Windows.", Note),
+            row("about", "Cascade", "A tiny native notch, taskbar and Start menu for Windows.", Maker),
             row("win_about", "This PC", "Its name, Windows and hardware.", Note),
             row("resources", "Cascade's resource use", "", Note),
             heading("h_cascade_files", "Cascade's files"),
@@ -4613,6 +4615,7 @@ impl Settings {
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
             }
             Ctl::Button(_) => (x1 - 130.0, y + (h - 32.0) / 2.0, 130.0, 32.0),
+            Ctl::Maker => (x1 - 104.0, y + (h - 24.0) / 2.0, 104.0, 24.0),
             Ctl::Pick => (x1 - 260.0, y + (h - 32.0) / 2.0, 260.0, 32.0),
             // The samples, under the title.
             Ctl::Gallery => (
@@ -5114,6 +5117,7 @@ impl Settings {
                         Some(done) => done,
                         None => Some(Change::Action(r.key)),
                     },
+                    Ctl::Maker => Some(Change::Action("maker")),
                     Ctl::More => {
                         self.fold(get);
                         None
@@ -5591,6 +5595,11 @@ impl Settings {
                 p.rrect(cx, cy, cwid, ch, 5.0, Color::white(fill));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
                 p.text(label, &f.body, cx, cy, cwid, ch, Align::Center, Color::white(if held { 0.75 } else { 0.95 }));
+            }
+            Ctl::Maker => {
+                let c = Color::white(0.45 + 0.35 * self.glow(Hit::Row(i)));
+                crate::maker::draw(p, cx, cy + (ch - crate::maker::height(20.0)) / 2.0, 20.0, c);
+                p.text("by CornyBirdy", &f.small, cx + 24.0, cy, cwid - 24.0, ch, Align::Right, c);
             }
             Ctl::Pick => {
                 // As Windows' drop-down boxes.

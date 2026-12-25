@@ -62,6 +62,7 @@ mod lens;
 mod lensmath;
 mod library;
 mod lockscreen;
+mod maker;
 mod media;
 mod menu;
 mod netstate;

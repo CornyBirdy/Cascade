@@ -312,3 +312,7 @@ Cascade also never injects code into Explorer or patches Windows files, unlike E
 | `src/shell.rs` | Tray, autostart, fullscreen, taskbar, flyout, menus |
 | `src/bulkrename.rs`, `src/renamer.rs`, `src/rx.rs` | Bulk rename: the window, the plan of new names, and its small regular-expression engine |
 | `src/config.rs` | `config.ini` |
+
+<p align="center">
+  <a href="https://github.com/CornyBirdy"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/brand/cornybirdy-dark.svg"><img src=".github/brand/cornybirdy-light.svg" alt="by CornyBirdy" title="by CornyBirdy" width="36"></picture></a>
+</p>
