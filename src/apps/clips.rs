@@ -342,7 +342,13 @@ enum Drag {
     Start,
     End,
     Head,
+    /// The strip under a zoomed-in timeline: where the view is.
+    View,
 }
+
+/// Zooming into the timeline: the least it shows, and how much each turn of the wheel zooms.
+const ZOOM_MIN: f64 = 10.0;
+const ZOOM_STEP: f64 = 0.8;
 
 /// One play session's part of the Timeline tab's timeline: its game, where
 /// it sits along the whole (`at` to `end`, sessions laid end to end, the
@@ -454,6 +460,9 @@ struct Clips {
     piece_apps: HashMap<PathBuf, Vec<String>>,
     /// Where editing's Sound button is (for its drop-down).
     sound_btn: (f32, f32, f32, f32),
+    /// The timeline zoomed in: the part shown (where it starts, how long),
+    /// or None for all of it (see `view`).
+    zoom: Option<(f64, f64)>,
     /// How fast it plays (see `SPEEDS`), and when the player is next asked
     /// whether it took the speed (it can say no, and says so without a word).
     speed: f32,
@@ -822,6 +831,7 @@ impl Clips {
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
         self.keep = vec![true; clip.side.audio_tracks.len()];
         self.piece_apps.clear();
+        self.zoom = None;
         self.pieces = vec![(clip.path.clone(), 0.0)];
         self.tl = None;
         self.open = Some(clip);
@@ -939,6 +949,7 @@ impl Clips {
         let start = from.unwrap_or((len - 60.0).max(0.0)).clamp(0.0, len);
         if fresh {
             self.sel = (0.0, None);
+            self.zoom = None;
             self.opened();
         } else {
             // Read again (Refresh): it stays as it was, a little longer.
@@ -978,6 +989,7 @@ impl Clips {
         self.share.typing = None;
         self.anim.share.snap(0.0);
         self.tl = None;
+        self.zoom = None;
         self.drawn_seg = None;
         self.pieces.clear();
         self.open = None;
@@ -1150,6 +1162,7 @@ impl Clips {
         if self.drag.is_none() {
             self.anim.head_jump = Some(Instant::now());
         }
+        self.show_time(s);
         let i = self.pieces.iter().rposition(|(_, st)| *st <= s + 0.001).unwrap_or(0);
         // Another piece of a timeline: that one, played or paused as this was.
         if i != self.piece || self.player.is_none() {
@@ -1223,7 +1236,84 @@ impl Clips {
 
     fn time_at(&self, x: f32, w: f32, h: f32) -> f64 {
         let (tx, _, tw, _) = self.timeline(w, h);
-        (((x - tx) / tw).clamp(0.0, 1.0) as f64) * self.len
+        let (a, span) = self.view();
+        a + (((x - tx) / tw).clamp(0.0, 1.0) as f64) * span
+    }
+
+    /// The part of the clip (or timeline) the timeline shows: where it
+    /// starts and how long it is (all of it unless zoomed in).
+    fn view(&self) -> (f64, f64) {
+        let len = self.len.max(0.001);
+        match self.zoom {
+            Some((a, span)) if span < len => (a.clamp(0.0, len - span), span),
+            _ => (0.0, len),
+        }
+    }
+
+    /// Whether it's long enough to zoom into.
+    fn zoomable(&self) -> bool {
+        self.len >= ZOOM_MIN * 2.0
+    }
+
+    /// Zooms in (`by` under 1) or out around time `at`, which stays where it is.
+    fn zoom_by(&mut self, by: f64, at: f64) {
+        if !self.zoomable() {
+            self.zoom = None;
+            return;
+        }
+        let (a, span) = self.view();
+        let frac = ((at - a) / span).clamp(0.0, 1.0);
+        let to = (span * by).clamp(ZOOM_MIN, self.len);
+        self.zoom = if to >= self.len - 0.01 { None } else { Some(((at - frac * to).clamp(0.0, self.len - to), to)) };
+    }
+
+    /// Moves a zoomed-in view along by `secs`.
+    fn pan(&mut self, secs: f64) {
+        if let Some((a, span)) = self.zoom {
+            self.zoom = Some(((a + secs).clamp(0.0, (self.len - span).max(0.0)), span));
+        }
+    }
+
+    /// The wheel in the viewer: over the timeline it zooms in or out around
+    /// the pointer (with Shift, it moves a zoomed-in view along).
+    fn wheel_timeline(&mut self, delta: i32, ctx: &Ctx) -> bool {
+        let (w, h) = ctx.size();
+        let mut c = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut c);
+            let _ = ScreenToClient(self.hwnd, &mut c);
+        }
+        let (x, y) = (c.x as f32 / ctx.k, c.y as f32 / ctx.k);
+        let (tx, ty, tw, th) = self.timeline(w, h);
+        if y < ty - 16.0 || y > ty + th + 14.0 || x < tx - 10.0 || x > tx + tw + 10.0 || !self.zoomable() {
+            return false;
+        }
+        let notches = delta as f64 / 120.0;
+        if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+            let (_, span) = self.view();
+            self.pan(-notches * span * 0.2);
+        } else {
+            let at = self.time_at(x, w, h);
+            self.zoom_by(ZOOM_STEP.powf(notches), at);
+        }
+        true
+    }
+
+    /// Playing on past a zoomed-in view's edge: the view turns the page, so the playhead stays in sight.
+    /// (Paused, the view stays where it was moved to; a jump brings it along, see `seek`.)
+    fn follow_head(&mut self) {
+        if self.playing {
+            self.show_time(self.pos);
+        }
+    }
+
+    /// A zoomed-in view moved along to show time `t` (a page on, or centred on it).
+    fn show_time(&mut self, t: f64) {
+        let (a, span) = self.view();
+        if self.zoom.is_some() && self.drag.is_none() && (t < a || t > a + span) {
+            let start = if t > a + span && t < a + span * 1.5 { t - span * 0.1 } else { t - span / 2.0 };
+            self.zoom = Some((start.clamp(0.0, (self.len - span).max(0.0)), span));
+        }
     }
 
     fn add_mark(&mut self) {
@@ -1377,6 +1467,7 @@ impl Clips {
                     }
                     self.keep = vec![true; self.track_names().len()];
                     self.len = len;
+                    self.zoom = None;
                     self.sel = (0.0, None);
                     self.load(0.0);
                     self.say(format!("Cut to {} (the original is in the Recycle Bin)", hms(len)));
@@ -2004,8 +2095,10 @@ impl Clips {
         // How far into editing (0: watching).
         let e = self.anim.edit.value.clamp(0.0, 1.0);
         let (tx, ty, tw, th) = self.timeline(w, h);
-        let len = self.len.max(0.001);
-        let x_of = |t: f64| tx + tw * (t / len).clamp(0.0, 1.0) as f32;
+        self.follow_head();
+        let (va, vspan) = self.view();
+        let x_of = |t: f64| tx + tw * ((t - va) / vspan).clamp(0.0, 1.0) as f32;
+        let seen = |t: f64| t >= va - 0.01 && t <= va + vspan + 0.01;
         p.text(&hms(self.pos), &f.small, 16.0, ty, 64.0, th, Align::Right, st.ink(0.75));
         p.text(&hms(self.len), &f.small, tx + tw + 8.0, ty, 64.0, th, Align::Left, st.ink(0.75));
         // The track, the part picked, its handles, the bookmarks and where it's playing.
@@ -2084,7 +2177,7 @@ impl Clips {
         let now = Instant::now();
         let keys: HashSet<i64> = marks.iter().map(|m| (m * 10.0).round() as i64).collect();
         self.anim.marks_seen.retain(|k| keys.contains(k));
-        for m in marks {
+        for m in marks.into_iter().filter(|m| seen(*m)) {
             let x = x_of(m);
             // A new bookmark pops up.
             let key = (m * 10.0).round() as i64;
@@ -2107,6 +2200,15 @@ impl Clips {
             .min(1.0);
         p.rrect(hx - 1.0, ty - 6.0, 2.0, th + 12.0, 1.0, st.ink(0.95));
         p.circle(hx, ty - 6.0, 4.0 + 1.5 * g, st.ink(0.95));
+        // Zoomed in: a thin strip under it says which part is shown (drag it to move along).
+        if self.zoom.is_some() {
+            let len = self.len.max(0.001);
+            let (sx, sw) = (tx + tw * (va / len) as f32, (tw * (vspan / len) as f32).max(12.0));
+            p.rrect(tx, ty + th + 4.0, tw, 4.0, 2.0, st.wash(0.12));
+            p.rrect(sx.min(tx + tw - sw), ty + th + 4.0, sw, 4.0, 2.0, st.ink(0.55));
+            p.text(&hms(va), &f.small, tx - 72.0, ty + th - 2.0, 64.0, 14.0, Align::Right, st.ink(0.45));
+            p.text(&hms(va + vspan), &f.small, tx + tw + 8.0, ty + th - 2.0, 64.0, 14.0, Align::Left, st.ink(0.45));
+        }
 
         // The controls, in groups. Playback, speed and bookmarks are the same
         // watching and editing, so they're drawn once and stay put; what's to
@@ -2488,9 +2590,17 @@ impl App for Clips {
         let (tx, ty, tw, th) = self.timeline(w, h);
         // Watching, the timeline only moves the playhead; the handles are editing's.
         let editing = self.editing;
-        let len = self.len.max(0.001);
-        let x_of = |t: f64| tx + tw * (t / len).clamp(0.0, 1.0) as f32;
-        let on_track = y >= ty - 12.0 && y <= ty + th + 8.0 && x >= tx - 10.0 && x <= tx + tw + 10.0;
+        let (va, vspan) = self.view();
+        let x_of = |t: f64| tx + tw * ((t - va) / vspan).clamp(0.0, 1.0) as f32;
+        let on_strip = self.zoom.is_some() && y >= ty + th + 1.0 && y <= ty + th + 12.0 && x >= tx && x <= tx + tw;
+        let on_track = !on_strip && y >= ty - 12.0 && y <= ty + th + 8.0 && x >= tx - 10.0 && x <= tx + tw + 10.0;
+        // The strip: the view centred where it's pressed, and dragged along.
+        let strip_view = |me: &mut Self| {
+            let len = me.len.max(0.001);
+            let at = ((x - tx) / tw).clamp(0.0, 1.0) as f64 * len;
+            let (_, span) = me.view();
+            me.zoom = Some(((at - span / 2.0).clamp(0.0, (len - span).max(0.0)), span));
+        };
         // The volume slider: a press anywhere along it sets the level, and
         // dragging carries on from there.
         let (vx, vy, vw) = self.volume_track(h);
@@ -2505,7 +2615,20 @@ impl App for Clips {
             }
             return true;
         }
+        if self.drag == Some(Drag::View) {
+            match ev {
+                Mouse::Move => strip_view(self),
+                Mouse::Up => self.drag = None,
+                _ => {}
+            }
+            return true;
+        }
         match ev {
+            Mouse::Down if on_strip => {
+                self.drag = Some(Drag::View);
+                strip_view(self);
+                true
+            }
             Mouse::Down if on_volume => {
                 self.vol_drag = true;
                 self.set_volume(level(x));
@@ -2550,11 +2673,16 @@ impl App for Clips {
                     };
                     return std::mem::replace(&mut self.hover_h, over) != over || hover_changed;
                 };
+                // Zoomed in, dragging past an edge moves the view along.
+                if x < tx || x > tx + tw {
+                    let over = if x < tx { x - tx } else { x - tx - tw };
+                    self.pan((over / tw) as f64 * vspan * 0.5);
+                }
                 let t = self.time_at(x, w, h);
                 match d {
                     Drag::Start => self.sel.0 = t.min(self.sel_end() - 1.0).max(0.0),
                     Drag::End => self.sel.1 = Some(t.max(self.sel.0 + 1.0).min(self.len)),
-                    Drag::Head => {}
+                    Drag::Head | Drag::View => {}
                 }
                 // The picture follows (a handle shows the frame it's on).
                 self.scrub_to(t);
@@ -2588,12 +2716,12 @@ impl App for Clips {
         }
     }
 
-    fn wheel(&mut self, delta: i32, _: &Ctx) -> bool {
+    fn wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
         if let Some(s) = &mut self.settings {
             return s.wheel(delta);
         }
         if self.open.is_some() {
-            return false;
+            return self.wheel_timeline(delta, ctx);
         }
         if self.shot.is_some() {
             return true;
@@ -2782,6 +2910,9 @@ impl App for Clips {
             VK_OEM_6 => self.step_speed(true),
             VK_UP => self.set_volume(self.volume + 0.05),
             VK_DOWN => self.set_volume(self.volume - 0.05),
+            // Zoom the timeline in and out around the playhead.
+            VK_OEM_PLUS | VK_ADD => self.zoom_by(ZOOM_STEP * ZOOM_STEP, self.pos),
+            VK_OEM_MINUS | VK_SUBTRACT => self.zoom_by(1.0 / (ZOOM_STEP * ZOOM_STEP), self.pos),
             VK_OEM_COMMA => self.jump_mark(false),
             VK_OEM_PERIOD => self.jump_mark(true),
             _ => return false,
@@ -2977,6 +3108,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             remakes: mix::Remakes::default(),
             piece_apps: HashMap::new(),
             sound_btn: (0.0, 0.0, 0.0, 0.0),
+            zoom: None,
             speed: 1.0,
             speed_check: None,
             vol_drag: false,
