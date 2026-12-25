@@ -31,6 +31,13 @@ pub struct Side {
     /// Bookmarks, in seconds from the start.
     #[serde(default)]
     pub bookmarks: Vec<f64>,
+    /// Starred in Clips (the Favourites chip).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+    /// How loud each app's track plays in Clips (by name; those not here
+    /// are at full), as set in its Sound mixer: what's heard and saved.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub volumes: std::collections::BTreeMap<String, f32>,
 }
 
 impl Side {
@@ -407,30 +414,38 @@ pub fn duration(path: &Path) -> Option<f64> {
 /// Copies `from`..`to` seconds of `src` to `dst` (picture and every sound
 /// track as they are), with its bookmarks; returns where the copy really
 /// starts (the keyframe at or before `from`) and its length. `keep` says
-/// which sound tracks go with it (see `join`; empty: all of them).
-pub fn cut(src: &Path, dst: &Path, from: f64, to: f64, keep: &[bool]) -> Result<(f64, f64)> {
+/// which sound tracks go with it and how loud (see `join`; empty: all of them).
+pub fn cut(src: &Path, dst: &Path, from: f64, to: f64, keep: &[f32]) -> Result<(f64, f64)> {
     let side = Side::load(src);
     let names = side.as_ref().map(|s| s.audio_tracks.clone()).unwrap_or_default();
     let (real, len) = join(&[(src.to_path_buf(), 0.0)], dst, from, to, keep, &names)?;
     if let Some(side) = side {
         let mut s = side.cut(real, real + len);
         s.audio_tracks = kept_names(&names, keep);
+        // The volumes are in its Mix now (the tracks of their own are as they were).
+        s.volumes.clear();
         s.save(dst);
     }
     Ok((real, len))
 }
 
-/// The names of the sound tracks `keep` keeps (all when it's empty).
-pub fn kept_names(names: &[String], keep: &[bool]) -> Vec<String> {
-    names.iter().enumerate().filter(|(i, _)| keep.get(*i).copied().unwrap_or(true)).map(|(_, n)| n.clone()).collect()
+/// Track `i`'s volume in `keep` (full when it's not there; 0: left out).
+fn gain(keep: &[f32], i: usize) -> f32 {
+    keep.get(i).copied().unwrap_or(1.0)
 }
 
-/// Whether a copy keeping `keep` of tracks `names` has to make the Mix (the
-/// first track) again: it's kept, and some of the tracks in it aren't.
-pub fn remix(names: &[String], keep: &[bool]) -> bool {
+/// The names of the sound tracks `keep` keeps (all when it's empty).
+pub fn kept_names(names: &[String], keep: &[f32]) -> Vec<String> {
+    names.iter().enumerate().filter(|(i, _)| gain(keep, *i) > 0.0).map(|(_, n)| n.clone()).collect()
+}
+
+/// Whether a copy with `keep` of tracks `names` has to make the Mix (the
+/// first track) again: it's kept, and some of the tracks in it aren't, or
+/// aren't at full volume.
+pub fn remix(names: &[String], keep: &[f32]) -> bool {
     names.first().is_some_and(|n| n == "Mix")
-        && keep.first().copied().unwrap_or(true)
-        && (1..names.len()).any(|i| !keep.get(i).copied().unwrap_or(true))
+        && gain(keep, 0) > 0.0
+        && (1..names.len()).any(|i| (gain(keep, i) - 1.0).abs() > 0.001)
 }
 
 /// Copies `from`..`to` seconds of pieces laid end to end (each a file and
@@ -439,15 +454,16 @@ pub fn remix(names: &[String], keep: &[bool]) -> bool {
 /// its length.
 ///
 /// `keep` says which sound tracks (in the file's order, named `names`) go
-/// with it; empty keeps them all. Tracks are copied as they are, except the
-/// Mix when some of what's in it was left out: it's made again from the
-/// tracks kept (decoded, added up and encoded anew).
+/// with it and how loud (0: left out); empty keeps them all. Tracks are
+/// copied as they are, except the Mix when some of what's in it was left
+/// out or turned down: it's made again from the tracks kept, at their
+/// volumes (decoded, added up and encoded anew).
 pub fn join(
     pieces: &[(PathBuf, f64)],
     dst: &Path,
     from: f64,
     to: f64,
-    keep: &[bool],
+    keep: &[f32],
     names: &[String],
 ) -> Result<(f64, f64)> {
     join_with(pieces, dst, from, to, keep, names, None)
@@ -456,26 +472,26 @@ pub fn join(
 /// As `join`, for pieces that don't all hold the same sound tracks (a
 /// timeline's, as apps came and went): the copy has the picture and one
 /// sound track, made from each piece's tracks `places` gives (by their place
-/// among its sound tracks; none: silence there).
+/// among its sound tracks, each with its volume; none: silence there).
 pub fn join_picking(
     pieces: &[(PathBuf, f64)],
     dst: &Path,
     from: f64,
     to: f64,
-    places: &dyn Fn(&Path) -> Vec<usize>,
+    places: &dyn Fn(&Path) -> Vec<(usize, f32)>,
 ) -> Result<(f64, f64)> {
     join_with(pieces, dst, from, to, &[], &[], Some(places))
 }
 
 /// Each piece's sound tracks to add together (see `join_picking`).
-type Places<'a> = &'a dyn Fn(&Path) -> Vec<usize>;
+type Places<'a> = &'a dyn Fn(&Path) -> Vec<(usize, f32)>;
 
 fn join_with(
     pieces: &[(PathBuf, f64)],
     dst: &Path,
     from: f64,
     to: f64,
-    keep: &[bool],
+    keep: &[f32],
     names: &[String],
     places: Option<Places>,
 ) -> Result<(f64, f64)> {
@@ -508,7 +524,7 @@ fn join_with(
         let mut map: Vec<(Option<u32>, bool)> = Vec::new();
         // The Mix made again: its stream in the copy, and the streams it's made from.
         let mut mix_out: Option<u32> = None;
-        let mut mix_from: Vec<u32> = Vec::new();
+        let mut mix_from: Vec<(u32, f32)> = Vec::new();
         {
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(first.0.as_os_str()), None)?;
             let mut sound = 0usize;
@@ -516,7 +532,7 @@ fn join_with(
                 let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
                 let video = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Video);
                 let audio = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Audio);
-                let kept = !audio || (places.is_none() && keep.get(sound).copied().unwrap_or(true));
+                let kept = !audio || (places.is_none() && gain(keep, sound) > 0.0);
                 if audio && remixing && sound == 0 {
                     let (out, input) = crate::capture::helper::clip::audio_types()?;
                     let o = sink.AddStream(&out)?;
@@ -528,7 +544,7 @@ fn join_with(
                     sink.SetInputMediaType(o, &t, None)?;
                     map.push((Some(o), video));
                     if audio && remixing {
-                        mix_from.push(i);
+                        mix_from.push((i, gain(keep, sound)));
                     }
                 } else {
                     map.push((None, video));
@@ -617,10 +633,10 @@ fn join_with(
     Ok((base as f64 / 1e7, last as f64 / 1e7))
 }
 
-/// The streams of `path` that are its sound tracks `places` (by their place among them).
-pub(crate) fn picked_streams(path: &Path, places: &[usize]) -> Vec<u32> {
+/// The streams of `path` that are its sound tracks `places` (by their place among them), with their volumes.
+pub(crate) fn picked_streams(path: &Path, places: &[(usize, f32)]) -> Vec<(u32, f32)> {
     let all = sound_streams(path);
-    places.iter().filter_map(|&k| all.get(k).copied()).collect()
+    places.iter().filter_map(|&(k, g)| Some((*all.get(k)?, g))).collect()
 }
 
 /// Each sound track's stream number in `path` (empty if it can't be read).
@@ -638,41 +654,45 @@ pub fn sound_streams(path: &Path) -> Vec<u32> {
     out
 }
 
-/// Which of a file's sound tracks carry the apps ticked: the Mix as it is
-/// (all of them), one track as it is, several (added together: the Mix made
-/// again), or none (silence).
+/// Which of a file's sound tracks to hear for the apps' volumes: the Mix
+/// as it is (every app at the same volume, given), one track as it is
+/// (the only one not off, at its volume), several (added together at their
+/// volumes: the Mix made again), or none (silence).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
-    Mix,
-    One(usize),
-    Several(Vec<usize>),
+    Mix(f32),
+    One(usize, f32),
+    Several(Vec<(usize, f32)>),
     Nothing,
 }
 
 /// What to hear (or save) of a file whose sound tracks are `names` (the
 /// Mix first, when it has one), its Mix made of the apps `in_mix` (empty:
-/// not known), with the apps `ticked`.
-pub fn pick(names: &[String], in_mix: &[String], ticked: &dyn Fn(&str) -> bool) -> Pick {
+/// not known), with each app at volume `vol` (0: off).
+pub fn pick(names: &[String], in_mix: &[String], vol: &dyn Fn(&str) -> f32) -> Pick {
     let has_mix = names.first().is_some_and(|n| n == "Mix");
     if has_mix && names.len() == 1 {
-        // The Mix alone (one app, or none known): all or nothing.
-        return if in_mix.is_empty() || in_mix.iter().any(|a| ticked(a)) { Pick::Mix } else { Pick::Nothing };
+        // The Mix alone (one app, or none known): its app's volume, or full.
+        let g = if in_mix.is_empty() { 1.0 } else { in_mix.iter().map(|a| vol(a)).fold(0.0, f32::max) };
+        return if g > 0.0 { Pick::Mix(g) } else { Pick::Nothing };
     }
     let apps: Vec<usize> = (usize::from(has_mix)..names.len()).collect();
-    let on: Vec<usize> = apps.iter().copied().filter(|&i| ticked(&names[i])).collect();
+    let on: Vec<(usize, f32)> = apps.iter().map(|&i| (i, vol(&names[i]))).filter(|(_, g)| *g > 0.0).collect();
+    let same = on.windows(2).all(|w| (w[0].1 - w[1].1).abs() < 0.001);
     match on.len() {
         0 => Pick::Nothing,
-        n if has_mix && n == apps.len() => Pick::Mix,
-        1 => Pick::One(on[0]),
+        n if has_mix && n == apps.len() && same => Pick::Mix(on[0].1),
+        1 => Pick::One(on[0].0, on[0].1),
         _ => Pick::Several(on),
     }
 }
 
-/// The tracks `streams` gives for each of the pieces, from `base` (100 ns,
-/// along the whole) for `span`, decoded and added up: 48 kHz stereo samples.
+/// The tracks `streams` gives for each of the pieces (each with its
+/// volume), from `base` (100 ns, along the whole) for `span`, decoded and
+/// added up: 48 kHz stereo samples.
 pub(crate) unsafe fn mix_down(
     used: &[&(PathBuf, f64)],
-    streams: &dyn Fn(&Path) -> Vec<u32>,
+    streams: &dyn Fn(&Path) -> Vec<(u32, f32)>,
     base: i64,
     span: i64,
 ) -> Result<Vec<i16>> {
@@ -692,14 +712,14 @@ pub(crate) unsafe fn mix_down(
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
         // Each track as plain samples: (channels, rate) as the decoder gives them.
-        let mut form: Vec<(u32, u32, u32)> = Vec::new();
-        for &i in &streams {
+        let mut form: Vec<(u32, u32, u32, f32)> = Vec::new();
+        for &(i, g) in &streams {
             reader.SetStreamSelection(i, true)?;
             reader.SetCurrentMediaType(i, None, &pcm)?;
             let t = reader.GetCurrentMediaType(i)?;
             let ch = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).max(1);
             let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(RATE).max(1);
-            form.push((i, ch, rate));
+            form.push((i, ch, rate, g));
         }
         // A little before the copy's start, so nothing at its very start is missed.
         if base > off {
@@ -730,7 +750,7 @@ pub(crate) unsafe fn mix_down(
                 let _ = reader.SetStreamSelection(idx, false);
                 continue;
             }
-            let (_, ch, rate) = form[k];
+            let (_, ch, rate, g) = form[k];
             let buf = s.ConvertToContiguousBuffer()?;
             let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
             buf.Lock(&mut at, None, Some(&mut len))?;
@@ -746,8 +766,8 @@ pub(crate) unsafe fn mix_down(
                 if f >= frames {
                     break;
                 }
-                acc[f * 2] += frame[0] as i32;
-                acc[f * 2 + 1] += frame[1.min(ch - 1)] as i32;
+                acc[f * 2] += (frame[0] as f32 * g) as i32;
+                acc[f * 2 + 1] += (frame[1.min(ch - 1)] as f32 * g) as i32;
             }
             buf.Unlock()?;
         }
@@ -911,7 +931,7 @@ pub fn trim_in_place(
     path: &Path,
     from: f64,
     to: f64,
-    keep: &[bool],
+    keep: &[f32],
 ) -> Result<f64> {
     let tmp = beside(path, "(cutting)");
     let (_, len) = match cut(path, &tmp, from, to, keep) {
@@ -969,24 +989,36 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_tracks_ticked() {
+    fn picks_the_tracks_by_volume() {
         let names: Vec<String> = ["Mix", "Game", "Microphone", "Discord"].iter().map(|s| s.to_string()).collect();
         let apps = &names[1..];
-        let only = |on: &'static [&'static str]| move |n: &str| on.contains(&n);
-        assert_eq!(pick(&names, apps, &only(&["Game", "Microphone", "Discord"])), Pick::Mix);
-        assert_eq!(pick(&names, apps, &only(&["Microphone"])), Pick::One(2));
-        assert_eq!(pick(&names, apps, &only(&["Game", "Discord"])), Pick::Several(vec![1, 3]));
-        assert_eq!(pick(&names, apps, &only(&[])), Pick::Nothing);
+        let vols = |v: &'static [(&'static str, f32)]| move |n: &str| v.iter().find(|(m, _)| *m == n).map_or(1.0, |x| x.1);
+        assert_eq!(pick(&names, apps, &vols(&[])), Pick::Mix(1.0));
+        assert_eq!(pick(&names, apps, &vols(&[("Game", 0.5), ("Microphone", 0.5), ("Discord", 0.5)])), Pick::Mix(0.5));
+        assert_eq!(pick(&names, apps, &vols(&[("Game", 0.0), ("Discord", 0.0)])), Pick::One(2, 1.0));
+        assert_eq!(pick(&names, apps, &vols(&[("Microphone", 0.0)])), Pick::Several(vec![(1, 1.0), (3, 1.0)]));
+        assert_eq!(pick(&names, apps, &vols(&[("Discord", 0.3)])), Pick::Several(vec![(1, 1.0), (2, 1.0), (3, 0.3)]));
+        assert_eq!(pick(&names, apps, &vols(&[("Game", 0.0), ("Microphone", 0.0), ("Discord", 0.0)])), Pick::Nothing);
         // A piece with one app: its Mix is that app.
         let mix = vec!["Mix".to_string()];
-        assert_eq!(pick(&mix, &["Game".to_string()], &only(&["Game"])), Pick::Mix);
-        assert_eq!(pick(&mix, &["Game".to_string()], &only(&["Discord"])), Pick::Nothing);
+        assert_eq!(pick(&mix, &["Game".to_string()], &vols(&[("Game", 0.4)])), Pick::Mix(0.4));
+        assert_eq!(pick(&mix, &["Game".to_string()], &vols(&[("Game", 0.0)])), Pick::Nothing);
         // Apps not known (an older piece): the Mix.
-        assert_eq!(pick(&mix, &[], &only(&[])), Pick::Mix);
+        assert_eq!(pick(&mix, &[], &vols(&[])), Pick::Mix(1.0));
         // No Mix (an imported clip): the tracks themselves.
         let plain: Vec<String> = ["Game", "Mic"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(pick(&plain, &[], &only(&["Game", "Mic"])), Pick::Several(vec![0, 1]));
-        assert_eq!(pick(&plain, &[], &only(&["Mic"])), Pick::One(1));
+        assert_eq!(pick(&plain, &[], &vols(&[])), Pick::Several(vec![(0, 1.0), (1, 1.0)]));
+        assert_eq!(pick(&plain, &[], &vols(&[("Game", 0.0)])), Pick::One(1, 1.0));
+    }
+
+    #[test]
+    fn remixes_for_volumes() {
+        let names: Vec<String> = ["Mix", "Game", "Discord"].iter().map(|s| s.to_string()).collect();
+        assert!(!remix(&names, &[]));
+        assert!(!remix(&names, &[1.0, 1.0, 1.0]));
+        assert!(remix(&names, &[1.0, 1.0, 0.0]));
+        assert!(remix(&names, &[1.0, 0.5, 1.0]));
+        assert_eq!(kept_names(&names, &[1.0, 0.5, 0.0]), vec!["Mix", "Game"]);
     }
 
     #[test]

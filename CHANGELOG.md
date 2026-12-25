@@ -62,6 +62,12 @@ Settings > Cascade > What's new shows the latest.
   - **Privacy**: Search permissions (search history, your Microsoft and work accounts), voice activation, call history and generative AI permissions; **Choose where to get apps**; **Open Game Bar with a controller**; **Enhance video automatically**; **Fonts**.
 
 **Changed**
+- **Clips' Sound mixer** (untested on Windows): the **Sound** button now sits on the viewer's bar all the time (where Share was), watching or editing. It opens a panel beside the video with a volume slider and a mute button for each app's track (Game, Microphone, Discord...), in place of the list of ticks. What you set is what you hear and what's saved, cut and exported, and it's remembered: mute Discord on a clip, leave, come back, and it's still muted. The Timeline tab has its own settings, kept for the timeline (apps only have their own tracks in minutes recorded since the last update).
+- **Share is at the top right** of a clip, beside its name (and on the Timeline tab, by Open folder). Its export can now be **Sound only (.m4a)**.
+- **Favourite clips**: the star by a clip's name (or **F**) adds it to Favourites. Favourites have a star on their card and a **Favourites** chip in the gallery.
+- **Clip cards** show the game, then when and how big (a clip you renamed keeps its name).
+- On the **Timeline** tab, **Edit** is now **Clip**, and the game and time where the playhead is moved from the bar to the header.
+- The **skip** buttons are a turning arrow with a 5, so they don't look like previous/next video.
 - **Clips' Sound button is one simple list** (untested on Windows): in **Edit**, **Sound** drops down a tick for each app's track (Game, Microphone, Discord...). Tick as many as you like; the list stays open until you click away. What's ticked is what plays with the video, and what **Save as new clip**, **Cut this clip** and **Share**'s export take, so you get what you heard. No separate Listen to and Mix lists any more.
   - It works on the **Timeline** tab too: the background timeline now records each app as its own track (from now on; older timeline minutes only have the Mix). A part saved or exported from the timeline gets one track made from the apps ticked.
 - **Skip 5 seconds** buttons either side of play in the Clips viewer (as the arrow keys do).

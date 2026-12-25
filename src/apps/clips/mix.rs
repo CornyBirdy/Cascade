@@ -1,14 +1,16 @@
-//! Editing's sound tracks: the apps ticked in the Sound drop-down are what's
-//! heard with the video, and what a saved, cut or exported clip takes.
+//! The viewer's sound: each app's track at the volume set in the Sound
+//! mixer (see `mixer`) is what's heard with the video, and what a saved,
+//! cut or exported clip takes.
 //!
 //! Windows' players hear one sound track at a time, so what's played is
-//! picked per file (`crate::clips::pick`): the Mix when every app's ticked,
-//! the one track when only one is, nothing (muted) when none is. Several,
-//! but not all, need a Mix made of just those: the file is copied to a
-//! scratch file with its Mix made again from them (`crate::clips::join`,
-//! the same as saving does), off the window's thread, and played from there
-//! once it's ready (the whole Mix meanwhile). A timeline's pieces are each
-//! made as they come up, the next one ahead of time.
+//! picked per file (`crate::clips::pick`): the Mix when every app's at the
+//! same volume (the player turned down to it), the one track when only one
+//! isn't off, nothing (muted) when all are. Otherwise a Mix made of them at
+//! their volumes is needed: the file is copied to a scratch file with its
+//! Mix made again (`crate::clips::join`, the same as saving does), off the
+//! window's thread, and played from there once it's ready (the whole Mix
+//! meanwhile). A timeline's pieces are each made as they come up, the next
+//! one ahead of time.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -57,15 +59,14 @@ impl Clips {
         names.iter().enumerate().filter(|(i, _)| !is_mix(&names, *i)).map(|(i, n)| (i, n.clone())).collect()
     }
 
-    /// The apps left unticked.
-    fn unticked(&self) -> HashSet<String> {
-        let names = self.track_names();
-        names
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !is_mix(&names, *i) && !self.keep.get(*i).copied().unwrap_or(true))
-            .map(|(_, n)| n.clone())
-            .collect()
+    /// App `name`'s volume in the mixer (0: off; full unless it was set).
+    pub(super) fn vol(&self, name: &str) -> f32 {
+        self.vols.get(name).copied().unwrap_or(1.0)
+    }
+
+    /// Each of `names`' volumes (the Mix at full: it's made of the others).
+    pub(super) fn keep_for(&self, names: &[String]) -> Vec<f32> {
+        names.iter().enumerate().map(|(i, n)| if is_mix(names, i) { 1.0 } else { self.vol(n) }).collect()
     }
 
     /// File `path`'s sound tracks' names (the Mix first) and the apps in its
@@ -83,39 +84,39 @@ impl Clips {
 
     /// What to hear (or save) of file `path`, with the apps ticked now.
     pub(super) fn pick_for(&self, path: &Path) -> Pick {
-        let off = self.unticked();
         let (names, apps) = self.file_tracks(path);
-        match crate::clips::pick(&names, &apps, &|n| !off.contains(n)) {
+        match crate::clips::pick(&names, &apps, &|n| self.vol(n)) {
             // Without a Mix to make again, the first of them.
-            Pick::Several(v) if !is_mix(&names, 0) => Pick::One(v[0]),
+            Pick::Several(v) if !is_mix(&names, 0) => Pick::One(v[0].0, v[0].1),
             p => p,
         }
     }
 
     /// The sound tracks of `path` that a part saved or exported from a
-    /// timeline adds together (by their place; none: silence).
-    pub(super) fn places_for(&self, path: &Path) -> Vec<usize> {
+    /// timeline (or exported) adds together, each at its volume (by their
+    /// place; none: silence).
+    pub(super) fn places_for(&self, path: &Path) -> Vec<(usize, f32)> {
         match self.pick_for(path) {
-            Pick::Mix => vec![0],
-            Pick::One(k) => vec![k],
+            Pick::Mix(g) => vec![(0, g)],
+            Pick::One(k, g) => vec![(k, g)],
             Pick::Several(v) => v,
             Pick::Nothing => Vec::new(),
         }
     }
 
     /// What the player opens for `path`: the file, the sound track to hear,
-    /// and whether it's silent. A Mix of several apps not made yet is asked
-    /// for (the whole Mix plays meanwhile).
-    pub(super) fn heard(&mut self, path: &Path) -> (PathBuf, usize, bool) {
+    /// and how loud it plays (0: silent). A Mix of the apps at their volumes
+    /// not made yet is asked for (the whole Mix plays meanwhile).
+    pub(super) fn heard(&mut self, path: &Path) -> (PathBuf, usize, f32) {
         match self.pick_for(path) {
-            Pick::Mix => (path.to_path_buf(), 0, false),
-            Pick::One(k) => (path.to_path_buf(), k, false),
-            Pick::Nothing => (path.to_path_buf(), 0, true),
+            Pick::Mix(g) => (path.to_path_buf(), 0, g),
+            Pick::One(k, g) => (path.to_path_buf(), k, g),
+            Pick::Nothing => (path.to_path_buf(), 0, 0.0),
             Pick::Several(_) => match self.remakes.made.get(path) {
-                Some(file) => (file.clone(), 0, false),
+                Some(file) => (file.clone(), 0, 1.0),
                 None => {
                     self.remake(path);
-                    (path.to_path_buf(), 0, false)
+                    (path.to_path_buf(), 0, 1.0)
                 }
             },
         }
@@ -149,8 +150,7 @@ impl Clips {
             return;
         }
         let (names, _) = self.file_tracks(path);
-        let off = self.unticked();
-        let keep: Vec<bool> = names.iter().enumerate().map(|(i, n)| is_mix(&names, i) || !off.contains(n)).collect();
+        let keep = self.keep_for(&names);
         self.remakes.count += 1;
         let (gen, n, src) = (self.remakes.gen, self.remakes.count, path.to_path_buf());
         let hwnd = self.hwnd.0 as isize;
@@ -185,9 +185,10 @@ impl Clips {
         });
     }
 
-    /// The apps ticked changed: what's heard follows at once (Mixes made
-    /// for the old ticks are let go).
+    /// The volumes changed: what's heard follows at once (Mixes made for the
+    /// old ones are let go), and they're kept for next time.
     pub(super) fn tracks_changed(&mut self) {
+        self.save_vols();
         // Played or paused as it was (letting go of a remade Mix stops the player).
         let (was, at) = (self.playing, self.pos);
         self.forget_mix();
@@ -229,7 +230,33 @@ impl Clips {
         }
     }
 
-    /// Something else is opened, the editor closes, or the ticks changed:
+    /// The volumes kept: in a clip's side file, or the timeline's own.
+    fn save_vols(&mut self) {
+        let vols = self.vols.clone();
+        if self.tl.is_some() {
+            let file = crate::clips::timeline_root(&self.root).join("volumes.json");
+            if let Ok(text) = serde_json::to_string_pretty(&vols) {
+                let _ = std::fs::write(file, text);
+            }
+            return;
+        }
+        let Some(clip) = &mut self.open else { return };
+        clip.side.volumes = vols.clone();
+        clip.side.save(&clip.path);
+        let path = clip.path.clone();
+        // The gallery's copy too, so it opens with them again.
+        if let Some(c) = self.clips.iter_mut().find(|c| c.path == path) {
+            c.side.volumes = vols;
+        }
+    }
+
+    /// The timeline's volumes, as last set.
+    pub(super) fn timeline_vols(&self) -> std::collections::BTreeMap<String, f32> {
+        let file = crate::clips::timeline_root(&self.root).join("volumes.json");
+        std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Something else is opened, the editor closes, or the volumes changed:
     /// no remake is wanted any more, and the scratch files go.
     pub(super) fn forget_mix(&mut self) {
         self.remakes.gen += 1;
