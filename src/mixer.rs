@@ -2,7 +2,8 @@
 //! its own volume, and the output device to pick.
 //!
 //! It's read when Controls opens (and again after a change), straight from
-//! Windows' audio sessions; nothing is watched in between. Picking an output
+//! Windows' audio sessions. While it's on screen only the level meters are
+//! watched. Picking an output
 //! uses the same interface Windows' own sound settings use to make a device
 //! the default (it has no public name, but has been the same since Windows 7).
 
@@ -10,6 +11,7 @@ use std::ffi::c_void;
 
 use windows::core::{Interface, Result, GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::*;
@@ -31,6 +33,10 @@ pub struct App {
     pub level: f32,
     pub muted: bool,
     control: ISimpleAudioVolume,
+    /// Its sessions' level meters.
+    meters: Vec<IAudioMeterInformation>,
+    /// How loud it is now, as a place along its slider (0 to 1).
+    pub heard: f32,
 }
 
 pub struct Output {
@@ -44,6 +50,15 @@ pub struct Mixer {
     pub outputs: Vec<Output>,
     /// The default output's place in `outputs`.
     pub current: usize,
+}
+
+/// Where a level (0 to 1, linear) sits on a meter running from -60 dB to 0.
+fn place(peak: f32) -> f32 {
+    if peak > 0.0 {
+        (1.0 + 20.0 * peak.log10() / 60.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 unsafe fn take(p: PWSTR) -> String {
@@ -100,18 +115,35 @@ impl Mixer {
                 let Ok(control) = session.cast::<ISimpleAudioVolume>() else { continue };
                 let pid = session2.GetProcessId().unwrap_or(0);
                 let name = if pid == 0 { "System sounds".to_string() } else { app_name(pid) };
+                let meter = session.cast::<IAudioMeterInformation>().ok();
                 // One row per app (a browser plays through several sessions).
-                if apps.iter().any(|a: &App| a.name == name) {
+                if let Some(a) = apps.iter_mut().find(|a: &&mut App| a.name == name) {
+                    a.meters.extend(meter);
                     continue;
                 }
                 let level = control.GetMasterVolume().unwrap_or(1.0);
                 let muted = control.GetMute().map(|m| m.as_bool()).unwrap_or(false);
-                apps.push(App { name, level, muted, control });
+                let meters = meter.into_iter().collect();
+                apps.push(App { name, level, muted, control, meters, heard: 0.0 });
             }
             // The system's own sounds last.
             apps.sort_by_key(|a| a.name == "System sounds");
             Ok(Self { apps, outputs, current })
         }
+    }
+
+    /// Reads how loud each app is, `dt` seconds after the last reading: up
+    /// at once, down over about a second. True if a meter moved.
+    pub fn listen(&mut self, dt: f32) -> bool {
+        let mut moved = false;
+        for a in &mut self.apps {
+            let peak = a.meters.iter().fold(0.0f32, |p, m| p.max(unsafe { m.GetPeakValue() }.unwrap_or(0.0)));
+            let now = if a.muted { 0.0 } else { place(peak * a.level) };
+            let next = now.max(a.heard - dt);
+            moved |= (next - a.heard).abs() > 0.004;
+            a.heard = next;
+        }
+        moved
     }
 
     /// Sets app `i`'s volume (0 to 1), unmuting it.
@@ -166,5 +198,18 @@ impl Mixer {
             self.current = i;
         }
         ok
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    #[test]
+    fn meter_scale() {
+        assert_eq!(place(0.0), 0.0);
+        assert_eq!(place(1.0), 1.0);
+        assert_eq!(place(0.0001), 0.0);
+        assert!((place(0.0316) - 0.5).abs() < 0.001);
     }
 }

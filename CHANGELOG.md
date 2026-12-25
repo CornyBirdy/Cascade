@@ -45,6 +45,11 @@ Settings > Cascade > What's new shows the latest.
 **Removed**
 - **The Notes card** (to-dos and a quick note) is gone from the widgets panel: the **Sticky notes** package does notes now, on the desktop, in the panel and in Start. The first time Sticky notes starts it brings your to-dos (as one note, ticked ones marked) and your quick note in as sticky notes. The old card's files (todos.txt and note.txt in Cascade's folder) are left where they were.
 
+## 2026-12-24
+
+**Changed**
+- **Sound meters in Discord's style** (untested on Windows): the Auto ducker's **Counts as sound above** slider now shows the live level on the slider itself instead of on a separate bar under it. The track is amber up to the handle and green past it, and the sound heard now is a darker shade that runs along it. The **volume mixer** on the notch's Controls has the same sliders, so each app shows how loud it is while you set its volume.
+
 ## 2026-12-23
 
 **Added**
