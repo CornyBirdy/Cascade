@@ -20,13 +20,26 @@ pub const ID: &str = "desk-dashboard";
 /// Where it serves when nothing says otherwise.
 const DEFAULT_PORT: u16 = 8777;
 
-/// A tile: the board's widget id ("music", "system", "<pkg>.<widget>"...)
-/// and its size in the dashboard's cells.
-#[derive(Clone, Debug, PartialEq)]
+/// A tile: the board's widget id ("music", "system", "<pkg>.<widget>"...),
+/// its size in the dashboard's cells, and whatever else the dashboard keeps
+/// on it (its own settings, `opts`), passed back untouched.
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Tile {
     pub id: String,
     pub w: u8,
     pub h: u8,
+    pub extra: Option<Value>,
+}
+
+/// A tile's fields that aren't the board's (kind, card, w, h): kept as they were.
+fn extra_of(t: &Value) -> Option<Value> {
+    let map = t.as_object()?;
+    let rest: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "kind" | "card" | "w" | "h"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    (!rest.is_empty()).then_some(Value::Object(rest))
 }
 
 /// Whether the package is there to drop widgets on: installed, on and runnable.
@@ -116,7 +129,7 @@ fn tiles_in(l: &Value) -> Vec<Tile> {
         .flatten()
         .filter_map(|t| {
             let n = |k: &str| t[k].as_u64().unwrap_or(1).clamp(1, 4) as u8;
-            Some(Tile { id: id_of(t)?, w: n("w"), h: n("h") })
+            Some(Tile { id: id_of(t)?, w: n("w"), h: n("h"), extra: extra_of(t) })
         })
         .collect()
 }
@@ -124,8 +137,8 @@ fn tiles_in(l: &Value) -> Vec<Tile> {
 /// How big a widget is when it's first put on the dashboard (its editor resizes it).
 pub fn first_size(id: &str) -> (u8, u8) {
     match id {
-        "music" => (2, 2),
-        "clock" => (2, 1),
+        "music" | "calendar" | "notifications" | "phone" | "clipboard" | "files" => (2, 2),
+        "clock" | "focus" | "timer" | "clocks" | "storage" => (2, 1),
         c if c.contains('.') => (2, 1),
         _ => (1, 1),
     }
@@ -141,6 +154,11 @@ fn with_tiles(mut l: Value, tiles: &[Tile]) -> Value {
             let mut o = json!({"kind": kind, "w": t.w.clamp(1, 4), "h": t.h.clamp(1, 4)});
             if let Some(c) = card {
                 o["card"] = c.into();
+            }
+            if let (Some(Value::Object(rest)), Some(obj)) = (&t.extra, o.as_object_mut()) {
+                for (k, v) in rest {
+                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                }
             }
             o
         })
@@ -214,21 +232,27 @@ mod tests {
     fn tiles_go_both_ways() {
         let l = json!({"orientation": "portrait", "theme": "black", "tiles": [
             {"kind": "media", "w": 2, "h": 2},
-            {"kind": "card", "card": "discord.call", "w": 2, "h": 1},
+            {"kind": "card", "card": "discord.call", "w": 2, "h": 1, "opts": {"compact": true}},
             {"kind": "stats", "w": 9, "h": 1},
+            {"kind": "calendar", "w": 2, "h": 2, "opts": {"days": 3}},
             {"kind": "card", "w": 1, "h": 1},
             {"kind": "blank", "w": 1, "h": 1}
         ]});
         let t = tiles_in(&l);
         let ids: Vec<&str> = t.iter().map(|t| t.id.as_str()).collect();
         // A card with no card is dropped; sizes are kept to the dashboard's.
-        assert_eq!(ids, ["music", "discord.call", "system", "blank"]);
+        assert_eq!(ids, ["music", "discord.call", "system", "calendar", "blank"]);
         assert_eq!((t[2].w, t[2].h), (4, 1));
         let back = with_tiles(l.clone(), &t);
         assert_eq!(back["orientation"], "portrait");
         assert_eq!(back["theme"], "black");
         assert_eq!(back["tiles"][0], json!({"kind": "media", "w": 2, "h": 2}));
-        assert_eq!(back["tiles"][1], json!({"kind": "card", "card": "discord.call", "w": 2, "h": 1}));
+        // A tile's own settings go back with it.
+        assert_eq!(
+            back["tiles"][1],
+            json!({"kind": "card", "card": "discord.call", "w": 2, "h": 1, "opts": {"compact": true}})
+        );
+        assert_eq!(back["tiles"][3], json!({"kind": "calendar", "w": 2, "h": 2, "opts": {"days": 3}}));
         assert_eq!(back["tiles"][2]["kind"], "stats");
         assert_eq!(tiles_in(&back), t);
     }
