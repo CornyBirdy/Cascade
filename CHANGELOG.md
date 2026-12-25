@@ -78,6 +78,12 @@ Settings > Cascade > What's new shows the latest.
 **Fixed**
 - **The GPU widget works on laptops** (untested on Windows): the taskbar's GPU widget and the panel's System card used to know only NVIDIA cards, through NVIDIA's driver, so on a gaming laptop they missed the built-in Intel or AMD graphics that run the desktop, and showed a dash for the NVIDIA chip whenever the driver gave no figure (often when it's asleep to save battery). Now every graphics card Windows lists gets its own column, read the way Task Manager reads them (load, and memory in use), built-in graphics included; NVIDIA cards still add temperature, power, clock and fan, and use Windows' figure for anything their driver leaves out. A sleeping laptop chip reads 0% instead of a dash, and Cascade looks for NVIDIA's driver again every couple of minutes if it wasn't there at sign-in. **Settings > Widgets > Graphics cards** picks which cards show, as before (on a laptop GPU 1 is the NVIDIA chip, GPU 2 the built-in one).
 
+## 2026-12-24
+
+**Fixed**
+- **Download video works again** (untested on Windows): getting FFmpeg failed with "github.com answered 404". Its builds have moved, and the new link now falls back to the newest dated build when the usual one is being replaced. YouTube links also need **Deno** (about 45 MB) now, so the tool asks to download it with the others, and the FFmpeg size shown is corrected to about 200 MB.
+- **Transcribe and the PDF tools' first-time downloads** (untested on Windows): the newest whisper.cpp release has no Windows files, so Cascade now takes the newest one that does, and qpdf is picked the same way.
+
 ## 2026-12-23
 
 **Added**

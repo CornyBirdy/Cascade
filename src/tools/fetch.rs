@@ -1,6 +1,6 @@
 //! The big free programs some tools run, fetched the first time a tool needs
 //! one (after asking), into %LOCALAPPDATA%\Cascade\Tools: FFmpeg for audio
-//! and video, yt-dlp for downloading video, qpdf for PDFs, and whisper.cpp
+//! and video, yt-dlp (with Deno) for downloading video, qpdf for PDFs, and whisper.cpp
 //! with its speech model for transcribing. One already on the PC (on PATH)
 //! is used instead. Cascade itself carries none of them.
 
@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 pub enum Prog {
     Ffmpeg,
     YtDlp,
+    /// The JavaScript runtime yt-dlp runs YouTube's player code with.
+    Deno,
     Qpdf,
     Whisper,
 }
@@ -19,6 +21,7 @@ impl Prog {
         match self {
             Prog::Ffmpeg => "FFmpeg",
             Prog::YtDlp => "yt-dlp",
+            Prog::Deno => "Deno",
             Prog::Qpdf => "qpdf",
             Prog::Whisper => "Whisper (whisper.cpp and its base speech model)",
         }
@@ -27,8 +30,9 @@ impl Prog {
     /// Roughly how much it downloads.
     pub fn size(self) -> &'static str {
         match self {
-            Prog::Ffmpeg => "about 100 MB",
+            Prog::Ffmpeg => "about 200 MB",
             Prog::YtDlp => "about 18 MB",
+            Prog::Deno => "about 45 MB",
             Prog::Qpdf => "about 10 MB",
             Prog::Whisper => "about 150 MB",
         }
@@ -38,6 +42,7 @@ impl Prog {
         match self {
             Prog::Ffmpeg => "the free audio and video converter most video apps are built on",
             Prog::YtDlp => "the free video downloader",
+            Prog::Deno => "the free JavaScript engine yt-dlp needs for YouTube",
             Prog::Qpdf => "the free PDF toolkit",
             Prog::Whisper => "the free speech recogniser; it runs on this PC and nothing is uploaded",
         }
@@ -48,6 +53,7 @@ impl Prog {
         match self {
             Prog::Ffmpeg => "ffmpeg.exe",
             Prog::YtDlp => "yt-dlp.exe",
+            Prog::Deno => "deno.exe",
             Prog::Qpdf => "qpdf.exe",
             Prog::Whisper => "whisper-cli.exe",
         }
@@ -97,6 +103,7 @@ pub fn find(p: Prog) -> Option<PathBuf> {
     let mine = dir().join(match p {
         Prog::Ffmpeg => "ffmpeg",
         Prog::YtDlp => "yt-dlp",
+        Prog::Deno => "deno",
         Prog::Qpdf => "qpdf",
         Prog::Whisper => "whisper",
     });
@@ -134,23 +141,34 @@ fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The download link of the newest release asset of GitHub `repo` whose name ends with `suffix`.
-fn latest_asset(repo: &str, suffix: &str) -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+/// The download link of the first asset `wanted` in GitHub's list of releases
+/// (newest first).
+fn pick_asset(releases: &serde_json::Value, wanted: impl Fn(&str) -> bool) -> Option<String> {
+    releases
+        .as_array()?
+        .iter()
+        .flat_map(|r| r["assets"].as_array().into_iter().flatten())
+        .find(|a| a["name"].as_str().is_some_and(&wanted))
+        .and_then(|a| a["browser_download_url"].as_str())
+        .map(str::to_string)
+}
+
+/// The newest asset `wanted` among GitHub `repo`'s last `count` releases. Not
+/// just the latest one: a release can be published before (or without) its
+/// Windows files.
+fn release_asset(repo: &str, count: u32, wanted: impl Fn(&str) -> bool) -> Result<String, String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page={count}");
     let r = crate::http::get(&url, &[("Accept", "application/vnd.github+json")], true).ok_or("No connection")?;
     if r.status != 200 {
         return Err(format!("GitHub said {}", r.status));
     }
     let v: serde_json::Value = serde_json::from_slice(&r.body).map_err(|e| e.to_string())?;
-    v["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|a| Some((a["name"].as_str()?, a["browser_download_url"].as_str()?)))
-        .find(|(n, _)| n.ends_with(suffix))
-        .map(|(_, u)| u.to_string())
-        .ok_or_else(|| format!("No {suffix} in {repo}'s latest release"))
+    pick_asset(&v, wanted).ok_or_else(|| format!("{repo} has no Windows download at the moment"))
 }
+
+/// FFmpeg's fixed link. BtbN's builds moved to this organisation in 2026.
+const FFMPEG: &str =
+    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip";
 
 /// Fetches `p` (calling `progress(done, total)`), and says where it is.
 pub fn fetch(p: Prog, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
@@ -159,11 +177,13 @@ pub fn fetch(p: Prog, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
     match p {
         Prog::Ffmpeg => {
             let zip = root.join("ffmpeg.zip");
-            crate::http::download(
-                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-                &zip,
-                progress,
-            )?;
+            if let Err(e) = crate::http::download(FFMPEG, &zip, progress) {
+                // The "latest" release is emptied and refilled with every
+                // build; the dated ones keep their files.
+                let url = release_asset("FFmpeg-Builds/FFmpeg-Builds", 10, |n| n.ends_with("-win64-gpl.zip"))
+                    .map_err(|_| e)?;
+                crate::http::download(&url, &zip, progress)?;
+            }
             unpack(&zip, &root.join("ffmpeg"))?;
         }
         Prog::YtDlp => {
@@ -175,8 +195,17 @@ pub fn fetch(p: Prog, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
                 progress,
             )?;
         }
+        Prog::Deno => {
+            let zip = root.join("deno.zip");
+            crate::http::download(
+                "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip",
+                &zip,
+                progress,
+            )?;
+            unpack(&zip, &root.join("deno"))?;
+        }
         Prog::Qpdf => {
-            let url = latest_asset("qpdf/qpdf", "msvc64.zip")?;
+            let url = release_asset("qpdf/qpdf", 10, |n| n.ends_with("msvc64.zip"))?;
             let zip = root.join("qpdf.zip");
             crate::http::download(&url, &zip, progress)?;
             unpack(&zip, &root.join("qpdf"))?;
@@ -185,11 +214,8 @@ pub fn fetch(p: Prog, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
             let d = root.join("whisper");
             if find_in(&d, "whisper-cli.exe", 4).or_else(|| find_in(&d, "main.exe", 4)).is_none() {
                 let zip = root.join("whisper.zip");
-                crate::http::download(
-                    "https://github.com/ggml-org/whisper.cpp/releases/latest/download/whisper-bin-x64.zip",
-                    &zip,
-                    progress,
-                )?;
+                let url = release_asset("ggml-org/whisper.cpp", 30, |n| n == "whisper-bin-x64.zip")?;
+                crate::http::download(&url, &zip, progress)?;
                 unpack(&zip, &d)?;
             }
             if !whisper_model().is_file() {
@@ -204,4 +230,22 @@ pub fn fetch(p: Prog, progress: &dyn Fn(u64, u64)) -> Result<PathBuf, String> {
         }
     }
     find(p).ok_or_else(|| format!("{} downloaded, but {} wasn't in it", p.name(), p.exe()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newest_release_with_the_file() {
+        let v = serde_json::json!([
+            { "assets": [] },
+            { "assets": [{ "name": "ffmpeg-N-2-win64-gpl-shared.zip", "browser_download_url": "shared" },
+                         { "name": "ffmpeg-N-2-win64-gpl.zip", "browser_download_url": "new" }] },
+            { "assets": [{ "name": "ffmpeg-N-1-win64-gpl.zip", "browser_download_url": "old" }] },
+        ]);
+        let gpl = |n: &str| n.ends_with("-win64-gpl.zip");
+        assert_eq!(pick_asset(&v, gpl).as_deref(), Some("new"));
+        assert_eq!(pick_asset(&v, |n| n == "missing.zip"), None);
+    }
 }
