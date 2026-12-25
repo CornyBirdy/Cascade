@@ -56,6 +56,9 @@ pub struct Item {
     /// A submenu not read yet (a shell menu's Send to, Open with...): the
     /// key `show_filled`'s `fill` is asked with once it's opened, 0 for none.
     pub lazy: usize,
+    /// A tick that's turned on and off in place, the menu staying open (a
+    /// list to pick several from: see `show_checks`).
+    pub stay: bool,
 }
 
 impl Item {
@@ -92,6 +95,11 @@ pub fn sub(text: impl Into<String>, entries: Vec<Entry>) -> Entry {
 /// An item with a tick when `on`.
 pub fn check(id: usize, text: impl Into<String>, on: bool) -> Entry {
     Entry::Item(Item { id, text: text.into(), enabled: true, checked: on, ..Default::default() })
+}
+
+/// A tick turned on and off in place, the menu staying open (see `show_checks`).
+pub fn toggle(id: usize, text: impl Into<String>, on: bool) -> Entry {
+    Entry::Item(Item { id, text: text.into(), enabled: true, checked: on, stay: true, ..Default::default() })
 }
 
 /// Where a menu opens.
@@ -620,6 +628,13 @@ impl State {
         if !it.enabled {
             return;
         }
+        if it.stay {
+            if let Some(Entry::Item(e)) = self.panels[n].entries.get_mut(i) {
+                e.checked = !e.checked;
+            }
+            self.render(n);
+            return;
+        }
         if !it.has_sub() {
             self.picked = it.id;
             self.done = true;
@@ -1013,7 +1028,19 @@ fn show_with(
     picked
 }
 
+/// As `show`, for a list of ticks to pick several from (`toggle`): they're
+/// turned on and off in place and the menu stays open until it's left (or
+/// another item is picked). Returns what was picked (0 for none) and each
+/// tick's id and whether it's on as the menu closed.
+pub fn show_checks(owner: HWND, entries: Vec<Entry>, place: Place) -> (usize, Vec<(usize, bool)>) {
+    TICKS.with(|t| t.take());
+    let picked = show(owner, entries, place);
+    (picked, TICKS.with(|t| t.take()))
+}
+
 thread_local! {
+    /// The ticks (`Item::stay`) of the last menu as it closed (see `show_checks`).
+    static TICKS: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
     /// The drawing kit menus on this thread use, kept between them: making
     /// one (Direct2D, DirectWrite and eight fonts) for every menu put its
     /// cost in front of each right-click.
@@ -1123,6 +1150,16 @@ fn run(owner: HWND, entries: Vec<Entry>, place: Place, fill: Option<Box<dyn FnMu
         while PeekMessageW(&mut m, None, WM_CHAR, WM_DEADCHAR, PM_REMOVE).as_bool() {}
     }
     let picked = st.picked;
+    let ticks = st.panels.first().map_or_else(Vec::new, |p| {
+        p.entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Item(it) if it.stay => Some((it.id, it.checked)),
+                _ => None,
+            })
+            .collect()
+    });
+    TICKS.with(|t| *t.borrow_mut() = ticks);
     st.close_after(0);
     if let Some(p) = st.panels.pop() {
         unsafe {
@@ -1219,6 +1256,7 @@ fn read_hmenu(menu: HMENU, lazy: bool, each_sub: &mut dyn FnMut(HMENU, u32)) -> 
                 sub,
                 lazy: later,
                 icon: 0,
+                stay: false,
             }));
         }
     }

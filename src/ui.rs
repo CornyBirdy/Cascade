@@ -155,6 +155,7 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 /// battery's level changed.
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 /// Sent for a session's lock, unlock and so on (see `WTSRegisterSessionNotification`).
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
@@ -517,6 +518,12 @@ struct App {
     /// The widgets panel's Timer card's timer: Clock's front timer (see
     /// `clockdata::Data::front_timer`), as the card draws it.
     quick_timer: Option<QuickTimer>,
+    /// Cascade's own cards shown elsewhere (Desk dashboard, see
+    /// `packages::builtin`): the world clocks they list (from which
+    /// `world_clocks`), and seconds since they were shown, to read the
+    /// slower things (drives, files, notifications) every few.
+    dash_clocks: (String, Vec<crate::worldclock::Clock>),
+    dash_tick: u32,
     /// Clock's alarms and timers, watched and rung here.
     clock: crate::clockhost::ClockHost,
     /// What the resting notch shows for Clock (a running timer, an alarm soon).
@@ -1401,6 +1408,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let w = if lp.0 != 0 { Some(Box::from_raw(lp.0 as *mut Weather)) } else { None };
             with_app(move |a| {
                 if let Some(w) = w {
+                    a.hosts.weather(&w);
                     a.weather = Some(*w);
                     a.dirty = true;
                     a.dock.dirty = true;
@@ -1432,6 +1440,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 shellmode::set_intent(shellmode::Intent::SessionEnd);
+                // Packages that follow the PC's power (a phone's screen) act first.
+                with_app(|a| a.hosts.power("shutdown", Some(Duration::from_secs(2))));
                 with_app(|a| a.shutdown());
             }
             return LRESULT(0);
@@ -1720,6 +1730,8 @@ impl App {
             armed: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
             quick_timer: None,
+            dash_clocks: (String::new(), Vec::new()),
+            dash_tick: 0,
             clock: crate::clockhost::ClockHost::new(),
             clock_line: None,
             ring_hot: None,
@@ -3414,9 +3426,11 @@ impl App {
             WM_WTSSESSION_CHANGE => {
                 if wp.0 == WTS_SESSION_LOCK {
                     crate::intro::on_lock();
+                    self.hosts.power("lock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK {
                     crate::intro::on_unlock();
+                    self.hosts.power("unlock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK || wp.0 == WTS_CONSOLE_CONNECT {
                     self.after_wake();
@@ -3425,6 +3439,18 @@ impl App {
             WM_POWERBROADCAST => {
                 if wp.0 == PBT_APMPOWERSTATUSCHANGE {
                     self.on_power();
+                }
+                // Packages that follow the PC's power (Desk dashboard's phone).
+                if wp.0 == PBT_APMSUSPEND {
+                    self.hosts.power("sleep", Some(Duration::from_millis(1500)));
+                }
+                if wp.0 == PBT_APMRESUMESUSPEND || wp.0 == PBT_APMRESUMEAUTOMATIC {
+                    self.hosts.power("wake", None);
+                }
+                match unsafe { brightness::display_state(wp, lp) } {
+                    Some(0) => self.hosts.power("display-off", None),
+                    Some(1) => self.hosts.power("display-on", None),
+                    _ => {}
                 }
                 if wp.0 == PBT_APMRESUMEAUTOMATIC
                     || wp.0 == PBT_APMRESUMESUSPEND
@@ -4032,9 +4058,33 @@ impl App {
                 return;
             }
             Said::Card { widget, card } => {
+                self.hosts.card(&id, &widget, &card);
                 self.pkg_cards.insert((id, widget), *card);
                 self.widgets.dirty();
                 self.launcher.set_cards(&self.pkg_cards);
+                return;
+            }
+            Said::Ask(ask) => {
+                use crate::packages::host::Then;
+                use crate::packages::share::MediaKey;
+                match self.hosts.ask(&id, ask, &self.pkg_cards) {
+                    Then::Nothing => {}
+                    Then::Tell(pkg, line) => self.hosts.tell(&pkg, &line),
+                    Then::Builtin(name, action) => self.builtin_press(&name, &action),
+                    Then::Media(key) => {
+                        let _ = self.media_tx.send(match key {
+                            MediaKey::PlayPause => MediaCmd::PlayPause,
+                            MediaKey::Next => MediaCmd::Next,
+                            MediaKey::Previous => MediaCmd::Previous,
+                            MediaKey::Source => MediaCmd::NextSource,
+                        });
+                    }
+                }
+                // A package's screen came on or went off: stats follow it,
+                // and Cascade's own cards it watches are sent now.
+                self.arm_stats();
+                self.dash_tick = 0;
+                self.share_builtins();
                 return;
             }
             Said::Popup { kind, text, file } => (kind, text, file),
@@ -4245,6 +4295,7 @@ impl App {
             // The bars follow the app that's playing, not everything.
             self.visualizer.set_source(&m.source);
         }
+        self.hosts.media(info.as_ref());
         self.media = info;
         // A new song, its art, or play / pause on the music widget.
         self.dock.dirty = true;
@@ -6983,131 +7034,7 @@ impl App {
                         }
                         None => {}
                     },
-                    Some(widgets::Action::Previous) => {
-                        let _ = self.media_tx.send(MediaCmd::Previous);
-                    }
-                    Some(widgets::Action::Next) => {
-                        let _ = self.media_tx.send(MediaCmd::Next);
-                    }
-                    Some(widgets::Action::PlayPause) => self.toggle_play(),
-                    Some(widgets::Action::Customise) => {
-                        self.widgets.hide();
-                        self.open_settings();
-                    }
-                    Some(widgets::Action::ClearNotifications) => {
-                        self.notifs.items.clear();
-                        notifications::clear_own();
-                        let _ = self.notif_tx.send(NotifCmd::Clear);
-                    }
-                    Some(widgets::Action::OpenNotification(id)) => {
-                        // Like clicking it in Windows' own list: open the app
-                        // and the notification goes away.
-                        let aumid = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.aumid.clone());
-                        let file = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.file.clone());
-                        self.widgets.hide();
-                        if notifications::is_own(id) {
-                            // Cascade's own (a saved snip or recording): open the file.
-                            if let Some(f) = file.filter(|f| !f.is_empty()) {
-                                shell::open(&f);
-                            }
-                            self.notifs.items.retain(|n| n.id != id);
-                            notifications::remove_own(id);
-                            return Some(LRESULT(0));
-                        }
-                        match aumid.filter(|a| !a.is_empty()) {
-                            Some(a) => {
-                                // The Snipping Tool's own notification opens the new
-                                // screenshot in the editor; other apps just open.
-                                let snip = a.contains("ScreenSketch").then(shell::recent_screenshot).flatten();
-                                match snip {
-                                    Some(file) => shell::open(&format!(
-                                        "ms-screensketch:edit?source={}&isTemporary=false",
-                                        shell::uri_escape(&file.to_string_lossy())
-                                    )),
-                                    None => shell::open(&format!("shell:AppsFolder\\{a}")),
-                                }
-                                self.notifs.items.retain(|n| n.id != id);
-                                let _ = self.notif_tx.send(NotifCmd::Remove(id));
-                            }
-                            None => shell::open("ms-actioncenter:"),
-                        }
-                    }
-                    Some(widgets::Action::RemoveNotification(id)) => {
-                        // Gone right away; the next read confirms it.
-                        self.notifs.items.retain(|n| n.id != id);
-                        self.widgets.hovered_clear();
-                        if notifications::is_own(id) {
-                            notifications::remove_own(id);
-                        } else {
-                            let _ = self.notif_tx.send(NotifCmd::Remove(id));
-                        }
-                    }
-                    Some(widgets::Action::NotificationSettings) => {
-                        self.widgets.hide();
-                        shell::open("ms-settings:privacy-notifications");
-                    }
-                    Some(widgets::Action::OpenPhoneLink) => {
-                        self.widgets.hide();
-                        shell::open("shell:AppsFolder\\Microsoft.YourPhone_8wekyb3d8bbwe!App");
-                    }
-                    Some(widgets::Action::CopyClip(i)) => {
-                        // Back on the clipboard; nothing is pasted anywhere.
-                        if let Some(item) = self.widget_clips.items.get(i) {
-                            self.clip_target = HWND::default();
-                            self.widgets.set_copied(Some(item.id.clone()));
-                            let _ = self.clip_tx.send(ClipCmd::Paste(item.id.clone()));
-                        }
-                    }
-                    Some(widgets::Action::ClearClips) => {
-                        self.widget_clips.items.clear();
-                        let _ = self.clip_tx.send(ClipCmd::Clear);
-                    }
-                    Some(widgets::Action::TaskManager) => {
-                        self.widgets.hide();
-                        shell::open("taskmgr.exe");
-                    }
-                    Some(widgets::Action::PomoToggle) => self.pomo_toggle(),
-                    Some(widgets::Action::PomoReset) => self.pomo_reset(),
-                    Some(widgets::Action::PomoSkip) => self.pomo_skip(),
-                    Some(widgets::Action::QuickStart(minutes)) => {
-                        let now = crate::clockdata::now_ms();
-                        self.clock.change(|d| {
-                            let mut t = crate::clockdata::Timer::new("", minutes as u64 * 60_000);
-                            t.quick = true;
-                            t.start(now);
-                            d.timers.push(t);
-                        });
-                        self.clock_tick();
-                    }
-                    Some(widgets::Action::QuickToggle) => self.front_timer(|d, id, now| {
-                        if d.timer(id).is_some_and(|t| t.done_at.is_some()) {
-                            d.snooze(false, id, now);
-                        } else if let Some(t) = d.timer_mut(id) {
-                            t.toggle(now);
-                        }
-                    }),
-                    Some(widgets::Action::QuickMore) => self.front_timer(|d, id, now| {
-                        d.ringing.retain(|r| r.alarm || r.id != id);
-                        if let Some(t) = d.timer_mut(id) {
-                            t.add_minute(now);
-                        }
-                    }),
-                    Some(widgets::Action::QuickCancel) => self.front_timer(|d, id, _| d.finish_timer(id)),
-                    Some(widgets::Action::OpenClock) => {
-                        self.widgets.hide();
-                        crate::appwin::launch(&["--clock"]);
-                    }
-                    Some(widgets::Action::Open(i)) => {
-                        if let Some(target) = self.widgets.open_target(i, &self.panel_info) {
-                            self.widgets.hide();
-                            shell::open(&target);
-                        }
-                    }
-                    Some(widgets::Action::OpenRecycleBin) => {
-                        self.widgets.hide();
-                        shell::open("shell:RecycleBinFolder");
-                    }
-                    Some(widgets::Action::EmptyRecycleBin) => crate::panelinfo::empty_bin(),
+                    Some(a) => self.widget_action(a),
                     None => {}
                 }
             }
@@ -7116,15 +7043,151 @@ impl App {
         Some(LRESULT(0))
     }
 
+    /// Does what a click on one of the panel's own cards asked for (also
+    /// a press on one shown elsewhere, see `builtin_press`).
+    fn widget_action(&mut self, action: widgets::Action) {
+        match action {
+            widgets::Action::Previous => {
+                let _ = self.media_tx.send(MediaCmd::Previous);
+            }
+            widgets::Action::Next => {
+                let _ = self.media_tx.send(MediaCmd::Next);
+            }
+            widgets::Action::PlayPause => self.toggle_play(),
+            widgets::Action::Customise => {
+                self.widgets.hide();
+                self.open_settings();
+            }
+            widgets::Action::ClearNotifications => {
+                self.notifs.items.clear();
+                notifications::clear_own();
+                let _ = self.notif_tx.send(NotifCmd::Clear);
+            }
+            widgets::Action::OpenNotification(id) => {
+                // Like clicking it in Windows' own list: open the app
+                // and the notification goes away.
+                let aumid = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.aumid.clone());
+                let file = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.file.clone());
+                self.widgets.hide();
+                if notifications::is_own(id) {
+                    // Cascade's own (a saved snip or recording): open the file.
+                    if let Some(f) = file.filter(|f| !f.is_empty()) {
+                        shell::open(&f);
+                    }
+                    self.notifs.items.retain(|n| n.id != id);
+                    notifications::remove_own(id);
+                    return;
+                }
+                match aumid.filter(|a| !a.is_empty()) {
+                    Some(a) => {
+                        // The Snipping Tool's own notification opens the new
+                        // screenshot in the editor; other apps just open.
+                        let snip = a.contains("ScreenSketch").then(shell::recent_screenshot).flatten();
+                        match snip {
+                            Some(file) => shell::open(&format!(
+                                "ms-screensketch:edit?source={}&isTemporary=false",
+                                shell::uri_escape(&file.to_string_lossy())
+                            )),
+                            None => shell::open(&format!("shell:AppsFolder\\{a}")),
+                        }
+                        self.notifs.items.retain(|n| n.id != id);
+                        let _ = self.notif_tx.send(NotifCmd::Remove(id));
+                    }
+                    None => shell::open("ms-actioncenter:"),
+                }
+            }
+            widgets::Action::RemoveNotification(id) => {
+                // Gone right away; the next read confirms it.
+                self.notifs.items.retain(|n| n.id != id);
+                self.widgets.hovered_clear();
+                if notifications::is_own(id) {
+                    notifications::remove_own(id);
+                } else {
+                    let _ = self.notif_tx.send(NotifCmd::Remove(id));
+                }
+            }
+            widgets::Action::NotificationSettings => {
+                self.widgets.hide();
+                shell::open("ms-settings:privacy-notifications");
+            }
+            widgets::Action::OpenPhoneLink => {
+                self.widgets.hide();
+                shell::open("shell:AppsFolder\\Microsoft.YourPhone_8wekyb3d8bbwe!App");
+            }
+            widgets::Action::CopyClip(i) => {
+                // Back on the clipboard; nothing is pasted anywhere.
+                if let Some(item) = self.widget_clips.items.get(i) {
+                    self.clip_target = HWND::default();
+                    self.widgets.set_copied(Some(item.id.clone()));
+                    let _ = self.clip_tx.send(ClipCmd::Paste(item.id.clone()));
+                }
+            }
+            widgets::Action::ClearClips => {
+                self.widget_clips.items.clear();
+                let _ = self.clip_tx.send(ClipCmd::Clear);
+            }
+            widgets::Action::TaskManager => {
+                self.widgets.hide();
+                shell::open("taskmgr.exe");
+            }
+            widgets::Action::PomoToggle => self.pomo_toggle(),
+            widgets::Action::PomoReset => self.pomo_reset(),
+            widgets::Action::PomoSkip => self.pomo_skip(),
+            widgets::Action::QuickStart(minutes) => {
+                let now = crate::clockdata::now_ms();
+                self.clock.change(|d| {
+                    let mut t = crate::clockdata::Timer::new("", minutes as u64 * 60_000);
+                    t.quick = true;
+                    t.start(now);
+                    d.timers.push(t);
+                });
+                self.clock_tick();
+            }
+            widgets::Action::QuickToggle => self.front_timer(|d, id, now| {
+                if d.timer(id).is_some_and(|t| t.done_at.is_some()) {
+                    d.snooze(false, id, now);
+                } else if let Some(t) = d.timer_mut(id) {
+                    t.toggle(now);
+                }
+            }),
+            widgets::Action::QuickMore => self.front_timer(|d, id, now| {
+                d.ringing.retain(|r| r.alarm || r.id != id);
+                if let Some(t) = d.timer_mut(id) {
+                    t.add_minute(now);
+                }
+            }),
+            widgets::Action::QuickCancel => self.front_timer(|d, id, _| d.finish_timer(id)),
+            widgets::Action::OpenClock => {
+                self.widgets.hide();
+                crate::appwin::launch(&["--clock"]);
+            }
+            widgets::Action::Open(i) => {
+                if let Some(target) = self.widgets.open_target(i, &self.panel_info) {
+                    self.widgets.hide();
+                    shell::open(&target);
+                }
+            }
+            widgets::Action::OpenRecycleBin => {
+                self.widgets.hide();
+                shell::open("shell:RecycleBinFolder");
+            }
+            widgets::Action::EmptyRecycleBin => crate::panelinfo::empty_bin(),
+            _ => {}
+        }
+    }
+
     /// Starts or stops the stats timer: it runs only while a stats widget
     /// is on screen (taskbar chips or the open panel).
     fn arm_stats(&mut self) {
         let chips = ["cpu", "ram", "gpu", "net"].iter().any(|n| self.cfg.placed(n));
-        let want = (self.cfg.dock && self.dock.shown && chips) || self.widgets.open;
+        // A package's own screen showing stats (Desk dashboard's phone) counts as on screen.
+        // Cascade's own cards shown there tick with it (`share_builtins`).
+        let dash = self.hosts.wants_stats() || !self.hosts.builtins_wanted().is_empty();
+        let want = (self.cfg.dock && self.dock.shown && chips) || self.widgets.open || dash;
         // GPU and disk load cost a bit more: only when they are shown.
         let pace = want.then(|| {
-            let ms = if self.widgets.open { 1000 } else { self.cfg.stats_seconds.max(1) * 1000 };
-            (ms, self.cfg.placed("gpu") || self.widgets.open)
+            let ms = if self.widgets.open || dash { 1000 } else { self.cfg.stats_seconds.max(1) * 1000 };
+            (ms, self.cfg.placed("gpu") || self.widgets.open || dash)
         });
         if pace != self.stats_on {
             self.stats_on = pace;
@@ -7156,6 +7219,105 @@ impl App {
         if self.widgets.open {
             self.widgets.dirty = true;
         }
+        self.hosts.stats(&self.sysmon);
+        self.share_builtins();
+    }
+
+    /// Cascade's own cards that a package shows elsewhere (Desk dashboard's
+    /// phone), as they are now: only those it watches while showing, and
+    /// only sent when they changed. Runs each second with the stats.
+    fn share_builtins(&mut self) {
+        let wanted = self.hosts.builtins_wanted();
+        if wanted.is_empty() {
+            self.dash_tick = 0;
+            return;
+        }
+        let has = |n: &str| wanted.contains(&n);
+        // The slower things are read every few seconds (and right away).
+        if self.dash_tick.is_multiple_of(5) {
+            crate::panelinfo::read(crate::panelinfo::Needs {
+                bin: has("recycle"),
+                files: has("files"),
+                drives: has("storage"),
+                battery: false,
+            });
+            if has("clipboard") {
+                let _ = self.clip_tx.send(ClipCmd::Refresh);
+            }
+        }
+        if self.dash_tick.is_multiple_of(3) && (has("notifications") || has("phone")) {
+            let _ = self.notif_tx.send(NotifCmd::Refresh);
+        }
+        self.dash_tick = self.dash_tick.wrapping_add(1);
+        if self.dash_clocks.0 != self.cfg.world_clocks {
+            self.dash_clocks = (self.cfg.world_clocks.clone(), crate::worldclock::clocks(&self.cfg.world_clocks, 6));
+        }
+        let clocks: Vec<(String, String, String)> = if has("clocks") {
+            self.dash_clocks
+                .1
+                .iter()
+                .filter_map(|c| {
+                    let t = c.now()?;
+                    let secs = t.wHour as i64 * 3600 + t.wMinute as i64 * 60;
+                    Some((c.label.clone(), crate::packages::builtin::clock_text(secs), crate::worldclock::difference(&t)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let src = crate::packages::builtin::Src {
+            notifs: &self.notifs,
+            events: &self.events,
+            now: crate::calendar::now(),
+            clips: &self.widget_clips,
+            pomo: &self.pomo,
+            quick: self.quick_timer.as_ref(),
+            info: &self.panel_info,
+            clocks: &clocks,
+        };
+        let cards: Vec<_> =
+            wanted.iter().filter_map(|n| crate::packages::builtin::card(n, &src).map(|c| (*n, c))).collect();
+        for (n, c) in cards {
+            self.hosts.builtin(n, c);
+        }
+    }
+
+    /// A row pressed on one of Cascade's own cards shown elsewhere (see
+    /// `share_builtins`): done as the same click on the panel's card.
+    fn builtin_press(&mut self, name: &str, action: &str) {
+        use widgets::Action as A;
+        let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+        let act = match (name, verb) {
+            ("notifications", "open") => arg.parse().ok().map(A::OpenNotification),
+            ("notifications", "clear") => Some(A::ClearNotifications),
+            ("focus", "toggle") => Some(A::PomoToggle),
+            ("focus", "reset") => Some(A::PomoReset),
+            ("focus", "skip") => Some(A::PomoSkip),
+            ("timer", "start") => arg.parse().ok().filter(|m| (1..=24 * 60).contains(m)).map(A::QuickStart),
+            ("timer", "toggle") => Some(A::QuickToggle),
+            ("timer", "more") => Some(A::QuickMore),
+            ("timer", "cancel") => Some(A::QuickCancel),
+            ("recycle", "open") => Some(A::OpenRecycleBin),
+            ("recycle", "empty") => Some(A::EmptyRecycleBin),
+            ("clipboard", "copy") => self.widget_clips.items.iter().position(|c| c.id == arg).map(A::CopyClip),
+            ("files", "file") => {
+                let path = arg
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| crate::packages::builtin::recent(&self.panel_info).get(i).map(|(f, _)| f.path.clone()));
+                if let Some(p) = path {
+                    shell::open(&p.to_string_lossy());
+                }
+                None
+            }
+            _ => None,
+        };
+        crate::config::log(&format!("packages: pressed {name} {action} on another screen"));
+        if let Some(a) = act {
+            self.widget_action(a);
+        }
+        // The card shows what the press did straight away.
+        self.share_builtins();
     }
 
     /// Tray icons came, went or changed: redraw where they show.

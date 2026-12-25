@@ -24,12 +24,14 @@
 //! again (`changed`). A role package's switch is its old setting (`clips`),
 //! so a switch for it anywhere else in Settings is the same switch.
 
+pub mod builtin;
 pub mod cards;
 pub mod catalog;
 pub mod dev;
 pub mod host;
 pub mod install;
 pub mod options;
+pub mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;

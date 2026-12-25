@@ -386,6 +386,11 @@ impl Settings {
         if !p.m.publisher.is_empty() && !p.bundled() {
             s += &format!(" \u{b7} by {}", p.m.publisher);
         }
+        // What of Cascade's it can see (see `packages::share`).
+        let sees = p.m.host.as_ref().map(|h| crate::packages::share::sees(&h.events)).unwrap_or_default();
+        if !sees.is_empty() {
+            s += &format!(" \u{b7} sees {sees}");
+        }
         (s, false)
     }
 

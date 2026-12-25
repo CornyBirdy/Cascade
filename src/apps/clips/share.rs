@@ -206,19 +206,31 @@ impl Clips {
         Ok((self.pieces.clone(), from, to, part))
     }
 
-    /// The sound tracks an export takes: the Mix when every track's kept;
-    /// the ones kept (added together) when some were left out in Edit.
+    /// The sound tracks an export takes: the Mix when every app's ticked in
+    /// Edit, the ones ticked (added together) when some aren't, none when no
+    /// app is: what's heard is what's exported.
     fn export_sound(&self) -> Vec<usize> {
         let names = self.track_names();
-        let kept: Vec<usize> = (0..names.len()).filter(|&i| self.keep.get(i).copied().unwrap_or(true)).collect();
-        if kept.len() == names.len() {
-            return vec![0];
+        let on = |i: &usize| self.keep.get(*i).copied().unwrap_or(true);
+        if super::mix::is_mix(&names, 0) && names.len() > 1 {
+            let apps: Vec<usize> = (1..names.len()).filter(on).collect();
+            return if apps.len() == names.len() - 1 { vec![0] } else { apps };
         }
-        if names.first().is_some_and(|n| n == "Mix") && kept.contains(&0) {
-            let others: Vec<usize> = kept.iter().copied().filter(|&i| i != 0).collect();
-            return if others.is_empty() { vec![0] } else { others };
+        (0..names.len()).filter(on).collect()
+    }
+
+    /// A timeline's pieces can each hold other tracks: the ones of each that
+    /// an export adds together (empty when it's the Mix all along).
+    fn export_by_piece(&self, pieces: &[(PathBuf, f64)]) -> Vec<Vec<usize>> {
+        if self.tl.is_none() {
+            return Vec::new();
         }
-        kept
+        let by: Vec<Vec<usize>> = pieces.iter().map(|(p, _)| self.places_for(p)).collect();
+        if by.iter().all(|v| v == &[0]) {
+            Vec::new()
+        } else {
+            by
+        }
     }
 
     fn start_export(&mut self) {
@@ -250,12 +262,14 @@ impl Clips {
             clip.name()
         };
         let dst = crate::clips::export_path(&self.root, &name, &label);
+        let pieces_for_sound = pieces.clone();
         let job = clipexport::Job {
             pieces,
             from,
             to,
             sound: self.export_sound(),
             names: self.track_names(),
+            by_piece: self.export_by_piece(&pieces_for_sound),
             limit,
             dst,
         };

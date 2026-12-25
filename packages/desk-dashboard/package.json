@@ -1,0 +1,76 @@
+{
+  "id": "desk-dashboard",
+  "name": "Desk dashboard",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB with adb: no app on the phone, no root.",
+  "icon": "E8EA",
+  "entry": "desk-dashboard.exe",
+  "host": { "args": [], "events": ["power", "media", "stats", "weather", "cards"] },
+  "start": [
+    { "name": "Phone screen on", "icon": "E7E8", "args": ["--on"] },
+    { "name": "Phone screen off", "icon": "E708", "args": ["--off"] },
+    { "name": "Edit desk dashboard", "icon": "E70F", "args": ["--edit"] }
+  ],
+  "widgets": [
+    { "id": "phone", "name": "Desk dashboard", "icon": "E8EA", "description": "The phone's screen: on, off, open the dashboard, edit it", "min": [2, 1], "max": [4, 3] }
+  ],
+  "options": [
+    {
+      "key": "model",
+      "label": "Phone model",
+      "description": "Only a phone whose model starts with this is used, so other Android devices plugged in are left alone (a Galaxy A12 is SM_A12, as adb writes it). Empty: the first phone plugged in.",
+      "kind": "text",
+      "default": "SM_A12"
+    },
+    {
+      "key": "follow",
+      "label": "Screen on and off with the PC",
+      "description": "The phone's screen comes on when the PC starts or wakes, and goes off when it sleeps or shuts down.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "display",
+      "label": "Screen off with the PC's screens",
+      "description": "Goes off when Windows turns the monitors off, and on again with them.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "lock",
+      "label": "Screen off when the PC locks",
+      "description": "Goes off on Win+L, and on again when you sign back in.",
+      "kind": "toggle",
+      "default": "false"
+    },
+    {
+      "key": "open",
+      "label": "Open the dashboard when the phone is plugged in",
+      "description": "Opens it in the phone's browser each time the phone connects. Tap it once to go full screen, or add it to the home screen from the browser's menu.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "port",
+      "label": "Port",
+      "description": "The dashboard is served at http://localhost:<port> on this PC only, and passed to the phone over USB (adb reverse).",
+      "kind": "text",
+      "default": "8777"
+    },
+    {
+      "key": "lhm",
+      "label": "CPU temperature from LibreHardwareMonitor",
+      "description": "Windows doesn't give programs the CPU's temperature. If LibreHardwareMonitor runs with Options > Remote Web Server on (port 8085), the dashboard reads it from there.",
+      "kind": "toggle",
+      "default": "false",
+      "link": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases"
+    },
+    {
+      "key": "adb",
+      "label": "adb.exe",
+      "description": "Leave empty: Cascade uses adb from your PATH, or downloads Google's platform-tools (about 7 MB) the first time. Or give the full path to an adb.exe you already have.",
+      "kind": "text"
+    }
+  ]
+}

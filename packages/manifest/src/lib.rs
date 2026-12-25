@@ -14,7 +14,7 @@ use serde::Deserialize;
 pub const ROLES: &[&str] = &["clips"];
 
 /// Events a host package can ask to hear about (`host.events`).
-pub const EVENTS: &[&str] = &["foreground"];
+pub const EVENTS: &[&str] = &["foreground", "power", "media", "stats", "weather", "cards"];
 
 /// Option kinds (`options[].kind`); empty reads as `text`.
 pub const KINDS: &[&str] = &["text", "secret", "toggle", "choice"];
@@ -46,7 +46,8 @@ pub struct Place {
 pub struct Host {
     #[serde(default)]
     pub args: Vec<String>,
-    /// What it wants to hear about: "foreground".
+    /// What it wants to hear about: "foreground", "power", "media", "stats",
+    /// "weather", "cards" (see Cascade's `packages::share`).
     #[serde(default)]
     pub events: Vec<String>,
 }

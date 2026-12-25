@@ -8,8 +8,11 @@
 //! minutes go sooner, said once in the notch. Clips shows each session to
 //! scrub and save from.
 //!
-//! The pieces hold the picture as the encoder made it and the sound mixed
-//! (one track, so pieces always line up when a part is saved across them).
+//! The pieces hold the picture as the encoder made it, the sound mixed, and
+//! each app's sound as a track of its own (the apps as each piece began,
+//! named in `Piece::tracks`). Pieces can differ in their tracks, so a part
+//! saved across them takes one track, made from the apps picked
+//! (`crate::clips::join_picking`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -89,7 +92,8 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
     config::log(&format!("capture: timeline in {}", dir.display()));
     let mut n = 1;
     let mut piece = dir.join(format!("{n:04}.mp4"));
-    let mut w = Writer::open(&piece, &format, t0, 1)?;
+    let mut tracks = apps(shared);
+    let mut w = Writer::open(&piece, &format, t0, streams(&tracks))?;
     // The keyframe the piece ends on, once it's come.
     let mut closing: Option<i64> = None;
     let mut marks = 0;
@@ -119,7 +123,7 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
             let len = w.finish()?;
             let bytes = std::fs::metadata(&piece).map(|m| m.len()).unwrap_or(0);
             let file = piece.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            session.pieces.push(Piece { file, start, len, bytes });
+            session.pieces.push(Piece { file, start, len, bytes, tracks: tracks.clone() });
             save_marks(shared, &mut session, t0);
             session.save(&dir);
             let for_room = crate::clips::prune(&clips, keep, room_short(&clips));
@@ -147,7 +151,8 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
             let Some(k) = closing.take() else { break };
             n += 1;
             piece = dir.join(format!("{n:04}.mp4"));
-            w = Writer::open(&piece, &format, k, 1)?;
+            tracks = apps(shared);
+            w = Writer::open(&piece, &format, k, streams(&tracks))?;
             continue;
         }
         w.sound(shared, at, false)?;
@@ -163,6 +168,23 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
         std::thread::sleep(Duration::from_millis(250));
     }
     Ok(())
+}
+
+/// The apps making sound so far, in `Shared::tracks`' order: a piece holds
+/// the Mix and, with more than one, each of them as a track of its own (so
+/// Clips can pick which are heard and saved). Apps that start mid-piece are
+/// in its Mix only (an MP4's tracks are fixed when it's begun).
+fn apps(shared: &Shared) -> Vec<String> {
+    shared.tracks.lock().map(|t| t.iter().map(|t| t.name.clone()).collect()).unwrap_or_default()
+}
+
+/// How many sound tracks a piece with `apps` holds.
+fn streams(apps: &[String]) -> usize {
+    if apps.len() > 1 {
+        1 + apps.len()
+    } else {
+        1
+    }
 }
 
 /// The session's bookmarks, from the helper's (in seconds from its start).

@@ -357,6 +357,16 @@ impl Host {
                 }
                 Err(e) => self.warn_once(format!("card {w}: its JSON doesn't read ({e}), so Cascade drops it")),
             }
+        } else if let Some(event) = ask_needs(line) {
+            // A line asking for something of Cascade's (see docs/packages.md, "Sharing").
+            println!("\x1b[35m[asks Cascade] {line}\x1b[0m");
+            let has = self.p.m.host.as_ref().is_some_and(|h| h.events.iter().any(|e| event.split('|').any(|n| n == e)));
+            if !has {
+                self.warn_once(format!(
+                    "\"{line}\" needs \"{}\" in host.events, or Cascade ignores it",
+                    event.replace('|', "\" or \"")
+                ));
+            }
         } else {
             println!("\x1b[2m[ignored by Cascade] {line}\x1b[0m");
             self.warn_once(
@@ -518,6 +528,19 @@ fn save_options(p: &Project, opts: &BTreeMap<String, String>) {
     if let Ok(text) = serde_json::to_string_pretty(&v) {
         let _ = std::fs::write(p.dir.join(DEV_FILE), text);
     }
+}
+
+/// The event (in `host.events`) a line asking Cascade for something needs,
+/// if it's one of those (`a|b`: either).
+fn ask_needs(line: &str) -> Option<&'static str> {
+    let word = line.split([' ', '\t']).next().unwrap_or("");
+    Some(match word {
+        "showing" => "stats|cards",
+        "watch" | "press" => "cards",
+        "media" => "media",
+        "power" if line.trim() == "power done" => "power",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

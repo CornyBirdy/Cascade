@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg">
+<title>Desk dashboard</title>
+<style>
+:root {
+  --bg: #0b0c0e; --tile: #17181c; --tile2: #1f2026; --line: #2a2c33;
+  --text: #f2f3f5; --dim: #9a9ca5; --faint: #5d6069;
+  --accent: #4cc2ff; --good: #6ccb5f; --warn: #fcb440; --bad: #ff6b6b;
+  --gap: 10px; --pad: 10px; --r: 18px;
+}
+body.black { --bg: #000; --tile: #0d0d0f; --tile2: #151518; --line: #1d1e22; }
+body.light { --bg: #e9eaee; --tile: #fff; --tile2: #f2f3f6; --line: #dcdde2; --text: #17181c; --dim: #5d6069; --faint: #9a9ca5; --accent: #0067c0; --good: #0f7b0f; --warn: #9d5d00; --bad: #c42b1c; }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
+  font-family: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+svg { display: block; }
+
+#stage { position: fixed; inset: 0; container-type: size; container-name: stage; }
+#grid { position: absolute; inset: 0; padding: var(--pad); display: grid; gap: var(--gap); }
+#grid.landscape { grid-template-rows: repeat(2, minmax(0, 1fr)); grid-auto-flow: column dense;
+  grid-auto-columns: calc((100cqw - 2 * var(--pad) - 3 * var(--gap)) / 4);
+  overflow-x: auto; overflow-y: hidden; scroll-padding: var(--pad); }
+#grid.portrait { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense;
+  grid-auto-rows: calc((100cqh - 2 * var(--pad) - 3 * var(--gap)) / 4);
+  overflow-y: auto; overflow-x: hidden; }
+#dots { position: absolute; bottom: 3px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; z-index: 4; }
+#dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); opacity: .6; }
+#dots i.on { background: var(--text); opacity: 1; }
+#grid::-webkit-scrollbar { display: none; }
+
+.tile { position: relative; background: var(--tile); border-radius: var(--r); overflow: hidden;
+  container-type: size; padding: 18px 20px; display: flex; flex-direction: column; min-width: 0; }
+.tile.blank { background: transparent; }
+.tile.small { padding: 14px 16px; }
+.label { font-size: clamp(11px, 6.5cqmin, 17px); color: var(--dim); font-weight: 600; letter-spacing: .01em;
+  display: flex; align-items: center; gap: .5em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.label .badge { background: var(--accent); color: #000; border-radius: 99px; padding: 0 .55em; font-size: .85em; }
+.big { font-weight: 600; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.dim { color: var(--dim); }
+.faint { color: var(--faint); }
+.good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+.grow { flex: 1; min-height: 0; }
+.ellip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Clock */
+.clock { justify-content: center; }
+.clock .time { font-size: min(58cqh, 30cqw); font-weight: 650; }
+.clock .ampm { font-size: .32em; color: var(--dim); font-weight: 600; margin-left: .15em; letter-spacing: 0; }
+.clock .date { font-size: min(13cqh, 7cqw); color: var(--dim); margin-top: 4cqh; font-weight: 500; }
+
+/* Media */
+.media { padding: 0; }
+.media .bgart { position: absolute; inset: -20%; background-size: cover; background-position: center;
+  filter: blur(40px) saturate(1.4); opacity: .45; transform: scale(1.1); }
+.media .shade { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(0,0,0,.15), rgba(0,0,0,.55)); }
+body.light .media .shade { background: linear-gradient(90deg, rgba(255,255,255,.2), rgba(255,255,255,.65)); }
+.media .body { position: relative; height: 100%; padding: 7cqmin; display: grid; gap: 4cqmin 6cqmin;
+  grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-areas: "art info" "bar bar" "ctl ctl"; }
+.media.short .body { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr);
+  grid-template-areas: "art info ctl"; align-items: center; }
+.media.tall .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "art" "info" "bar" "ctl"; }
+.media .art { grid-area: art; width: min(52cqh, 38cqw); aspect-ratio: 1; border-radius: 4cqmin; background: var(--tile2) center/cover;
+  box-shadow: 0 10px 30px rgba(0,0,0,.35); display: grid; place-items: center; color: var(--faint); align-self: center; }
+.media.short .art { width: min(30cqw, 100cqh - 14cqmin); }
+@container (max-width: 460px) { .media.short .ctl button:not(.pp) { display: none; } }
+.media.tall .art { width: min(40cqh, 70cqw); justify-self: center; }
+.media .art svg { width: 40%; height: 40%; }
+.media .info { grid-area: info; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1.5cqh; }
+.media .title { font-size: max(14px, min(11cqh, 7cqw)); font-weight: 650; line-height: 1.15;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.media.short .title { font-size: max(14px, min(17cqh, 6cqw)); -webkit-line-clamp: 1; }
+.media .artist { font-size: max(12px, min(8cqh, 5cqw)); color: var(--dim); }
+.media.short .artist { font-size: max(12px, min(12cqh, 4.5cqw)); }
+.media .prog { grid-area: bar; }
+.media.short .prog { margin-top: 2cqh; }
+.media .bar { height: max(4px, 1.4cqh); background: rgba(127,127,127,.3); border-radius: 99px; overflow: hidden; }
+.media .bar i { display: block; height: 100%; background: var(--text); border-radius: 99px; width: 0; }
+.media .times { display: flex; justify-content: space-between; font-size: max(10px, 5cqh); color: var(--dim); font-variant-numeric: tabular-nums; margin-top: .4em; }
+.media .ctl { grid-area: ctl; display: flex; align-items: center; justify-content: center; gap: 5cqw; }
+.media .ctl button { width: max(40px, 15cqh); height: max(40px, 15cqh); display: grid; place-items: center; border-radius: 50%; }
+.media.short .ctl { gap: 1cqw; }
+.media.short .ctl button { width: max(40px, 26cqh); height: max(40px, 26cqh); }
+.media .ctl button:active { background: rgba(127,127,127,.25); }
+.media .ctl .pp { background: var(--text); color: var(--bg); width: max(48px, 20cqh); height: max(48px, 20cqh); }
+.media.short .ctl .pp { width: max(48px, 34cqh); height: max(48px, 34cqh); }
+.media .ctl svg { width: 45%; height: 45%; }
+.media .src { position: absolute; top: 5cqmin; right: 5cqmin; font-size: max(10px, 5cqh); color: var(--dim);
+  padding: .3em .8em; border-radius: 99px; background: rgba(127,127,127,.2); }
+.media .none { color: var(--dim); font-size: max(14px, 9cqh); margin: auto; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4cqh; }
+.media .none svg { width: 18cqmin; height: 18cqmin; }
+
+/* Stats */
+.stats .rows { display: flex; flex-direction: column; justify-content: space-around; flex: 1; margin-top: 2cqh; }
+.stat { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 0 1em; }
+.stat .k { font-size: max(11px, min(9cqh, 8cqw)); color: var(--dim); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.stat .v { font-size: max(13px, min(12cqh, 10cqw)); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tile.small.stats .label { display: none; }
+.tile.small.stats .rows { margin-top: 0; }
+.tile.small .stat .v small { display: none; }
+.stat .v small { font-size: .7em; color: var(--dim); font-weight: 500; margin-left: .3em; }
+.stat .meter { grid-column: 1 / -1; height: max(3px, 1.8cqh); border-radius: 99px; background: var(--tile2); overflow: hidden; margin-top: .3em; }
+.stat .meter i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .6s ease; }
+
+/* Gauges */
+.gauge .wrap { flex: 1; min-height: 0; display: flex; align-items: center; gap: 6cqw; padding: 2cqh 0; }
+.gauge .ring { height: 100%; aspect-ratio: 1; max-width: 58%; position: relative; flex: none; }
+.tile.small.gauge .ring { max-width: 100%; }
+.tile.small.gauge .wrap { justify-content: center; }
+.tile.small.gauge .side { display: none; }
+.gauge .ring svg { width: 100%; height: 100%; transform: rotate(135deg); }
+.gauge .ring .n { position: absolute; inset: 0; display: grid; place-items: center; font-size: min(15cqh, 11cqw); font-weight: 650; font-variant-numeric: tabular-nums; }
+.gauge .ring .n small { display: block; font-size: .55em; color: var(--dim); font-weight: 600; text-align: center; }
+.gauge .side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3cqh; }
+.gauge .side .kv { font-size: max(11px, min(8cqh, 6cqw)); color: var(--dim); }
+.gauge .side .kv b { display: block; color: var(--text); font-size: 1.45em; font-weight: 650; font-variant-numeric: tabular-nums; }
+.spark { width: 100%; height: 22cqh; margin-top: 2cqh; flex: none; }
+.tile.small .spark { display: none; }
+
+/* Weather */
+.weather .now { display: flex; align-items: center; gap: 5cqw; flex: 1; min-height: 0; }
+.weather .icon { height: min(48cqh, 40cqw); aspect-ratio: 1; flex: none; }
+.weather .temp { font-size: min(42cqh, 26cqw); }
+.weather .desc { font-size: max(12px, min(9cqh, 6.5cqw)); color: var(--dim); margin-top: 1.5cqh; }
+.weather .days { display: flex; justify-content: space-between; gap: 2cqw; margin-top: 2cqh; }
+.weather .day { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1cqh; font-size: max(10px, 6.5cqh); color: var(--dim); }
+.weather .day svg { width: 11cqh; height: 11cqh; }
+.weather .day b { color: var(--text); font-weight: 600; }
+.tile.small.weather .days { display: none; }
+.tile.small.weather .icon { height: min(40cqh, 34cqw); }
+.tile.small.weather .now { gap: 3cqw; }
+
+/* Package cards */
+.card .value { font-size: max(18px, min(20cqh, 14cqw)); margin-top: 3cqh; }
+.card .delta { font-size: .45em; font-weight: 600; margin-left: .4em; letter-spacing: 0; }
+.card .sub { font-size: clamp(11px, 6.5cqmin, 16px); color: var(--dim); margin-top: 1.5cqh; }
+.card .list { flex: 1; min-height: 0; overflow-y: auto; margin-top: 3cqh; display: flex; flex-direction: column; gap: 2px; }
+.card .list::-webkit-scrollbar { display: none; }
+.crow { display: flex; align-items: center; gap: .7em; padding: .55em .6em; border-radius: 10px; min-height: 2.6em; font-size: clamp(12px, 5.8cqmin, 18px); }
+.crow.act { background: var(--tile2); cursor: pointer; }
+.crow.act:active { background: var(--line); }
+.crow .t { flex: 1; min-width: 0; }
+.crow .t div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crow .t .s { color: var(--dim); font-size: .85em; }
+.crow .rv { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+.card .err { color: var(--warn); font-size: max(12px, 6cqmin); margin-top: 3cqh; }
+.card .empty { color: var(--dim); margin: auto; font-size: max(12px, 6.5cqmin); text-align: center; }
+
+/* Status and hints */
+#status { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 8px 16px; border-radius: 99px;
+  background: rgba(30,30,34,.92); color: #fff; font-size: 14px; display: none; gap: 8px; align-items: center; z-index: 5; }
+#status.on { display: flex; }
+#status i { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+#hint { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); font-size: 13px; color: var(--dim);
+  background: var(--tile); padding: 6px 14px; border-radius: 99px; transition: opacity .8s; z-index: 5; }
+
+/* Editing, on the phone or the PC: the same on-stage editor */
+html { touch-action: manipulation; overscroll-behavior: none; }
+body { -webkit-touch-callout: none; overscroll-behavior: none; }
+.tile { transition: transform .18s ease, box-shadow .18s ease, opacity .18s ease; }
+.tile.pressing { transform: scale(.97); }
+body.editing #stage { top: 58px; }
+body.editing .tile { box-shadow: 0 0 0 1.5px var(--line); touch-action: none; cursor: grab; }
+body.editing .tile.blank { box-shadow: 0 0 0 1.5px var(--line) inset; background: repeating-linear-gradient(135deg, transparent 0 10px, rgba(127,127,127,.07) 10px 20px); }
+body.editing .tile > :not(.ed) { pointer-events: none; }
+body.editing .tile.lift { z-index: 6; opacity: .92; box-shadow: 0 0 0 2px var(--accent), 0 18px 40px rgba(0,0,0,.45); cursor: grabbing; transition: box-shadow .18s ease; }
+body.editing .tile.target { box-shadow: 0 0 0 3px var(--accent); }
+body.editing .tile.sizing { box-shadow: 0 0 0 2px var(--accent); }
+.ed { display: none; }
+body.editing .ed { display: grid; place-items: center; position: absolute; z-index: 3; }
+.ed.rm { top: 0; left: 0; width: 44px; height: 44px; place-items: start !important; padding: 6px; }
+body.editing .tile .label { padding-left: 24px; }
+.ed.rm i { width: 26px; height: 26px; border-radius: 50%; background: var(--bad); color: #fff; display: grid; place-items: center; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
+.ed.rm svg { width: 14px; height: 14px; }
+.ed.rs { right: 0; bottom: 0; width: 48px; height: 48px; cursor: nwse-resize; }
+.ed.rs i { width: 22px; height: 22px; border-right: 4px solid var(--accent); border-bottom: 4px solid var(--accent); border-radius: 0 0 10px 0; margin: 0 6px 6px 0; justify-self: end; align-self: end; }
+.ed.sz { left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--accent); color: #000; font-weight: 700;
+  border-radius: 99px; padding: 6px 14px; font-size: 15px; display: none !important; }
+.tile.sizing .ed.sz { display: block !important; }
+#bar { display: none; position: fixed; top: 8px; left: 50%; transform: translateX(-50%); z-index: 7; gap: 6px;
+  background: var(--tile); border-radius: 99px; padding: 5px; box-shadow: 0 6px 24px rgba(0,0,0,.35), 0 0 0 1px var(--line); }
+body.editing #bar { display: flex; }
+#bar button { min-height: 40px; padding: 0 16px; border-radius: 99px; font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+#bar button:active { background: var(--tile2); }
+#bar button svg { width: 18px; height: 18px; }
+#bar .done { background: var(--accent); color: #000; }
+#bar .note { color: var(--good); font-size: 14px; align-self: center; padding: 0 8px; display: none; }
+#bar .note.on { display: block; }
+#dots i { pointer-events: auto; }
+body.editing #dots { bottom: 2px; }
+body.editing #dots i { width: 10px; height: 10px; cursor: pointer; }
+
+/* Sheets: add a widget, a widget's settings, the dashboard's */
+#veil { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 8; opacity: 0; pointer-events: none; transition: opacity .2s; }
+#veil.on { opacity: 1; pointer-events: auto; }
+#sheet { position: fixed; left: 50%; bottom: 0; transform: translate(-50%, 105%); width: min(560px, 100vw); max-height: min(92vh, 720px);
+  background: var(--tile); color: var(--text); border-radius: 22px 22px 0 0; z-index: 9; display: flex; flex-direction: column;
+  transition: transform .26s cubic-bezier(.2,.8,.2,1); box-shadow: 0 -10px 40px rgba(0,0,0,.4); touch-action: pan-y; }
+#sheet.on { transform: translate(-50%, 0); }
+#sheet .grab { width: 40px; height: 5px; border-radius: 99px; background: var(--line); margin: 8px auto 0; flex: none; }
+#sheet header { display: flex; align-items: center; gap: 10px; padding: 8px 12px 8px 20px; flex: none; }
+#sheet h2 { flex: 1; font-size: 18px; font-weight: 650; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#sheet h2 small { display: block; font-size: 13px; color: var(--dim); font-weight: 500; }
+#sheet .x { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; flex: none; }
+#sheet .x:active { background: var(--tile2); }
+#sheet .x svg { width: 18px; height: 18px; }
+#sheet .body { overflow-y: auto; padding: 0 16px 20px; overscroll-behavior: contain; }
+#sheet h3 { font-size: 13px; color: var(--dim); font-weight: 600; margin: 14px 4px 6px; }
+.opt { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 6px 12px; border-radius: 14px; background: var(--tile2); margin-bottom: 6px; }
+.opt > span { flex: 1; min-width: 0; font-size: 15px; }
+.opt > span small { display: block; color: var(--dim); font-size: 13px; }
+.sw { width: 52px; height: 32px; border-radius: 99px; background: var(--line); position: relative; flex: none; transition: background .15s; }
+.sw::after { content: ""; position: absolute; top: 4px; left: 4px; width: 24px; height: 24px; border-radius: 50%; background: #fff; transition: transform .15s; }
+.sw.on { background: var(--accent); }
+.sw.on::after { transform: translateX(20px); }
+.seg { display: flex; background: var(--bg); border-radius: 12px; padding: 3px; gap: 2px; flex-wrap: wrap; justify-content: flex-end; }
+.seg button { min-height: 38px; min-width: 44px; padding: 0 12px; border-radius: 9px; font-size: 14px; color: var(--dim); }
+.seg button.on { background: var(--tile); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.25); }
+.step { display: flex; align-items: center; gap: 4px; }
+.step button { width: 44px; height: 44px; border-radius: 12px; background: var(--bg); font-size: 22px; line-height: 1; }
+.step button:disabled { opacity: .35; }
+.step b { min-width: 28px; text-align: center; font-variant-numeric: tabular-nums; font-size: 17px; }
+.wide { width: 100%; min-height: 50px; border-radius: 14px; background: var(--tile2); font-weight: 600; font-size: 15px; margin-top: 6px; }
+.wide.bad { color: var(--bad); }
+.wide:active, .pick:active { filter: brightness(1.2); }
+.picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.pick { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 12px 14px; border-radius: 14px; background: var(--tile2); text-align: left; min-height: 64px; }
+.pick b { font-size: 15px; font-weight: 600; }
+.pick small { color: var(--dim); font-size: 12.5px; }
+.pick.on { box-shadow: 0 0 0 2px var(--accent) inset; }
+.btns { display: flex; gap: 8px; }
+.btns .wide { flex: 1; }
+
+/* On the PC (?edit): the phone drawn as a preview, editing always on */
+body.pc { overflow: auto; background: #101114; }
+body.pc #stage { position: relative; inset: auto; margin: 72px auto 24px; border-radius: 26px; overflow: hidden; top: auto;
+  box-shadow: 0 0 0 10px #000, 0 0 0 12px #333, 0 30px 80px rgba(0,0,0,.5); }
+body.pc #stage.landscape { width: min(calc(100vw - 80px), 1100px); aspect-ratio: 20 / 9; }
+body.pc #stage.portrait { height: calc(100vh - 110px); max-height: 1000px; aspect-ratio: 9 / 20; }
+body.pc #bar { top: 14px; }
+#phoneline { color: var(--dim); font-size: 13px; text-align: center; margin: -12px 0 24px; display: none; }
+body.pc #phoneline { display: block; }
+#phoneline.bad { color: var(--warn); }
+.card .label, .card .value, .card .sub { flex: none; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3cqh; flex: 1; min-height: 0; overflow: hidden; align-content: flex-start; }
+.tile.small .chip { min-height: 34px; padding: 0 11px; }
+.tile.small.card .sub { display: none; }
+.chip { min-height: 40px; padding: 0 14px; border-radius: 99px; background: var(--tile2); font-size: max(13px, 5.5cqmin); font-weight: 600; display: flex; align-items: center; }
+.chip:active { background: var(--line); }
+.chip.arm { background: var(--bad); color: #fff; }
+.card .list + .chips { margin-top: 1.5cqh; }
+</style>
+</head>
+<body class="dark">
+<div id="stage"><div id="grid" class="landscape"></div><div id="dots"></div></div>
+<div id="phoneline"></div>
+<div id="status"><i></i><span>Connecting to the PC…</span></div>
+<div id="hint">Tap for full screen · hold a tile to edit</div>
+<div id="bar">
+  <button id="cancel">Cancel</button>
+  <button id="addbtn"></button>
+  <button id="dashbtn"></button>
+  <span class="note" id="saved">Saved</span>
+  <button class="done" id="done">Done</button>
+</div>
+<div id="veil"></div>
+<div id="sheet" role="dialog" aria-modal="true"><div class="grab"></div><header><h2 id="sheettitle"></h2><button class="x" id="sheetx" aria-label="Close"></button></header><div class="body" id="sheetbody"></div></div>
+<script>
+"use strict";
+const PC = new URLSearchParams(location.search).has("edit");   // the editor on the PC
+const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {} };
+let draft = null;          // the layout being edited
+let editing = false, dirty = false;
+const hist = { cpu: [], gpu: [], down: [], up: [], ram: [] };
+const tiles = [];          // { t: layout tile, el, kind, i }
+
+// Cascade's own widgets panel cards: Cascade sends them as "cascade.<kind>".
+const BUILTIN = {
+  notifications: ["Notifications", "Windows' notifications, open or clear them"],
+  phone: ["Phone", "Your phone's notifications"],
+  calendar: ["Calendar", "What's coming up this week"],
+  focus: ["Focus", "The focus timer: start, pause, skip"],
+  timer: ["Timer", "A quick countdown"],
+  clocks: ["World clocks", "The time elsewhere"],
+  storage: ["Storage", "Drives and free space"],
+  recycle: ["Recycle Bin", "Open or empty it"],
+  files: ["Recent files", "Downloads and screenshots"],
+  clipboard: ["Clipboard", "Copy something again"],
+};
+const OWN = {
+  media: ["Now playing", "What's playing, with controls"],
+  clock: ["Clock", "The time and date"],
+  stats: ["PC stats", "CPU, GPU, memory, network"],
+  cpu: ["CPU", "A gauge, with its temperature"],
+  gpu: ["GPU", "A gauge, temperature, memory, power"],
+  ram: ["Memory", "A gauge of memory in use"],
+  net: ["Network", "Download and upload speed"],
+  weather: ["Weather", "Now and the days ahead"],
+  blank: ["Empty space", "A gap, to arrange the rest"],
+};
+const isBuiltin = k => Object.prototype.hasOwnProperty.call(BUILTIN, k);
+const cardOf = t => t.kind === "card" ? (t.card || "") : isBuiltin(t.kind) ? "cascade." + t.kind : null;
+const opt = (t, k, d) => (t.opts && t.opts[k] !== undefined ? t.opts[k] : d);
+function setOpt(t, k, v) { t.opts = Object.assign({}, t.opts || {}, { [k]: v }); }
+// Biggest a tile can be: the screen is 4 cells by 2 (or 2 by 4 standing up).
+function maxSize() { return layout().orientation === "portrait" ? [2, 4] : [4, 2]; }
+
+// ---------- helpers ----------
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+const NS = "http://www.w3.org/2000/svg";
+function svg(view, inner, cls) {
+  const e = document.createElementNS(NS, "svg");
+  e.setAttribute("viewBox", view);
+  if (cls) e.setAttribute("class", cls);
+  e.innerHTML = inner;   // only our own constant drawings go here
+  return e;
+}
+const ICONS = {
+  play: '<path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.6-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z" fill="currentColor"/>',
+  pause: '<rect x="6" y="5" width="4.2" height="14" rx="1.2" fill="currentColor"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2" fill="currentColor"/>',
+  next: '<path d="M5 6.2v11.6a.9.9 0 0 0 1.4.75L15 12.75a.9.9 0 0 0 0-1.5L6.4 5.45A.9.9 0 0 0 5 6.2z" fill="currentColor"/><rect x="16.5" y="5" width="2.6" height="14" rx="1.1" fill="currentColor"/>',
+  prev: '<path d="M19 6.2v11.6a.9.9 0 0 1-1.4.75L9 12.75a.9.9 0 0 1 0-1.5l8.6-5.8A.9.9 0 0 1 19 6.2z" fill="currentColor"/><rect x="4.9" y="5" width="2.6" height="14" rx="1.1" fill="currentColor"/>',
+  note: '<path d="M9 18.5a2.5 2.5 0 1 1-2.5-2.5c.53 0 1 .16 1.5.4V5.6l10-2v11.9a2.5 2.5 0 1 1-1.5-2.3V7.2L9 8.6z" fill="currentColor"/>',
+  up: '<path d="M12 5l6 7h-4v7h-4v-7H6z" fill="currentColor"/>',
+  down: '<path d="M12 19l-6-7h4V5h4v7h4z" fill="currentColor"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+};
+function icon(name, cls) { return svg("0 0 24 24", ICONS[name], cls); }
+function weatherIcon(code, day) {
+  const sun = '<circle cx="24" cy="24" r="8" fill="#ffc83d"/><g stroke="#ffc83d" stroke-width="3" stroke-linecap="round"><path d="M24 6v4M24 38v4M6 24h4M38 24h4M11.3 11.3l2.8 2.8M33.9 33.9l2.8 2.8M11.3 36.7l2.8-2.8M33.9 14.1l2.8-2.8"/></g>';
+  const moon = '<path d="M30 8a16 16 0 1 0 10 26A13 13 0 0 1 30 8z" fill="#c8d4ff"/>';
+  const cloud = (y, c) => `<path d="M15 ${36+y}h20a8 8 0 0 0 0-16 11 11 0 0 0-21-2 7 7 0 0 0 1 18z" fill="${c}"/>`;
+  const drops = '<g stroke="#4cc2ff" stroke-width="3" stroke-linecap="round"><path d="M17 41l-2 4M25 41l-2 4M33 41l-2 4"/></g>';
+  const flakes = '<g fill="#e8f3ff"><circle cx="16" cy="43" r="2"/><circle cx="24" cy="45" r="2"/><circle cx="32" cy="43" r="2"/></g>';
+  const bolt = '<path d="M25 36l-5 8h5l-3 7 8-10h-5l3-5z" fill="#ffc83d"/>';
+  const fog = '<g stroke="#9aa3b5" stroke-width="3" stroke-linecap="round"><path d="M10 34h28M14 40h24M10 46h22"/></g>';
+  let s;
+  if (code === 0 || code === 1) s = day ? sun : moon;
+  else if (code === 2) s = (day ? '<g transform="translate(6 -6) scale(.8)">' + sun + '</g>' : '<g transform="translate(8 -6) scale(.75)">' + moon + '</g>') + cloud(0, "#dfe4ee");
+  else if (code === 3) s = cloud(0, "#c3c9d6");
+  else if (code === 45 || code === 48) s = cloud(-8, "#aeb5c4") + fog;
+  else if (code >= 71 && code <= 77 || code === 85 || code === 86) s = cloud(-4, "#c3c9d6") + flakes;
+  else if (code >= 95) s = cloud(-4, "#9aa3b5") + bolt;
+  else if (code >= 51) s = cloud(-4, "#c3c9d6") + drops;
+  else s = cloud(0, "#c3c9d6");
+  return svg("0 0 48 48", s);
+}
+function svgClass(e, c) { e.setAttribute("class", c); return e; }
+function ring(pct, color) {
+  const r = 40, c = 2 * Math.PI * r, arc = c * 0.75, v = Math.max(0, Math.min(100, pct || 0)) / 100;
+  return svg("0 0 100 100",
+    `<circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--tile2)" stroke-width="10" stroke-linecap="round" stroke-dasharray="${arc} ${c}"/>` +
+    `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${arc * v} ${c}" style="transition:stroke-dasharray .6s ease"/>`);
+}
+function spark(values, color, max) {
+  const n = values.length;
+  if (n < 2) return svg("0 0 100 30", "", "spark");
+  const m = max || Math.max(1, ...values);
+  const pts = values.map((v, i) => `${(i / (n - 1) * 100).toFixed(2)},${(29 - (v / m) * 27).toFixed(2)}`).join(" ");
+  return svg("0 0 100 30",
+    `<polyline points="0,30 ${pts} 100,30" fill="${color}" fill-opacity=".14" stroke="none"/>` +
+    `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`,
+    "spark");
+}
+const fmtTime = s => { s = Math.max(0, Math.floor(s || 0)); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, "0")}`; };
+function speed(b) { const kb = (b || 0) / 1024; return kb < 1000 ? `${kb.toFixed(0)} KB/s` : `${(kb / 1024).toFixed(1)} MB/s`; }
+const pct = v => v == null ? "—" : `${Math.round(v)}%`;
+const deg = v => v == null ? null : `${Math.round(v)}°`;
+const toneClass = t => ({ good: "good", bad: "bad", warn: "warn" })[t] || "";
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function heatColor(t) { return t == null ? "var(--accent)" : t >= 85 ? "var(--bad)" : t >= 70 ? "var(--warn)" : "var(--accent)"; }
+
+ICONS.plus = '<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>';
+ICONS.gear = '<path d="M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8zm8.2 4.6-1.7-.3a6.7 6.7 0 0 1-.6 1.5l1 1.4-1.6 1.6-1.4-1a6.7 6.7 0 0 1-1.5.6l-.3 1.7h-2.2l-.3-1.7a6.7 6.7 0 0 1-1.5-.6l-1.4 1-1.6-1.6 1-1.4a6.7 6.7 0 0 1-.6-1.5l-1.7-.3v-2.2l1.7-.3a6.7 6.7 0 0 1 .6-1.5l-1-1.4 1.6-1.6 1.4 1a6.7 6.7 0 0 1 1.5-.6l.3-1.7h2.2l.3 1.7a6.7 6.7 0 0 1 1.5.6l1.4-1 1.6 1.6-1 1.4a6.7 6.7 0 0 1 .6 1.5l1.7.3z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>';
+
+// ---------- talking to the PC ----------
+function post(body) {
+  return fetch("/do", { method: "POST", headers: { "Content-Type": "application/json", "X-Desk-Dash": "1" }, body: JSON.stringify(body) }).catch(() => {});
+}
+let es = null;
+function connect() {
+  if (es) es.close();
+  es = new EventSource("/events");
+  const on = (ev, fn) => es.addEventListener(ev, e => { status(false); try { fn(JSON.parse(e.data)); } catch (_) {} });
+  on("state", d => {
+    Object.assign(S, d); S.cards = d.cards || {};
+    if (!dirty) draft = editing ? clone(S.layout || { tiles: [] }) : null;
+    if (PC && !editing) startEdit();
+    applyLayout(); updateAll(); phoneLine();
+  });
+  on("media", d => { S.media = d; update("media"); });
+  on("stats", d => { S.stats = d; pushHist(d); update("stats"); });
+  on("weather", d => { S.weather = d; update("weather"); });
+  on("list", d => { S.list = d; update("card"); refreshSheet(); });
+  on("card", d => { S.cards[d.id] = d.card; update("card", d.id); });
+  on("layout", d => {
+    S.layout = d;
+    if (dirty) return;                    // keep what's being edited
+    if (editing) draft = clone(d);
+    applyLayout(); updateAll();
+  });
+  on("phone", d => { S.phone = d; phoneLine(); refreshSheet(); });
+  es.onerror = () => status(true);
+}
+function status(bad) { document.getElementById("status").classList.toggle("on", bad); }
+// The page listening is what tells the PC the dashboard is on show: let go
+// while hidden (the phone's screen is off), so nothing is read for it.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { if (es) { es.close(); es = null; } }
+  else { connect(); keepAwake(); }
+});
+let lock = null;
+async function keepAwake() {
+  try { if ("wakeLock" in navigator && !lock) { lock = await navigator.wakeLock.request("screen"); lock.addEventListener("release", () => lock = null); } } catch (_) {}
+}
+function pushHist(d) {
+  const add = (k, v) => { if (v == null) return; hist[k].push(v); if (hist[k].length > 60) hist[k].shift(); };
+  add("cpu", d.cpu); add("ram", d.ram);
+  add("gpu", d.gpus && d.gpus[0] && d.gpus[0].load != null ? d.gpus[0].load : d.gpu);
+  add("down", d.down); add("up", d.up);
+}
+const clone = v => JSON.parse(JSON.stringify(v));
+
+// ---------- layout ----------
+function layout() { return draft || S.layout || { orientation: "landscape", theme: "dark", tiles: [] }; }
+function applyLayout() {
+  const L = layout();
+  const g = document.getElementById("grid"), stage = document.getElementById("stage");
+  const keep = g.classList.contains("portrait") ? g.scrollTop : g.scrollLeft;
+  document.body.classList.remove("dark", "black", "light");
+  document.body.classList.add(L.theme || "dark");
+  document.body.classList.toggle("editing", editing);
+  document.body.classList.toggle("pc", PC);
+  g.className = L.orientation === "portrait" ? "portrait" : "landscape";
+  stage.className = g.className;
+  g.textContent = "";
+  tiles.length = 0;
+  const [mw, mh] = maxSize();
+  (L.tiles || []).forEach((t, i) => {
+    const w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
+    const gaugeKind = ["cpu", "gpu", "ram"].includes(t.kind) ? " gauge" : "";
+    const cls = cardOf(t) ? " card" : "";
+    const el = h("div", { class: "tile " + t.kind + gaugeKind + cls, style: `grid-column: span ${w}; grid-row: span ${hh}` });
+    if (w === 1 && hh === 1) el.classList.add("small");
+    el.dataset.i = i;
+    g.append(el);
+    tiles.push({ t, el, kind: t.kind, i });
+  });
+  if (!tiles.length) g.append(h("div", { class: "tile", style: "grid-column: span 2; grid-row: span 2; justify-content:center; align-items:center; gap:14px; text-align:center" },
+    h("div", { class: "dim" }, editing ? "Nothing here yet" : "Nothing on the dashboard yet"),
+    h("button", { class: "chip", onclick: e => { e.stopPropagation(); if (!editing) startEdit(); openAdd(); } }, "Add a widget")));
+  setTimeout(() => { fitPages(); g[port() ? "scrollTop" : "scrollLeft"] = keep; pages(); });
+}
+const port = () => document.getElementById("grid").classList.contains("portrait");
+// Pages: the grid scrolls a whole screen at a time (four columns, or four rows).
+function step() {
+  const g = document.getElementById("grid"), cs = getComputedStyle(g);
+  const pad = parseFloat(cs.paddingLeft) || 0, gap = parseFloat(cs.columnGap) || 0;
+  return port() ? g.clientHeight - 2 * pad + gap : g.clientWidth - 2 * pad + gap;
+}
+function cell() {
+  const g = document.getElementById("grid"), cs = getComputedStyle(g);
+  const pad = parseFloat(cs.paddingLeft) || 0, gap = parseFloat(cs.columnGap) || 0;
+  const w = port() ? (g.clientWidth - 2 * pad - gap) / 2 : (g.clientWidth - 2 * pad - 3 * gap) / 4;
+  const hh = port() ? (g.clientHeight - 2 * pad - 3 * gap) / 4 : (g.clientHeight - 2 * pad - gap) / 2;
+  return [w + gap, hh + gap];
+}
+function fitPages() {
+  const g = document.getElementById("grid");
+  const p = port(), prop = p ? "gridTemplateRows" : "gridTemplateColumns";
+  // Whole pages: the grid gets as many tracks as fill its last page, so it
+  // can scroll a full screen to it (and, while editing, one more page to
+  // drag a tile onto).
+  g.style.gridTemplateColumns = g.style.gridTemplateRows = "";
+  const cs = getComputedStyle(g), pad = parseFloat(cs.paddingLeft) || 0, gap = parseFloat(cs.columnGap) || 0;
+  const track = ((p ? g.clientHeight : g.clientWidth) - 2 * pad - 3 * gap) / 4;
+  let end = 0;
+  for (const x of tiles) end = Math.max(end, p ? x.el.offsetTop + x.el.offsetHeight : x.el.offsetLeft + x.el.offsetWidth);
+  let used = Math.max(4, Math.round((end - pad + gap) / (track + gap)));
+  if (editing && tiles.length) used = Math.ceil(used / 4) * 4 + 4;
+  if (used > 4) g.style[prop] = `repeat(${Math.ceil(used / 4) * 4}, ${track}px)`;
+  pages();
+}
+function pageCount() {
+  const g = document.getElementById("grid");
+  const total = port() ? g.scrollHeight - g.clientHeight : g.scrollWidth - g.clientWidth;
+  return total > 4 ? Math.round(total / step()) + 1 : 1;
+}
+function pages() {
+  const g = document.getElementById("grid"), dots = document.getElementById("dots");
+  const n = pageCount(), at = Math.round((port() ? g.scrollTop : g.scrollLeft) / step());
+  dots.textContent = "";
+  if (n > 1) for (let i = 0; i < n; i++) dots.append(h("i", { class: i === at ? "on" : "", onclick: e => { e.stopPropagation(); goPage(i); } }));
+}
+function goPage(i) {
+  const g = document.getElementById("grid"), to = Math.max(0, Math.min(pageCount() - 1, i)) * step();
+  g.scrollTo(port() ? { top: to, behavior: "smooth" } : { left: to, behavior: "smooth" });
+}
+{
+  const g = document.getElementById("grid");
+  let t = null;
+  const settle = () => {
+    if (drag) return;                     // the drag scrolls it page by page itself
+    const s = step(), pos = port() ? g.scrollTop : g.scrollLeft, to = Math.round(pos / s) * s;
+    if (Math.abs(to - pos) > 2) g.scrollTo(port() ? { top: to, behavior: "smooth" } : { left: to, behavior: "smooth" });
+    pages();
+  };
+  g.addEventListener("scroll", () => { clearTimeout(t); t = setTimeout(settle, 140); }, { passive: true });
+  addEventListener("resize", () => setTimeout(fitPages));
+}
+const FEEDS = { clock: "clock", media: "media", stats: "stats", cpu: "stats", gpu: "stats", ram: "stats", net: "stats", weather: "weather", card: "card", blank: "none" };
+function update(feed, cardId) {
+  for (const x of tiles) {
+    const f = isBuiltin(x.kind) ? "card" : FEEDS[x.kind];
+    if (f !== feed) continue;
+    if (feed === "card" && cardId && cardOf(x.t) !== cardId) continue;
+    draw(x);
+  }
+}
+function updateAll() { for (const x of tiles) draw(x); }
+function draw(x) {
+  const f = isBuiltin(x.kind) ? DRAW.card : DRAW[x.kind];
+  if (!f) return;
+  const kids = f(x.t, x.el);
+  if (kids) {
+    x.el.textContent = "";
+    x.el.append(...[].concat(kids).flat().filter(k => k != null && k !== false));
+    x.el.append(...editBits(x));
+  }
+}
+// The editing handles on a tile: remove, resize, and the size while resizing.
+function editBits(x) {
+  return [
+    h("div", { class: "ed rm", "data-ed": "rm", "aria-label": "Remove" }, h("i", {}, icon("x"))),
+    h("div", { class: "ed rs", "data-ed": "rs", "aria-label": "Resize" }, h("i")),
+    h("div", { class: "ed sz" }, `${x.t.w || 1} × ${x.t.h || 1}`),
+  ];
+}
+
+// ---------- tiles ----------
+function gpuOf(t) {
+  const s = S.stats || {}, list = s.gpus || [];
+  return list[Math.min(opt(t, "gpu", 0), Math.max(0, list.length - 1))];
+}
+const DRAW = {
+  clock(t, el) {
+    const L = layout(), d = new Date(), secs = opt(t, "seconds", false);
+    let hh = d.getHours(), ampm = "";
+    if (!L.clock24) { ampm = hh >= 12 ? "PM" : "AM"; hh = hh % 12 || 12; }
+    let time = `${L.clock24 ? String(hh).padStart(2, "0") : hh}:${String(d.getMinutes()).padStart(2, "0")}`;
+    if (secs) time += `:${String(d.getSeconds()).padStart(2, "0")}`;
+    const date = opt(t, "date", true) ? d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }) : "";
+    const key = time + date + L.clock24 + editing;
+    if (el.dataset.k === key) return null;
+    el.dataset.k = key;
+    return [h("div", { class: "big time", style: secs ? "font-size:min(46cqh,22cqw)" : "" }, time, ampm && h("span", { class: "ampm" }, ampm)), date && h("div", { class: "date" }, date)];
+  },
+  media(t, el) {
+    const m = S.media || {}, w = t.w || 1, hh = t.h || 1;
+    el.classList.toggle("tall", hh > w);
+    el.classList.toggle("short", hh === 1 && w > 1);
+    if (!m.title) {
+      el.dataset.k = "";
+      return h("div", { class: "none" }, icon("note"), "Nothing playing");
+    }
+    const key = [m.title, m.artist, m.playing, m.art, m.sources, Math.round(m.duration || 0), JSON.stringify(t.opts || {})].join("|");
+    el._m = { pos: m.position || 0, dur: m.duration || 0, at: performance.now(), playing: m.playing };
+    if (el.dataset.k === key) { tickMedia(el); return null; }
+    el.dataset.k = key;
+    const kids = [];
+    if (m.art && opt(t, "cover", true)) kids.push(h("div", { class: "bgart", style: `background-image:url('${m.art}')` }));
+    kids.push(h("div", { class: "shade" }));
+    const art = h("div", { class: "art", style: m.art ? `background-image:url('${m.art}')` : "" }, m.art ? null : icon("note"));
+    const prog = m.duration && opt(t, "progress", true) ? h("div", { class: "prog" }, h("div", { class: "bar" }, h("i")),
+      h("div", { class: "times" }, h("span", { class: "p" }, ""), h("span", {}, fmtTime(m.duration)))) : null;
+    const ctl = h("div", { class: "ctl" },
+      h("button", { onclick: () => post({ do: "media", key: "previous" }), "aria-label": "Previous" }, icon("prev")),
+      h("button", { class: "pp", onclick: () => post({ do: "media", key: "play-pause" }), "aria-label": "Play or pause" }, icon(m.playing ? "pause" : "play")),
+      h("button", { onclick: () => post({ do: "media", key: "next" }), "aria-label": "Next" }, icon("next")));
+    const short = el.classList.contains("short");
+    const info = h("div", { class: "info" }, h("div", { class: "title" }, m.title), h("div", { class: "artist ellip" }, m.artist || ""), short ? prog : null);
+    kids.push(h("div", { class: "body" }, art, info, short ? null : prog, ctl));
+    if (m.sources > 1) kids.push(h("button", { class: "src", onclick: () => post({ do: "media", key: "source" }) }, m.phone ? "Phone" : "Switch"));
+    setTimeout(() => tickMedia(el));
+    return kids;
+  },
+  stats(t, el) {
+    const s = S.stats || {}, g = gpuOf(t), big = (t.h || 1) > 1 || (t.w || 1) > 1;
+    const temps = opt(t, "temps", true);
+    const rows = [];
+    const row = (k, v, extra, fill, color) => h("div", { class: "stat" },
+      h("div", { class: "k" }, k), h("div", { class: "v" }, v, extra ? h("small", {}, extra) : null),
+      fill != null ? h("div", { class: "meter" }, h("i", { style: `width:${Math.max(0, Math.min(100, fill))}%;background:${color || "var(--accent)"}` })) : null);
+    if (opt(t, "cpu", true)) rows.push(row("CPU", pct(s.cpu), temps ? deg(s.cpu_temp) : null, s.cpu, heatColor(s.cpu_temp)));
+    if (opt(t, "gpu_row", true)) {
+      if (g) rows.push(row(g.name || "GPU", pct(g.load), temps ? deg(g.temp) : null, g.load, heatColor(g.temp)));
+      else if (s.gpu != null) rows.push(row("GPU", pct(s.gpu), null, s.gpu));
+    }
+    if (opt(t, "ram", true)) rows.push(row("Memory", pct(s.ram), s.ram_total ? `${(s.ram_used || 0).toFixed(1)}/${Math.round(s.ram_total)} GB` : null, s.ram));
+    if (opt(t, "net", big)) rows.push(row("Network", `↓ ${speed(s.down)}`, `↑ ${speed(s.up)}`));
+    return [h("div", { class: "label" }, "PC"), h("div", { class: "rows" }, rows)];
+  },
+  cpu(t) {
+    const s = S.stats || {};
+    return gauge(t, "CPU", s.cpu, heatColor(s.cpu_temp), [
+      s.cpu_temp != null ? ["Temperature", deg(s.cpu_temp)] : null,
+    ], hist.cpu, 100);
+  },
+  gpu(t) {
+    const s = S.stats || {}, g = gpuOf(t) || {};
+    const load = g.load != null ? g.load : s.gpu;
+    return gauge(t, g.name || "GPU", load, heatColor(g.temp), [
+      g.temp != null ? ["Temperature", deg(g.temp)] : null,
+      g.mem_total ? ["Video memory", `${(g.mem_used || 0).toFixed(1)} / ${Math.round(g.mem_total)} GB`] : null,
+      g.power != null ? ["Power", `${Math.round(g.power)} W`] : null,
+      g.fan != null ? ["Fan", `${Math.round(g.fan)}%`] : null,
+    ], opt(t, "gpu", 0) === 0 ? hist.gpu : [], 100);
+  },
+  ram(t) {
+    const s = S.stats || {};
+    return gauge(t, "Memory", s.ram, "var(--accent)", [
+      s.ram_total ? ["In use", `${(s.ram_used || 0).toFixed(1)} / ${Math.round(s.ram_total)} GB`] : null,
+    ], hist.ram, 100);
+  },
+  net(t) {
+    const s = S.stats || {};
+    return [h("div", { class: "label" }, "Network"),
+      h("div", { class: "grow", style: "display:flex;flex-direction:column;justify-content:center;gap:3cqh" },
+        h("div", { class: "stat" }, h("div", { class: "k" }, "Down"), h("div", { class: "v" }, speed(s.down))),
+        h("div", { class: "stat" }, h("div", { class: "k" }, "Up"), h("div", { class: "v" }, speed(s.up)))),
+      opt(t, "graph", true) ? spark(hist.down, "var(--accent)") : null];
+  },
+  weather(t) {
+    const w = S.weather;
+    if (!w) return [h("div", { class: "label" }, "Weather"), h("div", { class: "dim", style: "margin:auto;text-align:center" }, "Set a location in Cascade's Settings > Widgets to see the weather")];
+    const wide = (t.w || 1) > 1;
+    const days = opt(t, "forecast", true) ? (w.days || []).slice(1, 1 + Math.min(opt(t, "days", 5), (t.w || 1) * 2 + 1)) : [];
+    return [h("div", { class: "label" }, w.place || "Weather"),
+      h("div", { class: "now" }, svgClass(weatherIcon(w.code, w.day), "icon"),
+        h("div", {}, h("div", { class: "big temp" }, `${Math.round(w.temp)}°`),
+          h("div", { class: "desc" }, wide ? `${w.describe || ""} · ${Math.round(w.high)}° / ${Math.round(w.low)}°` : `${Math.round(w.high)}° / ${Math.round(w.low)}°`))),
+      days.length && wide ? h("div", { class: "days" }, days.map(d => h("div", { class: "day" },
+        DAYS[d.weekday] || "", weatherIcon(d.code, true), h("b", {}, `${Math.round(d.high)}°`), `${Math.round(d.low)}°`))) : null];
+  },
+  // A package's card, or one of Cascade's own panel cards.
+  card(t) {
+    const id = cardOf(t), c = S.cards[id];
+    const own = isBuiltin(t.kind);
+    const meta = own ? null : (S.list || []).find(x => x.id === id);
+    const name = opt(t, "title", "") || (c && c.title) || (own ? BUILTIN[t.kind][0] : meta && meta.name) || id;
+    const kids = [h("div", { class: "label" }, h("span", { class: "ellip" }, name), c && c.badge ? h("span", { class: "badge" }, c.badge) : null)];
+    if (!own && !meta && !c) { kids.push(h("div", { class: "empty" }, "This package is off or removed")); return kids; }
+    if (!c) { kids.push(h("div", { class: "empty" }, own ? "Waiting for Cascade…" : "Waiting for it…")); return kids; }
+    if (c.value) kids.push(h("div", { class: "big value " + toneClass(c.tone) }, c.value, c.delta ? h("span", { class: "delta " + toneClass(c.tone) }, c.delta) : null));
+    if (c.sub) kids.push(h("div", { class: "sub ellip" }, c.sub));
+    if (c.spark && c.spark.length > 1) kids.push(spark(c.spark, "var(--accent)"));
+    if (c.error) kids.push(h("div", { class: "err" }, c.error));
+    const limit = opt(t, "rows", 0) || 99;
+    const rows = (c.rows || []);
+    // Rows that only do something (Start, Reset, Clear all) are buttons; the
+    // rest are a list.
+    const isChip = r => r.action && !r.sub && !r.value;
+    const list = rows.filter(r => !isChip(r)).slice(0, limit), chips = rows.filter(isChip);
+    if (list.length) {
+      kids.push(h("div", { class: "list" }, list.map(r => h("div", {
+        class: "crow" + (r.action ? " act" : ""),
+        onclick: r.action ? () => press(id, r.action) : null,
+      }, h("div", { class: "t" }, h("div", {}, r.text || ""), r.sub ? h("div", { class: "s" }, r.sub) : null),
+        r.value ? h("div", { class: "rv " + toneClass(r.tone) }, r.value) : null))));
+    }
+    if (chips.length && opt(t, "buttons", true)) kids.push(h("div", { class: "chips" }, chips.map(r =>
+      h("button", { class: "chip", onclick: e => press(id, r.action, e.currentTarget) }, r.text || r.action))));
+    if (!list.length && !c.value && !c.error) kids.push(h("div", { class: "empty" }, c.empty || "Nothing here"));
+    return kids;
+  },
+  blank() { return []; },
+};
+// Presses that can't be taken back ask twice.
+const CONFIRM = { "cascade.recycle:empty": "Tap again to empty", "cascade.notifications:clear": "Tap again to clear" };
+function press(id, action, el) {
+  if (editing) return;
+  const ask = CONFIRM[id + ":" + action];
+  if (ask && el && !el.classList.contains("arm")) {
+    const was = el.textContent;
+    el.classList.add("arm"); el.textContent = ask;
+    setTimeout(() => { el.classList.remove("arm"); el.textContent = was; }, 3000);
+    return;
+  }
+  post({ do: "press", card: id, action });
+}
+function gauge(t, name, value, color, kv, series, max) {
+  return [h("div", { class: "label" }, name),
+    h("div", { class: "wrap" },
+      h("div", { class: "ring" }, ring(value, color), h("div", { class: "n" }, pct(value))),
+      h("div", { class: "side" }, kv.filter(Boolean).slice(0, opt(t, "details", 3)).map(([k, v]) => h("div", { class: "kv" }, k, h("b", {}, v))))),
+    opt(t, "graph", true) ? spark(series, color, max) : null];
+}
+function tickMedia(el) {
+  const m = el._m;
+  if (!m) return;
+  const pos = Math.min(m.dur || Infinity, m.pos + (m.playing ? (performance.now() - m.at) / 1000 : 0));
+  const bar = el.querySelector(".bar i"), p = el.querySelector(".times .p");
+  if (bar && m.dur) bar.style.width = `${(pos / m.dur * 100).toFixed(2)}%`;
+  if (p) p.textContent = fmtTime(pos);
+}
+setInterval(() => {
+  for (const x of tiles) {
+    if (x.kind === "clock") draw(x);
+    if (x.kind === "media") tickMedia(x.el);
+  }
+}, 1000);
+
+// ---------- full screen ----------
+const hint = document.getElementById("hint");
+if (PC || window.matchMedia("(display-mode: fullscreen)").matches) hint.remove();
+else setTimeout(() => hint.style.opacity = "0", 6000);
+document.addEventListener("click", () => {
+  if (PC || document.fullscreenElement) return;
+  const el = document.documentElement;
+  if (el.requestFullscreen) el.requestFullscreen({ navigationUI: "hide" }).then(() => {
+    const o = layout().orientation === "portrait" ? "portrait" : "landscape";
+    if (screen.orientation && screen.orientation.lock) screen.orientation.lock(o).catch(() => {});
+  }).catch(() => {});
+  hint.remove();
+  keepAwake();
+}, { capture: true });
+// No long-press menus, text picking or pinch zoom: it's a dashboard.
+document.addEventListener("contextmenu", e => e.preventDefault());
+document.addEventListener("gesturestart", e => e.preventDefault());
+
+// ---------- editing: on the phone (hold a tile) and on the PC (?edit) ----------
+const SIZES = { media: [2, 2], clock: [2, 1], stats: [1, 2], weather: [2, 1], notifications: [2, 2], calendar: [2, 2], files: [2, 2],
+  focus: [2, 1], timer: [2, 1], clocks: [1, 2], storage: [1, 2], recycle: [1, 2], clipboard: [1, 2], phone: [1, 2], card: [1, 2] };
+const ROWS = ["rows", "Rows shown", "seg", 0, [[0, "All"], [3, "3"], [5, "5"], [8, "8"]]];
+const BUTTONS = ["buttons", "Buttons", "bool", true];
+// Each widget's own settings: [key, label, kind, default, choices].
+const SETTINGS = {
+  clock: [["seconds", "Seconds", "bool", false], ["date", "Date", "bool", true], ["@clock24", "24-hour clock", "bool", false]],
+  media: [["cover", "Blurred cover behind", "bool", true], ["progress", "Progress bar", "bool", true]],
+  stats: [["cpu", "CPU", "bool", true], ["gpu_row", "GPU", "bool", true], ["ram", "Memory", "bool", true], ["net", "Network", "bool", null], ["temps", "Temperatures", "bool", true], ["gpu", "Which GPU", "gpu", 0]],
+  cpu: [["graph", "Graph", "bool", true]],
+  ram: [["graph", "Graph", "bool", true]],
+  gpu: [["gpu", "Which GPU", "gpu", 0], ["details", "Details", "seg", 3, [[0, "None"], [1, "1"], [2, "2"], [4, "All"]]], ["graph", "Graph", "bool", true]],
+  net: [["graph", "Graph", "bool", true]],
+  weather: [["forecast", "Days ahead", "bool", true], ["days", "How many days", "seg", 5, [[2, "2"], [3, "3"], [5, "5"]]]],
+  card: [ROWS, BUTTONS],
+};
+for (const k of Object.keys(BUILTIN)) SETTINGS[k] = [ROWS, BUTTONS];
+SETTINGS.focus = SETTINGS.timer = SETTINGS.recycle = [BUTTONS];
+
+function startEdit() {
+  if (editing) return;
+  editing = true;
+  draft = clone(S.layout || { orientation: "landscape", theme: "dark", clock24: false, tiles: [] });
+  draft.tiles = draft.tiles || [];
+  applyLayout(); updateAll();
+}
+async function finishEdit(save) {
+  closeSheet();
+  if (save && dirty) {
+    await post({ do: "layout", layout: draft });
+    S.layout = clone(draft);
+    const n = document.getElementById("saved");
+    n.classList.add("on"); setTimeout(() => n.classList.remove("on"), 1500);
+  }
+  dirty = false;
+  if (PC) draft = clone(S.layout || draft);
+  else { editing = false; draft = null; }
+  applyLayout(); updateAll();
+}
+function changed() { dirty = true; applyLayout(); updateAll(); refreshSheet(); }
+function nameOf(t) {
+  if (t.kind === "card") {
+    const m = (S.list || []).find(x => x.id === t.card);
+    return m ? [m.name, m.package] : [t.card, "Package off or removed"];
+  }
+  const n = BUILTIN[t.kind] || OWN[t.kind];
+  return n ? [n[0], isBuiltin(t.kind) ? "Cascade" : null] : [t.kind, null];
+}
+function addTile(t) {
+  draft.tiles.push(t);
+  changed();
+  closeSheet();
+  // Show where it went.
+  setTimeout(() => {
+    const x = tiles[tiles.length - 1];
+    if (x) goPage(Math.floor((port() ? x.el.offsetTop : x.el.offsetLeft) / step()));
+  }, 30);
+}
+function moveTile(i, j) {
+  const L = draft.tiles;
+  j = Math.max(0, Math.min(L.length - 1, j));
+  if (i === j) return;
+  const [t] = L.splice(i, 1);
+  L.splice(j, 0, t);
+  changed();
+}
+
+// Touch and mouse alike, with pointer events: hold to edit; while editing,
+// drag a tile to move it, drag its corner to resize it, tap it for its
+// settings, tap the red dot to take it off.
+let drag = null, longT = null, swallow = false;
+const stage = document.getElementById("stage"), grid = document.getElementById("grid");
+document.addEventListener("click", e => { if (swallow) { swallow = false; e.stopPropagation(); e.preventDefault(); } }, true);
+stage.addEventListener("pointerdown", e => {
+  if (e.button > 0 || sheetOpen()) return;
+  const el = e.target.closest(".tile");
+  if (!editing) {
+    // Hold anywhere on the dashboard to edit it.
+    const sx = e.clientX, sy = e.clientY;
+    const tile = el;
+    const pressT = setTimeout(() => tile && tile.classList.add("pressing"), 160);
+    const stop = () => { clearTimeout(longT); clearTimeout(pressT); if (tile) tile.classList.remove("pressing"); off(); };
+    const move = m => { if (Math.hypot(m.clientX - sx, m.clientY - sy) > 10) stop(); };
+    const off = () => { removeEventListener("pointermove", move); removeEventListener("pointerup", stop); removeEventListener("pointercancel", stop); };
+    addEventListener("pointermove", move); addEventListener("pointerup", stop); addEventListener("pointercancel", stop);
+    longT = setTimeout(() => {
+      stop();
+      swallow = true;                     // the lift of this press isn't a tap
+      addEventListener("pointerup", () => setTimeout(() => swallow = false, 400), { once: true });
+      if (navigator.vibrate) navigator.vibrate(25);
+      startEdit();
+    }, 550);
+    return;
+  }
+  if (!el || el.dataset.i == null) return;
+  e.preventDefault();
+  const i = +el.dataset.i, x = tiles[i], ed = e.target.closest("[data-ed]");
+  const what = ed ? ed.dataset.ed : "tile";
+  drag = { i, x, el, what, sx: e.clientX, sy: e.clientY, px: e.clientX, py: e.clientY, moved: false,
+    scroll0: port() ? grid.scrollTop : grid.scrollLeft, w0: x.t.w || 1, h0: x.t.h || 1, cell: cell(), edgeT: null, target: null };
+  try { el.setPointerCapture(e.pointerId); } catch (_) {}
+  el.addEventListener("pointermove", onDragMove);
+  el.addEventListener("pointerup", onDragEnd);
+  el.addEventListener("pointercancel", onDragEnd);
+  el.addEventListener("lostpointercapture", onDragEnd);
+});
+function onDragMove(e) {
+  const d = drag;
+  if (!d) return;
+  d.px = e.clientX; d.py = e.clientY;
+  const dx = e.clientX - d.sx, dy = e.clientY - d.sy;
+  if (!d.moved && Math.hypot(dx, dy) < 8) return;
+  if (!d.moved) {
+    d.moved = true;
+    if (d.what === "tile") d.el.classList.add("lift");
+    if (d.what === "rs") d.el.classList.add("sizing");
+  }
+  if (d.what === "rs") {
+    const [mw, mh] = maxSize();
+    const w = Math.max(1, Math.min(mw, Math.round(d.w0 + dx / d.cell[0])));
+    const hh = Math.max(1, Math.min(mh, Math.round(d.h0 + dy / d.cell[1])));
+    if (w !== (d.x.t.w || 1) || hh !== (d.x.t.h || 1)) {
+      d.x.t.w = w; d.x.t.h = hh;
+      d.el.style.gridColumn = `span ${w}`; d.el.style.gridRow = `span ${hh}`;
+      d.el.classList.toggle("small", w === 1 && hh === 1);
+      const sz = d.el.querySelector(".ed.sz");
+      if (sz) sz.textContent = `${w} × ${hh}`;
+      if (navigator.vibrate) navigator.vibrate(8);
+    }
+    return;
+  }
+  if (d.what !== "tile") return;
+  follow();
+  // Over another tile: it goes there. Near the screen's edge: the next page.
+  d.el.style.visibility = "hidden";
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  d.el.style.visibility = "";
+  const over = under && under.closest(".tile");
+  const target = over && over !== d.el && over.dataset.i != null ? over : null;
+  if (target !== d.target) {
+    if (d.target) d.target.classList.remove("target");
+    d.target = target;
+    if (target) target.classList.add("target");
+  }
+  const r = stage.getBoundingClientRect(), edge = 36;
+  const dir = port() ? (e.clientY < r.top + edge ? -1 : e.clientY > r.bottom - edge ? 1 : 0)
+                     : (e.clientX < r.left + edge ? -1 : e.clientX > r.right - edge ? 1 : 0);
+  if (dir && !d.edgeT) {
+    d.edgeT = setInterval(() => {
+      const at = Math.round((port() ? grid.scrollTop : grid.scrollLeft) / step());
+      goPage(at + dir);
+    }, 700);
+  } else if (!dir && d.edgeT) { clearInterval(d.edgeT); d.edgeT = null; }
+}
+// Keeps a lifted tile under the finger, also while the grid scrolls.
+function follow() {
+  const d = drag;
+  if (!d || d.what !== "tile" || !d.moved) return;
+  const sc = (port() ? grid.scrollTop : grid.scrollLeft) - d.scroll0;
+  const tx = d.px - d.sx + (port() ? 0 : sc), ty = d.py - d.sy + (port() ? sc : 0);
+  d.el.style.transform = `translate(${tx}px, ${ty}px) scale(1.03)`;
+}
+grid.addEventListener("scroll", follow, { passive: true });
+function onDragEnd(e) {
+  const d = drag;
+  if (!d) return;
+  drag = null;
+  clearInterval(d.edgeT);
+  for (const ev of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"]) d.el.removeEventListener(ev, ev === "pointermove" ? onDragMove : onDragEnd);
+  if (d.target) d.target.classList.remove("target");
+  d.el.classList.remove("lift", "sizing");
+  d.el.style.transform = "";
+  if (e.type === "pointercancel" && !d.moved) return;
+  if (!d.moved) {
+    if (d.what === "rm") { draft.tiles.splice(d.i, 1); changed(); }
+    else openTile(d.i);
+    return;
+  }
+  if (d.what === "rs") { changed(); return; }
+  if (d.what === "tile") {
+    if (d.target) moveTile(d.i, +d.target.dataset.i);
+    else {
+      // Let go on an empty part of the grid: it goes last.
+      const under = document.elementFromPoint(d.px, d.py);
+      if (under && (under === grid || under === stage)) moveTile(d.i, draft.tiles.length - 1);
+    }
+  }
+}
+
+// ---------- sheets ----------
+let sheetFn = null;
+const sheetEl = document.getElementById("sheet"), veil = document.getElementById("veil");
+const sheetOpen = () => sheetEl.classList.contains("on");
+function openSheet(fn) { sheetFn = fn; document.getElementById("sheetbody").scrollTop = 0; refreshSheet(); sheetEl.classList.add("on"); veil.classList.add("on"); }
+function closeSheet() { sheetFn = null; sheetEl.classList.remove("on"); veil.classList.remove("on"); }
+function refreshSheet() {
+  if (!sheetFn) return;
+  const body = document.getElementById("sheetbody"), top = body.scrollTop;
+  const r = sheetFn();
+  if (!r) { closeSheet(); return; }
+  const [title, sub, kids] = r;
+  const tt = document.getElementById("sheettitle");
+  tt.textContent = "";
+  tt.append(title, sub ? h("small", {}, sub) : "");
+  body.textContent = "";
+  body.append(...kids.flat().filter(Boolean));
+  body.scrollTop = top;
+}
+// Only a tap that starts on the shade closes the sheet (not the lift of
+// the tap that opened it).
+let veilDown = false;
+veil.addEventListener("pointerdown", () => veilDown = true);
+veil.addEventListener("click", () => { if (veilDown) closeSheet(); veilDown = false; });
+document.getElementById("sheetx").append(icon("x"));
+document.getElementById("sheetx").addEventListener("click", closeSheet);
+// Pull the sheet down by its top to close it.
+{
+  let y0 = null;
+  sheetEl.querySelector(".grab").parentElement.addEventListener("pointerdown", e => {
+    if (e.target.closest(".body") || e.target.closest("button")) return;
+    y0 = e.clientY;
+  });
+  addEventListener("pointerup", e => { if (y0 != null && e.clientY - y0 > 60) closeSheet(); y0 = null; });
+}
+const sw = (on, fn) => h("button", { class: "sw" + (on ? " on" : ""), role: "switch", "aria-checked": on ? "true" : "false", onclick: () => fn(!on) });
+const seg = (choices, val, fn) => h("div", { class: "seg" }, choices.map(([v, label]) =>
+  h("button", { class: v === val ? "on" : "", onclick: () => fn(v) }, label)));
+const stepper = (val, min, max, fn) => h("div", { class: "step" },
+  h("button", { disabled: val <= min ? "" : null, onclick: () => fn(val - 1), "aria-label": "Less" }, "−"),
+  h("b", {}, val),
+  h("button", { disabled: val >= max ? "" : null, onclick: () => fn(val + 1), "aria-label": "More" }, "+"));
+const optRow = (label, ctl, sub) => h("div", { class: "opt" }, h("span", {}, label, sub ? h("small", {}, sub) : null), ctl);
+
+function openTile(i) {
+  openSheet(() => {
+    const t = draft && draft.tiles[i];
+    if (!t) return null;
+    const [name, sub] = nameOf(t), [mw, mh] = maxSize();
+    const kids = [h("h3", {}, "Size"),
+      optRow("Wide", stepper(Math.min(t.w || 1, mw), 1, mw, v => { t.w = v; changed(); })),
+      optRow("Tall", stepper(Math.min(t.h || 1, mh), 1, mh, v => { t.h = v; changed(); }))];
+    if (t.kind === "card") {
+      kids.push(h("h3", {}, "Shows"));
+      kids.push(h("div", { class: "picks" }, (S.list || []).map(c => h("button", { class: "pick" + (c.id === t.card ? " on" : ""),
+        onclick: () => { t.card = c.id; changed(); } }, h("b", {}, c.name), h("small", {}, c.package)))));
+      if (!(S.list || []).length) kids.push(h("div", { class: "dim", style: "padding:4px" }, "No package widgets are on."));
+    }
+    const list = SETTINGS[t.kind] || [];
+    if (list.length) kids.push(h("h3", {}, "Show"));
+    for (const [key, label, type, def, choices] of list) {
+      if (key === "@clock24") { kids.push(optRow(label, sw(!!draft.clock24, v => { draft.clock24 = v; changed(); }), "For the whole dashboard")); continue; }
+      const d = def === null ? ((t.w || 1) > 1 || (t.h || 1) > 1) : def;
+      const v = opt(t, key, d);
+      if (type === "bool") kids.push(optRow(label, sw(!!v, nv => { setOpt(t, key, nv); changed(); })));
+      else if (type === "seg") kids.push(optRow(label, seg(choices, v, nv => { setOpt(t, key, nv); changed(); })));
+      else if (type === "gpu") {
+        const gpus = (S.stats && S.stats.gpus) || [];
+        if (gpus.length > 1) kids.push(optRow(label, seg(gpus.map((g, n) => [n, g.name ? g.name.replace(/^(NVIDIA|AMD|Intel\(R\))\s+(GeForce\s+)?/i, "") : `GPU ${n + 1}`]), v, nv => { setOpt(t, key, nv); changed(); })));
+      }
+    }
+    kids.push(h("h3", {}, "Place"));
+    kids.push(h("div", { class: "btns" },
+      h("button", { class: "wide", disabled: i === 0 ? "" : null, onclick: () => { moveTile(i, i - 1); i--; refreshSheet(); } }, "Move earlier"),
+      h("button", { class: "wide", disabled: i >= draft.tiles.length - 1 ? "" : null, onclick: () => { moveTile(i, i + 1); i++; refreshSheet(); } }, "Move later")));
+    kids.push(h("button", { class: "wide bad", onclick: () => { draft.tiles.splice(i, 1); changed(); closeSheet(); } }, "Remove from the dashboard"));
+    return [name, sub, kids];
+  });
+}
+function openAdd() {
+  openSheet(() => {
+    const pick = (kind, [name, desc]) => h("button", { class: "pick", onclick: () => {
+      const [w, hh] = SIZES[kind] || [1, 1];
+      addTile({ kind, w, h: hh });
+    } }, h("b", {}, name), h("small", {}, desc));
+    const kids = [h("h3", {}, "From the PC"), h("div", { class: "picks" }, Object.entries(OWN).map(([k, v]) => pick(k, v))),
+      h("h3", {}, "From Cascade's widgets panel"), h("div", { class: "picks" }, Object.entries(BUILTIN).map(([k, v]) => pick(k, v)))];
+    if ((S.list || []).length) {
+      kids.push(h("h3", {}, "From packages"));
+      kids.push(h("div", { class: "picks" }, S.list.map(c => h("button", { class: "pick", onclick: () => addTile({ kind: "card", card: c.id, w: 1, h: 2 }) },
+        h("b", {}, c.name), h("small", {}, c.package)))));
+    }
+    return ["Add a widget", null, kids];
+  });
+}
+function openDash() {
+  openSheet(() => {
+    const L = draft, p = S.phone || {};
+    const phone = p.connected ? `${p.name || "Phone"} · ${p.screen === true ? "screen on" : p.screen === false ? "screen off" : "connected"}` : (p.problem || "No phone connected");
+    return ["Dashboard", phone, [
+      h("h3", {}, "Layout"),
+      optRow("Screen", seg([["landscape", "Lying down"], ["portrait", "Standing up"]], L.orientation, v => { L.orientation = v; changed(); })),
+      optRow("Look", seg([["dark", "Dark"], ["black", "Black"], ["light", "Light"]], L.theme, v => { L.theme = v; changed(); })),
+      optRow("24-hour clock", sw(!!L.clock24, v => { L.clock24 = v; changed(); })),
+      h("h3", {}, "Phone"),
+      h("div", { class: "btns" },
+        h("button", { class: "wide", onclick: () => post({ do: "screen", on: false }) }, "Screen off"),
+        h("button", { class: "wide", onclick: () => post({ do: "screen", on: true }) }, "Screen on")),
+      PC ? h("button", { class: "wide", onclick: () => post({ do: "open" }) }, "Open the dashboard on the phone") : null,
+    ]];
+  });
+}
+function phoneLine() {
+  const p = S.phone || {}, el = document.getElementById("phoneline");
+  el.classList.toggle("bad", !p.connected);
+  el.textContent = p.connected
+    ? `${p.name || "Phone"} · ${p.screen === true ? "screen on" : p.screen === false ? "screen off" : "connected"} · hold or drag tiles here as on the phone`
+    : (p.problem || "No phone connected");
+}
+document.getElementById("addbtn").append(icon("plus"), "Add");
+document.getElementById("dashbtn").append(icon("gear"), "Dashboard");
+document.getElementById("addbtn").addEventListener("click", openAdd);
+document.getElementById("dashbtn").addEventListener("click", openDash);
+document.getElementById("done").addEventListener("click", () => finishEdit(true));
+document.getElementById("cancel").addEventListener("click", () => { dirty = false; draft = null; if (PC) { editing = false; startEdit(); } else finishEdit(false); });
+document.addEventListener("keydown", e => { if (e.key === "Escape") { if (sheetOpen()) closeSheet(); else if (editing && !PC) finishEdit(false); } });
+if (PC) { document.body.classList.add("pc"); document.getElementById("done").textContent = "Save"; }
+connect();
+keepAwake();
+</script>
+</body>
+</html>
