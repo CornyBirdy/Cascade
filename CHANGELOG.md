@@ -18,10 +18,6 @@ Settings > Cascade > What's new shows the latest.
   - `pack` makes the zip, and `link` loads a folder into Cascade.
   - `prompt` prints the AI prompt.
   - cascade-kit, the Rust library Cascade's own packages use, is the SDK's library. New packages come with a GitHub workflow that publishes a release, so Cascade's Update button finds new versions. See `docs/sdk.md`.
-
-## 2026-12-24
-
-**Added**
 - **Live-service widgets as packages** (untested on Windows): cards that sign in to an online service stay out of Cascade itself and come as packages of their own, one per service. **Settings > Cascade > Packages** now has **Get more packages**: each one's name, what it shows and whether it signs in, with **Install**. Once installed its cards are in the widgets panel's **Add widget**. A package that needs a key opens its **Set up** window straight away: a box for each setting, a **Get one** link to the page where you make the key, and switches and choices for the rest. Keys are encrypted to your Windows account and deleted when you remove the package. Packages only go online while the widgets panel is open, and only for the cards on it. The first ones:
   - **GitHub**: pull requests waiting on your review and your own, and your notifications.
   - **Linear**: issues assigned to you that aren't done.
@@ -34,25 +30,6 @@ Settings > Cascade > What's new shows the latest.
   - **Discord**: whether you're muted or deafened (with a pop-up in the notch when it changes), who's in the call with you and who's talking, and rows that mute, deafen or leave the call. It talks to the Discord app on your PC through Discord's own RPC, using a Discord application you make yourself (Set up says how). **Friends coming online** is a switch in Set up: Discord may only allow it for apps it has approved, and if it says no the rest still works.
   - **Steam**: friends online and what they're playing, your recently played games with their hours and a **Play** button (also in **Start**), downloads and updates in progress with their speed (with a pop-up in the notch when one's ready), and wishlist games on sale with their price in AUD (or another store region). Downloads are read from Steam's files on the PC, so that card never goes online. Friends and recent games need a free Steam Web API key (Set up links to Steam's page). Steam only shares your friends when your friends list is public, a friend's game only when their game details are public, and your wishlist only when your own game details are public.
 - **Package cards in Start**: a package's card can show in Start's left column as well as the panel (Sticky notes' list and Steam's recent games do).
-
-**Changed**
-- **The Taskbar widgets, Panel cards and Start column boards are smaller and easier** (untested on Windows): every item is now a small chip with its icon, in lanes only as big as what's in them (on the taskbar, Left and Right sit side by side either side of the apps, like the taskbar itself). Drag a chip to put it in order or move it to the other side, **×** on a chip takes it off and **+** puts one from **Add** back on. While you drag, each lane makes room for one more, and dropping goes where the gap shows. Turning the weather on in the taskbar board now also turns on the weather itself, so the chip shows something. Cards the board doesn't know (a package that's off, say) keep their place instead of being lost. The Clipboard card has its icon.
-- **The widgets panel stays on the screen** (untested on Windows): it used to run down over the taskbar when its cards were taller than the room above it. It's now never taller than that, and the cards that don't fit scroll under its header (the mouse wheel anywhere but a list that's still scrolling, with a thin bar at the side to say where you are).
-- **Resize the whole widgets panel** (untested on Windows): in edit mode (the pencil), the panel's own free corner (the one away from the taskbar) has a handle. Drag it out or in to make the panel a column wider or narrower (one to four, as the screen allows) and taller or shorter. Pulled out past its cards, it goes back to being as tall as they need. **Panel columns** in Settings goes up to four too.
-- **Cards resize from any corner** in edit mode, not only the two on the side the panel grows to.
-- **Packages from this repo update from the matching release**: Cascade's own packages update from the release of the build you're on (or of the branch you update from), so they always fit.
-
-**Removed**
-- **The Notes card** (to-dos and a quick note) is gone from the widgets panel: the **Sticky notes** package does notes now, on the desktop, in the panel and in Start. The first time Sticky notes starts it brings your to-dos (as one note, ticked ones marked) and your quick note in as sticky notes. The old card's files (todos.txt and note.txt in Cascade's folder) are left where they were.
-
-## 2026-12-24
-
-**Changed**
-- **Sound meters in Discord's style** (untested on Windows): the Auto ducker's **Counts as sound above** slider now shows the live level on the slider itself instead of on a separate bar under it. The track is amber up to the handle and green past it, and the sound heard now is a darker shade that runs along it. The **volume mixer** on the notch's Controls has the same sliders, so each app shows how loud it is while you set its volume.
-
-## 2026-12-24
-
-**Added**
 - **Every setting Windows' own Settings app has, or why not** (untested on Windows): Cascade's Settings was checked against every page of Windows 11's Settings (25H2 with this year's updates), and what was missing is now there. The whole list, page by page, with where each setting is in Cascade and the reason for the few that can't be done, is in `docs/windows-settings.md`. New:
   - **Touchpad** (Network & devices > Touchpad, on PCs with a precision touchpad): leave it on with a mouse, cursor speed, sensitivity, tap to click, two-finger right-click, tap and drag, the right-click corner, two-finger scrolling and its direction, pinch to zoom, haptic feedback and click force, Windows' own three- and four-finger gestures, and the maker's own settings.
   - **Cascade's own touchpad gestures**, on the same page: three and four fingers up, down, left or right and a tap, each set to Task View, show the desktop, switch apps (Cascade's Alt+Tab, following your fingers), switch desktops, Start, the widgets panel, controls, volume, music, middle click, back and forward, Nothing, or Windows' own. With Cascade as the shell, Windows' gestures had nothing to talk to, so these take over; with Explorer, Cascade only takes a gesture once Windows' own is set to Nothing, so nothing happens twice.
@@ -68,26 +45,23 @@ Settings > Cascade > What's new shows the latest.
   - **Accessibility**: mouse keys, flash the screen for alerts, the touch indicator, Magnifier's zoom steps and inverted colours, the Narrator shortcut, and Voice access.
   - **Privacy**: Search permissions (search history, your Microsoft and work accounts), voice activation, call history and generative AI permissions; **Choose where to get apps**; **Open Game Bar with a controller**; **Enhance video automatically**; **Fonts**.
 
-## 2026-12-24
+**Changed**
+- **The Taskbar widgets, Panel cards and Start column boards are smaller and easier** (untested on Windows): every item is now a small chip with its icon, in lanes only as big as what's in them (on the taskbar, Left and Right sit side by side either side of the apps, like the taskbar itself). Drag a chip to put it in order or move it to the other side, **×** on a chip takes it off and **+** puts one from **Add** back on. While you drag, each lane makes room for one more, and dropping goes where the gap shows. Turning the weather on in the taskbar board now also turns on the weather itself, so the chip shows something. Cards the board doesn't know (a package that's off, say) keep their place instead of being lost. The Clipboard card has its icon.
+- **The widgets panel stays on the screen** (untested on Windows): it used to run down over the taskbar when its cards were taller than the room above it. It's now never taller than that, and the cards that don't fit scroll under its header (the mouse wheel anywhere but a list that's still scrolling, with a thin bar at the side to say where you are).
+- **Resize the whole widgets panel** (untested on Windows): in edit mode (the pencil), the panel's own free corner (the one away from the taskbar) has a handle. Drag it out or in to make the panel a column wider or narrower (one to four, as the screen allows) and taller or shorter. Pulled out past its cards, it goes back to being as tall as they need. **Panel columns** in Settings goes up to four too.
+- **Cards resize from any corner** in edit mode, not only the two on the side the panel grows to.
+- **Packages from this repo update from the matching release**: Cascade's own packages update from the release of the build you're on (or of the branch you update from), so they always fit.
+- **Sound meters in Discord's style** (untested on Windows): the Auto ducker's **Counts as sound above** slider now shows the live level on the slider itself instead of on a separate bar under it. The track is amber up to the handle and green past it, and the sound heard now is a darker shade that runs along it. The **volume mixer** on the notch's Controls has the same sliders, so each app shows how loud it is while you set its volume.
+
+**Removed**
+- **The Notes card** (to-dos and a quick note) is gone from the widgets panel: the **Sticky notes** package does notes now, on the desktop, in the panel and in Start. The first time Sticky notes starts it brings your to-dos (as one note, ticked ones marked) and your quick note in as sticky notes. The old card's files (todos.txt and note.txt in Cascade's folder) are left where they were.
 
 **Fixed**
 - **Start no longer sticks open behind the Uninstall question** (untested on Windows): pressing Win while Start's **Uninstall <app>?** box (or an app's right-click menu in Start) was up left Start frozen on screen until Cascade was restarted. The question waits in a loop of its own and nothing behind it moves until it's answered, so the Win press toggled Start underneath it without anything showing. Win now closes the question (as **No**: nothing is uninstalled) and the right-click menu along with Start, the way it closes Start any other time.
-
-## 2026-12-24
-
-**Fixed**
 - **The GPU widget works on laptops** (untested on Windows): the taskbar's GPU widget and the panel's System card used to know only NVIDIA cards, through NVIDIA's driver, so on a gaming laptop they missed the built-in Intel or AMD graphics that run the desktop, and showed a dash for the NVIDIA chip whenever the driver gave no figure (often when it's asleep to save battery). Now every graphics card Windows lists gets its own column, read the way Task Manager reads them (load, and memory in use), built-in graphics included; NVIDIA cards still add temperature, power, clock and fan, and use Windows' figure for anything their driver leaves out. A sleeping laptop chip reads 0% instead of a dash, and Cascade looks for NVIDIA's driver again every couple of minutes if it wasn't there at sign-in. **Settings > Widgets > Graphics cards** picks which cards show, as before (on a laptop GPU 1 is the NVIDIA chip, GPU 2 the built-in one).
-
-## 2026-12-24
-
-**Fixed**
 - **Download video works again** (untested on Windows): getting FFmpeg failed with "github.com answered 404". Its builds have moved, and the new link now falls back to the newest dated build when the usual one is being replaced. YouTube links also need **Deno** (about 45 MB) now, so the tool asks to download it with the others, and the FFmpeg size shown is corrected to about 200 MB.
 - **Transcribe and the PDF tools' first-time downloads** (untested on Windows): the newest whisper.cpp release has no Windows files, so Cascade now takes the newest one that does, and qpdf is picked the same way.
-
-**Fixed**
 - **A file's right-click menu comes up straight away** (untested on Windows): in Files and on the desktop, right-clicking a file took about a second before the menu showed. Before showing anything, Cascade asked Windows to fill every submenu the menu has (Send to, Open with, Give access to, Include in library, and every submenu other programs add, like 7-Zip's or PowerToys'), even the ones tucked under **More options** that you almost never open. Now, as in Explorer, a submenu is only filled when you open it, so the menu itself shows as soon as it's read. A new Files window also loads the shell's menu add-ons quietly in the background just after it opens, so its first right-click doesn't wait for them, and menus no longer set up their drawing from scratch every time. How long each menu took is noted in `cascade.log` ("menu for 1 item(s) ready in N ms"), along with any submenu that takes a while to fill, so a slow add-on can be found.
-
-**Fixed**
 - **Tray icons of apps that have quit go straight away** (untested on Windows): an app that closed without taking its icon away (Discord was one: still in the hidden icons with nothing left in Task Manager) kept a dead icon until something else made the taskbar look again, and sometimes for good. Cascade now waits on the process behind each icon, so the moment an app ends, its icons go. A dead icon you click is cleared instead of doing nothing, an app that restarts and re-adds its icon gets its clicks again, and the hidden-icons flyout redraws when icons come and go while it's open (it used to keep showing the old list, or the wrong icons). Each icon dropped this way is noted in `cascade.log`.
 - **The hidden-icons flyout stays open under an icon's menu** (untested on Windows): clicking an icon in the flyout (left or right) let its app open its menu, which took the focus and closed the flyout behind it. It now stays put while the menu is up and closes on your next click outside it (picking from the menu counts), or when an app window comes to the front, as in Windows.
 - **Tray icons update without waiting on Explorer**: Cascade passes every tray message on to Explorer's own tray too, and used to wait for Explorer's answer before showing the change itself. Its own copy now goes first.
