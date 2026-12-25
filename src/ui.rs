@@ -131,8 +131,6 @@ const TIMER_EMOJI: usize = 29;
 /// While the widgets panel is open with its Timers or World clocks card: a
 /// redraw each second (nothing while it's closed).
 const TIMER_WIDGETS: usize = 30;
-/// While the Timers card's quick timer runs: checks each second whether it's done.
-const TIMER_QUICK: usize = 31;
 /// Looks for a maximised window on each screen, for the taskbar that turns
 /// full width then (`taskbar_auto_full`). Only runs with that on.
 const TIMER_MAXED: usize = 32;
@@ -144,6 +142,9 @@ const TIMER_REC: usize = 34;
 /// The mixer's level meters, while Controls is open.
 const TIMER_METER: usize = 35;
 const METER_MS: u32 = 33;
+/// Clock's alarms and timers (see `clockhost`): a look each second while
+/// one runs or rings, else every few seconds for Clock's edits.
+const TIMER_ALARMS: usize = 36;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -202,6 +203,9 @@ enum PeekKind {
     Power,
     /// Game clips: recording started, a clip saved, or a problem (`App::cap_note`).
     Capture,
+    /// An alarm or timer of Clock's ringing (see `clockhost`): Snooze (or
+    /// Restart) and Dismiss; it stays until one is clicked.
+    Ring,
 }
 
 /// The surfaces `perf_log` times.
@@ -510,8 +514,15 @@ struct App {
     armed: bool,
     bt_open: bool,
     pomo: Pomodoro,
-    /// The widgets panel's quick timer, while one is set.
+    /// The widgets panel's Timer card's timer: Clock's front timer (see
+    /// `clockdata::Data::front_timer`), as the card draws it.
     quick_timer: Option<QuickTimer>,
+    /// Clock's alarms and timers, watched and rung here.
+    clock: crate::clockhost::ClockHost,
+    /// What the resting notch shows for Clock (a running timer, an alarm soon).
+    clock_line: Option<crate::clockhost::Live>,
+    /// The ring pop-up's part under the pointer: 0 Snooze, 1 Dismiss.
+    ring_hot: Option<u8>,
     /// The widgets panel's Recycle Bin, recent files, drives and battery,
     /// read when it opens (see `panelinfo`).
     panel_info: crate::panelinfo::Info,
@@ -1179,6 +1190,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(move |a| a.on_packages(let_go));
             return LRESULT(0);
         }
+        msg::CLOCK => {
+            let what = wp.0;
+            with_app(move |a| a.on_clock_msg(what));
+            return LRESULT(0);
+        }
         msg::PACKAGE_SAID => {
             let b = Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said));
             let (id, said) = *b;
@@ -1704,6 +1720,9 @@ impl App {
             armed: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
             quick_timer: None,
+            clock: crate::clockhost::ClockHost::new(),
+            clock_line: None,
+            ring_hot: None,
             panel_info: crate::panelinfo::Info::default(),
             weather: None,
             visualizer: Visualizer::default(),
@@ -1817,6 +1836,8 @@ impl App {
         }
         shell::ensure_shortcuts();
         crate::winset::start();
+        self.share_focus();
+        self.clock_tick();
         self.capture.configure(&self.cfg.clips);
         self.hosts.sync();
         launcher::spawn_scan();
@@ -2866,13 +2887,13 @@ impl App {
     /// event coming up, or clips recording. The recording shows whatever
     /// Live activity says: it's how you know you're being recorded.
     fn live_any(&self) -> bool {
-        self.others_live() || self.rec_live()
+        self.others_live() || self.rec_live() || self.clock_line.is_some()
     }
 
     /// Whether the resting notch shows the recording on its own: nothing
     /// else is live (else it's a dot in the corner).
     fn rec_alone(&self) -> bool {
-        self.rec_live() && !self.others_live()
+        self.rec_live() && !self.others_live() && self.clock_line.is_none()
     }
 
     /// How long the record key's recording has gone, as "1:05" or "1:02:03".
@@ -2951,6 +2972,7 @@ impl App {
             View::Peek if matches!(self.peek, Some(PeekKind::Message | PeekKind::Power)) => {
                 (iw + 190.0, ih + 12.0, (ih + 12.0) * 0.4)
             }
+            View::Peek if self.peek == Some(PeekKind::Ring) => (iw + 300.0, ih + 12.0, (ih + 12.0) * 0.4),
             View::Peek if self.peek == Some(PeekKind::Capture) && self.cap_two_lines() => {
                 (iw + 250.0, ih + 30.0, (ih + 12.0) * 0.4)
             }
@@ -3092,7 +3114,12 @@ impl App {
         let value = match kind {
             PeekKind::Volume => self.vol.0,
             PeekKind::Brightness => self.brightness as f32 / 100.0,
-            PeekKind::Timer | PeekKind::Message | PeekKind::Device | PeekKind::Power | PeekKind::Capture => 0.0,
+            PeekKind::Timer
+            | PeekKind::Message
+            | PeekKind::Device
+            | PeekKind::Power
+            | PeekKind::Capture
+            | PeekKind::Ring => 0.0,
         };
         let again = self.peek == Some(kind) && self.view == View::Peek;
         if self.peek != Some(kind) {
@@ -3105,6 +3132,8 @@ impl App {
                 PeekKind::Timer | PeekKind::Message | PeekKind::Power => 4000,
                 PeekKind::Device => 6000,
                 PeekKind::Capture => self.cap_note.as_ref().map_or(4000, |n| n.ms),
+                // Until it's dismissed, or Clock counts it as missed.
+                PeekKind::Ring => self.clock.data.settings.ring_minutes.max(1) as u32 * 60_000 + 5000,
                 _ => PEEK_MS,
             };
             SetTimer(Some(self.hwnd), TIMER_PEEK, ms, None);
@@ -4235,6 +4264,15 @@ impl App {
                 self.tracking = TrackMouseEvent(&mut t).is_ok();
             }
             let _ = KillTimer(Some(self.hwnd), TIMER_COLLAPSE);
+            if self.peek == Some(PeekKind::Ring) && !self.expanded {
+                // The ring pop-up stays as it is; its chips light up.
+                let hot = self.ring_chip_at(x);
+                if hot != self.ring_hot {
+                    self.ring_hot = hot;
+                    self.dirty = true;
+                }
+                return;
+            }
             if self.peek == Some(PeekKind::Capture) && !self.expanded {
                 // A clip pop-up stays while pointed at, to be clicked.
                 let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
@@ -4276,6 +4314,11 @@ impl App {
     fn on_mouse_leave(&mut self) {
         self.tracking = false;
         if self.dragging.is_some() {
+            return;
+        }
+        if self.peek == Some(PeekKind::Ring) && !self.expanded {
+            self.ring_hot = None;
+            self.dirty = true;
             return;
         }
         if self.peek == Some(PeekKind::Capture) && !self.expanded {
@@ -4435,6 +4478,27 @@ impl App {
             }
             return;
         }
+        if self.peek == Some(PeekKind::Ring) && !self.expanded {
+            match self.ring_chip_at(x) {
+                Some(0) => self.clock.snooze(),
+                Some(_) => self.clock.dismiss(),
+                // Elsewhere on it: Clock, to see what's ringing.
+                None => crate::appwin::launch(&["--clock"]),
+            }
+            if self.clock.ring().is_some() && self.ring_chip_at(x).is_none() {
+                return;
+            }
+            self.ring_hot = None;
+            self.cap_peek = false;
+            self.peek = None;
+            self.retarget();
+            // Another one still ringing: its pop-up next.
+            if self.clock.ring().is_some() && !self.clock.hushed {
+                self.show_ring();
+            }
+            self.clock_tick();
+            return;
+        }
         if self.peek == Some(PeekKind::Capture) && !self.expanded {
             if let Some(n) = self.cap_note.take() {
                 self.open_capture_note(&n);
@@ -4585,7 +4649,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_QUICK, TIMER_QUIET, TIMER_MAXED, TIMER_REC, TIMER_METER].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_WIDGETS, TIMER_ALARMS, TIMER_QUIET, TIMER_MAXED, TIMER_REC, TIMER_METER].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -4610,6 +4674,10 @@ impl App {
                 self.cap_peek = false;
                 self.peek = None;
                 self.retarget();
+                // A pop-up came in over a ring: the ring's back once it's gone.
+                if self.clock.ring().is_some() && !self.clock.hushed {
+                    self.show_ring();
+                }
             }
             TIMER_TICK => self.dirty = true,
             TIMER_REC => self.dirty = true,
@@ -4657,24 +4725,7 @@ impl App {
                     }
                 }
             }
-            TIMER_QUICK => {
-                if self.quick_timer.as_ref().is_some_and(|q| q.done()) {
-                    self.quick_timer = None;
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
-                        let _ = MessageBeep(MB_ICONASTERISK);
-                    }
-                    self.notify("Timer done".to_string(), theme::accent(), true);
-                }
-                if self.quick_timer.is_none() {
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
-                    }
-                }
-                if self.widgets.open {
-                    self.widgets.dirty = true;
-                }
-            }
+            TIMER_ALARMS => self.clock_tick(),
             TIMER_CAL => {
                 self.announce_events();
                 self.retarget();
@@ -4736,6 +4787,12 @@ impl App {
                         let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
                         let _ = MessageBeep(MB_ICONASTERISK);
                     }
+                    // A focus session ran its length: it counts towards
+                    // today's goal on Clock's Focus page.
+                    if !self.pomo.focus {
+                        crate::clockdata::log_focus((self.pomo.focus_len.as_secs() / 60) as u32);
+                    }
+                    self.share_focus();
                     self.show_peek(PeekKind::Timer);
                     // A focus session ended: the break pauses the music, if asked to.
                     if self.cfg.link_focus_music && !self.pomo.focus && self.playing() {
@@ -5172,6 +5229,7 @@ impl App {
             }
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
+        self.share_focus();
         crate::superdrag::configure(self.cfg.super_drag);
         crate::minanim::configure(
             self.cfg.min_animation && self.cfg.animations,
@@ -5398,6 +5456,13 @@ impl App {
             launcher::Action::Copy(text) => {
                 clipboard::copy(&text);
                 self.launcher.hide();
+            }
+            launcher::Action::Clock(ask) => {
+                self.launcher.hide();
+                let line = crate::clockdata::run_ask(&ask);
+                self.clock.reload();
+                self.clock_tick();
+                self.notify(line, theme::accent(), false);
             }
             launcher::Action::Settings => {
                 self.launcher.hide();
@@ -6553,6 +6618,7 @@ impl App {
     /// The focus timer's play / pause (the notch's and the Timers card's).
     fn pomo_toggle(&mut self) {
         self.pomo.toggle();
+        self.share_focus();
         unsafe {
             if self.pomo.running() {
                 SetTimer(Some(self.hwnd), TIMER_POMODORO, 1000, None);
@@ -6571,6 +6637,7 @@ impl App {
 
     fn pomo_reset(&mut self) {
         self.pomo.reset();
+        self.share_focus();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
         }
@@ -6580,6 +6647,7 @@ impl App {
 
     fn pomo_skip(&mut self) {
         self.pomo.skip();
+        self.share_focus();
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
         }
@@ -6587,16 +6655,161 @@ impl App {
         self.widgets.dirty = true;
     }
 
-    /// The quick timer's check runs only while it's running.
-    fn arm_quick(&mut self) {
-        unsafe {
-            if self.quick_timer.as_ref().is_some_and(|q| q.running()) {
-                SetTimer(Some(self.hwnd), TIMER_QUICK, 1000, None);
-            } else {
-                let _ = KillTimer(Some(self.hwnd), TIMER_QUICK);
+    /// The focus timer as it is now, written for Clock's Focus page.
+    fn share_focus(&self) {
+        let now = crate::clockdata::now_ms();
+        let left = self.pomo.remaining().as_millis() as u64;
+        crate::clockdata::write_focus(&crate::clockdata::Focus {
+            focus: self.pomo.focus,
+            ends_at: self.pomo.running().then_some(now + left as i64),
+            left_ms: left,
+            focus_ms: self.pomo.focus_len.as_millis() as u64,
+            break_ms: self.pomo.break_len.as_millis() as u64,
+        });
+    }
+
+    /// Clock asked (`msg::CLOCK`): read clock.json again, or play, reset or
+    /// skip the focus timer from its Focus page.
+    fn on_clock_msg(&mut self, what: usize) {
+        match what {
+            crate::clockdata::POKE_FOCUS_TOGGLE => self.pomo_toggle(),
+            crate::clockdata::POKE_FOCUS_RESET => self.pomo_reset(),
+            crate::clockdata::POKE_FOCUS_SKIP => self.pomo_skip(),
+            _ => {
+                self.clock.reload();
+                self.clock_tick();
             }
         }
-        self.widgets.dirty = true;
+    }
+
+    /// A look at Clock's alarms and timers: what's due rings (the notch's
+    /// ring pop-up, or held in Quiet hours), a dismissed ring goes away, the
+    /// resting notch's line and the Timer card follow.
+    fn clock_tick(&mut self) {
+        use crate::clockhost::Event;
+        let events = self.clock.poll(self.quiet());
+        for e in events {
+            match e {
+                Event::Ring { title } => {
+                    if self.clock.hushed {
+                        crate::notifications::add_own("Clock", &title, "Rang silently during Quiet hours", "");
+                        self.hold_line(title);
+                    } else {
+                        self.show_ring();
+                    }
+                }
+                Event::Quiet => {
+                    if self.peek == Some(PeekKind::Ring) {
+                        self.peek = None;
+                        self.cap_peek = false;
+                        self.ring_hot = None;
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+                        }
+                        self.retarget();
+                    }
+                }
+                Event::Missed(title) => {
+                    crate::notifications::add_own("Clock", &format!("Missed: {title}"), "Nobody dismissed it", "");
+                    if self.clock.ring().is_none() && self.peek == Some(PeekKind::Ring) {
+                        self.peek = None;
+                        self.cap_peek = false;
+                        self.retarget();
+                    }
+                }
+            }
+        }
+        let line = self.clock.live();
+        let changed = line.is_some() != self.clock_line.is_some();
+        self.clock_line = line;
+        if changed {
+            self.retarget();
+        } else if self.clock_line.is_some() && self.view == View::Live {
+            self.dirty = true;
+        }
+        let now = crate::clockdata::now_ms();
+        let had = self.quick_timer.is_some();
+        self.quick_timer =
+            self.clock.data.front_timer(now).map(|t| QuickTimer::view(t.total_ms, t.left(now), t.running()));
+        if self.widgets.open && (had || self.quick_timer.is_some()) {
+            self.widgets.dirty = true;
+        }
+        let ms = if self.clock.busy() || self.clock_line.is_some() { 1000 } else { 5000 };
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ALARMS, ms, None);
+        }
+    }
+
+    /// The Timer card's buttons act on Clock's front timer.
+    fn front_timer(&mut self, f: impl FnOnce(&mut crate::clockdata::Data, u64, i64)) {
+        let now = crate::clockdata::now_ms();
+        let Some(id) = self.clock.data.front_timer(now).map(|t| t.id) else { return };
+        self.clock.change(|d| f(d, id, now));
+        self.clock_tick();
+    }
+
+    /// Something of Clock's rings: the notch's ring pop-up, over a game in
+    /// fullscreen too and with the notch turned off (it was asked for). With
+    /// no notch at all, Clock opens and rings in its window.
+    fn show_ring(&mut self) {
+        self.ring_hot = None;
+        self.cap_peek = true;
+        self.retarget();
+        if !self.shown {
+            self.cap_peek = false;
+            crate::appwin::launch(&["--clock"]);
+            return;
+        }
+        if self.fullscreen {
+            unsafe {
+                let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            self.notch_backdrop.restack(self.hwnd);
+        }
+        self.show_peek(PeekKind::Ring);
+    }
+
+    /// The ring pop-up's chips, Snooze (or Restart) and Dismiss: (x, width)
+    /// each, x in the notch's drawing units.
+    fn ring_chips(&self) -> [(f32, f32); 2] {
+        let (tw, _, _) = self.size_of(View::Peek);
+        let f = &self.gfx.fonts;
+        let first = if self.clock.ring().is_some_and(|r| r.alarm) { "Snooze" } else { "Restart" };
+        let w1 = self.gfx.measure(first, &f.small) + 24.0;
+        let w2 = self.gfx.measure("Dismiss", &f.small) + 24.0;
+        let x2 = self.origin + tw - 12.0 - w2;
+        [(x2 - 8.0 - w1, w1), (x2, w2)]
+    }
+
+    /// Which ring chip is at `x` (window pixels).
+    fn ring_chip_at(&self, x: i32) -> Option<u8> {
+        let lx = x as f32 / self.k;
+        self.ring_chips().iter().position(|(cx, w)| lx >= *cx && lx < cx + w).map(|i| i as u8)
+    }
+
+    fn draw_ring_peek(&self, p: &Painter, alpha: f32) {
+        let Some(r) = self.clock.ring() else { return };
+        let (_, th, _) = self.size_of(View::Peek);
+        let fonts = &self.gfx.fonts;
+        let (ox, cy) = (self.origin, th / 2.0);
+        let x = ox + 22.0;
+        let c = theme::accent().alpha(alpha);
+        // A gentle pulse while it rings.
+        let since = (crate::clockdata::now_ms() - r.since).max(0) as f32 / 1000.0;
+        let pulse = 0.65 + 0.35 * (since * std::f32::consts::TAU * 0.8).cos().abs();
+        let glyph = if r.alarm { 0xEA8F } else { 0xE916 };
+        fluent(p, fonts, glyph, x, cy, 16.0, c.alpha(alpha * pulse), || p.stroke_circle(x, cy, 6.5, c, 1.8));
+        let title = self.clock.data.ring_title(r, crate::clockdata::h24(&self.clock.data.settings));
+        let [(x1, w1), (x2, w2)] = self.ring_chips();
+        p.text(&title, &fonts.label, ox + 36.0, 0.0, x1 - 8.0 - (ox + 36.0), th, Align::Left, Color::white(0.95 * alpha));
+        let ch = 24.0;
+        let first = if r.alarm { "Snooze" } else { "Restart" };
+        let soft = Color::white(if self.ring_hot == Some(0) { 0.26 } else { 0.16 } * alpha);
+        p.rrect(x1, cy - ch / 2.0, w1, ch, ch / 2.0, soft);
+        p.text(first, &fonts.small, x1, cy - ch / 2.0, w1, ch, Align::Center, Color::white(alpha));
+        let bg = if self.ring_hot == Some(1) { theme::accent_hover() } else { theme::accent() };
+        p.rrect(x2, cy - ch / 2.0, w2, ch, ch / 2.0, bg.alpha(alpha));
+        p.text("Dismiss", &fonts.small, x2, cy - ch / 2.0, w2, ch, Align::Center, Color::white(alpha));
     }
 
     /// A calendar event just started: what the cross-widget links in
@@ -6856,24 +7069,29 @@ impl App {
                     Some(widgets::Action::PomoReset) => self.pomo_reset(),
                     Some(widgets::Action::PomoSkip) => self.pomo_skip(),
                     Some(widgets::Action::QuickStart(minutes)) => {
-                        self.quick_timer = Some(QuickTimer::start(minutes));
-                        self.arm_quick();
+                        let now = crate::clockdata::now_ms();
+                        self.clock.change(|d| {
+                            let mut t = crate::clockdata::Timer::new("", minutes as u64 * 60_000);
+                            t.quick = true;
+                            t.start(now);
+                            d.timers.push(t);
+                        });
+                        self.clock_tick();
                     }
-                    Some(widgets::Action::QuickToggle) => {
-                        if let Some(q) = &mut self.quick_timer {
-                            q.toggle();
+                    Some(widgets::Action::QuickToggle) => self.front_timer(|d, id, now| {
+                        if d.timer(id).is_some_and(|t| t.done_at.is_some()) {
+                            d.snooze(false, id, now);
+                        } else if let Some(t) = d.timer_mut(id) {
+                            t.toggle(now);
                         }
-                        self.arm_quick();
-                    }
-                    Some(widgets::Action::QuickMore) => {
-                        if let Some(q) = &mut self.quick_timer {
-                            q.add_minute();
+                    }),
+                    Some(widgets::Action::QuickMore) => self.front_timer(|d, id, now| {
+                        d.ringing.retain(|r| r.alarm || r.id != id);
+                        if let Some(t) = d.timer_mut(id) {
+                            t.add_minute(now);
                         }
-                    }
-                    Some(widgets::Action::QuickCancel) => {
-                        self.quick_timer = None;
-                        self.arm_quick();
-                    }
+                    }),
+                    Some(widgets::Action::QuickCancel) => self.front_timer(|d, id, _| d.finish_timer(id)),
                     Some(widgets::Action::OpenClock) => {
                         self.widgets.hide();
                         crate::appwin::launch(&["--clock"]);
@@ -7862,6 +8080,7 @@ impl App {
                     }
                     View::Peek if self.peek == Some(PeekKind::Device) => self.draw_device_peek(&p, alpha),
                     View::Peek if self.peek == Some(PeekKind::Capture) => self.draw_capture_peek(&p, alpha),
+                    View::Peek if self.peek == Some(PeekKind::Ring) => self.draw_ring_peek(&p, alpha),
                     View::Peek if self.peek == Some(PeekKind::Power) => self.draw_power_peek(&p, alpha),
                     View::Peek => {
                         self.draw_level_row(&p, self.origin + 16.0, th / 2.0, tw - 32.0, self.peek, alpha);
@@ -7995,6 +8214,26 @@ impl App {
             let text = self.rec_time().unwrap_or_else(|| "Clips".into());
             let fonts = &self.gfx.fonts;
             p.text(&text, &fonts.num, ox + 38.0, 0.0, tw - 38.0 - 16.0, th, Align::Right, Color::white(0.9 * alpha));
+        } else if let Some(l) = &self.clock_line {
+            // Clock: a timer running down (its ring and time left, red past
+            // zero), or an alarm in the next hour (its bell and time).
+            let (cx, cy, r) = (ox + 22.0, th / 2.0, (th / 2.0 - 6.0).max(5.0));
+            let red = Color(1.0, 0.36, 0.32, alpha);
+            if l.alarm {
+                let amber = Color(1.0, 0.76, 0.2, alpha);
+                fluent(p, &self.gfx.fonts, 0xEA8F, cx, cy, 14.0, amber, || p.circle(cx, cy, 4.0, amber));
+            } else {
+                p.stroke_circle(cx, cy, r, Color::white(0.18 * alpha), 2.5);
+                let a = l.progress.clamp(0.0, 0.999) * std::f32::consts::TAU;
+                let c = if l.over { red } else { theme::accent().alpha(alpha) };
+                if l.over {
+                    p.stroke_circle(cx, cy, r, c, 2.5);
+                } else if a > 0.01 {
+                    p.arc(cx, cy, r, -std::f32::consts::FRAC_PI_2, a - std::f32::consts::FRAC_PI_2, c, 2.5);
+                }
+            }
+            let ink = if l.over { red } else { Color::white(0.95 * alpha) };
+            p.text(&l.text, &self.gfx.fonts.num, ox + 38.0, 0.0, tw - 38.0 - 14.0, th, Align::Right, ink);
         } else if self.playing() {
             let s = (th - 10.0).max(10.0);
             self.draw_art(p, ox + 12.0, (th - s) / 2.0, s, alpha);
@@ -8060,6 +8299,23 @@ impl App {
         if self.rec_alone() {
             // Clips recording, alone: a red line (blinking while by hand).
             line(lw, self.rec_red(0.9 * alpha));
+        } else if let Some(l) = &self.clock_line {
+            // Clock: a timer's line running down (red past zero), or an
+            // alarm in the next hour filling up in amber as it nears.
+            line(lw, Color::white(0.14 * alpha));
+            let c = if l.over {
+                Color(1.0, 0.36, 0.32, alpha)
+            } else if l.alarm {
+                Color(1.0, 0.76, 0.2, alpha)
+            } else {
+                theme::accent().alpha(alpha)
+            };
+            let done = if l.alarm { lw * l.progress } else { lw * (1.0 - l.progress) };
+            if l.over {
+                line(lw, c);
+            } else if done > 0.5 {
+                line(done.clamp(t, lw), c);
+            }
         } else if self.playing() && self.cfg.lip_visualizer {
             // Solid lines reaching out from the middle with the music, over a
             // faint one the whole length: the whole mix, and the bass on top.
