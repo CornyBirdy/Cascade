@@ -7,6 +7,14 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-25
 
 **Added**
+- **Desk dashboard** (untested on Windows): a new package that turns an Android phone plugged into the PC into a dashboard beside it, with no app on the phone and no root. Install it from **Settings > Cascade > Packages > Get more packages**.
+  - The phone shows what's playing (with album art, a progress bar and play, pause, next and previous), a big clock, PC stats (CPU, GPU with its temperature, memory, network), the weather, and cards from your other packages, such as Discord's call card with its Mute and Leave buttons. More tiles than fit go on a second page you swipe to.
+  - Its screen turns on when the PC starts or wakes and off when it sleeps or shuts down, and can follow the monitors going off and the PC locking too.
+  - **Edit the dashboard** (its widgets panel card, or Start) opens the layout on the PC: landscape or portrait, dark, black or light, and which tiles go where and how big. **Save to the phone** changes it straight away.
+  - The widgets panel card turns the phone's screen on or off and opens the dashboard on it. Start has **Phone screen on** and **Phone screen off**.
+  - Only a phone whose model starts with **SM_A12** is used unless you change it in its settings, so other Android devices plugged in are left alone. adb comes from Google the first time (about 7 MB) unless you have it.
+  - Stats are only read while the dashboard is on show: with the phone's screen off, nothing is read for it.
+- **Packages can show Cascade somewhere else**: a package can ask Cascade for what's playing (and control it), PC stats, the weather, other packages' cards (and press their buttons), and the PC's sleep, wake, shutdown, lock and monitors. Each package's card in **Settings > Cascade > Packages** says what it can see. See "Sharing" in `docs/packages.md`.
 - **Make your own packages** (untested on Windows): the bottom of **Settings > Cascade > Packages** has a new **Make your own** card.
   - **Copy AI prompt** copies one text that teaches any AI chat (Claude, ChatGPT and so on) how Cascade packages work. Paste it, say what you want, and it writes every file and tells you how to build it.
   - **Guide** opens the SDK guide.

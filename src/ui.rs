@@ -151,6 +151,7 @@ const WM_POWERBROADCAST: u32 = 0x0218;
 /// battery's level changed.
 const PBT_APMPOWERSTATUSCHANGE: usize = 0x000A;
 const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMSUSPEND: usize = 0x0004;
 const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 /// Sent for a session's lock, unlock and so on (see `WTSRegisterSessionNotification`).
 const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
@@ -1366,6 +1367,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let w = if lp.0 != 0 { Some(Box::from_raw(lp.0 as *mut Weather)) } else { None };
             with_app(move |a| {
                 if let Some(w) = w {
+                    a.hosts.weather(&w);
                     a.weather = Some(*w);
                     a.dirty = true;
                     a.dock.dirty = true;
@@ -1397,6 +1399,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 shellmode::set_intent(shellmode::Intent::SessionEnd);
+                // Packages that follow the PC's power (a phone's screen) act first.
+                with_app(|a| a.hosts.power("shutdown", Some(Duration::from_secs(2))));
                 with_app(|a| a.shutdown());
             }
             return LRESULT(0);
@@ -3365,9 +3369,11 @@ impl App {
             WM_WTSSESSION_CHANGE => {
                 if wp.0 == WTS_SESSION_LOCK {
                     crate::intro::on_lock();
+                    self.hosts.power("lock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK {
                     crate::intro::on_unlock();
+                    self.hosts.power("unlock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK || wp.0 == WTS_CONSOLE_CONNECT {
                     self.after_wake();
@@ -3376,6 +3382,18 @@ impl App {
             WM_POWERBROADCAST => {
                 if wp.0 == PBT_APMPOWERSTATUSCHANGE {
                     self.on_power();
+                }
+                // Packages that follow the PC's power (Desk dashboard's phone).
+                if wp.0 == PBT_APMSUSPEND {
+                    self.hosts.power("sleep", Some(Duration::from_millis(1500)));
+                }
+                if wp.0 == PBT_APMRESUMESUSPEND || wp.0 == PBT_APMRESUMEAUTOMATIC {
+                    self.hosts.power("wake", None);
+                }
+                match unsafe { brightness::display_state(wp, lp) } {
+                    Some(0) => self.hosts.power("display-off", None),
+                    Some(1) => self.hosts.power("display-on", None),
+                    _ => {}
                 }
                 if wp.0 == PBT_APMRESUMEAUTOMATIC
                     || wp.0 == PBT_APMRESUMESUSPEND
@@ -3983,9 +4001,29 @@ impl App {
                 return;
             }
             Said::Card { widget, card } => {
+                self.hosts.card(&id, &widget, &card);
                 self.pkg_cards.insert((id, widget), *card);
                 self.widgets.dirty();
                 self.launcher.set_cards(&self.pkg_cards);
+                return;
+            }
+            Said::Ask(ask) => {
+                use crate::packages::host::Then;
+                use crate::packages::share::MediaKey;
+                match self.hosts.ask(&id, ask, &self.pkg_cards) {
+                    Then::Nothing => {}
+                    Then::Tell(pkg, line) => self.hosts.tell(&pkg, &line),
+                    Then::Media(key) => {
+                        let _ = self.media_tx.send(match key {
+                            MediaKey::PlayPause => MediaCmd::PlayPause,
+                            MediaKey::Next => MediaCmd::Next,
+                            MediaKey::Previous => MediaCmd::Previous,
+                            MediaKey::Source => MediaCmd::NextSource,
+                        });
+                    }
+                }
+                // A package's screen came on or went off: stats follow it.
+                self.arm_stats();
                 return;
             }
             Said::Popup { kind, text, file } => (kind, text, file),
@@ -4196,6 +4234,7 @@ impl App {
             // The bars follow the app that's playing, not everything.
             self.visualizer.set_source(&m.source);
         }
+        self.hosts.media(info.as_ref());
         self.media = info;
         // A new song, its art, or play / pause on the music widget.
         self.dock.dirty = true;
@@ -6821,11 +6860,13 @@ impl App {
     /// is on screen (taskbar chips or the open panel).
     fn arm_stats(&mut self) {
         let chips = ["cpu", "ram", "gpu", "net"].iter().any(|n| self.cfg.placed(n));
-        let want = (self.cfg.dock && self.dock.shown && chips) || self.widgets.open;
+        // A package's own screen showing stats (Desk dashboard's phone) counts as on screen.
+        let dash = self.hosts.wants_stats();
+        let want = (self.cfg.dock && self.dock.shown && chips) || self.widgets.open || dash;
         // GPU and disk load cost a bit more: only when they are shown.
         let pace = want.then(|| {
-            let ms = if self.widgets.open { 1000 } else { self.cfg.stats_seconds.max(1) * 1000 };
-            (ms, self.cfg.placed("gpu") || self.widgets.open)
+            let ms = if self.widgets.open || dash { 1000 } else { self.cfg.stats_seconds.max(1) * 1000 };
+            (ms, self.cfg.placed("gpu") || self.widgets.open || dash)
         });
         if pace != self.stats_on {
             self.stats_on = pace;
@@ -6857,6 +6898,7 @@ impl App {
         if self.widgets.open {
             self.widgets.dirty = true;
         }
+        self.hosts.stats(&self.sysmon);
     }
 
     /// The hidden tray icons, above the ^ button.

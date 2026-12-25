@@ -105,6 +105,20 @@ pub fn listen_display(hwnd: HWND) {
     }
 }
 
+/// The screens' state in a `WM_POWERBROADCAST`, if that's what it's about:
+/// 0 off, 1 on, 2 dimmed.
+///
+/// # Safety
+/// `wp` and `lp` must be those of a `WM_POWERBROADCAST` message.
+pub unsafe fn display_state(wp: WPARAM, lp: LPARAM) -> Option<u32> {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    if wp.0 as u32 != PBT_POWERSETTINGCHANGE || lp.0 == 0 {
+        return None;
+    }
+    let s = &*(lp.0 as *const POWERBROADCAST_SETTING);
+    (s.PowerSetting == DISPLAY_STATE && s.DataLength >= 4).then(|| std::ptr::read_unaligned(s.Data.as_ptr() as *const u32))
+}
+
 /// Whether a `WM_POWERBROADCAST` says the screen just came on.
 ///
 /// # Safety

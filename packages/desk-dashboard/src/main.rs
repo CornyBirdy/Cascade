@@ -1,0 +1,821 @@
+//! Desk dashboard: an Android phone plugged into the PC, as a dashboard
+//! beside it (see package.json and docs/packages.md).
+//!
+//! It runs in Cascade's background (a host package) and:
+//! - keeps adb's server going and hears phones come and go (`adb`),
+//! - turns the phone's screen on and off with the PC (Cascade's `power`
+//!   lines: sleep, wake, shutdown, the monitors, locking),
+//! - serves the dashboard page on localhost and passes it to the phone over
+//!   USB (`server`), fed with what Cascade shares: what's playing, stats,
+//!   the weather and other packages' cards,
+//! - shows a card in the widgets panel to turn the screen on or off, open
+//!   the dashboard on the phone or change its layout.
+//!
+//! Run with `--on`, `--off` or `--edit` (its Start entries) it asks the
+//! copy running in the background to do that, through the same server.
+
+#![windows_subsystem = "windows"]
+
+mod adb;
+mod png;
+mod server;
+
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use kit::{Card, Row, Said};
+use serde_json::{json, Value};
+
+use adb::Device;
+use server::{Cmd, Hub, Note};
+
+const DEFAULT_PORT: u16 = 8777;
+
+/// Everything the main loop hears.
+enum Ev {
+    Cascade(Said),
+    Server(Note),
+    /// adb's devices now, or why adb isn't there.
+    Devices(Vec<Device>),
+    AdbProblem(String),
+    /// The phone's screen: on, off, or couldn't tell.
+    Screen(String, Option<bool>),
+    CpuTemp(Option<f32>),
+}
+
+/// Jobs for the phone's thread (adb commands, one at a time).
+enum Job {
+    /// It just connected: keep it awake on USB, pass it the dashboard, and
+    /// maybe wake it and open the page.
+    Prepare {
+        serial: String,
+        port: u16,
+        wake: bool,
+        open: bool,
+    },
+    On(String),
+    /// Off, then a word on `done` (Cascade waits for it before sleep).
+    Off(String, Option<Sender<()>>),
+    Open(String, u16),
+    Query(String),
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--on") => return ask_running(json!({"do": "screen", "on": true})),
+        Some("--off") => return ask_running(json!({"do": "screen", "on": false})),
+        Some("--edit") => {
+            if let Some(port) = running_port() {
+                open_url(&format!("http://localhost:{port}/?edit"));
+            }
+            return;
+        }
+        _ => {}
+    }
+    App::run();
+}
+
+struct App {
+    tx: Sender<Ev>,
+    opts: HashMap<String, String>,
+    hub: Arc<Hub>,
+    port: u16,
+    jobs: Sender<Job>,
+    /// The PC is on and awake (so the phone's screen should be too).
+    pc_on: bool,
+    devices: Vec<Device>,
+    adb_problem: Option<String>,
+    /// The phone in use, once it's ready, and whether it's been prepared
+    /// since it connected.
+    phone: Option<Device>,
+    prepared: bool,
+    screen: Option<bool>,
+    listening: usize,
+    showing: bool,
+    layout: Value,
+    watching: Vec<String>,
+    /// LibreHardwareMonitor's reading, when asked for.
+    cpu_temp: Option<f32>,
+    temp_busy: Arc<AtomicBool>,
+    temp_at: Instant,
+    /// adb's thread is running (it ends when adb couldn't be had: Try again starts it again).
+    adb_alive: Arc<AtomicBool>,
+    /// The panel's card as last sent (so it's only sent on a change).
+    sent: String,
+}
+
+impl App {
+    fn run() {
+        let (tx, rx) = mpsc::channel::<Ev>();
+        listen_cascade(tx.clone());
+        // Cascade sends the options first: wait for them (the port among them).
+        let mut opts = HashMap::new();
+        let mut early = Vec::new();
+        let until = Instant::now() + Duration::from_millis(600);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(Ev::Cascade(Said::Option(k, v))) => {
+                    opts.insert(k, v);
+                }
+                Ok(Ev::Cascade(Said::Quit)) => return,
+                Ok(other) => {
+                    early.push(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let port = port_of(&opts);
+        let (ntx, nrx) = mpsc::channel::<Note>();
+        let hub = Hub::new(ntx, port);
+        let fwd = tx.clone();
+        std::thread::spawn(move || {
+            for n in nrx {
+                if fwd.send(Ev::Server(n)).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut app = App {
+            tx: tx.clone(),
+            jobs: phone_thread(tx.clone()),
+            opts,
+            hub: hub.clone(),
+            port,
+            pc_on: true,
+            devices: Vec::new(),
+            adb_problem: None,
+            phone: None,
+            prepared: false,
+            screen: None,
+            listening: 0,
+            showing: false,
+            layout: load_layout(),
+            watching: Vec::new(),
+            cpu_temp: None,
+            temp_busy: Arc::new(AtomicBool::new(false)),
+            temp_at: Instant::now(),
+            adb_alive: Arc::new(AtomicBool::new(false)),
+            sent: String::new(),
+        };
+        if let Err(e) = server::start(hub) {
+            kit::log(&format!("couldn't serve on port {port} ({e})"));
+            kit::popup("problem", &format!("Desk dashboard: port {port} is in use. Pick another in its settings."));
+        } else {
+            remember_port(port);
+        }
+        app.hub.state.lock().unwrap().layout = app.layout.clone();
+        app.watch_layout();
+        app.start_adb();
+        app.send_card();
+        for ev in early {
+            app.on(ev);
+        }
+        loop {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Ev::Cascade(Said::Quit)) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(ev) => app.on(ev),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            app.tick();
+        }
+        app.hub.tell("bye", &Value::Null);
+    }
+
+    /// Starts adb's thread, unless it's running.
+    fn start_adb(&mut self) {
+        if !self.adb_alive.swap(true, Ordering::AcqRel) {
+            adb_thread(self.tx.clone(), self.opt("adb").to_string(), self.adb_alive.clone());
+        }
+    }
+
+    fn opt(&self, k: &str) -> &str {
+        self.opts.get(k).map_or("", |v| v.trim())
+    }
+
+    fn toggle(&self, k: &str, default: bool) -> bool {
+        match self.opt(k) {
+            "" => default,
+            v => v == "true",
+        }
+    }
+
+    fn on(&mut self, ev: Ev) {
+        match ev {
+            Ev::Cascade(s) => self.on_cascade(s),
+            Ev::Server(Note::Listening(n)) => {
+                self.listening = n;
+                let showing = n > 0;
+                if showing != self.showing {
+                    self.showing = showing;
+                    kit::showing(showing);
+                    if !showing {
+                        self.cpu_temp = None;
+                    }
+                }
+            }
+            Ev::Server(Note::Cmd(c)) => self.on_cmd(c),
+            Ev::Devices(list) => {
+                self.adb_problem = None;
+                self.devices = list;
+                self.pick_phone();
+            }
+            Ev::AdbProblem(why) => {
+                self.adb_problem = Some(why);
+                self.devices.clear();
+                self.pick_phone();
+            }
+            Ev::Screen(serial, on) => {
+                if self.phone.as_ref().is_some_and(|p| p.serial == serial) {
+                    self.screen = on;
+                    self.tell_phone();
+                }
+            }
+            Ev::CpuTemp(t) => self.cpu_temp = t,
+        }
+    }
+
+    fn on_cascade(&mut self, s: Said) {
+        match s {
+            Said::Option(k, v) => {
+                let was = (self.opt("model").to_string(), self.port);
+                let adb = k == "adb" && self.opt("adb") != v.trim();
+                self.opts.insert(k, v);
+                // Another adb.exe: try again with it.
+                if adb && !self.adb_alive.load(Ordering::Acquire) {
+                    self.start_adb();
+                }
+                // A new model picks the phone again; a new port needs a restart.
+                if was.0 != self.opt("model") {
+                    self.pick_phone();
+                }
+                let port = port_of(&self.opts);
+                if port != was.1 && !self.opts.is_empty() {
+                    kit::popup("info", "Desk dashboard uses the new port after Cascade restarts.");
+                }
+            }
+            Said::Widgets(_) | Said::Panel(_) | Said::Refresh(_) => {
+                self.sent.clear();
+                if let Some(p) = &self.phone {
+                    let _ = self.jobs.send(Job::Query(p.serial.clone()));
+                }
+                self.send_card();
+            }
+            Said::Click(_, action) => match action.as_str() {
+                "on" => self.screen_to(true),
+                "off" => self.screen_to(false),
+                "open" => self.open_on_phone(),
+                "edit" => open_url(&format!("http://localhost:{}/?edit", self.port)),
+                "retry" => self.start_adb(),
+                _ => {}
+            },
+            Said::Power(what) => self.on_power(&what),
+            Said::Media(j) => {
+                let mut v: Value = serde_json::from_str(&j).unwrap_or(Value::Null);
+                let art = v.get("art").and_then(Value::as_str).unwrap_or("").to_string();
+                let has = self.hub.state.lock().unwrap().art.as_ref().is_some_and(|(k, _)| *k == art);
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("art".into(), if has { format!("/art/{art}.png").into() } else { Value::Null });
+                }
+                self.hub.state.lock().unwrap().media = v.clone();
+                self.hub.tell("media", &v);
+            }
+            Said::Art { key, w, h, rgba64 } => {
+                if let Some(png) = png::unbase64(&rgba64).and_then(|px| png::encode(w, h, &px)) {
+                    self.hub.state.lock().unwrap().art = Some((key, png));
+                }
+            }
+            Said::Stats(j) => {
+                let mut v: Value = serde_json::from_str(&j).unwrap_or(Value::Null);
+                if let (Some(o), Some(t)) = (v.as_object_mut(), self.cpu_temp) {
+                    o.insert("cpu_temp".into(), json!(t));
+                }
+                self.hub.state.lock().unwrap().stats = v.clone();
+                self.hub.tell("stats", &v);
+            }
+            Said::Weather(j) => {
+                let v: Value = serde_json::from_str(&j).unwrap_or(Value::Null);
+                self.hub.state.lock().unwrap().weather = v.clone();
+                self.hub.tell("weather", &v);
+            }
+            Said::CardsList(j) => {
+                let v: Value = serde_json::from_str(&j).unwrap_or(json!([]));
+                self.hub.state.lock().unwrap().list = v.clone();
+                self.hub.tell("list", &v);
+            }
+            Said::CardOf(id, j) => {
+                let card: Value = serde_json::from_str(&j).unwrap_or(Value::Null);
+                self.hub.state.lock().unwrap().cards.insert(id.clone(), card.clone());
+                self.hub.tell("card", &json!({"id": id, "card": card}));
+            }
+            Said::Foreground(..) | Said::Quit => {}
+        }
+    }
+
+    /// The PC's power (see Cascade's `packages::share`): the screen follows
+    /// it as the options say.
+    fn on_power(&mut self, what: &str) {
+        let follow = self.toggle("follow", true);
+        let to = match what {
+            "sleep" | "shutdown" if follow => Some(false),
+            "wake" if follow => Some(true),
+            "display-off" if self.toggle("display", true) => Some(false),
+            "display-on" if self.toggle("display", true) => Some(true),
+            "lock" if self.toggle("lock", false) => Some(false),
+            "unlock" if self.toggle("lock", false) => Some(true),
+            _ => None,
+        };
+        if let Some(on) = to {
+            self.pc_on = on;
+            if matches!(what, "sleep" | "shutdown") {
+                // Cascade waits for this (up to 2 seconds) before Windows goes on.
+                if let Some(p) = &self.phone {
+                    let (done, wait) = mpsc::channel();
+                    let _ = self.jobs.send(Job::Off(p.serial.clone(), Some(done)));
+                    let _ = wait.recv_timeout(Duration::from_millis(1300));
+                }
+            } else {
+                self.screen_to(on);
+            }
+        }
+        if matches!(what, "sleep" | "shutdown") {
+            kit::power_done();
+        }
+    }
+
+    fn on_cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::Media(key) => {
+                if ["play-pause", "next", "previous", "source"].contains(&key.as_str()) {
+                    kit::media(&key);
+                }
+            }
+            Cmd::Press(card, action) => {
+                // Only cards on the dashboard (Cascade checks the action is the card's).
+                if self.watching.contains(&card) {
+                    kit::press(&card, &action);
+                }
+            }
+            Cmd::Screen(on) => self.screen_to(on),
+            Cmd::Open => self.open_on_phone(),
+            Cmd::Layout(l) => {
+                let l = clean_layout(&l);
+                save_layout(&l);
+                self.layout = l.clone();
+                self.hub.state.lock().unwrap().layout = l.clone();
+                self.hub.tell("layout", &l);
+                self.watch_layout();
+            }
+        }
+    }
+
+    /// Tells Cascade which other packages' cards the layout shows.
+    fn watch_layout(&mut self) {
+        let mut cards: Vec<String> = Vec::new();
+        for t in self.layout["tiles"].as_array().into_iter().flatten() {
+            if t["kind"] == "card" {
+                if let Some(c) = t["card"].as_str().filter(|c| !cards.iter().any(|x| x == c)) {
+                    cards.push(c.to_string());
+                }
+            }
+        }
+        if cards != self.watching {
+            self.watching = cards;
+            kit::watch(&self.watching);
+        }
+    }
+
+    /// Picks the phone to use from adb's list, and prepares a new one.
+    fn pick_phone(&mut self) {
+        let model = self.opt("model").to_string();
+        let now = adb::pick(&self.devices, &model).filter(|d| d.ready()).cloned();
+        let same = now.as_ref().map(|d| &d.serial) == self.phone.as_ref().map(|d| &d.serial);
+        if !same {
+            self.prepared = false;
+            self.screen = None;
+            self.phone = now;
+            match &self.phone {
+                Some(p) => kit::log(&format!("phone connected: {} ({})", p.name(), p.serial)),
+                None => kit::log("no phone"),
+            }
+        }
+        if let (Some(p), false) = (&self.phone, self.prepared) {
+            self.prepared = true;
+            let _ = self.jobs.send(Job::Prepare {
+                serial: p.serial.clone(),
+                port: self.port,
+                wake: self.pc_on && self.toggle("follow", true),
+                open: self.toggle("open", true),
+            });
+        }
+        self.tell_phone();
+    }
+
+    fn screen_to(&mut self, on: bool) {
+        if let Some(p) = &self.phone {
+            let _ = self.jobs.send(if on { Job::On(p.serial.clone()) } else { Job::Off(p.serial.clone(), None) });
+        }
+    }
+
+    fn open_on_phone(&mut self) {
+        if let Some(p) = &self.phone {
+            let _ = self.jobs.send(Job::On(p.serial.clone()));
+            let _ = self.jobs.send(Job::Open(p.serial.clone(), self.port));
+        }
+    }
+
+    /// The phone's state, to the page and the panel's card.
+    fn tell_phone(&mut self) {
+        let v = json!({
+            "connected": self.phone.is_some(),
+            "name": self.phone.as_ref().map(Device::name),
+            "screen": self.screen,
+            "problem": self.problem(),
+        });
+        self.hub.state.lock().unwrap().phone = v.clone();
+        self.hub.tell("phone", &v);
+        self.send_card();
+    }
+
+    /// What's keeping the phone from working, in words.
+    fn problem(&self) -> Option<String> {
+        if let Some(p) = &self.adb_problem {
+            return Some(p.clone());
+        }
+        if self.phone.is_some() {
+            return None;
+        }
+        if self.devices.iter().any(|d| d.state == "unauthorized") {
+            return Some("Unlock the phone and allow USB debugging for this PC.".into());
+        }
+        if self.devices.iter().any(|d| d.state == "offline") {
+            return Some("The phone is offline to adb: unplug it and plug it in again.".into());
+        }
+        let model = self.opt("model");
+        if !self.devices.is_empty() && !model.is_empty() {
+            return Some(format!("No phone whose model starts with {model} (see Settings)."));
+        }
+        Some("Plug the phone in with USB debugging on.".into())
+    }
+
+    /// The panel's card: the phone's screen, and buttons for it.
+    fn send_card(&mut self) {
+        let mut card = Card { title: "Desk dashboard".into(), ..Default::default() };
+        match (&self.phone, self.problem()) {
+            (Some(p), _) => {
+                card.value = match self.screen {
+                    Some(true) => "Screen on".into(),
+                    Some(false) => "Screen off".into(),
+                    None => "Connected".into(),
+                };
+                card.tone = if self.screen == Some(true) { "good".into() } else { String::new() };
+                card.sub = match self.listening {
+                    0 => format!("{} \u{b7} dashboard not open", p.name()),
+                    _ => format!("{} \u{b7} showing the dashboard", p.name()),
+                };
+                card.rows = vec![
+                    if self.screen == Some(true) {
+                        Row::new("Turn the screen off").icon("E708").action("off")
+                    } else {
+                        Row::new("Turn the screen on").icon("E7E8").action("on")
+                    },
+                    Row::new("Open the dashboard on the phone").icon("E8A7").action("open"),
+                    Row::new("Edit the dashboard").icon("E70F").action("edit"),
+                ];
+            }
+            (None, Some(why)) => {
+                card.value = "No phone".into();
+                card.sub = why;
+                if self.adb_problem.is_some() && !self.adb_alive.load(Ordering::Acquire) {
+                    card.rows.push(Row::new("Try again").icon("E72C").action("retry"));
+                }
+                card.rows.push(Row::new("Edit the dashboard").icon("E70F").action("edit"));
+            }
+            (None, None) => {}
+        }
+        let json = serde_json::to_string(&card).unwrap_or_default();
+        if json != self.sent {
+            self.sent = json;
+            kit::send("phone", &card);
+        }
+    }
+
+    /// Once a second: LibreHardwareMonitor's CPU temperature while the
+    /// dashboard is showing and it's asked for.
+    fn tick(&mut self) {
+        if !(self.showing && self.toggle("lhm", false)) || self.temp_at.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        if self.temp_busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.temp_at = Instant::now();
+        let (tx, busy) = (self.tx.clone(), self.temp_busy.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::CpuTemp(lhm_cpu_temp()));
+            busy.store(false, Ordering::Release);
+        });
+    }
+}
+
+fn port_of(opts: &HashMap<String, String>) -> u16 {
+    opts.get("port").and_then(|p| p.trim().parse().ok()).filter(|&p| p >= 1024).unwrap_or(DEFAULT_PORT)
+}
+
+/// Cascade's lines, on a thread of their own (a closed stdin is `Quit`).
+fn listen_cascade(tx: Sender<Ev>) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if let Some(s) = kit::parse(&line) {
+                let quit = s == Said::Quit;
+                if tx.send(Ev::Cascade(s)).is_err() || quit {
+                    return;
+                }
+            }
+        }
+        let _ = tx.send(Ev::Cascade(Said::Quit));
+    });
+}
+
+/// Keeps adb's server going (finding or downloading adb.exe first) and
+/// reports the devices on it as they change.
+fn adb_thread(tx: Sender<Ev>, given: String, alive: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        // Whichever way it ends, Try again can start it again.
+        struct Done(Arc<AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _done = Done(alive.clone());
+        // Ending: marked first, so the card the problem brings offers Try again.
+        let fail = |why: String| {
+            alive.store(false, Ordering::Release);
+            let _ = tx.send(Ev::AdbProblem(why));
+        };
+        let adb = match adb::find_adb(&given) {
+            Some(a) => a,
+            None if !given.trim().is_empty() => {
+                fail(format!("There's no adb.exe at {given} (Settings)."));
+                return;
+            }
+            None => {
+                let _ = tx.send(Ev::AdbProblem("Getting adb (Google's platform-tools)…".into()));
+                kit::popup("info", "Desk dashboard is getting adb from Google (about 7 MB)");
+                match adb::download() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        kit::log(&format!("adb download: {e}"));
+                        fail(format!("Couldn't get adb: {e}."));
+                        return;
+                    }
+                }
+            }
+        };
+        let mut said = false;
+        loop {
+            if let Err(e) = adb::start_server(&adb) {
+                if !said {
+                    kit::log(&format!("adb: {e}"));
+                    let _ = tx.send(Ev::AdbProblem(format!("adb isn't running ({e}).")));
+                    said = true;
+                }
+                std::thread::sleep(Duration::from_secs(10));
+                continue;
+            }
+            said = false;
+            let fwd = tx.clone();
+            let r = adb::track(move |list| fwd.send(Ev::Devices(list)).is_ok());
+            if r.is_ok() {
+                return; // the main loop went away
+            }
+            // The server stopped (another adb killed it, say): start it again.
+            let _ = tx.send(Ev::Devices(Vec::new()));
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+/// The phone's thread: adb commands, one after another.
+fn phone_thread(tx: Sender<Ev>) -> Sender<Job> {
+    let (jobs, rx): (Sender<Job>, Receiver<Job>) = mpsc::channel();
+    std::thread::spawn(move || {
+        for job in rx {
+            let (serial, r) = match &job {
+                Job::Prepare { serial, port, wake, open } => {
+                    let mut r = adb::prepare(serial, *port);
+                    if r.is_ok() && *wake {
+                        r = adb::wake(serial);
+                    }
+                    if r.is_ok() && *open {
+                        r = adb::open_page(serial, *port);
+                    }
+                    (serial, r)
+                }
+                Job::On(s) => (s, adb::wake(s)),
+                Job::Off(s, done) => {
+                    let r = adb::sleep(s);
+                    if let Some(d) = done {
+                        let _ = d.send(());
+                    }
+                    (s, r)
+                }
+                Job::Open(s, port) => (s, adb::reverse(s, *port).and_then(|_| adb::open_page(s, *port))),
+                Job::Query(s) => (s, Ok(())),
+            };
+            if let Err(e) = r {
+                kit::log(&format!("adb: {e}"));
+            }
+            // Give the screen a moment to change before asking.
+            if !matches!(job, Job::Query(_)) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            let _ = tx.send(Ev::Screen(serial.clone(), adb::screen_on(serial)));
+        }
+    });
+    jobs
+}
+
+fn default_layout() -> Value {
+    json!({
+        "orientation": "landscape",
+        "theme": "dark",
+        "clock24": false,
+        "tiles": [
+            {"kind": "media", "w": 2, "h": 2},
+            {"kind": "clock", "w": 2, "h": 1},
+            {"kind": "stats", "w": 1, "h": 1},
+            {"kind": "weather", "w": 1, "h": 1}
+        ]
+    })
+}
+
+const KINDS: &[&str] = &["clock", "media", "stats", "cpu", "gpu", "ram", "net", "weather", "card", "blank"];
+
+/// A layout from the page, kept to what the page can draw.
+fn clean_layout(l: &Value) -> Value {
+    let pick = |k: &str, ok: &[&str], d: &str| {
+        let v = l[k].as_str().unwrap_or(d);
+        if ok.contains(&v) {
+            v.to_string()
+        } else {
+            d.to_string()
+        }
+    };
+    let tiles: Vec<Value> = l["tiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k)))
+        .take(24)
+        .map(|t| {
+            let n = |k: &str, max: u64| t[k].as_u64().unwrap_or(1).clamp(1, max);
+            let mut o = json!({"kind": t["kind"], "w": n("w", 4), "h": n("h", 4)});
+            if let Some(c) = t["card"].as_str().filter(|c| c.len() < 80) {
+                o["card"] = c.into();
+            }
+            o
+        })
+        .collect();
+    json!({
+        "orientation": pick("orientation", &["landscape", "portrait"], "landscape"),
+        "theme": pick("theme", &["dark", "black", "light"], "dark"),
+        "clock24": l["clock24"].as_bool().unwrap_or(false),
+        "tiles": tiles,
+    })
+}
+
+fn layout_file() -> std::path::PathBuf {
+    adb::home().join("layout.json")
+}
+
+fn load_layout() -> Value {
+    std::fs::read_to_string(layout_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .map(|l| clean_layout(&l))
+        .unwrap_or_else(default_layout)
+}
+
+fn save_layout(l: &Value) {
+    let _ = std::fs::create_dir_all(adb::home());
+    let _ = std::fs::write(layout_file(), serde_json::to_string_pretty(l).unwrap_or_default());
+}
+
+/// Where the running copy serves, for the Start entries (`--on` and so on).
+fn remember_port(port: u16) {
+    let _ = std::fs::create_dir_all(adb::home());
+    let _ = std::fs::write(adb::home().join("port"), port.to_string());
+}
+
+fn running_port() -> Option<u16> {
+    std::fs::read_to_string(adb::home().join("port")).ok()?.trim().parse().ok()
+}
+
+/// Sends a command to the copy running in Cascade's background.
+fn ask_running(cmd: Value) {
+    let Some(port) = running_port() else { return };
+    let body = cmd.to_string();
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return };
+    let _ = write!(
+        s,
+        "POST /do HTTP/1.1\r\nHost: localhost:{port}\r\nX-Desk-Dash: 1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = s.read(&mut [0u8; 256]);
+}
+
+/// Opens a page in the PC's browser.
+fn open_url(url: &str) {
+    let mut cmd = std::process::Command::new("rundll32.exe");
+    cmd.args(["url.dll,FileProtocolHandler", url]);
+    let _ = cmd.spawn();
+}
+
+/// The CPU's temperature from LibreHardwareMonitor's web server
+/// (http://127.0.0.1:8085/data.json), if it runs.
+fn lhm_cpu_temp() -> Option<f32> {
+    let mut s = TcpStream::connect_timeout(&"127.0.0.1:8085".parse().ok()?, Duration::from_millis(300)).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    write!(s, "GET /data.json HTTP/1.1\r\nHost: 127.0.0.1:8085\r\nConnection: close\r\n\r\n").ok()?;
+    let mut buf = Vec::new();
+    s.take(4 << 20).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let body = &text[text.find("\r\n\r\n")? + 4..];
+    let start = body.find('{')?;
+    let v: Value = serde_json::from_str(&body[start..body.rfind('}')? + 1]).ok()?;
+    cpu_temp_in(&v)
+}
+
+/// Finds the CPU's temperature in LibreHardwareMonitor's sensor tree:
+/// "Package" or "Tctl/Tdie" first, else any core's.
+fn cpu_temp_in(v: &Value) -> Option<f32> {
+    fn walk(v: &Value, in_cpu: bool, out: &mut Vec<(u8, f32)>) {
+        let text = v["Text"].as_str().unwrap_or("");
+        let id = v["SensorId"].as_str().unwrap_or("").to_ascii_lowercase();
+        let cpu = in_cpu || v["ImageURL"].as_str().is_some_and(|u| u.contains("cpu"));
+        let temp = id.contains("/temperature/") || v["Type"].as_str() == Some("Temperature");
+        if (id.contains("cpu") || cpu) && temp {
+            let value = v["Value"].as_str().unwrap_or("");
+            let n: String = value.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',').collect();
+            if let Ok(t) = n.replace(',', ".").parse::<f32>() {
+                let rank =
+                    if text.contains("Package") || text.contains("Tctl") || text.contains("Tdie") { 0 } else { 1 };
+                out.push((rank, t));
+            }
+        }
+        for c in v["Children"].as_array().into_iter().flatten() {
+            walk(c, cpu, out);
+        }
+    }
+    let mut found = Vec::new();
+    walk(v, false, &mut found);
+    found.sort_by_key(|f| f.0);
+    found.first().map(|f| f.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_are_kept_tidy() {
+        let l = clean_layout(&json!({
+            "orientation": "sideways", "theme": "black",
+            "tiles": [{"kind": "clock", "w": 9, "h": 0}, {"kind": "rm -rf"}, {"kind": "card", "card": "discord.voice"}]
+        }));
+        assert_eq!(l["orientation"], "landscape");
+        assert_eq!(l["theme"], "black");
+        assert_eq!(l["tiles"].as_array().unwrap().len(), 2);
+        assert_eq!(l["tiles"][0]["w"], 4);
+        assert_eq!(l["tiles"][0]["h"], 1);
+        assert_eq!(l["tiles"][1]["card"], "discord.voice");
+        assert_eq!(clean_layout(&default_layout()), default_layout());
+    }
+
+    #[test]
+    fn finds_the_cpu_temperature() {
+        let tree = json!({"Text": "Sensor", "Children": [{"Text": "PC", "Children": [
+            {"Text": "AMD Ryzen 5 3600", "ImageURL": "images_icon/cpu.png", "Children": [
+                {"Text": "Temperatures", "Children": [
+                    {"Text": "Core (CCD1)", "Value": "51.0 °C", "SensorId": "/amdcpu/0/temperature/3"},
+                    {"Text": "Core (Tctl/Tdie)", "Value": "55.4 °C", "SensorId": "/amdcpu/0/temperature/2"}
+                ]}
+            ]},
+            {"Text": "NVIDIA GeForce RTX 5070 Ti", "ImageURL": "images_icon/nvidia.png", "Children": [
+                {"Text": "Temperatures", "Children": [{"Text": "GPU Core", "Value": "40.0 °C", "SensorId": "/gpu-nvidia/0/temperature/0"}]}
+            ]}
+        ]}]});
+        assert_eq!(cpu_temp_in(&tree), Some(55.4));
+        assert_eq!(cpu_temp_in(&json!({"Text": "Sensor"})), None);
+    }
+}

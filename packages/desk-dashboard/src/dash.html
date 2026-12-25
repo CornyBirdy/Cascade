@@ -1,0 +1,669 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" href="/icon.svg">
+<title>Desk dashboard</title>
+<style>
+:root {
+  --bg: #0b0c0e; --tile: #17181c; --tile2: #1f2026; --line: #2a2c33;
+  --text: #f2f3f5; --dim: #9a9ca5; --faint: #5d6069;
+  --accent: #4cc2ff; --good: #6ccb5f; --warn: #fcb440; --bad: #ff6b6b;
+  --gap: 10px; --pad: 10px; --r: 18px;
+}
+body.black { --bg: #000; --tile: #0d0d0f; --tile2: #151518; --line: #1d1e22; }
+body.light { --bg: #e9eaee; --tile: #fff; --tile2: #f2f3f6; --line: #dcdde2; --text: #17181c; --dim: #5d6069; --faint: #9a9ca5; --accent: #0067c0; --good: #0f7b0f; --warn: #9d5d00; --bad: #c42b1c; }
+* { box-sizing: border-box; margin: 0; }
+html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
+  font-family: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+svg { display: block; }
+
+#stage { position: fixed; inset: 0; container-type: size; container-name: stage; }
+#grid { position: absolute; inset: 0; padding: var(--pad); display: grid; gap: var(--gap); }
+#grid.landscape { grid-template-rows: repeat(2, minmax(0, 1fr)); grid-auto-flow: column dense;
+  grid-auto-columns: calc((100cqw - 2 * var(--pad) - 3 * var(--gap)) / 4);
+  overflow-x: auto; overflow-y: hidden; scroll-padding: var(--pad); }
+#grid.portrait { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense;
+  grid-auto-rows: calc((100cqh - 2 * var(--pad) - 3 * var(--gap)) / 4);
+  overflow-y: auto; overflow-x: hidden; }
+#dots { position: absolute; bottom: 3px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; z-index: 4; }
+#dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); opacity: .6; }
+#dots i.on { background: var(--text); opacity: 1; }
+#pagenote { color: #9a9ca5; font-size: 13px; margin: 0 24px; display: none; }
+body.edit #pagenote.on { display: block; }
+#grid::-webkit-scrollbar { display: none; }
+
+.tile { position: relative; background: var(--tile); border-radius: var(--r); overflow: hidden;
+  container-type: size; padding: 18px 20px; display: flex; flex-direction: column; min-width: 0; }
+.tile.blank { background: transparent; }
+.tile.small { padding: 14px 16px; }
+.label { font-size: max(11px, 6.5cqmin); color: var(--dim); font-weight: 600; letter-spacing: .01em;
+  display: flex; align-items: center; gap: .5em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.label .badge { background: var(--accent); color: #000; border-radius: 99px; padding: 0 .55em; font-size: .85em; }
+.big { font-weight: 600; line-height: 1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.dim { color: var(--dim); }
+.faint { color: var(--faint); }
+.good { color: var(--good); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+.grow { flex: 1; min-height: 0; }
+.ellip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Clock */
+.clock { justify-content: center; }
+.clock .time { font-size: min(58cqh, 30cqw); font-weight: 650; }
+.clock .ampm { font-size: .32em; color: var(--dim); font-weight: 600; margin-left: .15em; letter-spacing: 0; }
+.clock .date { font-size: min(13cqh, 7cqw); color: var(--dim); margin-top: 4cqh; font-weight: 500; }
+
+/* Media */
+.media { padding: 0; }
+.media .bgart { position: absolute; inset: -20%; background-size: cover; background-position: center;
+  filter: blur(40px) saturate(1.4); opacity: .45; transform: scale(1.1); }
+.media .shade { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(0,0,0,.15), rgba(0,0,0,.55)); }
+body.light .media .shade { background: linear-gradient(90deg, rgba(255,255,255,.2), rgba(255,255,255,.65)); }
+.media .body { position: relative; height: 100%; padding: 7cqmin; display: grid; gap: 4cqmin 6cqmin;
+  grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-areas: "art info" "bar bar" "ctl ctl"; }
+.media.short .body { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: minmax(0, 1fr);
+  grid-template-areas: "art info ctl"; align-items: center; }
+.media.tall .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto auto;
+  grid-template-areas: "art" "info" "bar" "ctl"; }
+.media .art { grid-area: art; width: min(52cqh, 38cqw); aspect-ratio: 1; border-radius: 4cqmin; background: var(--tile2) center/cover;
+  box-shadow: 0 10px 30px rgba(0,0,0,.35); display: grid; place-items: center; color: var(--faint); align-self: center; }
+.media.short .art { width: auto; height: 100%; }
+.media.tall .art { width: min(40cqh, 70cqw); justify-self: center; }
+.media .art svg { width: 40%; height: 40%; }
+.media .info { grid-area: info; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1.5cqh; }
+.media .title { font-size: max(14px, min(11cqh, 7cqw)); font-weight: 650; line-height: 1.15;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.media.short .title { font-size: max(14px, min(17cqh, 6cqw)); -webkit-line-clamp: 1; }
+.media .artist { font-size: max(12px, min(8cqh, 5cqw)); color: var(--dim); }
+.media.short .artist { font-size: max(12px, min(12cqh, 4.5cqw)); }
+.media .prog { grid-area: bar; }
+.media.short .prog { margin-top: 2cqh; }
+.media .bar { height: max(4px, 1.4cqh); background: rgba(127,127,127,.3); border-radius: 99px; overflow: hidden; }
+.media .bar i { display: block; height: 100%; background: var(--text); border-radius: 99px; width: 0; }
+.media .times { display: flex; justify-content: space-between; font-size: max(10px, 5cqh); color: var(--dim); font-variant-numeric: tabular-nums; margin-top: .4em; }
+.media .ctl { grid-area: ctl; display: flex; align-items: center; justify-content: center; gap: 5cqw; }
+.media .ctl button { width: max(40px, 15cqh); height: max(40px, 15cqh); display: grid; place-items: center; border-radius: 50%; }
+.media.short .ctl { gap: 1cqw; }
+.media.short .ctl button { width: max(40px, 26cqh); height: max(40px, 26cqh); }
+.media .ctl button:active { background: rgba(127,127,127,.25); }
+.media .ctl .pp { background: var(--text); color: var(--bg); width: max(48px, 20cqh); height: max(48px, 20cqh); }
+.media.short .ctl .pp { width: max(48px, 34cqh); height: max(48px, 34cqh); }
+.media .ctl svg { width: 45%; height: 45%; }
+.media .src { position: absolute; top: 5cqmin; right: 5cqmin; font-size: max(10px, 5cqh); color: var(--dim);
+  padding: .3em .8em; border-radius: 99px; background: rgba(127,127,127,.2); }
+.media .none { color: var(--dim); font-size: max(14px, 9cqh); margin: auto; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4cqh; }
+.media .none svg { width: 18cqmin; height: 18cqmin; }
+
+/* Stats */
+.stats .rows { display: flex; flex-direction: column; justify-content: space-around; flex: 1; margin-top: 2cqh; }
+.stat { display: grid; grid-template-columns: 1fr auto; align-items: baseline; gap: 0 1em; }
+.stat .k { font-size: max(11px, min(9cqh, 8cqw)); color: var(--dim); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.stat .v { font-size: max(13px, min(12cqh, 10cqw)); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tile.small.stats .label { display: none; }
+.tile.small.stats .rows { margin-top: 0; }
+.tile.small .stat .v small { display: none; }
+.stat .v small { font-size: .7em; color: var(--dim); font-weight: 500; margin-left: .3em; }
+.stat .meter { grid-column: 1 / -1; height: max(3px, 1.8cqh); border-radius: 99px; background: var(--tile2); overflow: hidden; margin-top: .3em; }
+.stat .meter i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .6s ease; }
+
+/* Gauges */
+.gauge .wrap { flex: 1; min-height: 0; display: flex; align-items: center; gap: 6cqw; padding: 2cqh 0; }
+.gauge .ring { height: 100%; aspect-ratio: 1; max-width: 58%; position: relative; flex: none; }
+.tile.small.gauge .ring { max-width: 100%; }
+.tile.small.gauge .wrap { justify-content: center; }
+.tile.small.gauge .side { display: none; }
+.gauge .ring svg { width: 100%; height: 100%; transform: rotate(135deg); }
+.gauge .ring .n { position: absolute; inset: 0; display: grid; place-items: center; font-size: min(15cqh, 11cqw); font-weight: 650; font-variant-numeric: tabular-nums; }
+.gauge .ring .n small { display: block; font-size: .55em; color: var(--dim); font-weight: 600; text-align: center; }
+.gauge .side { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3cqh; }
+.gauge .side .kv { font-size: max(11px, min(8cqh, 6cqw)); color: var(--dim); }
+.gauge .side .kv b { display: block; color: var(--text); font-size: 1.45em; font-weight: 650; font-variant-numeric: tabular-nums; }
+.spark { width: 100%; height: 22cqh; margin-top: 2cqh; flex: none; }
+.tile.small .spark { display: none; }
+
+/* Weather */
+.weather .now { display: flex; align-items: center; gap: 5cqw; flex: 1; min-height: 0; }
+.weather .icon { height: min(48cqh, 40cqw); aspect-ratio: 1; flex: none; }
+.weather .temp { font-size: min(42cqh, 26cqw); }
+.weather .desc { font-size: max(12px, min(9cqh, 6.5cqw)); color: var(--dim); margin-top: 1.5cqh; }
+.weather .days { display: flex; justify-content: space-between; gap: 2cqw; margin-top: 2cqh; }
+.weather .day { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1cqh; font-size: max(10px, 6.5cqh); color: var(--dim); }
+.weather .day svg { width: 11cqh; height: 11cqh; }
+.weather .day b { color: var(--text); font-weight: 600; }
+.tile.small.weather .days { display: none; }
+.tile.small.weather .icon { height: min(40cqh, 34cqw); }
+.tile.small.weather .now { gap: 3cqw; }
+
+/* Package cards */
+.card .value { font-size: max(18px, min(20cqh, 14cqw)); margin-top: 3cqh; }
+.card .delta { font-size: .45em; font-weight: 600; margin-left: .4em; letter-spacing: 0; }
+.card .sub { font-size: max(11px, 6.5cqmin); color: var(--dim); margin-top: 1.5cqh; }
+.card .list { flex: 1; min-height: 0; overflow-y: auto; margin-top: 3cqh; display: flex; flex-direction: column; gap: 2px; }
+.card .list::-webkit-scrollbar { display: none; }
+.crow { display: flex; align-items: center; gap: .7em; padding: .55em .6em; border-radius: 10px; min-height: 2.6em; font-size: max(12px, 5.8cqmin); }
+.crow.act { background: var(--tile2); cursor: pointer; }
+.crow.act:active { background: var(--line); }
+.crow .t { flex: 1; min-width: 0; }
+.crow .t div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crow .t .s { color: var(--dim); font-size: .85em; }
+.crow .rv { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+.card .err { color: var(--warn); font-size: max(12px, 6cqmin); margin-top: 3cqh; }
+.card .empty { color: var(--dim); margin: auto; font-size: max(12px, 6.5cqmin); text-align: center; }
+
+/* Status and hints */
+#status { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 8px 16px; border-radius: 99px;
+  background: rgba(30,30,34,.92); color: #fff; font-size: 14px; display: none; gap: 8px; align-items: center; z-index: 5; }
+#status.on { display: flex; }
+#status i { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+#hint { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); font-size: 13px; color: var(--dim);
+  background: var(--tile); padding: 6px 14px; border-radius: 99px; transition: opacity .8s; z-index: 5; }
+
+/* Edit mode (on the PC) */
+body.edit { overflow: auto; }
+body.edit #stage { position: relative; inset: auto; margin: 24px; border-radius: 26px; overflow: hidden;
+  box-shadow: 0 0 0 10px #000, 0 0 0 12px #333, 0 30px 80px rgba(0,0,0,.5); }
+body.edit #stage.landscape { width: min(calc(100vw - 440px), 1000px); aspect-ratio: 20 / 9; }
+body.edit #stage.portrait { height: calc(100vh - 48px); max-height: 1000px; aspect-ratio: 9 / 20; }
+#editor { display: none; }
+body.edit #editor { display: flex; position: fixed; top: 0; right: 0; bottom: 0; width: 380px; background: #141519; color: #f2f3f5;
+  border-left: 1px solid #26272d; flex-direction: column; font-size: 14px; user-select: auto; }
+#editor header { padding: 18px 20px 10px; }
+#editor h1 { font-size: 20px; font-weight: 650; }
+#editor .phone { color: #9a9ca5; margin-top: 4px; font-size: 13px; }
+#editor .phone.bad { color: #fcb440; }
+#editor .row { display: flex; gap: 8px; padding: 6px 20px; align-items: center; }
+#editor .row > span { flex: 1; color: #c7c9d1; }
+#editor select, #editor .btn { background: #1f2026; color: #f2f3f5; border: 1px solid #2f3138; border-radius: 8px; padding: 6px 10px; font: inherit; }
+#editor .btn:hover { background: #2a2c33; }
+#editor .btn.primary { background: #4cc2ff; color: #000; border-color: #4cc2ff; font-weight: 600; }
+#editor h2 { font-size: 12px; color: #9a9ca5; text-transform: none; font-weight: 600; padding: 16px 20px 6px; }
+#tiles { flex: 1; overflow-y: auto; padding: 0 12px; }
+.trow { display: flex; align-items: center; gap: 6px; padding: 8px; border-radius: 10px; background: #1b1c21; margin: 0 0 6px; }
+.trow .n { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trow .n small { display: block; color: #9a9ca5; }
+.trow select { padding: 3px 4px !important; }
+.trow .ib { width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; color: #c7c9d1; }
+.trow .ib:hover { background: #2a2c33; }
+#editor footer { padding: 12px 20px 18px; border-top: 1px solid #26272d; display: flex; flex-direction: column; gap: 8px; }
+#editor footer .row { padding: 0; }
+#saved { color: #6ccb5f; font-size: 13px; opacity: 0; transition: opacity .3s; }
+</style>
+</head>
+<body class="dark">
+<div id="stage"><div id="grid" class="landscape"></div><div id="dots"></div></div>
+<div id="pagenote">Swipe the preview sideways for the next page, as on the phone.</div>
+<div id="status"><i></i><span>Connecting to the PC…</span></div>
+<div id="hint">Tap for full screen</div>
+<aside id="editor">
+  <header><h1>Desk dashboard</h1><div class="phone" id="phoneline">…</div></header>
+  <div class="row"><span>Layout</span>
+    <select id="orientation"><option value="landscape">Landscape</option><option value="portrait">Portrait</option></select></div>
+  <div class="row"><span>Look</span>
+    <select id="theme"><option value="dark">Dark</option><option value="black">Black (OLED)</option><option value="light">Light</option></select></div>
+  <div class="row"><span>24-hour clock</span><input type="checkbox" id="clock24"></div>
+  <h2>Tiles, in order</h2>
+  <div id="tiles"></div>
+  <div class="row"><select id="addkind" style="flex:1"></select><button class="btn" id="add">Add</button></div>
+  <footer>
+    <div class="row"><button class="btn primary" id="save" style="flex:1">Save to the phone</button><span id="saved">Saved</span></div>
+    <div class="row">
+      <button class="btn" data-do="on" style="flex:1">Screen on</button>
+      <button class="btn" data-do="off" style="flex:1">Screen off</button>
+      <button class="btn" data-do="open" style="flex:1">Open on phone</button>
+    </div>
+  </footer>
+</aside>
+<script>
+"use strict";
+const EDIT = new URLSearchParams(location.search).has("edit");
+const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {} };
+let draft = null;          // the layout being edited (edit mode)
+const hist = { cpu: [], gpu: [], down: [], up: [], ram: [] };
+const tiles = [];          // { t: layout tile, el, kind }
+
+// ---------- helpers ----------
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) e.append(k instanceof Node ? k : document.createTextNode(String(k)));
+  return e;
+}
+const NS = "http://www.w3.org/2000/svg";
+function svg(view, inner, cls) {
+  const e = document.createElementNS(NS, "svg");
+  e.setAttribute("viewBox", view);
+  if (cls) e.setAttribute("class", cls);
+  e.innerHTML = inner;   // only our own constant drawings go here
+  return e;
+}
+const ICONS = {
+  play: '<path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.6-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z" fill="currentColor"/>',
+  pause: '<rect x="6" y="5" width="4.2" height="14" rx="1.2" fill="currentColor"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2" fill="currentColor"/>',
+  next: '<path d="M5 6.2v11.6a.9.9 0 0 0 1.4.75L15 12.75a.9.9 0 0 0 0-1.5L6.4 5.45A.9.9 0 0 0 5 6.2z" fill="currentColor"/><rect x="16.5" y="5" width="2.6" height="14" rx="1.1" fill="currentColor"/>',
+  prev: '<path d="M19 6.2v11.6a.9.9 0 0 1-1.4.75L9 12.75a.9.9 0 0 1 0-1.5l8.6-5.8A.9.9 0 0 1 19 6.2z" fill="currentColor"/><rect x="4.9" y="5" width="2.6" height="14" rx="1.1" fill="currentColor"/>',
+  note: '<path d="M9 18.5a2.5 2.5 0 1 1-2.5-2.5c.53 0 1 .16 1.5.4V5.6l10-2v11.9a2.5 2.5 0 1 1-1.5-2.3V7.2L9 8.6z" fill="currentColor"/>',
+  up: '<path d="M12 5l6 7h-4v7h-4v-7H6z" fill="currentColor"/>',
+  down: '<path d="M12 19l-6-7h4V5h4v7h4z" fill="currentColor"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+};
+function icon(name, cls) { return svg("0 0 24 24", ICONS[name], cls); }
+function weatherIcon(code, day) {
+  const sun = '<circle cx="24" cy="24" r="8" fill="#ffc83d"/><g stroke="#ffc83d" stroke-width="3" stroke-linecap="round"><path d="M24 6v4M24 38v4M6 24h4M38 24h4M11.3 11.3l2.8 2.8M33.9 33.9l2.8 2.8M11.3 36.7l2.8-2.8M33.9 14.1l2.8-2.8"/></g>';
+  const moon = '<path d="M30 8a16 16 0 1 0 10 26A13 13 0 0 1 30 8z" fill="#c8d4ff"/>';
+  const cloud = (y, c) => `<path d="M15 ${36+y}h20a8 8 0 0 0 0-16 11 11 0 0 0-21-2 7 7 0 0 0 1 18z" fill="${c}"/>`;
+  const drops = '<g stroke="#4cc2ff" stroke-width="3" stroke-linecap="round"><path d="M17 41l-2 4M25 41l-2 4M33 41l-2 4"/></g>';
+  const flakes = '<g fill="#e8f3ff"><circle cx="16" cy="43" r="2"/><circle cx="24" cy="45" r="2"/><circle cx="32" cy="43" r="2"/></g>';
+  const bolt = '<path d="M25 36l-5 8h5l-3 7 8-10h-5l3-5z" fill="#ffc83d"/>';
+  const fog = '<g stroke="#9aa3b5" stroke-width="3" stroke-linecap="round"><path d="M10 34h28M14 40h24M10 46h22"/></g>';
+  let s;
+  if (code === 0 || code === 1) s = day ? sun : moon;
+  else if (code === 2) s = (day ? '<g transform="translate(6 -6) scale(.8)">' + sun + '</g>' : '<g transform="translate(8 -6) scale(.75)">' + moon + '</g>') + cloud(0, "#dfe4ee");
+  else if (code === 3) s = cloud(0, "#c3c9d6");
+  else if (code === 45 || code === 48) s = cloud(-8, "#aeb5c4") + fog;
+  else if (code >= 71 && code <= 77 || code === 85 || code === 86) s = cloud(-4, "#c3c9d6") + flakes;
+  else if (code >= 95) s = cloud(-4, "#9aa3b5") + bolt;
+  else if (code >= 51) s = cloud(-4, "#c3c9d6") + drops;
+  else s = cloud(0, "#c3c9d6");
+  return svg("0 0 48 48", s);
+}
+function svgClass(e, c) { e.setAttribute("class", c); return e; }
+function ring(pct, color) {
+  const r = 40, c = 2 * Math.PI * r, arc = c * 0.75, v = Math.max(0, Math.min(100, pct || 0)) / 100;
+  return svg("0 0 100 100",
+    `<circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--tile2)" stroke-width="10" stroke-linecap="round" stroke-dasharray="${arc} ${c}"/>` +
+    `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${arc * v} ${c}" style="transition:stroke-dasharray .6s ease"/>`);
+}
+function spark(values, color, max) {
+  const n = values.length;
+  if (n < 2) return svg("0 0 100 30", "", "spark");
+  const m = max || Math.max(1, ...values);
+  const pts = values.map((v, i) => `${(i / (n - 1) * 100).toFixed(2)},${(29 - (v / m) * 27).toFixed(2)}`).join(" ");
+  return svg("0 0 100 30",
+    `<polyline points="0,30 ${pts} 100,30" fill="${color}" fill-opacity=".14" stroke="none"/>` +
+    `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`,
+    "spark");
+}
+const fmtTime = s => { s = Math.max(0, Math.floor(s || 0)); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, "0")}`; };
+function speed(b) { const kb = (b || 0) / 1024; return kb < 1000 ? `${kb.toFixed(0)} KB/s` : `${(kb / 1024).toFixed(1)} MB/s`; }
+const pct = v => v == null ? "—" : `${Math.round(v)}%`;
+const deg = v => v == null ? null : `${Math.round(v)}°`;
+const toneClass = t => ({ good: "good", bad: "bad", warn: "warn" })[t] || "";
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+function heatColor(t) { return t == null ? "var(--accent)" : t >= 85 ? "var(--bad)" : t >= 70 ? "var(--warn)" : "var(--accent)"; }
+
+// ---------- talking to the PC ----------
+function post(body) {
+  return fetch("/do", { method: "POST", headers: { "Content-Type": "application/json", "X-Desk-Dash": "1" }, body: JSON.stringify(body) }).catch(() => {});
+}
+let es = null, lastHeard = 0;
+function connect() {
+  if (es) es.close();
+  es = new EventSource("/events");
+  const on = (ev, fn) => es.addEventListener(ev, e => { lastHeard = Date.now(); status(false); try { fn(JSON.parse(e.data)); } catch (_) {} });
+  on("state", d => { Object.assign(S, d); S.cards = d.cards || {}; applyLayout(); updateAll(); phoneLine(); });
+  on("media", d => { S.media = d; update("media"); });
+  on("stats", d => { S.stats = d; pushHist(d); update("stats"); });
+  on("weather", d => { S.weather = d; update("weather"); });
+  on("list", d => { S.list = d; if (EDIT) fillAdd(); update("card"); });
+  on("card", d => { S.cards[d.id] = d.card; update("card", d.id); });
+  on("layout", d => {
+    S.layout = d;
+    if (EDIT && dirty) return;          // keep what's being edited
+    if (EDIT) draft = JSON.parse(JSON.stringify(d));
+    applyLayout(); updateAll();
+  });
+  on("phone", d => { S.phone = d; phoneLine(); });
+  es.onerror = () => status(true);
+}
+function status(bad) {
+  const el = document.getElementById("status");
+  el.classList.toggle("on", bad);
+}
+// The page listening is what tells the PC the dashboard is on show: let go
+// while hidden (the phone's screen is off), so nothing is read for it.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { if (es) { es.close(); es = null; } }
+  else { connect(); keepAwake(); }
+});
+let lock = null;
+async function keepAwake() {
+  try { if ("wakeLock" in navigator && !lock) { lock = await navigator.wakeLock.request("screen"); lock.addEventListener("release", () => lock = null); } } catch (_) {}
+}
+function pushHist(d) {
+  const add = (k, v) => { if (v == null) return; hist[k].push(v); if (hist[k].length > 60) hist[k].shift(); };
+  add("cpu", d.cpu); add("ram", d.ram);
+  add("gpu", d.gpus && d.gpus[0] && d.gpus[0].load != null ? d.gpus[0].load : d.gpu);
+  add("down", d.down); add("up", d.up);
+}
+
+// ---------- layout ----------
+function layout() { return EDIT && draft ? draft : (S.layout || { orientation: "landscape", theme: "dark", tiles: [] }); }
+function applyLayout() {
+  const L = layout();
+  document.body.classList.remove("dark", "black", "light");
+  document.body.classList.add(L.theme || "dark");
+  if (EDIT) document.body.classList.add("edit");
+  const grid = document.getElementById("grid"), stage = document.getElementById("stage");
+  grid.className = L.orientation === "portrait" ? "portrait" : "landscape";
+  stage.className = grid.className;
+  grid.textContent = "";
+  tiles.length = 0;
+  for (const t of L.tiles || []) {
+    const gaugeKind = ["cpu", "gpu", "ram"].includes(t.kind) ? " gauge" : "";
+    const el = h("div", { class: "tile " + t.kind + gaugeKind, style: `grid-column: span ${t.w || 1}; grid-row: span ${t.h || 1}` });
+    if ((t.w || 1) === 1 && (t.h || 1) === 1) el.classList.add("small");
+    grid.append(el);
+    tiles.push({ t, el, kind: t.kind });
+  }
+  if (!tiles.length) grid.append(h("div", { class: "tile", style: "grid-column: span 2; grid-row: span 2; justify-content:center; align-items:center" },
+    h("div", { class: "dim" }, EDIT ? "Add tiles on the right" : "Nothing on the dashboard yet: edit it from the widgets panel on the PC")));
+  if (EDIT) drawEditor();
+  setTimeout(fitPages);
+}
+// Pages: the grid scrolls a whole screen at a time (four columns, or four rows).
+function step() {
+  const g = document.getElementById("grid"), cs = getComputedStyle(g);
+  const pad = parseFloat(cs.paddingLeft) || 0, gap = parseFloat(cs.columnGap) || 0;
+  return g.classList.contains("portrait") ? g.clientHeight - 2 * pad + gap : g.clientWidth - 2 * pad + gap;
+}
+function fitPages() {
+  const g = document.getElementById("grid");
+  const port = g.classList.contains("portrait");
+  // Whole pages: the grid gets as many tracks as fill its last page, so it
+  // can scroll a full screen to it.
+  const prop = port ? "gridTemplateRows" : "gridTemplateColumns";
+  g.style.gridTemplateColumns = g.style.gridTemplateRows = "";
+  const cs = getComputedStyle(g), pad = parseFloat(cs.paddingLeft) || 0, gap = parseFloat(cs.columnGap) || 0;
+  const track = ((port ? g.clientHeight : g.clientWidth) - 2 * pad - 3 * gap) / 4;
+  let end = 0;
+  for (const x of tiles) end = Math.max(end, port ? x.el.offsetTop + x.el.offsetHeight : x.el.offsetLeft + x.el.offsetWidth);
+  const used = Math.max(4, Math.round((end - pad + gap) / (track + gap)));
+  if (used > 4) g.style[prop] = `repeat(${Math.ceil(used / 4) * 4}, ${track}px)`;
+  pages();
+}
+function pages() {
+  const g = document.getElementById("grid"), dots = document.getElementById("dots");
+  const port = g.classList.contains("portrait");
+  const total = port ? g.scrollHeight - g.clientHeight : g.scrollWidth - g.clientWidth;
+  const n = total > 4 ? Math.round(total / step()) + 1 : 1;
+  const at = Math.round((port ? g.scrollTop : g.scrollLeft) / step());
+  dots.textContent = "";
+  if (n > 1) for (let i = 0; i < n; i++) dots.append(h("i", { class: i === at ? "on" : "" }));
+  document.getElementById("pagenote").classList.toggle("on", n > 1);
+}
+{
+  const g = document.getElementById("grid");
+  let t = null;
+  const settle = () => {
+    const port = g.classList.contains("portrait"), s = step();
+    const pos = port ? g.scrollTop : g.scrollLeft, to = Math.round(pos / s) * s;
+    if (Math.abs(to - pos) > 2) g.scrollTo(port ? { top: to, behavior: "smooth" } : { left: to, behavior: "smooth" });
+    pages();
+  };
+  g.addEventListener("scroll", () => { clearTimeout(t); t = setTimeout(settle, 140); }, { passive: true });
+  addEventListener("resize", () => setTimeout(fitPages));
+}
+const FEEDS = { clock: "clock", media: "media", stats: "stats", cpu: "stats", gpu: "stats", ram: "stats", net: "stats", weather: "weather", card: "card", blank: "none" };
+function update(feed, cardId) {
+  for (const x of tiles) {
+    if (FEEDS[x.kind] !== feed) continue;
+    if (feed === "card" && cardId && x.t.card !== cardId) continue;
+    draw(x);
+  }
+}
+function updateAll() { for (const x of tiles) draw(x); }
+function draw(x) {
+  const f = DRAW[x.kind];
+  if (!f) return;
+  const kids = f(x.t, x.el);
+  if (kids) { x.el.textContent = ""; x.el.append(...[].concat(kids).flat().filter(k => k != null && k !== false)); }
+}
+
+// ---------- tiles ----------
+const DRAW = {
+  clock(t, el) {
+    const L = layout(), d = new Date();
+    let hh = d.getHours(), ampm = "";
+    if (!L.clock24) { ampm = hh >= 12 ? "PM" : "AM"; hh = hh % 12 || 12; }
+    const time = `${L.clock24 ? String(hh).padStart(2, "0") : hh}:${String(d.getMinutes()).padStart(2, "0")}`;
+    const date = d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
+    if (el.dataset.k === time + date) return null;
+    el.dataset.k = time + date;
+    return [h("div", { class: "big time" }, time, ampm && h("span", { class: "ampm" }, ampm)), h("div", { class: "date" }, date)];
+  },
+  media(t, el) {
+    const m = S.media || {}, w = t.w || 1, hh = t.h || 1;
+    el.classList.toggle("tall", hh > w);
+    el.classList.toggle("short", hh === 1 && w > 1);
+    if (!m.title) {
+      el.dataset.k = "";
+      return h("div", { class: "none" }, icon("note"), "Nothing playing");
+    }
+    const key = [m.title, m.artist, m.playing, m.art, m.sources, Math.round(m.duration || 0)].join("|");
+    el._m = { pos: m.position || 0, dur: m.duration || 0, at: performance.now(), playing: m.playing };
+    if (el.dataset.k === key) { tickMedia(el); return null; }
+    el.dataset.k = key;
+    const kids = [];
+    if (m.art) kids.push(h("div", { class: "bgart", style: `background-image:url('${m.art}')` }));
+    kids.push(h("div", { class: "shade" }));
+    const art = h("div", { class: "art", style: m.art ? `background-image:url('${m.art}')` : "" }, m.art ? null : icon("note"));
+    const prog = m.duration ? h("div", { class: "prog" }, h("div", { class: "bar" }, h("i")),
+      h("div", { class: "times" }, h("span", { class: "p" }, ""), h("span", {}, fmtTime(m.duration)))) : null;
+    const ctl = h("div", { class: "ctl" },
+      h("button", { onclick: () => post({ do: "media", key: "previous" }), "aria-label": "Previous" }, icon("prev")),
+      h("button", { class: "pp", onclick: () => post({ do: "media", key: "play-pause" }), "aria-label": "Play or pause" }, icon(m.playing ? "pause" : "play")),
+      h("button", { onclick: () => post({ do: "media", key: "next" }), "aria-label": "Next" }, icon("next")));
+    const short = el.classList.contains("short");
+    const info = h("div", { class: "info" }, h("div", { class: "title" }, m.title), h("div", { class: "artist ellip" }, m.artist || ""), short ? prog : null);
+    kids.push(h("div", { class: "body" }, art, info, short ? null : prog, ctl));
+    if (m.sources > 1) kids.push(h("button", { class: "src", onclick: () => post({ do: "media", key: "source" }) }, m.phone ? "Phone" : "Switch"));
+    setTimeout(() => tickMedia(el));
+    return kids;
+  },
+  stats(t, el) {
+    const s = S.stats || {}, g = (s.gpus || [])[0];
+    const rows = [];
+    const row = (k, v, extra, fill, color) => h("div", { class: "stat" },
+      h("div", { class: "k" }, k), h("div", { class: "v" }, v, extra ? h("small", {}, extra) : null),
+      fill != null ? h("div", { class: "meter" }, h("i", { style: `width:${Math.max(0, Math.min(100, fill))}%;background:${color || "var(--accent)"}` })) : null);
+    rows.push(row("CPU", pct(s.cpu), deg(s.cpu_temp), s.cpu, heatColor(s.cpu_temp)));
+    if (g) rows.push(row(g.name || "GPU", pct(g.load), deg(g.temp), g.load, heatColor(g.temp)));
+    else if (s.gpu != null) rows.push(row("GPU", pct(s.gpu), null, s.gpu));
+    rows.push(row("Memory", pct(s.ram), s.ram_total ? `${(s.ram_used || 0).toFixed(1)}/${Math.round(s.ram_total)} GB` : null, s.ram));
+    if ((t.h || 1) > 1 || (t.w || 1) > 1) rows.push(row("Network", `↓ ${speed(s.down)}`, `↑ ${speed(s.up)}`));
+    return [h("div", { class: "label" }, "PC"), h("div", { class: "rows" }, rows)];
+  },
+  cpu(t) {
+    const s = S.stats || {};
+    return gauge("CPU", s.cpu, heatColor(s.cpu_temp), [
+      s.cpu_temp != null ? ["Temperature", deg(s.cpu_temp)] : null,
+    ], hist.cpu, 100);
+  },
+  gpu(t) {
+    const s = S.stats || {}, g = (s.gpus || [])[0] || {};
+    const load = g.load != null ? g.load : s.gpu;
+    return gauge(g.name || "GPU", load, heatColor(g.temp), [
+      g.temp != null ? ["Temperature", deg(g.temp)] : null,
+      g.mem_total ? ["Video memory", `${(g.mem_used || 0).toFixed(1)} / ${Math.round(g.mem_total)} GB`] : null,
+      g.power != null ? ["Power", `${Math.round(g.power)} W`] : null,
+    ], hist.gpu, 100);
+  },
+  ram(t) {
+    const s = S.stats || {};
+    return gauge("Memory", s.ram, "var(--accent)", [
+      s.ram_total ? ["In use", `${(s.ram_used || 0).toFixed(1)} / ${Math.round(s.ram_total)} GB`] : null,
+    ], hist.ram, 100);
+  },
+  net(t) {
+    const s = S.stats || {};
+    return [h("div", { class: "label" }, "Network"),
+      h("div", { class: "grow", style: "display:flex;flex-direction:column;justify-content:center;gap:3cqh" },
+        h("div", { class: "stat" }, h("div", { class: "k" }, "Down"), h("div", { class: "v" }, speed(s.down))),
+        h("div", { class: "stat" }, h("div", { class: "k" }, "Up"), h("div", { class: "v" }, speed(s.up)))),
+      spark(hist.down, "var(--accent)")];
+  },
+  weather(t) {
+    const w = S.weather;
+    if (!w) return [h("div", { class: "label" }, "Weather"), h("div", { class: "dim", style: "margin:auto;text-align:center" }, "Set a location in Cascade's Settings > Widgets to see the weather")];
+    const days = (w.days || []).slice(1, 1 + Math.min(5, (t.w || 1) * 2 + 1));
+    return [h("div", { class: "label" }, w.place || "Weather"),
+      h("div", { class: "now" }, svgClass(weatherIcon(w.code, w.day), "icon"),
+        h("div", {}, h("div", { class: "big temp" }, `${Math.round(w.temp)}°`),
+          h("div", { class: "desc" }, (t.w || 1) > 1 ? `${w.describe || ""} · ${Math.round(w.high)}° / ${Math.round(w.low)}°` : `${Math.round(w.high)}° / ${Math.round(w.low)}°`))),
+      days.length && (t.w || 1) > 1 ? h("div", { class: "days" }, days.map(d => h("div", { class: "day" },
+        DAYS[d.weekday] || "", weatherIcon(d.code, true), h("b", {}, `${Math.round(d.high)}°`), `${Math.round(d.low)}°`))) : null];
+  },
+  card(t) {
+    const id = t.card || "", c = S.cards[id];
+    const meta = (S.list || []).find(x => x.id === id);
+    const name = (c && c.title) || (meta && meta.name) || id;
+    const kids = [h("div", { class: "label" }, h("span", { class: "ellip" }, name), c && c.badge ? h("span", { class: "badge" }, c.badge) : null)];
+    if (!meta && !c) { kids.push(h("div", { class: "empty" }, "This package is off or removed")); return kids; }
+    if (!c) { kids.push(h("div", { class: "empty" }, "Waiting for it…")); return kids; }
+    if (c.value) kids.push(h("div", { class: "big value " + toneClass(c.tone) }, c.value, c.delta ? h("span", { class: "delta " + toneClass(c.tone) }, c.delta) : null));
+    if (c.sub) kids.push(h("div", { class: "sub ellip" }, c.sub));
+    if (c.spark && c.spark.length > 1) kids.push(spark(c.spark, "var(--accent)"));
+    if (c.error) kids.push(h("div", { class: "err" }, c.error));
+    if (c.rows && c.rows.length) {
+      kids.push(h("div", { class: "list" }, c.rows.map(r => h("div", {
+        class: "crow" + (r.action ? " act" : ""),
+        onclick: r.action ? () => post({ do: "press", card: id, action: r.action }) : null,
+      }, h("div", { class: "t" }, h("div", {}, r.text || ""), r.sub ? h("div", { class: "s" }, r.sub) : null),
+        r.value ? h("div", { class: "rv " + toneClass(r.tone) }, r.value) : null))));
+    } else if (!c.value && !c.error) kids.push(h("div", { class: "empty" }, c.empty || "Nothing here"));
+    return kids;
+  },
+  blank() { return []; },
+};
+function gauge(name, value, color, kv, series, max) {
+  return [h("div", { class: "label" }, name),
+    h("div", { class: "wrap" },
+      h("div", { class: "ring" }, ring(value, color), h("div", { class: "n" }, pct(value))),
+      h("div", { class: "side" }, kv.filter(Boolean).map(([k, v]) => h("div", { class: "kv" }, k, h("b", {}, v))))),
+    spark(series, color, max)];
+}
+function tickMedia(el) {
+  const m = el._m;
+  if (!m) return;
+  const pos = Math.min(m.dur || Infinity, m.pos + (m.playing ? (performance.now() - m.at) / 1000 : 0));
+  const bar = el.querySelector(".bar i"), p = el.querySelector(".times .p");
+  if (bar && m.dur) bar.style.width = `${(pos / m.dur * 100).toFixed(2)}%`;
+  if (p) p.textContent = fmtTime(pos);
+}
+setInterval(() => {
+  for (const x of tiles) {
+    if (x.kind === "clock") draw(x);
+    if (x.kind === "media") tickMedia(x.el);
+  }
+}, 1000);
+
+// ---------- full screen ----------
+const hint = document.getElementById("hint");
+if (EDIT || window.matchMedia("(display-mode: fullscreen)").matches) hint.remove();
+else setTimeout(() => hint.style.opacity = "0", 6000);
+document.addEventListener("click", () => {
+  if (EDIT || document.fullscreenElement) return;
+  const el = document.documentElement;
+  if (el.requestFullscreen) el.requestFullscreen({ navigationUI: "hide" }).then(() => {
+    const o = layout().orientation === "portrait" ? "portrait" : "landscape";
+    if (screen.orientation && screen.orientation.lock) screen.orientation.lock(o).catch(() => {});
+  }).catch(() => {});
+  hint.remove();
+  keepAwake();
+}, { capture: true });
+
+// ---------- edit mode ----------
+let dirty = false;
+const NAMES = { clock: "Clock", media: "Now playing", stats: "PC stats", cpu: "CPU", gpu: "GPU", ram: "Memory", net: "Network", weather: "Weather", blank: "Empty space" };
+function tileName(t) {
+  if (t.kind !== "card") return [NAMES[t.kind] || t.kind, null];
+  const m = (S.list || []).find(x => x.id === t.card);
+  return m ? [m.name, m.package] : [t.card, "Package off or removed"];
+}
+function phoneLine() {
+  if (!EDIT) return;
+  const p = S.phone || {}, el = document.getElementById("phoneline");
+  el.classList.toggle("bad", !p.connected);
+  el.textContent = p.connected
+    ? `${p.name || "Phone"} · ${p.screen === true ? "screen on" : p.screen === false ? "screen off" : "connected"}`
+    : (p.problem || "No phone connected");
+}
+function fillAdd() {
+  const sel = document.getElementById("addkind");
+  sel.textContent = "";
+  const g1 = h("optgroup", { label: "Cascade" });
+  for (const [k, v] of Object.entries(NAMES)) g1.append(h("option", { value: k }, v));
+  sel.append(g1);
+  if ((S.list || []).length) {
+    const g2 = h("optgroup", { label: "From packages" });
+    for (const c of S.list) g2.append(h("option", { value: "card:" + c.id }, `${c.name} (${c.package})`));
+    sel.append(g2);
+  }
+}
+function sizeSel(t, k) {
+  const max = 4;
+  const s = h("select", { title: k === "w" ? "Width" : "Height", onchange: e => { t[k] = +e.target.value; changed(); } });
+  for (let i = 1; i <= max; i++) s.append(h("option", { value: i, selected: (t[k] || 1) === i ? "" : null }, `${i}${k === "w" ? " wide" : " tall"}`));
+  return s;
+}
+function drawEditor() {
+  const L = draft;
+  if (!L) return;
+  document.getElementById("orientation").value = L.orientation;
+  document.getElementById("theme").value = L.theme;
+  document.getElementById("clock24").checked = !!L.clock24;
+  const box = document.getElementById("tiles");
+  box.textContent = "";
+  L.tiles.forEach((t, i) => {
+    const [n, sub] = tileName(t);
+    box.append(h("div", { class: "trow" },
+      h("div", { class: "n" }, n, sub ? h("small", {}, sub) : null),
+      sizeSel(t, "w"), sizeSel(t, "h"),
+      h("button", { class: "ib", title: "Earlier", onclick: () => { if (i > 0) { [L.tiles[i - 1], L.tiles[i]] = [L.tiles[i], L.tiles[i - 1]]; changed(); } } }, svg("0 0 24 24", '<path d="M12 6l-6 7h12z" fill="currentColor"/>')),
+      h("button", { class: "ib", title: "Later", onclick: () => { if (i < L.tiles.length - 1) { [L.tiles[i + 1], L.tiles[i]] = [L.tiles[i], L.tiles[i + 1]]; changed(); } } }, svg("0 0 24 24", '<path d="M12 18l-6-7h12z" fill="currentColor"/>')),
+      h("button", { class: "ib", title: "Remove", onclick: () => { L.tiles.splice(i, 1); changed(); } }, svg("0 0 24 24", ICONS.x))));
+  });
+}
+function changed() { dirty = true; applyLayout(); updateAll(); }
+if (EDIT) {
+  document.body.classList.add("edit");
+  const startDraft = () => { if (!draft) draft = JSON.parse(JSON.stringify(S.layout || { orientation: "landscape", theme: "dark", tiles: [] })); };
+  const wait = setInterval(() => { if (S.layout) { clearInterval(wait); startDraft(); fillAdd(); applyLayout(); updateAll(); phoneLine(); } }, 100);
+  document.getElementById("orientation").onchange = e => { draft.orientation = e.target.value; changed(); };
+  document.getElementById("theme").onchange = e => { draft.theme = e.target.value; changed(); };
+  document.getElementById("clock24").onchange = e => { draft.clock24 = e.target.checked; changed(); };
+  document.getElementById("add").onclick = () => {
+    const v = document.getElementById("addkind").value;
+    if (!v) return;
+    const t = v.startsWith("card:") ? { kind: "card", card: v.slice(5), w: 1, h: 2 } : { kind: v, w: v === "media" || v === "clock" ? 2 : 1, h: v === "media" ? 2 : 1 };
+    draft.tiles.push(t);
+    changed();
+  };
+  document.getElementById("save").onclick = async () => {
+    await post({ do: "layout", layout: draft });
+    dirty = false;
+    const s = document.getElementById("saved");
+    s.style.opacity = "1"; setTimeout(() => s.style.opacity = "0", 1500);
+  };
+  for (const b of document.querySelectorAll("[data-do]")) b.onclick = () => {
+    const d = b.dataset.do;
+    post(d === "open" ? { do: "open" } : { do: "screen", on: d === "on" });
+  };
+}
+connect();
+keepAwake();
+</script>
+</body>
+</html>
