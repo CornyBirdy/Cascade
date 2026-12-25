@@ -22,6 +22,8 @@ mod clipboard;
 mod clipimport;
 mod clipexport;
 mod clips;
+mod clockdata;
+mod clockhost;
 mod config;
 mod deskicons;
 mod deskosd;
@@ -123,6 +125,7 @@ mod wifi;
 mod winset;
 mod wobble;
 mod worldclock;
+mod worldmap;
 
 /// Messages worker threads post to the main (notch) window.
 pub mod msg {
@@ -237,6 +240,9 @@ pub mod msg {
     pub const PACKAGES: u32 = WM_APP + 61;
     /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
     pub const PACKAGE_SAID: u32 = WM_APP + 62;
+    /// Clock (another process) changed clock.json, or wants the focus timer
+    /// played, reset or skipped (wParam: one of `clockdata::POKE_*`).
+    pub const CLOCK: u32 = WM_APP + 70;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 

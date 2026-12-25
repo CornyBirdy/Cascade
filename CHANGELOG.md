@@ -4,6 +4,22 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-25
+
+**Changed**
+- **A new Clock** (untested on Windows): the Clock app is rebuilt, with a new look and a lot more in it.
+  - **Alarms and timers work with Clock closed.** They now live in Cascade itself, so an alarm rings and a timer goes off whether Clock is open or not, and closing Clock no longer loses running timers or the stopwatch (it keeps counting). When one goes off, the **notch pops up** with its name and **Snooze** and **Dismiss** (over a fullscreen game too, and with the notch turned off), plays a real Windows alarm sound on a loop and stops by itself after **Ring for** (10 minutes unless you change it). Missed ones become a notification. During **Quiet hours** they still ring unless you turn **Ring in quiet hours** off, then they wait as a notification instead.
+  - **Wakes the PC for an alarm**: an alarm can bring the PC out of sleep (**Wake the PC** in Clock's settings), and the PC stays awake while it rings.
+  - **12 or 24-hour time**: Clock follows Windows' time format, or pick 12 or 24-hour in Clock's settings. Times are typed in or scrolled with the wheel, with AM/PM when it's 12-hour.
+  - **Alarms** have names, repeat days (or once only, which turns itself off after ringing), their own snooze length and sound, say **Rings in 7 h 20 min**, and the next alarm shows at the top of the page and in the notch for its last hour.
+  - **Timers** have names, hours, can be edited, get **+1 min**, and quick ones (1, 3, 5, 10, 15, 30 minutes) start with one click. Past zero they keep counting in red ("−0:42") until dismissed (**Count past zero** in settings). A running timer shows in the notch with how much is left, and the widgets panel's timer card is now Clock's own timer, so both show the same one.
+  - **Stopwatch**: laps with the best and worst marked, **Copy laps**, and keys: Space starts and stops, L laps, R resets.
+  - **World clock**: places use Windows' own time zones, so summer time is always right. Search any city or time zone to add it, move places up or down, see where it's day or night on a map, and drag **Compare** to see what time it'll be everywhere (in 15-minute steps, up to 12 hours either way). Clocks can be digital or analog.
+  - **Focus** page: Cascade's focus timer (the same one as the notch and panel) with start, reset and skip, a daily goal, a streak and the last 7 days.
+  - **Keep a timer, the stopwatch or Focus on top**: a small window that stays over everything and can be dragged anywhere, or **full screen** (F11; Esc leaves).
+  - **Start search**: type "timer 10 min", "10 minute timer", "alarm 7am" or "alarm 18:30" in Start and press Enter to start a timer or set a one-off alarm.
+  - **The look**: a side rail with the pages, pages that scroll, cards that animate in, sheets for adding and editing instead of boxes on the page, and Windows' icons throughout.
+
 ## 2026-12-23
 
 **Added**

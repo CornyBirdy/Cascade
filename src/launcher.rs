@@ -735,6 +735,8 @@ pub enum Action {
     Launch(String),
     /// Put this text on the clipboard (a sum's answer).
     Copy(String),
+    /// Start a timer or set an alarm ("timer 10 min" typed in search).
+    Clock(crate::clockdata::Ask),
     Settings,
     Power(Power),
     Close,
@@ -1794,6 +1796,7 @@ impl Launcher {
     fn answer_action(&self, j: usize) -> Option<Action> {
         Some(match &self.answers.get(j)?.run {
             smart::Run::Copy(text) => Action::Copy(text.clone()),
+            smart::Run::Clock(ask) => Action::Clock(ask.clone()),
             smart::Run::Open(target) => Action::Launch(target.clone()),
             smart::Run::Tool(_) => return None,
             smart::Run::Power(p) => Action::Power(match *p {
@@ -3307,6 +3310,12 @@ fn answer_glyph(p: &Painter, kind: smart::Kind, cx: f32, cy: f32, c: Color) {
         }
         smart::Kind::Setting | smart::Kind::Tool => {
             draw_glyph(p, Glyph::Gear, cx, cy, c);
+        }
+        smart::Kind::Clock => {
+            // A clock face at ten past ten.
+            p.stroke_circle(cx, cy, 9.0, c, 1.4);
+            p.line(cx, cy, cx - 3.5, cy - 4.5, c, 1.6);
+            p.line(cx, cy, cx + 5.0, cy - 2.5, c, 1.4);
         }
         smart::Kind::Web => {
             // A globe.
