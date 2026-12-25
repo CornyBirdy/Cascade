@@ -21,7 +21,7 @@
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 
 use super::deskdash::{self, Tile};
-use super::{tile_glyph, tile_icon, tree, Change, Hit, Settings};
+use super::{tile_glyph, tile_icon, tree, wbpreview, Change, Hit, Settings};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme;
 use crate::widgets::grid;
@@ -387,12 +387,18 @@ const DASH_PAD: f32 = 5.0;
 const DASH_GAP: f32 = 4.0;
 /// The line under the phone (its name, Edit sizes).
 const CAPTION_H: f32 = 24.0;
-/// The bank: its title, a tile, the gap between tiles, a group's name and
-/// the line under the tiles saying what's pointed at.
+/// The bank: its title, a tile (a picture of the widget over its name),
+/// the gap between tiles, a group's name and the line under the tiles
+/// saying what's pointed at. A widget being carried shrinks to a pill
+/// `TILE_W` x `TILE_H`, small enough to drop on the taskbar's picture.
 const BANK_HEAD: f32 = 30.0;
+const BANK_W: f32 = 150.0;
+const BANK_H: f32 = 92.0;
+/// The name line at the bottom of a bank tile.
+const BANK_NAME_H: f32 = 28.0;
 pub const TILE_W: f32 = 124.0;
 pub const TILE_H: f32 = 32.0;
-const TILE_GAP: f32 = 6.0;
+const TILE_GAP: f32 = 8.0;
 const GROUP_H: f32 = 24.0;
 const HINT_H: f32 = 30.0;
 
@@ -641,7 +647,7 @@ pub fn layout(
 
     // The bank, wrapping; packages' widgets after Cascade's, under their own name.
     l.bank_top = bottom + 16.0;
-    let per = (((w + TILE_GAP) / (TILE_W + TILE_GAP)).floor() as usize).max(1);
+    let per = (((w + TILE_GAP) / (BANK_W + TILE_GAP)).floor() as usize).max(1);
     let mut ty = l.bank_top + BANK_HEAD;
     let mut col = 0;
     let mut in_packages = false;
@@ -649,7 +655,7 @@ pub fn layout(
         if b.package && !in_packages {
             in_packages = true;
             if col > 0 {
-                ty += TILE_H + TILE_GAP;
+                ty += BANK_H + TILE_GAP;
                 col = 0;
             }
             l.packages_at = Some(ty);
@@ -657,12 +663,12 @@ pub fn layout(
         }
         if col == per {
             col = 0;
-            ty += TILE_H + TILE_GAP;
+            ty += BANK_H + TILE_GAP;
         }
-        l.bank.push((k, (x + col as f32 * (TILE_W + TILE_GAP), ty, TILE_W, TILE_H)));
+        l.bank.push((k, (x + col as f32 * (BANK_W + TILE_GAP), ty, BANK_W, BANK_H)));
         col += 1;
     }
-    let end = if l.bank.is_empty() { ty } else { ty + TILE_H };
+    let end = if l.bank.is_empty() { ty } else { ty + BANK_H };
     l.hint = (x, end + 4.0, w, HINT_H);
     l.h = l.hint.1 + l.hint.3 - y;
     l
@@ -805,7 +811,8 @@ impl Settings {
                     bank: k,
                     start: at,
                     at,
-                    grab: (at.0 - r.0, at.1 - r.1),
+                    // Held by where it was picked up, scaled to the pill it shrinks to.
+                    grab: (((at.0 - r.0) / r.2.max(1.0)) * TILE_W, ((at.1 - r.1) / r.3.max(1.0)) * TILE_H),
                     moved: false,
                 });
                 None
@@ -1148,10 +1155,23 @@ impl Settings {
             let hot = hovered(WPart::Bank(k));
             let held = drag.is_some_and(|d| d.bank == k);
             let lit = homes != 0 && !held;
-            p.rrect(r.0, r.1, r.2, r.3, TILE_H / 2.0, Color::white(if hot { 0.12 } else { 0.06 }));
+            p.rrect(r.0, r.1, r.2, r.3, 10.0, Color::white(if hot { 0.12 } else { 0.06 }));
             let a = if lit { 0.45 } else { 1.0 };
-            icon(p, &b.id, r.0 + 17.0, r.1 + TILE_H / 2.0, Color::white(0.9 * a));
-            p.text(&b.label, &f.small, r.0 + 32.0, r.1, r.2 - 32.0 - 30.0, TILE_H, Align::Left, Color::white(0.86 * a));
+            // What it looks like, over its name.
+            let pic = (r.0 + 6.0, r.1 + 6.0, r.2 - 12.0, r.3 - 6.0 - BANK_NAME_H);
+            wbpreview::draw(p, f, &b.id, b.glyph, pic, a, accent);
+            let ny = r.1 + r.3 - BANK_NAME_H;
+            icon(p, &b.id, r.0 + 16.0, ny + BANK_NAME_H / 2.0, Color::white(0.9 * a));
+            p.text(
+                &b.label,
+                &f.small,
+                r.0 + 30.0,
+                ny,
+                r.2 - 30.0 - 30.0,
+                BANK_NAME_H,
+                Align::Left,
+                Color::white(0.86 * a),
+            );
             // Where it can go, as dots: filled where it is, rings where it could be.
             let mut dx = r.0 + r.2 - 12.0;
             let on = placed.homes_of(&b.id);
@@ -1159,7 +1179,7 @@ impl Settings {
                 if b.homes & home == 0 {
                     continue;
                 }
-                let cy = r.1 + TILE_H / 2.0;
+                let cy = ny + BANK_NAME_H / 2.0;
                 if on & home != 0 {
                     p.circle(dx, cy, 3.0, accent.alpha(a));
                 } else {

@@ -35,6 +35,7 @@ mod board;
 mod changelog;
 mod deskdash;
 mod packages;
+mod wbpreview;
 mod widgetboard;
 mod winrows;
 
@@ -1079,6 +1080,27 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             );
             p.line(cx - 2.5, cy, cx + 2.5, cy, c, 1.1);
             p.line(cx - 2.5, cy + 3.0, cx + 2.5, cy + 3.0, c, 1.1);
+        }
+        "clock" => {
+            // A clock face.
+            p.stroke_circle(cx, cy, 7.0, c, 1.3);
+            p.line(cx, cy, cx, cy - 4.5, c, 1.3);
+            p.line(cx, cy, cx + 3.5, cy + 1.5, c, 1.3);
+        }
+        "blank" => {
+            // An empty, dashed square.
+            for (x0, y0, x1, y1) in [
+                (-7.0, -7.0, -2.0, -7.0),
+                (2.0, -7.0, 7.0, -7.0),
+                (7.0, -7.0, 7.0, -2.0),
+                (7.0, 2.0, 7.0, 7.0),
+                (7.0, 7.0, 2.0, 7.0),
+                (-2.0, 7.0, -7.0, 7.0),
+                (-7.0, 7.0, -7.0, 2.0),
+                (-7.0, -2.0, -7.0, -7.0),
+            ] {
+                p.line(cx + x0, cy + y0, cx + x1, cy + y1, c, 1.2);
+            }
         }
         "notes" => {
             // A ticked box and a line.
