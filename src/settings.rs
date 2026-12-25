@@ -5434,16 +5434,15 @@ impl Settings {
                 let ty = cy + ch / 2.0;
                 let held = self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
                 if r.key == "ducker_threshold" {
-                    // Discord's input sensitivity: the trigger app's level now
-                    // runs along the slider's own track, on the same scale.
+                    // The trigger app's level now runs along the slider's
+                    // own track, on the same scale.
                     let level = self.duck_db.map_or(0.0, |db| (db - min) / (max - min));
-                    p.level_track(cx, ty, cwid, t, level, 1.0);
-                    p.level_knob(cx + cwid * t, ty, 8.0, held, 1.0);
+                    p.level_track(cx, ty, cwid, t, level, theme::accent(), 1.0);
                 } else {
                     p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
                     p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
-                    p.circle(cx + cwid * t, ty, 7.5 + 1.5 * held, Color::white(1.0));
                 }
+                p.circle(cx + cwid * t, ty, 7.5 + 1.5 * held, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
             Ctl::Text { .. } => {

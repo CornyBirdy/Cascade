@@ -9147,9 +9147,10 @@ impl App {
                     let (x0, x1) = (ox + MIX_SLIDER_X, ox + tw - 60.0);
                     let level = a.level.clamp(0.0, 1.0);
                     let fade = alpha * if a.muted { 0.35 } else { 1.0 };
-                    p.level_track(x0, cy, x1 - x0, level, a.heard, fade);
-                    let held = if hovered || self.dragging == Some(hot) { 1.0 } else { 0.0 };
-                    p.level_knob(x0 + (x1 - x0) * level, cy, 6.0, held, alpha);
+                    // In the colour of the volume and brightness sliders above.
+                    p.level_track(x0, cy, x1 - x0, level, a.heard, Color::white(0.95), fade);
+                    let grow = if hovered || self.dragging == Some(hot) { 2.0 } else { 0.0 };
+                    p.circle(x0 + (x1 - x0) * level, cy, 6.0 + grow, Color::white(alpha));
                     let pct = format!("{}", (a.level * 100.0).round() as i32);
                     p.text(&pct, &fonts.small, ox + tw - 54.0, y, 36.0, h, Align::Right, dim);
                 }

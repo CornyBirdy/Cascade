@@ -62,6 +62,7 @@ Settings > Cascade > What's new shows the latest.
   - **Privacy**: Search permissions (search history, your Microsoft and work accounts), voice activation, call history and generative AI permissions; **Choose where to get apps**; **Open Game Bar with a controller**; **Enhance video automatically**; **Fonts**.
 
 **Changed**
+- **Sound meters in Cascade's own colours** (untested on Windows): the meters in the volume mixer and on the Auto ducker's slider are no longer Discord's amber and green. The mixer is white like the volume and brightness sliders above it, the ducker slider uses your accent colour, and the blue ring on the handle is gone. The live level still runs along the track as a darker shade.
 - **Clips' Sound button is one simple list** (untested on Windows): in **Edit**, **Sound** drops down a tick for each app's track (Game, Microphone, Discord...). Tick as many as you like; the list stays open until you click away. What's ticked is what plays with the video, and what **Save as new clip**, **Cut this clip** and **Share**'s export take, so you get what you heard. No separate Listen to and Mix lists any more.
   - It works on the **Timeline** tab too: the background timeline now records each app as its own track (from now on; older timeline minutes only have the Mix). A part saved or exported from the timeline gets one track made from the apps ticked.
 - **Skip 5 seconds** buttons either side of play in the Clips viewer (as the arrow keys do).
