@@ -89,16 +89,16 @@ const BUILT_IN: &[(&str, &str, u8)] = &[
     ("gpu", "GPU", TASKBAR | DASH),
     ("net", "Network", TASKBAR | DASH),
     ("clock", "Clock", DASH),
-    ("notifications", "Notifications", PANEL),
-    ("calendar", "Calendar", PANEL),
-    ("focus", "Focus", PANEL),
-    ("timer", "Timer", PANEL),
-    ("clocks", "World clocks", PANEL),
-    ("clipboard", "Clipboard", PANEL),
-    ("phone", "Phone", PANEL),
-    ("storage", "Storage", PANEL),
-    ("recycle", "Recycle Bin", PANEL),
-    ("files", "Recent files", PANEL),
+    ("notifications", "Notifications", PANEL | DASH),
+    ("calendar", "Calendar", PANEL | DASH),
+    ("focus", "Focus", PANEL | DASH),
+    ("timer", "Timer", PANEL | DASH),
+    ("clocks", "World clocks", PANEL | DASH),
+    ("clipboard", "Clipboard", PANEL | DASH),
+    ("phone", "Phone", PANEL | DASH),
+    ("storage", "Storage", PANEL | DASH),
+    ("recycle", "Recycle Bin", PANEL | DASH),
+    ("files", "Recent files", PANEL | DASH),
     ("desktops", "Desktops", TASKBAR),
     ("lang", "Language", TASKBAR),
     ("widgets", "Widgets button", TASKBAR),
@@ -136,10 +136,12 @@ pub struct Slot {
     pub id: String,
     pub w: u8,
     pub h: u8,
+    /// What else the dashboard keeps on its tile (see `deskdash::Tile`).
+    pub extra: Option<serde_json::Value>,
 }
 
 fn slot(id: &str, (w, h): (u8, u8)) -> Slot {
-    Slot { id: id.into(), w, h }
+    Slot { id: id.into(), w, h, extra: None }
 }
 
 /// What's placed where.
@@ -243,7 +245,7 @@ impl Placed {
         for (at, t) in dash.into_iter().flatten().enumerate() {
             if known(&t.id, DASH) {
                 if t.id == "blank" || !p.has(Dest::Dash, &t.id) {
-                    p.lists[Dest::Dash.n()].push(slot(&t.id, (t.w, t.h)));
+                    p.lists[Dest::Dash.n()].push(Slot { id: t.id, w: t.w, h: t.h, extra: t.extra });
                 }
             } else {
                 p.kept_dash.push((at, t));
@@ -340,8 +342,11 @@ impl Placed {
 
     /// The dashboard's tiles for what's placed, those kept put back.
     pub fn dash_tiles(&self) -> Vec<Tile> {
-        let mut out: Vec<Tile> =
-            self.list(Dest::Dash).iter().map(|s| Tile { id: s.id.clone(), w: s.w, h: s.h }).collect();
+        let mut out: Vec<Tile> = self
+            .list(Dest::Dash)
+            .iter()
+            .map(|s| Tile { id: s.id.clone(), w: s.w, h: s.h, extra: s.extra.clone() })
+            .collect();
         for (at, t) in &self.kept_dash {
             out.insert((*at).min(out.len()), t.clone());
         }
@@ -861,14 +866,19 @@ impl Settings {
             return (if d.from.is_some() { base } else { placed.clone() }, None);
         };
         let k = l.insert_at(dest, d.at.0, d.at.1);
-        let size = match (&held, dest, d.from) {
-            // Moved within the panel or the dashboard: it keeps its size.
-            (Some(s), _, Some((f, _))) if f == dest => (s.w, s.h),
-            (_, Dest::Panel, _) => crate::widgets::board_cells(panel_name(&w.id), &get("widgets_style")),
-            (_, Dest::Dash, _) => deskdash::first_size(&w.id),
-            _ => (1, 1),
+        let moved = match (held, d.from) {
+            // Moved within the panel or the dashboard: it keeps its size (and its own settings).
+            (Some(s), Some((f, _))) if f == dest => s,
+            _ => {
+                let size = match dest {
+                    Dest::Panel => crate::widgets::board_cells(panel_name(&w.id), &get("widgets_style")),
+                    Dest::Dash => deskdash::first_size(&w.id),
+                    _ => (1, 1),
+                };
+                slot(&w.id, size)
+            }
         };
-        let (now, k) = base.with(dest, k, slot(&w.id, size));
+        let (now, k) = base.with(dest, k, moved);
         (now, Some((dest, k)))
     }
 
@@ -1283,10 +1293,10 @@ mod tests {
             ("widgets_notifications", "true"),
         ]);
         let dash = vec![
-            Tile { id: "music".into(), w: 2, h: 2 },
-            Tile { id: "off.card".into(), w: 2, h: 1 },
-            Tile { id: "blank".into(), w: 1, h: 1 },
-            Tile { id: "blank".into(), w: 1, h: 1 },
+            Tile { id: "music".into(), w: 2, h: 2, extra: None },
+            Tile { id: "off.card".into(), w: 2, h: 1, extra: None },
+            Tile { id: "blank".into(), w: 1, h: 1, extra: None },
+            Tile { id: "blank".into(), w: 1, h: 1, extra: None },
         ];
         let p = Placed::read(&g, &b, Some(dash), &|_| (2, 2));
         // Other spellings, and a repeat across the taskbar's sides, dropped.
@@ -1350,7 +1360,7 @@ mod tests {
 
     #[test]
     fn dashboards_pack_like_their_page() {
-        let t = |w, h| Slot { id: "x".into(), w, h };
+        let t = |w, h| slot("x", (w, h));
         // Landscape: down two rows, then across.
         let (at, cols, rows) = dash_pack(&[t(2, 2), t(2, 1), t(1, 1), t(1, 1), t(1, 1)], false);
         assert_eq!(at, vec![(0, 0), (2, 0), (2, 1), (3, 1), (4, 0)]);
