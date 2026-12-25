@@ -66,6 +66,9 @@ pub enum Then {
     Media(MediaKey),
     /// A line to another package (a press on its card).
     Tell(String, String),
+    /// A press on one of Cascade's own cards (see `builtin`): its name and
+    /// the row's action.
+    Builtin(String, String),
 }
 
 /// One line of a host package's output.
@@ -156,6 +159,9 @@ pub struct Hosts {
     media: String,
     art: Option<(String, String)>,
     weather: Option<String>,
+    /// Cascade's own cards as last sent (see `builtin`), by name: their
+    /// JSON (to send only changes) and the card (for a press's check).
+    builtins: std::collections::HashMap<String, (String, super::cards::Card)>,
 }
 
 impl Hosts {
@@ -334,7 +340,11 @@ impl Hosts {
                 let new: Vec<String> = list.iter().filter(|c| !r.watch.contains(c)).cloned().collect();
                 for c in &new {
                     if let Some((p, w)) = c.split_once('.') {
-                        if let Some(card) = store.get(&(p.to_string(), w.to_string())) {
+                        if p == super::builtin::ID {
+                            if let Some((json, _)) = self.builtins.get(w) {
+                                r.say(&format!("card-of {c}\t{json}"));
+                            }
+                        } else if let Some(card) = store.get(&(p.to_string(), w.to_string())) {
                             if let Ok(json) = serde_json::to_string(card) {
                                 r.say(&format!("card-of {c}\t{json}"));
                             }
@@ -344,6 +354,10 @@ impl Hosts {
                 r.watch = list;
                 self.retell();
                 Then::Nothing
+            }
+            Ask::Press(p, w, action) if p == super::builtin::ID => {
+                let offered = self.builtins.get(&w).is_some_and(|(_, c)| c.rows.iter().any(|r| r.action == action));
+                if offered { Then::Builtin(w, action) } else { Then::Nothing }
             }
             Ask::Press(p, w, action) => {
                 let offered = store
@@ -370,6 +384,36 @@ impl Hosts {
                 r.say(&line);
             }
         }
+    }
+
+    /// Which of Cascade's own cards (`builtin::NAMES`) a package showing
+    /// now watches: only those are made and sent.
+    pub fn builtins_wanted(&self) -> Vec<&'static str> {
+        let prefix = format!("{}.", super::builtin::ID);
+        super::builtin::NAMES
+            .iter()
+            .copied()
+            .filter(|n| {
+                self.running.iter().any(|r| {
+                    r.showing && r.has(share::CARDS) && r.watch.iter().any(|w| w.strip_prefix(&prefix) == Some(n))
+                })
+            })
+            .collect()
+    }
+
+    /// One of Cascade's own cards as it is now: sent to the packages
+    /// watching it if it changed.
+    pub fn builtin(&mut self, name: &str, card: super::cards::Card) {
+        let json = serde_json::to_string(&card).unwrap_or_default();
+        if json.is_empty() || self.builtins.get(name).is_some_and(|(j, _)| *j == json) {
+            return;
+        }
+        let key = format!("{}.{name}", super::builtin::ID);
+        let line = format!("card-of {key}\t{json}");
+        for r in self.running.iter_mut().filter(|r| r.has(share::CARDS) && r.watch.contains(&key)) {
+            r.say(&line);
+        }
+        self.builtins.insert(name.to_string(), (json, card));
     }
 
     /// What's playing changed.
