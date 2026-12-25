@@ -87,6 +87,11 @@ Settings > Cascade > What's new shows the latest.
 **Fixed**
 - **A file's right-click menu comes up straight away** (untested on Windows): in Files and on the desktop, right-clicking a file took about a second before the menu showed. Before showing anything, Cascade asked Windows to fill every submenu the menu has (Send to, Open with, Give access to, Include in library, and every submenu other programs add, like 7-Zip's or PowerToys'), even the ones tucked under **More options** that you almost never open. Now, as in Explorer, a submenu is only filled when you open it, so the menu itself shows as soon as it's read. A new Files window also loads the shell's menu add-ons quietly in the background just after it opens, so its first right-click doesn't wait for them, and menus no longer set up their drawing from scratch every time. How long each menu took is noted in `cascade.log` ("menu for 1 item(s) ready in N ms"), along with any submenu that takes a while to fill, so a slow add-on can be found.
 
+**Fixed**
+- **Tray icons of apps that have quit go straight away** (untested on Windows): an app that closed without taking its icon away (Discord was one: still in the hidden icons with nothing left in Task Manager) kept a dead icon until something else made the taskbar look again, and sometimes for good. Cascade now waits on the process behind each icon, so the moment an app ends, its icons go. A dead icon you click is cleared instead of doing nothing, an app that restarts and re-adds its icon gets its clicks again, and the hidden-icons flyout redraws when icons come and go while it's open (it used to keep showing the old list, or the wrong icons). Each icon dropped this way is noted in `cascade.log`.
+- **The hidden-icons flyout stays open under an icon's menu** (untested on Windows): clicking an icon in the flyout (left or right) let its app open its menu, which took the focus and closed the flyout behind it. It now stays put while the menu is up and closes on your next click outside it (picking from the menu counts), or when an app window comes to the front, as in Windows.
+- **Tray icons update without waiting on Explorer**: Cascade passes every tray message on to Explorer's own tray too, and used to wait for Explorer's answer before showing the change itself. Its own copy now goes first.
+
 ## 2026-12-23
 
 **Added**

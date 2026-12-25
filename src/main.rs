@@ -240,6 +240,8 @@ pub mod msg {
     /// A touchpad gesture asks for something of Cascade's (wParam: one of
     /// `gestures::ask`; lParam 1 for right or up).
     pub const GESTURE: u32 = WM_APP + 63;
+    /// A process with tray icons ended (wParam: its id): drop its icons.
+    pub const TRAY_GONE: u32 = WM_APP + 64;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
