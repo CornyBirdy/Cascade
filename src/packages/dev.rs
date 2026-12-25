@@ -38,10 +38,6 @@ pub const RELOAD: usize = 3;
 /// A build this new may still be being written: wait before copying it.
 const SETTLE: Duration = Duration::from_millis(1500);
 
-pub fn on() -> bool {
-    State::load().dev_mode
-}
-
 /// Turns Developer mode on or off (off: the links stay, but count for nothing).
 pub fn set_on(on: bool) {
     let mut s = State::load();
