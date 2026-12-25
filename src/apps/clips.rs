@@ -54,7 +54,10 @@ const WELL: f32 = 44.0;
 const SIDE: f32 = 24.0;
 const WELL_GAP: f32 = 8.0;
 /// The volume slider inside the playback well: where it starts and how long.
-const VOL_X: f32 = SIDE + 4.0 + 36.0 + 8.0 + 32.0 + 2.0;
+const VOL_X: f32 = SIDE + 4.0 + SKIP_W + 2.0 + 36.0 + 2.0 + SKIP_W + 8.0 + 32.0 + 2.0;
+/// The skip back and forward buttons either side of play: how wide, and how far they go.
+const SKIP_W: f32 = 32.0;
+const SKIP_SECS: f64 = 5.0;
 const VOL_W: f32 = 96.0;
 /// The playback speeds on offer (1x is the clip as it was).
 const SPEEDS: [f32; 5] = [0.25, 0.5, 1.0, 1.5, 2.0];
@@ -96,6 +99,9 @@ const SHOW: u32 = 13;
 const DELETE: u32 = 14;
 const WHOLE: u32 = 15;
 const SETTINGS: u32 = 16;
+/// Skip back and forward (`SKIP_SECS`), either side of play.
+const SKIP_BACK: u32 = 17;
+const SKIP_FWD: u32 = 18;
 const TAB_CLIPS: u32 = 20;
 const TAB_TIMELINE: u32 = 21;
 /// Into editing, and back to watching.
@@ -105,7 +111,7 @@ const DONE: u32 = 25;
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
 const SPEED: u32 = 33;
-/// Editing's Sound button: its menu picks the track heard and the tracks kept.
+/// Editing's Sound button: its drop-down ticks the tracks played (and saved).
 const SOUND: u32 = 99;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
@@ -434,19 +440,20 @@ struct Clips {
     resume: bool,
     /// Game clips' settings, open over the gallery (the gear).
     settings: Option<super::clipset::View>,
-    /// The editor's sound: the track heard (by its place among the clip's
-    /// sound tracks; the first is the Mix), how loud, muted, and which
-    /// tracks a saved or cut clip keeps.
-    listen: usize,
+    /// The editor's sound: how loud, muted, and which tracks are ticked (by
+    /// their place among `track_names`; the Mix is always): what's heard
+    /// with the video and what a saved, cut or exported clip takes (see `mix`).
     volume: f32,
     muted: bool,
     keep: Vec<bool>,
-    /// The Mix made again without the tracks left out (the clip it's of,
-    /// and the scratch file), which remake is wanted, and whether one's
-    /// being made (see `mix`).
-    mixed: Option<(PathBuf, PathBuf)>,
-    mix_gen: u64,
-    mixing: bool,
+    /// None of the ticked apps is in the file playing: it plays muted.
+    silent: bool,
+    /// Mixes made of only the apps ticked (see `mix`).
+    remakes: mix::Remakes,
+    /// A timeline's pieces: the apps whose sound each holds (`Piece::tracks`).
+    piece_apps: HashMap<PathBuf, Vec<String>>,
+    /// Where editing's Sound button is (for its drop-down).
+    sound_btn: (f32, f32, f32, f32),
     /// How fast it plays (see `SPEEDS`), and when the player is next asked
     /// whether it took the speed (it can say no, and says so without a word).
     speed: f32,
@@ -762,13 +769,15 @@ impl Clips {
         } else {
             format!("{} \u{2014} Clips", clip.name())
         };
-        let file = self.heard_file(&path);
-        let opened = Video::open(self.hwnd, self.video, &file, at, self.listen);
+        let (file, track, silent) = self.heard(&path);
+        self.silent = silent;
+        let opened = Video::open(self.hwnd, self.video, &file, at, track);
         if self.start(opened) {
             unsafe {
                 let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             }
         }
+        self.after_load();
         self.place();
     }
 
@@ -781,7 +790,7 @@ impl Clips {
                     v.set_rate(self.speed);
                     self.speed_check = Some(Instant::now());
                 }
-                v.set_sound(self.volume, self.muted || self.speed < SOUND_MIN_SPEED);
+                v.set_sound(self.volume, self.sound_off());
                 self.player = Some(v);
                 self.playing = true;
                 true
@@ -799,8 +808,9 @@ impl Clips {
         let Some((path, start)) = self.pieces.get(self.piece).cloned() else { return };
         let (was, at) = (self.playing, (self.pos - start).max(0.0));
         self.player = None;
-        let file = self.heard_file(&path);
-        let opened = Video::open_old(self.video, &file, at, self.listen);
+        let (file, track, silent) = self.heard(&path);
+        self.silent = silent;
+        let opened = Video::open_old(self.video, &file, at, track);
         if self.start(opened) && !was {
             self.toggle();
         }
@@ -810,8 +820,8 @@ impl Clips {
     fn edit(&mut self, clip: Clip) {
         self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
-        self.listen = 0;
         self.keep = vec![true; clip.side.audio_tracks.len()];
+        self.piece_apps.clear();
         self.pieces = vec![(clip.path.clone(), 0.0)];
         self.tl = None;
         self.open = Some(clip);
@@ -851,6 +861,19 @@ impl Clips {
         picked.reverse();
         let mut segs = Vec::new();
         let mut at = 0.0;
+        // Each piece's apps, and every app on the timeline (in the order they came).
+        let mut apps: Vec<String> = Vec::new();
+        self.piece_apps.clear();
+        for (dir, _, kept) in &picked {
+            for p in kept {
+                for a in &p.tracks {
+                    if !apps.contains(a) {
+                        apps.push(a.clone());
+                    }
+                }
+                self.piece_apps.insert(dir.join(&p.file), p.tracks.clone());
+            }
+        }
         for (dir, sess, kept) in picked {
             let first = kept[0].start;
             let last = kept.last().map_or(first, |p| p.start + p.len);
@@ -888,10 +911,18 @@ impl Clips {
             game: last.as_ref().map(|g| g.game.clone()).unwrap_or_default(),
             kind: "timeline".into(),
             codec: last.as_ref().map(|g| g.sess.codec.clone()).unwrap_or_default(),
-            audio_tracks: vec!["Mix".into()],
+            audio_tracks: crate::clips::Piece { tracks: apps, ..Default::default() }.sound_names(),
             bookmarks: marks,
         };
         let fresh = self.tl.is_none();
+        // Read again (Refresh): the apps unticked stay unticked.
+        let off: Vec<String> = if fresh {
+            Vec::new()
+        } else {
+            let names = self.track_names();
+            names.iter().zip(&self.keep).filter(|(_, k)| !**k).map(|(n, _)| n.clone()).collect()
+        };
+        let keep: Vec<bool> = side.audio_tracks.iter().map(|n| !off.contains(n)).collect();
         self.open = Some(Clip {
             path: crate::clips::timeline_root(&self.root),
             game: side.game.clone(),
@@ -903,8 +934,7 @@ impl Clips {
             self.forget_mix();
         }
         self.tl = Some(segs);
-        self.listen = 0;
-        self.keep = vec![true];
+        self.keep = keep;
         self.renaming = None;
         let start = from.unwrap_or((len - 60.0).max(0.0)).clamp(0.0, len);
         if fresh {
@@ -982,9 +1012,10 @@ impl Clips {
             return;
         }
         self.speed = speed;
+        let off = self.sound_off();
         if let Some(v) = &mut self.player {
             v.set_rate(speed);
-            v.set_sound(self.volume, self.muted || speed < SOUND_MIN_SPEED);
+            v.set_sound(self.volume, off);
             self.speed_check = (speed != 1.0).then(Instant::now);
         }
         let note = if speed < SOUND_MIN_SPEED { " (sound is off this slow)" } else { "" };
@@ -1011,7 +1042,7 @@ impl Clips {
         if (got - self.speed).abs() > 0.01 {
             self.speed = 1.0;
             v.set_rate(1.0);
-            v.set_sound(self.volume, self.muted);
+            v.set_sound(self.volume, self.muted || self.silent);
             self.say("Windows' player can't play this clip at that speed");
         }
     }
@@ -1030,8 +1061,14 @@ impl Clips {
         self.apply_sound();
     }
 
+    /// Whether the player's sound is off: muted, too slow, or none of the
+    /// apps ticked is in what's playing.
+    fn sound_off(&self) -> bool {
+        self.muted || self.speed < SOUND_MIN_SPEED || self.silent
+    }
+
     fn apply_sound(&mut self) {
-        let muted = self.muted || self.speed < SOUND_MIN_SPEED;
+        let muted = self.sound_off();
         if let Some(v) = &mut self.player {
             v.set_sound(self.volume, muted);
         }
@@ -1058,83 +1095,52 @@ impl Clips {
         self.pos = at;
     }
 
-    /// Hears sound track `i` (by its place; the first is the Mix).
-    fn hear(&mut self, i: usize) {
-        let names = self.track_names();
-        if i != self.listen && i < names.len() {
-            self.listen = i;
-            self.reload();
-            self.say(format!("Listening to {}", names[i]));
+    /// The apps ticked, in a few words: for the Sound button and what's said.
+    fn ticked_label(&self) -> String {
+        let apps = self.apps();
+        let on: Vec<&str> =
+            apps.iter().filter(|(i, _)| self.keep.get(*i).copied().unwrap_or(true)).map(|(_, n)| n.as_str()).collect();
+        match on.len() {
+            0 => "No sound".into(),
+            n if n == apps.len() => "All tracks".into(),
+            1 | 2 => on.join(", "),
+            n => format!("{n} of {} tracks", apps.len()),
         }
     }
 
-    /// Keeps sound track `i` in a saved or cut clip, or leaves it out.
-    fn toggle_keep(&mut self, i: usize) {
-        // A timeline's one track (the Mix) is always kept, and so is a
-        // clip's Mix: it's what's heard of the others.
-        let names = self.track_names();
-        if self.tl.is_some() || mix::is_mix(&names, i) {
-            return;
-        }
-        if self.keep.len() != names.len() {
-            self.keep = vec![true; names.len()];
-        }
-        if let Some(k) = self.keep.get_mut(i) {
-            *k = !*k;
-            let kept = *k;
-            self.remix_heard();
-            let mix = mix::is_mix(&names, 0);
-            self.say(match (kept, mix) {
-                (false, true) => {
-                    format!("{} left out of the Mix and saved clips (making the Mix without it\u{2026})", names[i])
-                }
-                (false, false) => format!("{} left out when saving", names[i]),
-                (true, _) if self.keep.iter().all(|k| *k) => format!("{} back in: every track is in", names[i]),
-                (true, true) => format!("{} back in the Mix (making it again\u{2026})", names[i]),
-                (true, false) => format!("{} kept when saving", names[i]),
-            });
-        }
-    }
-
-    /// The sound tracks' menu (editing): the track to hear, and which tracks
-    /// a saved or cut clip keeps (the Mix is made again from those kept).
-    /// The volume and mute are the panel's own slider and speaker.
-    fn sound_menu(&mut self) {
-        use crate::menu::{check, item, Entry};
+    /// Editing's Sound drop-down: a tick for each app's track. Those ticked
+    /// are heard with the video, and are what a saved, cut or exported clip
+    /// takes. Several can be ticked: the list stays open until it's left.
+    fn sound_menu(&mut self, k: f32) {
         let names = self.track_names();
         if self.keep.len() != names.len() {
             self.keep = vec![true; names.len()];
         }
-        const HEAR: usize = 1;
-        const KEEP: usize = 300;
-        let mut entries = vec![Entry::Header("Listen to".into())];
-        for (i, n) in names.iter().enumerate() {
-            entries.push(check(HEAR + i, n.as_str(), self.listen == i));
+        const TICK: usize = 1;
+        let mut entries = vec![crate::menu::Entry::Header("Playing with the video".into())];
+        for (i, n) in self.apps() {
+            entries.push(crate::menu::toggle(TICK + i, n, self.keep[i]));
         }
-        // A timeline's one track (the Mix) is always kept.
-        if self.tl.is_none() && names.len() > 1 {
-            entries.push(Entry::Separator);
-            entries.push(Entry::Header("In the Mix and saved clips".into()));
-            for (i, n) in names.iter().enumerate() {
-                if !mix::is_mix(&names, i) {
-                    entries.push(check(KEEP + i, n.as_str(), self.keep[i]));
-                }
-            }
-            if self.keep.iter().any(|k| !*k) {
-                entries.push(item(KEEP + 99, "Keep them all"));
+        // Under the button, as a drop-down list.
+        let (x, y, w, h) = self.sound_btn;
+        let mut tl = POINT { x: (x * k) as i32, y: (y * k) as i32 };
+        let mut br = POINT { x: ((x + w) * k) as i32, y: ((y + h) * k) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut tl);
+            let _ = ClientToScreen(self.hwnd, &mut br);
+        }
+        let place = crate::menu::Place::Below(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y });
+        let (_, ticks) = crate::menu::show_checks(self.hwnd, entries, place);
+        let mut changed = false;
+        for (id, on) in ticks {
+            if let Some(k) = id.checked_sub(TICK).and_then(|i| self.keep.get_mut(i)) {
+                changed |= *k != on;
+                *k = on;
             }
         }
-        let picked = crate::menu::show(self.hwnd, entries, crate::menu::Place::Cursor);
-        match picked {
-            0 => {}
-            p if p >= KEEP + 99 => {
-                self.keep.iter_mut().for_each(|k| *k = true);
-                self.remix_heard();
-                self.say("Every sound track is in");
-            }
-            p if p >= KEEP => self.toggle_keep(p - KEEP),
-            p if p >= HEAR => self.hear(p - HEAR),
-            _ => {}
+        if changed {
+            self.tracks_changed();
+            self.say(format!("Playing: {}", self.ticked_label()));
         }
     }
 
@@ -1286,9 +1292,15 @@ impl Clips {
         if in_place {
             self.unload();
         }
-        // From the timeline: a new clip in the game's folder, joined from its pieces.
+        // From the timeline: a new clip in the game's folder, joined from its
+        // pieces, with one sound track of the apps ticked (each piece's own
+        // tracks, by place; all the Mix: copied as it is).
         let root = self.root.clone();
         let keep = self.keep.clone();
+        let places: HashMap<PathBuf, Vec<usize>> = from_session
+            .as_ref()
+            .map(|(_, pieces, _)| pieces.iter().map(|(p, _)| (p.clone(), self.places_for(p))).collect())
+            .unwrap_or_default();
         self.say(if in_place { "Cutting\u{2026}".to_string() } else { saving });
         let hwnd = self.hwnd.0 as isize;
         crate::named("clips cut", move || {
@@ -1301,7 +1313,16 @@ impl Clips {
             let owner = HWND(hwnd as *mut _);
             let done: Done = if let Some((s, pieces, marks)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
-                match crate::clips::join(&pieces, &dst, from, to, &[], &[]) {
+                let joined = if places.values().all(|v| v == &[0]) {
+                    // The Mix alone (later pieces can hold more tracks than the first).
+                    let mix_only: Vec<bool> = (0..64).map(|i| i == 0).collect();
+                    crate::clips::join(&pieces, &dst, from, to, &mix_only, &[])
+                } else {
+                    crate::clips::join_picking(&pieces, &dst, from, to, &|p| {
+                        places.get(p).cloned().unwrap_or_else(|| vec![0])
+                    })
+                };
+                match joined {
                     Ok((real, len)) => {
                         let side = Side {
                             game: s.game.clone(),
@@ -1947,17 +1968,12 @@ impl Clips {
                 if clip.is_recording() {
                     sub = format!("{sub} \u{00B7} Recording");
                 }
-                let tracks = clip.side.audio_tracks.len();
-                if tracks > 1 {
+                let tracks = self.apps().len();
+                if tracks > 1 && self.tl.is_none() {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
-                    let out = self.keep.iter().filter(|k| !**k).count();
-                    if out > 0 && self.editing {
-                        let mixing = if self.mixing { ", making the Mix\u{2026}" } else { "" };
-                        sub = format!("{sub}, {out} left out{mixing}");
-                    }
-                    if let Some(n) = clip.side.audio_tracks.get(self.listen).filter(|_| self.listen > 0) {
-                        sub = format!("{sub} \u{00B7} hearing {n}");
-                    }
+                }
+                if tracks > 1 && self.keep.iter().any(|k| !*k) {
+                    sub = format!("{sub} \u{00B7} playing {}", self.ticked_label());
                 }
                 p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
             }
@@ -2140,13 +2156,20 @@ impl Clips {
     fn draw_controls(&mut self, p: &Painter, f: &Fonts, y: f32, kit: &mut Kit) -> f32 {
         let st = super::style();
         let cy = y + WELL / 2.0;
-        // Playback: play, then the speaker (mute) and a plain volume slider.
-        let play_w = 4.0 + 36.0 + 8.0 + 32.0 + 2.0 + VOL_W + 12.0;
+        // Playback: skip back, play, skip forward, then the speaker (mute)
+        // and a plain volume slider.
+        let play_w = VOL_X - SIDE + VOL_W + 12.0;
         self.well(p, SIDE, y, play_w);
+        let mut bx = SIDE + 4.0;
+        kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "", Some(0xEB9E), Look::Plain, SKIP_BACK);
+        bx += SKIP_W + 2.0;
         let icon = if self.playing { 0xE769 } else { 0xE768 };
-        kit.round(p, f, SIDE + 4.0 + 18.0, cy, 18.0, icon, Look::Accent, PLAY);
+        kit.round(p, f, bx + 18.0, cy, 18.0, icon, Look::Accent, PLAY);
+        bx += 36.0 + 2.0;
+        kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "", Some(0xEB9D), Look::Plain, SKIP_FWD);
+        bx += SKIP_W + 8.0;
         let speaker = if self.muted || self.volume <= 0.0 { 0xE74F } else { 0xE767 };
-        kit.button(p, f, SIDE + 4.0 + 36.0 + 8.0, cy - 16.0, 32.0, 32.0, "", Some(speaker), Look::Plain, VOLUME);
+        kit.button(p, f, bx, cy - 16.0, 32.0, 32.0, "", Some(speaker), Look::Plain, VOLUME);
         let level = if self.muted { 0.0 } else { self.volume };
         let g = self.anim.glow(GL_VOL, (self.vol_drag || self.hover_vol) as u32 as f32).min(1.0);
         let (vx, vy) = (VOL_X, cy);
@@ -2254,35 +2277,38 @@ impl Clips {
             sx += 138.0;
         }
         kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
-        // The sound, left of saving (a timeline has only the one track: nothing to pick).
+        // The sound, left of saving: a drop-down of the apps' tracks to play
+        // (and save), when there's more than one to pick from.
         let mut right = save_x - WELL_GAP;
         let names = self.track_names();
         if self.keep.len() != names.len() {
             self.keep = vec![true; names.len()];
         }
-        if self.tl.is_none() && names.len() > 1 {
-            let heard = if self.listen > 0 { names.get(self.listen).map_or("Mix", |n| n.as_str()) } else { "Mix" };
-            let out = self.keep.iter().filter(|k| !**k).count();
-            let label = if self.mixing {
-                format!("{heard} \u{00B7} mixing\u{2026}")
-            } else if out > 0 {
-                format!("{heard} \u{00B7} {out} out")
-            } else {
-                heard.to_string()
-            };
+        if self.apps().len() > 1 {
+            let picked = self.ticked_label();
+            let label = if self.mixing() { format!("{picked} \u{00B7} mixing\u{2026}") } else { picked };
             let tw = p.measure(&label, &f.body).min(180.0);
             let bw = 12.0 + 16.0 + 8.0 + tw + 10.0 + 12.0 + 12.0;
             let sound_x = right - (bw + 8.0);
             self.well(p, sound_x, y, bw + 8.0);
             let (bx, by) = (sound_x + 4.0, cy - 16.0);
-            // A plain button drawn by hand: speaker, what's heard, and a
-            // chevron (its menu opens over it).
+            self.sound_btn = (bx, by, bw, 32.0);
+            // A plain button drawn by hand: speaker, the tracks playing, and a
+            // chevron (the list drops down under it).
             kit.button(p, f, bx, by, bw, 32.0, "", None, Look::Plain, SOUND);
             let ink = st.ink(0.92);
-            let speaker = if self.listen > 0 { st.accent } else { ink };
-            glyph(p, f, 0xE767, bx + 12.0, by + 8.0, 16.0, speaker);
+            let all = self.keep.iter().all(|k| *k);
+            let none = self.apps().iter().all(|(i, _)| !self.keep.get(*i).copied().unwrap_or(true));
+            let (icon, speaker) = if none {
+                (0xE74F, st.ink(0.6))
+            } else if all {
+                (0xE767, ink)
+            } else {
+                (0xE767, st.accent)
+            };
+            glyph(p, f, icon, bx + 12.0, by + 8.0, 16.0, speaker);
             p.text(&label, &f.body, bx + 36.0, by, tw + 4.0, 32.0, Align::Left, ink);
-            glyph(p, f, 0xE70E, bx + bw - 24.0, by + 10.0, 12.0, st.ink(0.6));
+            glyph(p, f, 0xE70D, bx + bw - 24.0, by + 10.0, 12.0, st.ink(0.6));
             right = sound_x - WELL_GAP;
         }
         // The part, at the left: where it starts and ends, and how long it is.
@@ -2378,13 +2404,15 @@ impl App for Clips {
             EDIT => self.set_editing(true),
             DONE => self.set_editing(false),
             VOLUME => self.toggle_mute(),
-            SOUND => self.sound_menu(),
+            SOUND => self.sound_menu(ctx.k),
             id if (SPEED..SPEED + SPEEDS.len() as u32).contains(&id) => self.set_speed(SPEEDS[(id - SPEED) as usize]),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             // The timeline read again (a game still playing has added to it), staying where it was.
             REFRESH if self.tl.is_some() => self.open_timeline(Some(self.pos)),
             REFRESH => self.refresh(),
             PLAY => self.toggle(),
+            SKIP_BACK => self.seek(self.pos - SKIP_SECS),
+            SKIP_FWD => self.seek(self.pos + SKIP_SECS),
             SET_START => self.sel.0 = self.pos.min(self.sel_end() - 1.0).max(0.0),
             SET_END => self.sel.1 = Some(self.pos.max(self.sel.0 + 1.0).min(self.len)),
             WHOLE => self.sel = (0.0, None),
@@ -2724,8 +2752,8 @@ impl App for Clips {
             VK_C if ctrl && self.tl.is_none() => self.press(share::COPY_CLIP, ctx),
             VK_S if !ctrl => self.frame(true),
             VK_SPACE => self.toggle(),
-            VK_RIGHT => self.seek(self.pos + 5.0),
-            VK_LEFT => self.seek(self.pos - 5.0),
+            VK_RIGHT => self.seek(self.pos + SKIP_SECS),
+            VK_LEFT => self.seek(self.pos - SKIP_SECS),
             VK_HOME if self.editing => self.seek(self.sel.0),
             VK_HOME => self.seek(0.0),
             VK_END => self.seek(self.len),
@@ -2942,13 +2970,13 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             timeline: (s.timeline && s.background(), s.timeline_seconds),
             anim: Anim::new(),
             hover_h: None,
-            listen: 0,
             volume: 1.0,
             muted: false,
             keep: Vec::new(),
-            mixed: None,
-            mix_gen: 0,
-            mixing: false,
+            silent: false,
+            remakes: mix::Remakes::default(),
+            piece_apps: HashMap::new(),
+            sound_btn: (0.0, 0.0, 0.0, 0.0),
             speed: 1.0,
             speed_check: None,
             vol_drag: false,

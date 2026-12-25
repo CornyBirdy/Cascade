@@ -133,8 +133,20 @@ pub struct Job {
     pub sound: Vec<usize>,
     /// The sound tracks' names (the first, the Mix, is made of the rest).
     pub names: Vec<String>,
+    /// For pieces that don't all hold the same tracks (a timeline's): the
+    /// tracks of each piece to add together, in `pieces`' order, in place of
+    /// `sound` (empty: `sound` for every piece).
+    pub by_piece: Vec<Vec<usize>>,
     pub limit: Option<u64>,
     pub dst: PathBuf,
+}
+
+impl Job {
+    /// The sound tracks piece `path` gives (see `by_piece`).
+    fn places(&self, path: &Path) -> Vec<usize> {
+        let i = self.pieces.iter().position(|(p, _)| p == path);
+        i.and_then(|i| self.by_piece.get(i)).cloned().unwrap_or_else(|| self.sound.clone())
+    }
 }
 
 /// What came out: its size in bytes and the picture's height.
@@ -205,6 +217,13 @@ fn export(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Made
         return Err("Pick at least a second".into());
     }
     // No limit and already H.264: copied as it is.
+    if job.limit.is_none() && pr.h264 && !job.by_piece.is_empty() {
+        progress(0.5);
+        crate::clips::join_picking(&job.pieces, &job.dst, job.from, job.to, &|p| job.places(p))
+            .map_err(|e| e.message())?;
+        let bytes = std::fs::metadata(&job.dst).map(|m| m.len()).unwrap_or(0);
+        return Ok(Made { bytes, h: pr.h });
+    }
     if job.limit.is_none() && pr.h264 {
         let keep: Vec<bool> = (0..job.names.len().max(pr.sound_streams.len())).map(|i| job.sound.contains(&i)).collect();
         // The Mix alone goes as it is (named tracks would have it made again from the others).
@@ -214,7 +233,7 @@ fn export(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Made
         let bytes = std::fs::metadata(&job.dst).map(|m| m.len()).unwrap_or(0);
         return Ok(Made { bytes, h: pr.h });
     }
-    let sound = !job.sound.is_empty() && !pr.sound_streams.is_empty();
+    let sound = (!job.sound.is_empty() || !job.by_piece.is_empty()) && !pr.sound_streams.is_empty();
     let mut plan = plan(job.limit, secs, pr.w, pr.h, pr.fps, sound)?;
     // The graphics card's encoder first; Windows' own if that fails.
     let mut hardware = true;
@@ -342,10 +361,13 @@ unsafe fn encode(
     let first = used.first().ok_or_else(|| fail("nothing there"))?;
     // The sound: one track as it is (decoded as it goes), or several added
     // together (and anything not 44.1 or 48 kHz stereo or mono) made up front.
-    let streams: Vec<u32> = if plan.audio_bps > 0 {
-        job.sound.iter().filter_map(|&i| pr.sound_streams.get(i).copied()).collect()
-    } else {
+    let streams: Vec<u32> = if plan.audio_bps == 0 {
         Vec::new()
+    } else if !job.by_piece.is_empty() {
+        // Each piece its own tracks: always added together up front (see the end).
+        pr.sound_streams.first().map(|&s| vec![s, s]).unwrap_or_default()
+    } else {
+        job.sound.iter().filter_map(|&i| pr.sound_streams.get(i).copied()).collect()
     };
     let mut plan = *plan;
     // Windows' video processor scales; if it won't, the picture stays its own size.
@@ -479,7 +501,11 @@ unsafe fn encode(
     }
     // Several tracks added together (or an odd format), made up front and written after.
     if let (Some(a), None) = (aout, live) {
-        let pcm = crate::clips::mix_down(&used, &streams, start, end - start)?;
+        let pcm = if job.by_piece.is_empty() {
+            crate::clips::mix_down(&used, &|_| streams.clone(), start, end - start)?
+        } else {
+            crate::clips::mix_down(&used, &|p| crate::clips::picked_streams(p, &job.places(p)), start, end - start)?
+        };
         crate::clips::write_pcm(&sink, a, &pcm)?;
     }
     sink.Finalize()?;
