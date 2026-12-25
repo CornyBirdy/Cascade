@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-26
+
+**Fixed**
+- **Clips are the length you asked for** (untested on Windows): a clip sometimes came out about a second too long (a 30 s clip saved as 0:31). A clip has to start on a keyframe, which the encoder makes once a second, and Cascade always took the one before the point you asked for, so a clip could run up to a second over. It now takes the nearest keyframe, so a clip is within half a second of its length either way and the notch says the length you set.
+
 ## 2026-12-25
 
 **Added**
