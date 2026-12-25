@@ -55,6 +55,10 @@ struct Setup {
     brush: HBRUSH,
     /// What last went wrong saving.
     problem: Option<String>,
+    /// How far the options are scrolled (more of them than the window holds),
+    /// and the most they can be.
+    scroll: f32,
+    scroll_max: f32,
 }
 
 fn text_of(h: HWND) -> String {
@@ -76,7 +80,8 @@ fn row_h(p: Option<&Painter>, f: Option<&Fonts>, o: &Opt, w: f32) -> f32 {
         (Some(p), Some(f)) if !o.description.is_empty() => {
             p.wrap_height(&o.description, &f.small, w - 2.0 * 18.0 - 140.0)
         }
-        _ if !o.description.is_empty() => 16.0,
+        // Before anything is drawn (the window's size): about 55 characters a line.
+        _ if !o.description.is_empty() => (o.description.chars().count() as f32 / 55.0).ceil() * 16.0,
         _ => 0.0,
     };
     let head = 16.0 + 20.0 + desc + 12.0;
@@ -244,9 +249,21 @@ impl App for Setup {
         let cw = w - 2.0 * PAD;
         st.sheet(p, PAD - 8.0, TOP - 12.0, cw + 16.0, h - TOP - FOOT + 12.0);
         self.fields.clear();
-        let mut y = TOP;
+        // The options scroll inside the sheet when there are more than fit,
+        // clipped to it so none runs under the footer.
+        let heights: Vec<f32> = m.options.iter().map(|o| row_h(Some(p), Some(f), o, cw)).collect();
+        let content: f32 = heights.iter().map(|rh| rh + GAP).sum::<f32>() + 4.0;
+        let (view_top, view_bottom) = (TOP - 12.0, h - FOOT);
+        self.scroll_max = (content - (view_bottom - TOP)).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.scroll_max);
+        p.clip(PAD - 8.0, view_top, cw + 16.0, view_bottom - view_top);
+        let mut y = TOP - self.scroll;
         for (i, o) in m.options.iter().enumerate() {
-            let rh = row_h(Some(p), Some(f), o, cw);
+            let rh = heights[i];
+            if y + rh < view_top || y > view_bottom {
+                y += rh + GAP;
+                continue;
+            }
             st.surface(p, PAD, y, cw, rh, st.r(rh, 8.0), Depth::Raised);
             let id = ROW_ID + i as u32 * PARTS;
             let (tx, tw) = (PAD + 18.0, cw - 36.0 - 140.0);
@@ -288,7 +305,11 @@ impl App for Setup {
                     let fw = if has { fw - 96.0 } else { fw };
                     p.rrect(fx, fy, fw, FIELD_H, st.r(FIELD_H, 6.0), st.field());
                     p.stroke_rrect(fx + 0.5, fy + 0.5, fw - 1.0, FIELD_H - 1.0, st.r(FIELD_H, 6.0), st.line(), 1.0);
-                    self.fields.push((i, (fx, fy, fw, FIELD_H)));
+                    // Its text box only while the whole field shows (it's a
+                    // window of its own, which the clip doesn't cut).
+                    if fy >= view_top && fy + FIELD_H <= view_bottom {
+                        self.fields.push((i, (fx, fy, fw, FIELD_H)));
+                    }
                     if has {
                         kit.button(p, f, fx + fw + 8.0, fy, 88.0, FIELD_H, "Remove", None, Look::Soft, id + FORGET);
                     }
@@ -300,8 +321,19 @@ impl App for Setup {
             }
             y += rh + GAP;
         }
+        p.unclip();
         if m.options.is_empty() {
             p.text("Nothing to set up", &f.body, PAD, TOP, cw, 40.0, Align::Center, st.ink(0.5));
+        }
+        // A row scrolled under the title or the footer takes no clicks there.
+        kit.hit(0.0, 0.0, w, view_top, 0);
+        kit.hit(0.0, view_bottom, w, h - view_bottom, 0);
+        // How far down the list is, when it scrolls.
+        if self.scroll_max > 0.0 {
+            let track = view_bottom - view_top - 16.0;
+            let thumb = (track * (view_bottom - TOP) / content).max(28.0);
+            let ty = view_top + 8.0 + (track - thumb) * (self.scroll / self.scroll_max);
+            p.rrect(PAD + cw + 2.0, ty, 3.0, thumb, 1.5, st.ink(0.3));
         }
         // What went wrong, and Done.
         let fy = h - FOOT + 14.0;
@@ -362,6 +394,15 @@ impl App for Setup {
         }
     }
 
+    fn wheel(&mut self, delta: i32, _: &Ctx) -> bool {
+        if self.scroll_max <= 0.0 {
+            return false;
+        }
+        let was = self.scroll;
+        self.scroll = (self.scroll - delta as f32 / 120.0 * 56.0).clamp(0.0, self.scroll_max);
+        self.scroll != was
+    }
+
     fn key(&mut self, vk: u16, ctx: &Ctx) -> bool {
         // Enter in a box saves it.
         if vk == 0x0D {
@@ -417,6 +458,8 @@ pub fn run(id: &str) {
             font: crate::gfx::edit_font((14.0 * k).round() as i32, 400),
             brush: unsafe { CreateSolidBrush(COLORREF(super::edit_colours().1)) },
             problem: None,
+            scroll: 0.0,
+            scroll_max: 0.0,
         };
         s.make_edits();
         Box::new(s)
