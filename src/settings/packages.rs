@@ -129,6 +129,8 @@ enum Done {
 pub(super) struct PkgUi {
     /// The packages as last read, and those turned off (`packages::State`).
     list: Option<(Vec<Package>, Vec<String>)>,
+    /// Developer mode, read with the list.
+    dev_mode: bool,
     /// Updates found (id, tag), and whether they've been looked for.
     updates: Arc<Mutex<Option<Updates>>>,
     looked: bool,
@@ -171,7 +173,9 @@ impl Settings {
     fn pkg_list(&self) -> (Vec<Package>, Vec<String>) {
         let mut ui = self.pkg.borrow_mut();
         if ui.list.is_none() {
-            ui.list = Some((packages::all(), packages::State::load().off));
+            let state = packages::State::load();
+            ui.dev_mode = state.dev_mode;
+            ui.list = Some((packages::all(), state.off));
         }
         if !ui.looked {
             ui.looked = true;
@@ -191,6 +195,12 @@ impl Settings {
             }
         }
         ui.list.clone().unwrap_or_default()
+    }
+
+    /// Whether Developer mode is on (read with the list, not every frame).
+    fn pkg_dev(&self) -> bool {
+        self.pkg_list();
+        self.pkg.borrow().dev_mode
     }
 
     /// Whether `p` is on: a role's setting, or not in the list of those off.
@@ -232,7 +242,8 @@ impl Settings {
             out.extend(offers.into_iter().map(Block::Offer));
         }
         out.extend([Block::MakeLabel, Block::Make]);
-        if packages::dev::on() {
+        drop(ui);
+        if self.pkg_dev() {
             out.push(Block::Load);
         }
         out
@@ -454,7 +465,7 @@ impl Settings {
                     p.text("Make your own", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
                 }
                 Block::Make => {
-                    let dev = packages::dev::on();
+                    let dev = self.pkg_dev();
                     p.circle(x + 30.0, y + h / 2.0, 18.0, Color::white(0.06));
                     crate::ui::fluent(p, f, 0xE943, x + 30.0, y + h / 2.0, 16.0, if dev { accent } else { dim }, || {});
                     let left = self
@@ -745,7 +756,7 @@ impl Settings {
                 });
             }
             PkgPart::DevSwitch => {
-                let on = !packages::dev::on();
+                let on = !self.pkg_dev();
                 packages::dev::set_on(on);
                 packages::changed();
                 self.pkg.borrow_mut().list = None;
