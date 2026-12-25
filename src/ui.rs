@@ -1036,6 +1036,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| a.on_shortcut(wp.0 as u8));
             return LRESULT(0);
         }
+        msg::GESTURE => {
+            with_app(|a| a.on_gesture(wp.0, lp.0 != 0));
+            return LRESULT(0);
+        }
         msg::OPEN_SETTINGS => {
             with_app(|a| a.open_settings());
             return LRESULT(0);
@@ -3356,6 +3360,7 @@ impl App {
             msg::BRIGHTNESS => {
                 self.brightness = wp.0 as u32;
                 self.brightness_ok = true;
+                brightness::remember(self.brightness);
                 let in_controls = self.expanded && self.mode == Mode::Controls;
                 if in_controls {
                     self.dirty = true;
@@ -4704,8 +4709,12 @@ impl App {
             TIMER_SWITCH => {
                 self.switcher.show_now();
                 // Alt let go without the hook seeing it (an admin window took the
-                // keys): finish the switch rather than leave the panel up.
-                if self.switcher.active && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 == 0 {
+                // keys): finish the switch rather than leave the panel up. (Opened
+                // by a touchpad swipe there's no Alt: lifting the fingers finishes it.)
+                if self.switcher.active
+                    && !crate::gestures::switching()
+                    && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000 == 0
+                {
                     self.finish_switch();
                 }
             }
@@ -5428,6 +5437,15 @@ impl App {
         }
         match change {
             Change::Set("autostart", v) => shell::set_autostart(v == "true"),
+            // Settings > Display's slider: through the notch's own setter (laptop panel and DDC/CI screens).
+            Change::Set("win_brightness", v) => {
+                if let Ok(x) = v.parse::<f32>() {
+                    let level = x.round().clamp(0.0, 100.0) as u32;
+                    self.brightness = level;
+                    brightness::remember(level);
+                    let _ = self.brightness_tx.send(level);
+                }
+            }
             Change::Set(key, v) if key.starts_with("win_") => crate::winset::set(key, &v),
             // Run once this handler has returned: pickers and some buttons wait for an answer.
             Change::Action(key)
@@ -6944,6 +6962,20 @@ impl App {
                 Some(c) if c.open => c.hide(),
                 _ => self.open_clips(),
             },
+            _ => {}
+        }
+    }
+
+    /// A touchpad gesture (see `gestures`) asked for one of Cascade's parts.
+    fn on_gesture(&mut self, what: usize, forward: bool) {
+        use crate::gestures::ask;
+        match what {
+            ask::TASK_VIEW => self.on_shortcut(b'\t'),
+            ask::DESKTOP => shellmode::show_desktop(),
+            ask::START if self.cfg.launcher => self.toggle_launcher(),
+            ask::WIDGETS => self.on_shortcut(b'N'),
+            ask::CONTROLS => self.on_shortcut(b'A'),
+            ask::DESKTOPS => crate::vdesk::step(forward),
             _ => {}
         }
     }

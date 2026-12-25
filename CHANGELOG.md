@@ -50,6 +50,24 @@ Settings > Cascade > What's new shows the latest.
 **Changed**
 - **Sound meters in Discord's style** (untested on Windows): the Auto ducker's **Counts as sound above** slider now shows the live level on the slider itself instead of on a separate bar under it. The track is amber up to the handle and green past it, and the sound heard now is a darker shade that runs along it. The **volume mixer** on the notch's Controls has the same sliders, so each app shows how loud it is while you set its volume.
 
+## 2026-12-24
+
+**Added**
+- **Every setting Windows' own Settings app has, or why not** (untested on Windows): Cascade's Settings was checked against every page of Windows 11's Settings (25H2 with this year's updates), and what was missing is now there. The whole list, page by page, with where each setting is in Cascade and the reason for the few that can't be done, is in `docs/windows-settings.md`. New:
+  - **Touchpad** (Network & devices > Touchpad, on PCs with a precision touchpad): leave it on with a mouse, cursor speed, sensitivity, tap to click, two-finger right-click, tap and drag, the right-click corner, two-finger scrolling and its direction, pinch to zoom, haptic feedback and click force, Windows' own three- and four-finger gestures, and the maker's own settings.
+  - **Cascade's own touchpad gestures**, on the same page: three and four fingers up, down, left or right and a tap, each set to Task View, show the desktop, switch apps (Cascade's Alt+Tab, following your fingers), switch desktops, Start, the widgets panel, controls, volume, music, middle click, back and forward, Nothing, or Windows' own. With Cascade as the shell, Windows' gestures had nothing to talk to, so these take over; with Explorer, Cascade only takes a gesture once Windows' own is set to Nothing, so nothing happens twice.
+  - **Windows Update** (System > Windows Update): pause for 1 to 5 weeks and resume, active hours (automatic, or from and to), the latest updates as soon as they're ready, updates for other Microsoft products, get me up to date, download over metered connections, restart notifications, the update history and uninstalling updates. Windows asks for permission for each change, since they're for the whole PC.
+  - **Brightness** on the Display page (laptop screens, and monitors that take it over their cable).
+  - **Pen & Windows Ink** (handedness, visual effects, the pen cursor) and **USB** (notifications about USB problems and slow charging) pages, Windows' own **Use AutoPlay for all media and devices**, **Swift Pair** and **Let Windows manage my default printer**.
+  - **Notifications from each app** (turn one app's off or back on), reminders and calls on the lock screen, and the setup suggestions.
+  - **Storage Sense**: when it runs, and when it empties the Recycle Bin and clears Downloads; **Disks & volumes** and **Storage Spaces**.
+  - **For developers** (System > Advanced): Developer Mode, Sudo, the default terminal, running local PowerShell scripts, and long paths; File Explorer's **Show empty drives** and **Show protected system files**.
+  - **Network profile** (public or private), **network discovery**, and **file and printer sharing** for the network you're on.
+  - **Time & language**: daylight saving time on its own, **country or region**, **regional format**, and typing: suggestions on the physical keyboard, multilingual suggestions, autocorrect, highlighting misspelled words and typing insights.
+  - **Sign-in**: Dynamic lock and restarting apps after signing in; **Activation** and **Device encryption (BitLocker)**.
+  - **Accessibility**: mouse keys, flash the screen for alerts, the touch indicator, Magnifier's zoom steps and inverted colours, the Narrator shortcut, and Voice access.
+  - **Privacy**: Search permissions (search history, your Microsoft and work accounts), voice activation, call history and generative AI permissions; **Choose where to get apps**; **Open Game Bar with a controller**; **Enhance video automatically**; **Fonts**.
+
 ## 2026-12-23
 
 **Added**
