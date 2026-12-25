@@ -1478,25 +1478,102 @@ pub fn item_menu(owner: HWND, paths: &[String]) {
     crate::shell::off_thread(move || item_menu_(HWND(owner as *mut _), &paths));
 }
 
+/// Loads the shell's menu handlers (what programs add to a file's menu:
+/// 7-Zip, Defender, PowerToys...) before the first right-click needs them.
+/// Each Files window is a process of its own, so without this its first
+/// menu waited for every one of them to load. On a quiet thread of its own,
+/// once the window's up; the menus it makes are thrown away.
+pub fn warm_menus() {
+    crate::named("menu warm-up", || unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let _ = OleInitialize(None);
+        let started = Instant::now();
+        // An app (Cascade itself) and a folder (its own): between them, the
+        // handlers every file, every app and every folder gets.
+        let exe = std::env::current_exe().ok();
+        let dir = exe.as_ref().and_then(|e| e.parent().map(|d| d.to_path_buf()));
+        for p in [exe, dir].into_iter().flatten() {
+            let Some(cm) = context_menu(&[p.to_string_lossy().into_owned()]) else { continue };
+            if let Ok(menu) = CreatePopupMenu() {
+                let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_CANRENAME);
+                let _ = DestroyMenu(menu);
+            }
+        }
+        config::log(&format!("files: shell menu handlers loaded in {} ms", started.elapsed().as_millis()));
+        OleUninitialize();
+    });
+}
+
+/// What the window thread, showing a shell menu, tells the menu's thread.
+enum MenuAsk {
+    /// A submenu was opened: read it (its key, see `menu::Item::lazy`) and send it back.
+    Fill(usize, std::sync::mpsc::Sender<Vec<crate::menu::Entry>>),
+    /// The menu's gone: what was picked (0 for nothing).
+    Picked(usize),
+}
+
 /// A menu waiting for the window thread to show it, and where to send the pick.
-type Asking = (Vec<crate::menu::Entry>, std::sync::mpsc::Sender<usize>);
+type Asking = (Vec<crate::menu::Entry>, std::sync::mpsc::Sender<MenuAsk>);
 static ASKING: std::sync::Mutex<Option<Asking>> = std::sync::Mutex::new(None);
 
-/// Has the window thread show `entries` at the pointer; waits for the pick.
-fn ask_ui(entries: Vec<crate::menu::Entry>) -> usize {
+/// Has the window thread show `entries` at the pointer and waits for the
+/// pick, reading each submenu with `fill` as it's opened (the shell's menu
+/// handler lives on this thread, so its submenus are filled here).
+fn ask_ui(entries: Vec<crate::menu::Entry>, fill: &mut dyn FnMut(usize) -> Vec<crate::menu::Entry>) -> usize {
     let (tx, rx) = std::sync::mpsc::channel();
     *ASKING.lock().unwrap_or_else(|e| e.into_inner()) = Some((entries, tx));
     if !msg::post(msg::DESK_MENU_SHOW, 0, 0) {
         return 0;
     }
-    rx.recv().unwrap_or(0)
+    loop {
+        match rx.recv() {
+            Ok(MenuAsk::Fill(key, reply)) => {
+                let _ = reply.send(fill(key));
+            }
+            Ok(MenuAsk::Picked(id)) => return id,
+            Err(_) => return 0,
+        }
+    }
 }
 
 /// For `msg::DESK_MENU_SHOW`, on the window thread: shows the waiting menu.
 pub fn show_asked(owner: HWND) {
     let Some((entries, tx)) = ASKING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
-    let id = crate::menu::show(owner, entries, crate::menu::Place::Cursor);
-    let _ = tx.send(id);
+    let asks = tx.clone();
+    let id = crate::menu::show_filled(owner, entries, crate::menu::Place::Cursor, move |key| {
+        let (reply, got) = std::sync::mpsc::channel();
+        if asks.send(MenuAsk::Fill(key, reply)).is_err() {
+            return Vec::new();
+        }
+        wait_for_sub(&got)
+    });
+    let _ = tx.send(MenuAsk::Picked(id));
+}
+
+/// Waits (a few seconds at most) for a submenu the menu's thread is reading.
+/// Messages other windows send this thread are handled meanwhile: a shell
+/// extension that talks to the window that owns the menu would otherwise
+/// hang until the wait ran out.
+fn wait_for_sub(got: &std::sync::mpsc::Receiver<Vec<crate::menu::Entry>>) -> Vec<crate::menu::Entry> {
+    use std::sync::mpsc::TryRecvError;
+    let start = Instant::now();
+    let mut m = MSG::default();
+    loop {
+        match got.try_recv() {
+            Ok(entries) => return entries,
+            Err(TryRecvError::Disconnected) => return Vec::new(),
+            Err(TryRecvError::Empty) if start.elapsed().as_secs() >= 4 => {
+                config::log("desktop: a submenu took too long to read; shown empty");
+                return Vec::new();
+            }
+            Err(TryRecvError::Empty) => unsafe {
+                MsgWaitForMultipleObjects(None, false, 10, QS_SENDMESSAGE);
+                let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            },
+        }
+    }
 }
 
 /// The id of the Eject Cascade adds when the shell's menu has none.
@@ -1504,22 +1581,26 @@ const EJECT_ID: usize = 0x7FFF_FFE8;
 
 fn item_menu_(owner: HWND, paths: &[String]) {
     unsafe {
+        let started = Instant::now();
         let Some(cm) = context_menu(paths) else { return };
         let Ok(menu) = CreatePopupMenu() else { return };
         const FIRST: u32 = 1;
+        let bound = started.elapsed();
         if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, CMF_NORMAL | CMF_CANRENAME).is_err() {
             let _ = DestroyMenu(menu);
             return;
         }
-        // Cascade's own menu, read from the shell's: its submenus (Open
-        // with, Send to) are filled by the shell as they'd be opened.
+        let queried = started.elapsed();
+        // Cascade's own menu, read from the shell's. Its submenus (Open
+        // with, Send to, and the extensions') are filled by the shell only
+        // when one is opened, as in Explorer: filling them all up front is
+        // what kept the menu from coming up for most of a second.
         let cm2 = cm.cast::<IContextMenu2>().ok();
-        let entries = crate::menu::from_hmenu(menu, &mut |sub, i| {
-            if let Some(c) = &cm2 {
-                let _ = c.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(i as isize));
-            }
+        let mut subs: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+        let entries = crate::menu::from_hmenu_lazy(menu, &mut |sub, i| {
+            subs.insert(sub.0 as usize, i);
         });
-        let texts = crate::menu::texts(&entries);
+        let mut texts = crate::menu::texts(&entries);
         let mut shown = crate::menu::compact(entries);
         crate::bulkrename::add_to_menu(&mut shown);
         crate::archive::add_to_menu(&mut shown, paths);
@@ -1542,7 +1623,31 @@ fn item_menu_(owner: HWND, paths: &[String]) {
                 }),
             );
         }
-        let id = ask_ui(shown) as u32;
+        config::log(&format!(
+            "desktop: menu for {} item(s) ready in {} ms (handler {} ms, its menu {} ms)",
+            paths.len(),
+            started.elapsed().as_millis(),
+            bound.as_millis(),
+            (queried - bound).as_millis(),
+        ));
+        let id = ask_ui(shown, &mut |key| {
+            let Some(&i) = subs.get(&key) else { return Vec::new() };
+            let sub = HMENU(key as *mut _);
+            let t = Instant::now();
+            if let Some(c) = &cm2 {
+                let _ = c.HandleMenuMsg(WM_INITMENUPOPUP, WPARAM(key), LPARAM(i as isize));
+            }
+            let mut found = Vec::new();
+            let got = crate::menu::from_hmenu_lazy(sub, &mut |s, j| found.push((s.0 as usize, j)));
+            subs.extend(found);
+            // What a pick in it was (Choose another app...) is told by its words.
+            texts.extend(crate::menu::texts(&got));
+            let ms = t.elapsed().as_millis();
+            if ms >= 150 {
+                config::log(&format!("desktop: a submenu took {ms} ms to read"));
+            }
+            got
+        }) as u32;
         if id as usize == EJECT_ID {
             if let Some(letter) = drive {
                 crate::eject::start(owner, letter);

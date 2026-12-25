@@ -53,6 +53,16 @@ pub struct Item {
     /// The default command (bold), as Open in a file's menu.
     pub bold: bool,
     pub sub: Vec<Entry>,
+    /// A submenu not read yet (a shell menu's Send to, Open with...): the
+    /// key `show_filled`'s `fill` is asked with once it's opened, 0 for none.
+    pub lazy: usize,
+}
+
+impl Item {
+    /// Whether it opens a submenu (read already, or once it's opened).
+    pub fn has_sub(&self) -> bool {
+        !self.sub.is_empty() || self.lazy != 0
+    }
 }
 
 /// Every item's id and words, submenus' too (to tell what a picked id was).
@@ -383,6 +393,8 @@ struct State {
     picked: usize,
     instance: HINSTANCE,
     owner: HWND,
+    /// Reads a submenu left to read when it's opened (`Item::lazy`).
+    fill: Option<Box<dyn FnMut(usize) -> Vec<Entry>>>,
 }
 
 fn register(instance: HINSTANCE) {
@@ -448,7 +460,7 @@ impl State {
                 Entry::Item(it) => {
                     let font = if it.bold { &f.num } else { &f.body };
                     let hint = if it.hint.is_empty() { 0.0 } else { self.gfx.measure(&it.hint, &f.small) + 24.0 };
-                    let arrow = if it.sub.is_empty() { 0.0 } else { 20.0 };
+                    let arrow = if it.has_sub() { 20.0 } else { 0.0 };
                     self.gfx.measure(&it.text, font) + hint + arrow
                 }
                 Entry::Header(t) => self.gfx.measure(t, &f.small),
@@ -608,7 +620,7 @@ impl State {
         if !it.enabled {
             return;
         }
-        if it.sub.is_empty() {
+        if !it.has_sub() {
             self.picked = it.id;
             self.done = true;
             return;
@@ -627,9 +639,22 @@ impl State {
             return;
         }
         self.close_after(n);
-        let Some(Entry::Item(it)) = self.panels[n].entries.get(i).cloned() else { return };
-        if it.sub.is_empty() || !it.enabled {
+        let Some(Entry::Item(mut it)) = self.panels[n].entries.get(i).cloned() else { return };
+        if !it.has_sub() || !it.enabled {
             return;
+        }
+        // A submenu read only now, as Windows' own menus fill theirs: kept,
+        // so it's read once however often it's opened.
+        if it.sub.is_empty() {
+            it.sub = self.fill.as_mut().map(|f| f(it.lazy)).unwrap_or_default();
+            it.lazy = 0;
+            // Nothing in it: a plain greyed item, as Windows shows an empty one.
+            it.enabled = !it.sub.is_empty();
+            self.panels[n].entries[i] = Entry::Item(it.clone());
+            if it.sub.is_empty() {
+                self.render(n);
+                return;
+            }
         }
         let Some(r) = self.row_rect(n, i) else { return };
         self.panels[n].child_of = Some(i);
@@ -718,7 +743,7 @@ impl State {
             }
             VK_RIGHT => {
                 if let Some(i) = self.panels[n].hover {
-                    if matches!(&self.panels[n].entries[i], Entry::Item(it) if !it.sub.is_empty()) {
+                    if matches!(&self.panels[n].entries[i], Entry::Item(it) if it.has_sub()) {
                         self.activate(n, i, true);
                     }
                 }
@@ -786,7 +811,7 @@ impl State {
         for n in 0..self.panels.len() {
             let p = &self.panels[n];
             if let Some(i) = p.hover {
-                let has_sub = matches!(&p.entries[i], Entry::Item(it) if !it.sub.is_empty() && it.enabled);
+                let has_sub = matches!(&p.entries[i], Entry::Item(it) if it.has_sub() && it.enabled);
                 let rested = p.hover_since.elapsed().as_secs_f32() >= SUB_DELAY_S;
                 if rested
                     && p.child_of != Some(i)
@@ -894,7 +919,7 @@ impl State {
                             d.line(cx - 4.5, cy, cx - 1.3, cy + 3.5, c, 1.7);
                             d.line(cx - 1.3, cy + 3.5, cx + 5.0, cy - 3.5, c, 1.7);
                         }
-                        let right = if it.sub.is_empty() { 14.0 } else { 30.0 };
+                        let right = if it.has_sub() { 30.0 } else { 14.0 };
                         let hint_w = if it.hint.is_empty() { 0.0 } else { gfx.measure(&it.hint, &f.small) + 16.0 };
                         let font = if it.bold { &f.num } else { &f.body };
                         let tw = cwid - lead - icon_w - right - hint_w;
@@ -911,7 +936,7 @@ impl State {
                             let hx = cx0 + cwid - right - hint_w;
                             d.text(&it.hint, &f.small, hx, ry, hint_w, rh, Align::Right, ink(a * 0.55));
                         }
-                        if !it.sub.is_empty() {
+                        if it.has_sub() {
                             let (ax, ay) = (cx0 + cwid - 18.0, ry + rh / 2.0);
                             d.line(ax - 2.0, ay - 4.0, ax + 2.0, ay, ink(a * 0.8), 1.4);
                             d.line(ax + 2.0, ay, ax - 2.0, ay + 4.0, ink(a * 0.8), 1.4);
@@ -946,17 +971,50 @@ thread_local! {
 /// Shows `entries` and waits for a pick: its id, or 0 when the menu was
 /// left (Esc, a click elsewhere, another window taking over).
 pub fn show(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
+    show_with(owner, entries, place, None)
+}
+
+/// As `show`, for a menu with submenus left to read until they're opened
+/// (`Item::lazy`): `fill` reads one, by its key.
+pub fn show_filled(
+    owner: HWND,
+    entries: Vec<Entry>,
+    place: Place,
+    fill: impl FnMut(usize) -> Vec<Entry> + 'static,
+) -> usize {
+    show_with(owner, entries, place, Some(Box::new(fill)))
+}
+
+fn show_with(
+    owner: HWND,
+    entries: Vec<Entry>,
+    place: Place,
+    fill: Option<Box<dyn FnMut(usize) -> Vec<Entry>>>,
+) -> usize {
     if entries.is_empty() || OPEN.with(|o| o.replace(true)) {
         return 0;
     }
-    let picked = run(owner, entries, place);
+    let picked = run(owner, entries, place, fill);
     OPEN.with(|o| o.set(false));
     LAST.with(|l| *l.borrow_mut() = Some(Instant::now()));
     picked
 }
 
-fn run(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
-    let Ok(gfx) = Gfx::new() else { return 0 };
+thread_local! {
+    /// The drawing kit menus on this thread use, kept between them: making
+    /// one (Direct2D, DirectWrite and eight fonts) for every menu put its
+    /// cost in front of each right-click.
+    static GFX: RefCell<Option<Gfx>> = const { RefCell::new(None) };
+}
+
+fn run(owner: HWND, entries: Vec<Entry>, place: Place, fill: Option<Box<dyn FnMut(usize) -> Vec<Entry>>>) -> usize {
+    let gfx = match GFX.with(|g| g.borrow_mut().take()) {
+        Some(g) => g,
+        None => match Gfx::new() {
+            Ok(g) => g,
+            Err(_) => return 0,
+        },
+    };
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).map(|m| HINSTANCE(m.0)).unwrap_or_default() };
     register(instance);
     // A picker opened from the settings window drops down from its control.
@@ -970,7 +1028,7 @@ fn run(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
         (p @ Place::Below(r), _) => (p, (r.right - r.left) as f32 / screen_at(POINT { x: r.left, y: r.top }).1),
         (p, _) => (p, 0.0),
     };
-    let mut st = State { panels: Vec::new(), gfx, done: false, picked: 0, instance, owner };
+    let mut st = State { panels: Vec::new(), gfx, done: false, picked: 0, instance, owner, fill };
     st.open(entries, place, None, min_w);
     // A drop-down list starts on what's picked now.
     if let Some(i) = st.panels[0].entries.iter().position(|e| matches!(e, Entry::Item(it) if it.checked)) {
@@ -1055,6 +1113,7 @@ fn run(owner: HWND, entries: Vec<Entry>, place: Place) -> usize {
             let _ = DestroyWindow(p.hwnd);
         }
     }
+    GFX.with(|g| *g.borrow_mut() = Some(st.gfx));
     if let Some(code) = quit {
         unsafe { PostQuitMessage(code) };
     }
@@ -1085,6 +1144,19 @@ fn split_label(raw: &str) -> (String, String) {
 /// Reads a menu made with Windows' functions. `init` is called on each
 /// submenu before it's read (the shell fills Open with and Send to then).
 pub fn from_hmenu(menu: HMENU, init: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
+    read_hmenu(menu, false, init)
+}
+
+/// As `from_hmenu`, but its submenus are left to read when they're opened,
+/// as Windows' own menus do: filling them all first (Send to, Open with,
+/// Give access to, and every extension's) is what made a file's menu slow
+/// to come up. Each submenu is passed to `note` (with its place in its
+/// menu) and becomes an item whose `lazy` key is its handle.
+pub fn from_hmenu_lazy(menu: HMENU, note: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
+    read_hmenu(menu, true, note)
+}
+
+fn read_hmenu(menu: HMENU, lazy: bool, each_sub: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
     let mut out = Vec::new();
     unsafe {
         let n = GetMenuItemCount(Some(menu));
@@ -1111,11 +1183,14 @@ pub fn from_hmenu(menu: HMENU, init: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
             if text.is_empty() {
                 continue;
             }
-            let sub = if mi.hSubMenu.is_invalid() {
-                Vec::new()
+            let (sub, later) = if mi.hSubMenu.is_invalid() {
+                (Vec::new(), 0)
+            } else if lazy {
+                each_sub(mi.hSubMenu, i);
+                (Vec::new(), mi.hSubMenu.0 as usize)
             } else {
-                init(mi.hSubMenu, i);
-                from_hmenu(mi.hSubMenu, init)
+                each_sub(mi.hSubMenu, i);
+                (read_hmenu(mi.hSubMenu, false, each_sub), 0)
             };
             out.push(Entry::Item(Item {
                 id: mi.wID as usize,
@@ -1125,6 +1200,7 @@ pub fn from_hmenu(menu: HMENU, init: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
                 enabled: mi.fState.0 & MFS_DISABLED.0 == 0,
                 bold: mi.fState.0 & MFS_DEFAULT.0 != 0,
                 sub,
+                lazy: later,
                 icon: 0,
             }));
         }
@@ -1134,7 +1210,7 @@ pub fn from_hmenu(menu: HMENU, init: &mut dyn FnMut(HMENU, u32)) -> Vec<Entry> {
     }
     // A greyed first item over a separator is the menu's title.
     if let [Entry::Item(it), Entry::Separator, ..] = out.as_slice() {
-        if !it.enabled && it.sub.is_empty() {
+        if !it.enabled && !it.has_sub() {
             let title = it.text.clone();
             out.splice(0..2, [Entry::Header(title)]);
         }
