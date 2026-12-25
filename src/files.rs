@@ -5495,6 +5495,8 @@ pub fn run(start: Option<String>) {
     appwin::identity(hwnd, "Cascade.Files");
     // Shell menus and their commands report back to this window (see `deskicons::item_menu`).
     msg::set_target(hwnd);
+    // The extensions a file's menu carries, loaded before the first right-click.
+    crate::deskicons::warm_menus();
     // A file as the start: its folder opens, with the file picked out.
     let start = start.map(|s| s.trim().trim_matches('"').to_string());
     let start = match start {

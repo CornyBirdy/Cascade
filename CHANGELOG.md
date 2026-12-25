@@ -84,6 +84,9 @@ Settings > Cascade > What's new shows the latest.
 - **Download video works again** (untested on Windows): getting FFmpeg failed with "github.com answered 404". Its builds have moved, and the new link now falls back to the newest dated build when the usual one is being replaced. YouTube links also need **Deno** (about 45 MB) now, so the tool asks to download it with the others, and the FFmpeg size shown is corrected to about 200 MB.
 - **Transcribe and the PDF tools' first-time downloads** (untested on Windows): the newest whisper.cpp release has no Windows files, so Cascade now takes the newest one that does, and qpdf is picked the same way.
 
+**Fixed**
+- **A file's right-click menu comes up straight away** (untested on Windows): in Files and on the desktop, right-clicking a file took about a second before the menu showed. Before showing anything, Cascade asked Windows to fill every submenu the menu has (Send to, Open with, Give access to, Include in library, and every submenu other programs add, like 7-Zip's or PowerToys'), even the ones tucked under **More options** that you almost never open. Now, as in Explorer, a submenu is only filled when you open it, so the menu itself shows as soon as it's read. A new Files window also loads the shell's menu add-ons quietly in the background just after it opens, so its first right-click doesn't wait for them, and menus no longer set up their drawing from scratch every time. How long each menu took is noted in `cascade.log` ("menu for 1 item(s) ready in N ms"), along with any submenu that takes a while to fill, so a slow add-on can be found.
+
 ## 2026-12-23
 
 **Added**
