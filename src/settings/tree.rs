@@ -69,7 +69,7 @@ const fn whole(
 pub const PAGES: &[Page] = &[
     whole("pg_home", "Home", "", 0xE80F, "", page::HOME),
     // Personalisation: how everything looks and moves.
-    list("pg_personalise", "Personalisation", "Theme, colour, glass, background, lock screen and motion", 0xE771, ""),
+    list("pg_personalise", "Personalisation", "Theme, colour, glass, background, lock screen, motion and widgets", 0xE771, ""),
     part("pg_theme", "Theme & colour", "The theme, accent colour, and light or dark", 0xE790, "pg_personalise", &[
         "look_preview",
         "theme",
@@ -118,8 +118,45 @@ pub const PAGES: &[Page] = &[
         "login_unlock",
         "login_try",
     ]),
+    part("pg_widgets", "Widgets", "Taskbar, panel and desk dashboard widgets, weather, calendar and clocks", 0xE8A9, "pg_personalise", &[
+        "widget_board",
+        "#Widgets",
+        "widget_visualizer",
+        "widgets_columns",
+        "desktops_style",
+        "stats_seconds",
+    ]),
+    part("pg_weather", "Weather", "Location, units, and what clicking it opens", 0xE753, "pg_widgets", &[
+        "weather",
+        "weather_location",
+        "fahrenheit",
+        "weather_click",
+        "weather_url",
+    ]),
+    part("pg_calendar", "Calendar and focus timer", "Your calendar's link, the countdown, and focus and break lengths", 0xE787, "pg_widgets", &[
+        "#Calendar",
+        "calendar_url",
+        "calendar_soon",
+        "#Focus timer",
+        "focus_minutes",
+        "break_minutes",
+    ]),
+    part("pg_clocks", "World clocks", "The places on the World clocks card", 0xE774, "pg_widgets", &[
+        "world_clocks",
+    ]),
+    part("pg_widget_links", "Widgets working together", "Meetings pausing music or the focus timer, focus playing music", 0xE71B, "pg_widgets", &[
+        "link_meeting_music",
+        "link_meeting_focus",
+        "link_focus_music",
+    ]),
+    part("pg_gpu", "Graphics cards", "Every graphics card (built-in too) on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
+        "gpu_cards",
+        "gpu_temp",
+        "gpu_value",
+        "gpu_label",
+    ]),
     // Desktop: Cascade's own parts of the screen.
-    list("pg_desktop", "Desktop", "Taskbar, Start menu, notch, widgets and shortcuts", 0, ""),
+    list("pg_desktop", "Desktop", "Taskbar, Start menu, notch and shortcuts", 0, ""),
     part("pg_taskbar", "Taskbar", "Position, layout, what's on it, icons and the top bar", 0, "pg_desktop", &[
         "taskbar_preview",
         "dock",
@@ -232,46 +269,6 @@ pub const PAGES: &[Page] = &[
         "scroll_volume",
         "controls_mixer",
         "quick_more",
-    ]),
-    part("pg_widgets", "Widgets", "Taskbar widgets, the panel and its cards, weather, calendar, clocks and graphics cards", 0xE8A9, "pg_desktop", &[
-        "#Taskbar",
-        "taskbar_board",
-        "desktops_style",
-        "stats_seconds",
-        "#Widgets panel",
-        "panel_board",
-        "widgets_columns",
-        "widgets_notifications",
-        "widget_visualizer",
-    ]),
-    part("pg_weather", "Weather", "Location, units, and what clicking it opens", 0xE753, "pg_widgets", &[
-        "weather",
-        "weather_location",
-        "fahrenheit",
-        "weather_click",
-        "weather_url",
-    ]),
-    part("pg_calendar", "Calendar and focus timer", "Your calendar's link, the countdown, and focus and break lengths", 0xE787, "pg_widgets", &[
-        "#Calendar",
-        "calendar_url",
-        "calendar_soon",
-        "#Focus timer",
-        "focus_minutes",
-        "break_minutes",
-    ]),
-    part("pg_clocks", "World clocks", "The places on the World clocks card", 0xE774, "pg_widgets", &[
-        "world_clocks",
-    ]),
-    part("pg_widget_links", "Widgets working together", "Meetings pausing music or the focus timer, focus playing music", 0xE71B, "pg_widgets", &[
-        "link_meeting_music",
-        "link_meeting_focus",
-        "link_focus_music",
-    ]),
-    part("pg_gpu", "Graphics cards", "Every graphics card (built-in too) on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
-        "gpu_cards",
-        "gpu_temp",
-        "gpu_value",
-        "gpu_label",
     ]),
     part("pg_keys", "Windows & shortcuts", "Super drag, snapping, Alt+Tab and the Win+key menus", 0xE765, "pg_desktop", &[
         "super_drag",

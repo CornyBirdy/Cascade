@@ -7,6 +7,12 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-25
 
 **Added**
+- **Widgets have one home: Settings > Personalisation > Widgets** (untested on Windows). It shows a picture of your PC: the screen with its taskbar and the widgets panel open over it, and the Desk dashboard's phone beside it when that package is on. Under it, the **widget bank** holds every widget there is, Cascade's and your packages'.
+  - Drag a widget from the bank onto the taskbar (either side of the apps), the panel or the phone. Drag a placed one to move it, or off the picture to take it away. While you carry one, the places it can go light up and the picture shows where it will land.
+  - Clicking a widget in the bank puts it in the first place it can go that doesn't have it yet. Clicking a placed one opens its settings (Weather, Calendar, World clocks, a package's options), and its × takes it off.
+  - Dots on each bank widget show where it is and where else it can go, and the line under the bank says it in words.
+  - The phone gets widgets as tiles at the size it gives them. **Sizes and look…** under it opens the dashboard's own editor for sizes, orientation and theme.
+  - The panel's Notifications card is in the bank like any other card, instead of a switch.
 - **Desk dashboard** (untested on Windows): a new package that turns an Android phone plugged into the PC into a dashboard beside it, with no app on the phone and no root. Install it from **Settings > Cascade > Packages > Get more packages**.
   - The phone shows what's playing (with album art, a progress bar and play, pause, next and previous), a big clock, PC stats (CPU, GPU with its temperature, memory, network), the weather, and cards from your other packages, such as Discord's call card with its Mute and Leave buttons. More tiles than fit go on a second page you swipe to.
   - Its screen turns on when the PC starts or wakes and off when it sleeps or shuts down, and can follow the monitors going off and the PC locking too.
@@ -54,6 +60,7 @@ Settings > Cascade > What's new shows the latest.
   - **Privacy**: Search permissions (search history, your Microsoft and work accounts), voice activation, call history and generative AI permissions; **Choose where to get apps**; **Open Game Bar with a controller**; **Enhance video automatically**; **Fonts**.
 
 **Changed**
+- **The old widget boards are gone**: Settings > Desktop > Widgets (with its Taskbar widgets and Panel cards lanes) moved to Personalisation > Widgets as the picture above. Weather, calendar, world clocks, graphics cards and widgets working together are its sub-pages, as before.
 - **The Taskbar widgets, Panel cards and Start column boards are smaller and easier** (untested on Windows): every item is now a small chip with its icon, in lanes only as big as what's in them (on the taskbar, Left and Right sit side by side either side of the apps, like the taskbar itself). Drag a chip to put it in order or move it to the other side, **×** on a chip takes it off and **+** puts one from **Add** back on. While you drag, each lane makes room for one more, and dropping goes where the gap shows. Turning the weather on in the taskbar board now also turns on the weather itself, so the chip shows something. Cards the board doesn't know (a package that's off, say) keep their place instead of being lost. The Clipboard card has its icon.
 - **The widgets panel stays on the screen** (untested on Windows): it used to run down over the taskbar when its cards were taller than the room above it. It's now never taller than that, and the cards that don't fit scroll under its header (the mouse wheel anywhere but a list that's still scrolling, with a thin bar at the side to say where you are).
 - **Resize the whole widgets panel** (untested on Windows): in edit mode (the pencil), the panel's own free corner (the one away from the taskbar) has a handle. Drag it out or in to make the panel a column wider or narrower (one to four, as the screen allows) and taller or shorter. Pulled out past its cards, it goes back to being as tall as they need. **Panel columns** in Settings goes up to four too.

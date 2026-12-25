@@ -4,7 +4,7 @@
 //! the order set in Settings. It opens above the taskbar's right side and
 //! closes when you click away.
 
-mod grid;
+pub mod grid;
 mod more;
 mod pkg;
 
@@ -356,6 +356,23 @@ fn parse_styles(list: &str) -> Vec<(Card, Style)> {
             Some((card, Style { size, shape }))
         })
         .collect()
+}
+
+/// A card's size in cells for the picture of the panel on Settings' Widgets
+/// page: as set in edit mode (`widgets_style`), or else about the room it
+/// takes at its content's size.
+pub fn board_cells(name: &str, styles: &str) -> Cells {
+    let Some(card) = parse_cards(name).into_iter().next() else { return (2, 2) };
+    if let Some(size) = parse_styles(styles).into_iter().find(|s| s.0 == card).and_then(|s| s.1.size) {
+        return size;
+    }
+    let content = match card {
+        Card::Recycle => (2, 1),
+        Card::Media | Card::Weather | Card::Focus | Card::Timer | Card::Clocks | Card::Storage | Card::Pkg(_) => (2, 2),
+        Card::Notifications | Card::System | Card::Clipboard | Card::Phone | Card::Files => (2, 3),
+        Card::Calendar => (2, 4),
+    };
+    limits(card).clamp(content, 4)
 }
 
 /// "media,system" -> the cards, in that order (unknown names and repeats ignored).

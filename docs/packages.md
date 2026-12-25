@@ -184,7 +184,7 @@ A host package can add cards to the widgets panel. List them in `widgets`:
 
 `min` and `max` are the smallest and biggest the card can be made (cells
 across, down; at most 4 by 9). They show up in the panel's **Add widget** and
-on Settings' **Panel cards** board as `<package>.<widget>`. With `"start": true`
+in the widget bank on Settings > Personalisation > Widgets (saved as `<package>.<widget>`). With `"start": true`
 the card can show in Start too, under the left column (Sticky notes' list does).
 
 A card is JSON, every field optional:

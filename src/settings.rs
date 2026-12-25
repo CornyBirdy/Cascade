@@ -33,7 +33,9 @@ use crate::weather::Lookup;
 pub mod tree;
 mod board;
 mod changelog;
+mod deskdash;
 mod packages;
+mod widgetboard;
 mod winrows;
 
 use packages::PkgPart;
@@ -525,6 +527,12 @@ fn searchable(s: usize) -> Vec<Row> {
                 "Optional parts of Cascade, such as Clips.",
                 Ctl::Open(tree::PACKAGES),
             )),
+            Ctl::Widgets => out.push(row(
+                r.key,
+                "Add, move or remove widgets",
+                "Drag widgets onto the taskbar, the widgets panel or the desk dashboard.",
+                Ctl::Open(tree::WIDGETS),
+            )),
             Ctl::Cards(Shelf::Motion) => {
                 out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
             }
@@ -679,6 +687,10 @@ enum Ctl {
     /// Packages: install one, and every package as a card to turn on or
     /// off, open, update or remove (see `packages`).
     Packages,
+    /// Every widget and where it shows: a picture of the taskbar, the
+    /// widgets panel and the desk dashboard to drag them onto from a bank
+    /// (see `widgetboard`).
+    Widgets,
 }
 
 /// Which cards a `Ctl::Cards` row shows.
@@ -724,7 +736,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => 200.0,
+        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets => 400.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -849,15 +861,11 @@ fn swatch_rect(area: (f32, f32, f32, f32), k: usize) -> (f32, f32, f32) {
     (area.0 + col as f32 * (w + SWATCH_GAP), area.1 + line as f32 * (SWATCH_H + SWATCH_GAP), w)
 }
 
-/// A set of things arranged by dragging tiles between lanes: shown lanes
-/// (each saved as a comma-separated config value) and a last lane holding
-/// the hidden ones.
+/// A set of things arranged by dragging tiles between lanes: the shown lane
+/// and a last lane holding the hidden ones. (Widgets have a picture of
+/// their own: see `widgetboard`.)
 #[derive(Clone, Copy, PartialEq)]
 enum Board {
-    /// The taskbar's widgets: left of the apps, right of them, or off.
-    Taskbar,
-    /// The widgets panel's cards.
-    Panel,
     /// Start's left column: Pinned, Recent and Tools, in order, or left out.
     /// (Not a list of its own: shown means `start_show_pinned` /
     /// `start_show_recent` / `start_tools_place = column`, the order is
@@ -866,57 +874,13 @@ enum Board {
 }
 
 impl Board {
-    /// (config name, label) of everything on the board: the panel's
-    /// cards include the widgets of packages that are on.
+    /// (config name, label) of everything on the board.
     fn items(self) -> Vec<(&'static str, &'static str)> {
-        match self {
-            Board::Taskbar => vec![
-                ("weather", "Weather"),
-                ("music", "Music"),
-                ("cpu", "CPU"),
-                ("ram", "Memory"),
-                ("gpu", "GPU"),
-                ("net", "Network"),
-                ("desktops", "Desktops"),
-                ("lang", "Language"),
-                ("widgets", "Widgets"),
-            ],
-            Board::Panel => {
-                let mut v = vec![
-                    ("media", "Media"),
-                    ("system", "System"),
-                    ("weather", "Weather"),
-                    ("calendar", "Calendar"),
-                    ("clipboard", "Clipboard"),
-                    ("phone", "Phone"),
-                    ("focus", "Focus"),
-                    ("timer", "Timer"),
-                    ("clocks", "Clocks"),
-                    ("storage", "Storage"),
-                    ("recycle", "Recycle Bin"),
-                    ("files", "Recent files"),
-                ];
-                v.extend(crate::widgets::board_items().into_iter().map(|(k, l, _)| (k, l)));
-                v
-            }
-            Board::Start => vec![("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
-        }
+        vec![("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")]
     }
 
-    /// How its lanes sit: the taskbar's two sides either side of its apps.
-    fn shape(self) -> board::Shape {
-        match self {
-            Board::Taskbar => board::Shape::Bar,
-            Board::Panel | Board::Start => board::Shape::Stack,
-        }
-    }
-
-    /// A tile's glyph in Windows' icon font (a package widget's own), if it
-    /// isn't one Cascade draws (see `tile_icon`).
+    /// A tile's glyph in Windows' icon font, if it isn't one Cascade draws (see `tile_icon`).
     fn glyph(self, item: &str) -> Option<u32> {
-        if item.contains('.') {
-            return crate::widgets::board_items().into_iter().find(|(k, _, _)| *k == item).map(|(_, _, g)| g);
-        }
         tile_glyph(item).map(|c| c as u32)
     }
 
@@ -932,64 +896,25 @@ impl Board {
     }
 
     fn lanes(self) -> &'static [&'static str] {
-        match self {
-            Board::Taskbar => &["Left", "Right", "Add"],
-            Board::Panel => &["On the panel", "Add"],
-            Board::Start => &["Left column", "Add"],
-        }
+        &["Left column", "Add"]
     }
 
-    /// The config value behind each shown lane.
-    fn keys(self) -> &'static [&'static str] {
-        match self {
-            Board::Taskbar => &["taskbar_left", "taskbar_right"],
-            Board::Panel => &["widgets_panel"],
-            Board::Start => &["start_order"],
-        }
-    }
-
-    /// The settings to write for lanes arranged like `lanes` (shown lanes
+    /// The settings to write for lanes arranged like `lanes` (shown lane
     /// first, the hidden one last).
     fn changes(self, lanes: &[Vec<&'static str>]) -> Vec<(&'static str, String)> {
-        if self == Board::Start {
-            let shown = lanes.first().map_or(&[][..], |l| &l[..]);
-            let on = |n: &str| shown.contains(&n).to_string();
-            // The ones left out keep their place after the shown ones.
-            let order: Vec<&str> = lanes.iter().flatten().copied().collect();
-            let mut out = vec![
-                ("start_order", order.join(",")),
-                ("start_show_pinned", on("pinned")),
-                ("start_show_recent", on("recent")),
-                ("start_tools_place", if shown.contains(&"tools") { "column" } else { "button" }.to_string()),
-            ];
-            // Putting Tools in the column turns the tools on.
-            if shown.contains(&"tools") {
-                out.push(("start_show_tools", "true".to_string()));
-            }
-            return out;
-        }
-        self.keys().iter().zip(lanes).map(|(key, l)| (*key, l.join(","))).collect()
-    }
-
-    /// `changes`, keeping what the setting held that the board doesn't
-    /// list where it was (the panel's Notifications card, which has a
-    /// switch of its own, and the cards of packages that are off).
-    fn changes_kept(self, lanes: &[Vec<&'static str>], get: &dyn Fn(&str) -> String) -> Vec<(&'static str, String)> {
-        let mut out = self.changes(lanes);
-        if self == Board::Panel {
-            let known = self.items();
-            let old = get("widgets_panel");
-            let mut list: Vec<String> = lanes.first().map_or(Vec::new(), |l| l.iter().map(|s| s.to_string()).collect());
-            for (at, name) in old.split(',').map(str::trim).enumerate() {
-                if !name.is_empty() && !known.iter().any(|(k, _)| *k == name) && !list.iter().any(|n| n == name) {
-                    list.insert(at.min(list.len()), name.to_string());
-                }
-            }
-            out = vec![("widgets_panel", list.join(","))];
-        }
-        // Putting Weather on the taskbar turns the weather on (it shows nothing otherwise).
-        if self == Board::Taskbar && lanes[..2].iter().flatten().any(|n| *n == "weather") && get("weather") != "true" {
-            out.push(("weather", "true".to_string()));
+        let shown = lanes.first().map_or(&[][..], |l| &l[..]);
+        let on = |n: &str| shown.contains(&n).to_string();
+        // The ones left out keep their place after the shown ones.
+        let order: Vec<&str> = lanes.iter().flatten().copied().collect();
+        let mut out = vec![
+            ("start_order", order.join(",")),
+            ("start_show_pinned", on("pinned")),
+            ("start_show_recent", on("recent")),
+            ("start_tools_place", if shown.contains(&"tools") { "column" } else { "button" }.to_string()),
+        ];
+        // Putting Tools in the column turns the tools on.
+        if shown.contains(&"tools") {
+            out.push(("start_show_tools", "true".to_string()));
         }
         out
     }
@@ -998,49 +923,21 @@ impl Board {
         self.items().into_iter().find(|(k, _)| *k == item).map_or("", |(_, l)| l)
     }
 
-    /// What each lane holds, in order; the hidden lane last. Unknown names
-    /// and repeats in the config are dropped.
+    /// What each lane holds, in order; the hidden lane last.
     fn read(self, get: &dyn Fn(&str) -> String) -> Vec<Vec<&'static str>> {
-        if self == Board::Start {
-            let on = |k: &str| get(k) == "true";
-            let shown = |n: &str| match n {
-                "pinned" => on("start_show_pinned"),
-                "recent" => on("start_show_recent"),
-                _ => on("start_show_tools") && get("start_tools_place") == "column",
-            };
-            let order = crate::config::start_order(&get("start_order"));
-            let mut lanes = vec![Vec::new(), Vec::new()];
-            for name in order.split(',') {
-                if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
-                    lanes[if shown(item) { 0 } else { 1 }].push(item);
-                }
+        let on = |k: &str| get(k) == "true";
+        let shown = |n: &str| match n {
+            "pinned" => on("start_show_pinned"),
+            "recent" => on("start_show_recent"),
+            _ => on("start_show_tools") && get("start_tools_place") == "column",
+        };
+        let order = crate::config::start_order(&get("start_order"));
+        let mut lanes = vec![Vec::new(), Vec::new()];
+        for name in order.split(',') {
+            if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
+                lanes[if shown(item) { 0 } else { 1 }].push(item);
             }
-            return lanes;
         }
-        let mut seen: Vec<&'static str> = Vec::new();
-        let mut lanes = Vec::new();
-        for key in self.keys() {
-            let mut lane = Vec::new();
-            for name in get(key).split(',') {
-                let name = name.trim().to_ascii_lowercase();
-                // Other spellings the taskbar and panel accept.
-                let name = match (self, name.as_str()) {
-                    (Board::Taskbar, "memory") => "ram",
-                    (Board::Taskbar, "network") => "net",
-                    (Board::Panel, "music") => "media",
-                    (Board::Panel, "stats") => "system",
-                    (_, n) => n,
-                };
-                if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
-                    if !seen.contains(&item) {
-                        seen.push(item);
-                        lane.push(item);
-                    }
-                }
-            }
-            lanes.push(lane);
-        }
-        lanes.push(self.items().iter().map(|(k, _)| *k).filter(|k| !seen.contains(k)).collect());
         lanes
     }
 }
@@ -1390,7 +1287,7 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("bottom", "Bottom"), ("top", "Top"), ("left", "Left"), ("right", "Right")]),
             ),
             row("taskbar_layout", "Layout", "Its style, alignment and where the Start button sits, in one choice.", Tiles(Picker::TaskbarLayout)),
-            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are arranged in Desktop > Widgets.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
+            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are placed in Personalisation > Widgets.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
             row("dock_icon_size", "Icon size", "Size of the app icons.", slider(16.0, 48.0, 1.0, Unit::Px)),
             row(
                 "dock_magnify",
@@ -1681,26 +1578,8 @@ fn rows(section: usize) -> Vec<Row> {
             ),
         ],
         6 => vec![
-            heading("h_bar", "Taskbar"),
-            row(
-                "taskbar_board",
-                "Taskbar widgets",
-                "Drag to arrange or move between sides. × takes one off, + puts it on. Music shows while something plays.",
-                Board(self::Board::Taskbar),
-            ),
-            heading("h_panel", "Widgets panel"),
-            row(
-                "panel_board",
-                "Panel cards",
-                "Drag to put them in order. × takes one off, + puts it on. Packages can add more.",
-                Board(self::Board::Panel),
-            ),
-            row(
-                "widgets_notifications",
-                "Notifications card",
-                "Windows' notifications at the top of the panel. The clock opens it.",
-                Toggle,
-            ),
+            row("widget_board", "", "", Widgets),
+            heading("h_panel", "Widgets"),
             row(
                 "widget_visualizer",
                 "Music visualizer",
@@ -2625,24 +2504,14 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
             on("start_show_sidebar") && on("start_show_profile") && !get("profile_picture").trim().is_empty()
         }
         // Widgets: settings for widgets that aren't placed anywhere.
-        (6, "widget_visualizer") => {
-            let bar = Board::Taskbar.read(get);
-            bar[..2].iter().any(|l| l.contains(&"music")) || Board::Panel.read(get)[0].contains(&"media")
-        }
+        (6, "widget_visualizer") => widgetboard::on_taskbar(get, "music") || widgetboard::on_panel(get, "music"),
         // The open panel always reads once a second; this is the taskbar's.
-        (6, "stats_seconds") => {
-            Board::Taskbar.read(get)[..2].iter().flatten().any(|n| matches!(*n, "cpu" | "ram" | "gpu" | "net"))
-        }
-        (6, "widgets_columns") => Board::Panel.read(get)[0].len() > 1,
-        (6, "desktops_style") => Board::Taskbar.read(get)[..2].iter().flatten().any(|n| *n == "desktops"),
+        (6, "stats_seconds") => ["cpu", "ram", "gpu", "net"].iter().any(|n| widgetboard::on_taskbar(get, n)),
+        (6, "widgets_columns") => widgetboard::panel_count(get) > 1,
+        (6, "desktops_style") => widgetboard::on_taskbar(get, "desktops"),
         // The GPU widget on the taskbar, or the panel's system card.
-        (6, "gpu_cards") => {
-            Board::Taskbar.read(get)[..2].iter().flatten().any(|n| *n == "gpu")
-                || Board::Panel.read(get)[0].contains(&"system")
-        }
-        (6, "gpu_temp" | "gpu_value" | "gpu_label") => {
-            Board::Taskbar.read(get)[..2].iter().flatten().any(|n| *n == "gpu")
-        }
+        (6, "gpu_cards") => widgetboard::on_taskbar(get, "gpu") || widgetboard::on_panel(get, "system"),
+        (6, "gpu_temp" | "gpu_value" | "gpu_label") => widgetboard::on_taskbar(get, "gpu"),
         // Screens.
         // The pen tablet's settings only with the driver on.
         (page::DEVICES, "quickshare_accept" | "quickshare_name" | "quickshare_folder" | "quickshare_menus") => {
@@ -2740,7 +2609,6 @@ fn live_desc(key: &str, get: &dyn Fn(&str) -> String) -> Option<(&'static str, b
         "status_click" if get("status_click") == "notch" && !on("notch") => {
             ("The notch is off, so Controls come down on their own and go again once they close.", false)
         }
-        "taskbar_board" | "panel_board" if !on("dock") => (taskbar_off, true),
         "start_opacity" if !on("launcher") => {
             ("Needs Cascade's Start menu: turn on Start menu > Cascade Start menu.", true)
         }
@@ -2836,6 +2704,8 @@ enum Hit {
     Reset(usize),
     /// A board tile: row, lane, slot.
     Tile(usize, usize, usize),
+    /// Part of the widgets picture or bank: row, which.
+    Wb(usize, widgetboard::WPart),
     /// A theme in the gallery: row, theme.
     Swatch(usize, usize),
     /// A screen in the arrangement: row, screen.
@@ -3037,6 +2907,8 @@ pub struct Settings {
     tracking: bool,
     drag: Option<(usize, f32)>,
     tile_drag: Option<TileDrag>,
+    /// A widget being carried on Personalisation > Widgets.
+    wb_drag: Option<widgetboard::WbDrag>,
     screen_drag: Option<ScreenDrag>,
     /// A point of the pressure graph being dragged: row, which point, and
     /// the curve as it's being set (tip, full press, firmness).
@@ -4004,6 +3876,7 @@ impl Settings {
                 tracking: false,
                 drag: None,
                 tile_drag: None,
+                wb_drag: None,
                 screen_drag: None,
                 pen_drag: None,
                 pad: RefCell::default(),
@@ -4385,7 +4258,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4530,6 +4403,7 @@ impl Settings {
                         | Ctl::Preview(_)
                         | Ctl::Devices
                         | Ctl::Packages
+                        | Ctl::Widgets
                 ) {
                     return self.visual_row_h(r, get);
                 }
@@ -4537,7 +4411,7 @@ impl Settings {
                     let counts: Vec<usize> = b.read(get).iter().map(Vec::len).collect();
                     let dragging = self.tile_drag.is_some_and(|d| d.moved && rows.get(d.row).is_some_and(|d| d.key == r.key));
                     let w = self.content_w() - 36.0;
-                    return BOARD_HEAD + board::height(b.shape(), w, &counts, dragging) + 16.0;
+                    return BOARD_HEAD + board::height(w, &counts, dragging) + 16.0;
                 }
                 if matches!(
                     r.ctl,
@@ -4643,7 +4517,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4764,7 +4638,7 @@ impl Settings {
     fn board_lanes_as(&self, i: usize, b: Board, lanes: &[Vec<&'static str>], dragging: bool) -> Vec<board::Rect> {
         let (x, y, w, _) = self.ctl_rect(i, &Ctl::Board(b));
         let counts: Vec<usize> = lanes.iter().map(Vec::len).collect();
-        board::lanes(b.shape(), (x, y, w), &counts, dragging)
+        board::lanes((x, y, w), &counts, dragging)
     }
 
     fn hit(&self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Hit> {
@@ -4810,6 +4684,7 @@ impl Settings {
                     | Ctl::Links(_)
                     | Ctl::Devices
                     | Ctl::Packages
+                    | Ctl::Widgets
             ) {
                 if ly < TOP - 8.0 {
                     continue;
@@ -4919,6 +4794,10 @@ impl Settings {
                 self.tracking = TrackMouseEvent(&mut t).is_ok();
             }
         }
+        if self.wb_drag.is_some() {
+            self.wb_move(x, y);
+            return;
+        }
         if let Some(d) = &mut self.tile_drag {
             let at = (x as f32 / self.k, y as f32 / self.k);
             d.at = at;
@@ -4994,6 +4873,7 @@ impl Settings {
             | Hit::Dev(..)
             | Hit::Pkg(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
+            Hit::Wb(i, part) => self.wb_down(i, part, x, y, get),
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let d = changed(&r, &get(r.key))?;
@@ -5223,6 +5103,9 @@ impl Settings {
             std::thread::spawn(move || crate::winset::display::move_screen(screen, left, top));
             return None;
         }
+        if let Some(d) = self.wb_drag.take() {
+            return self.wb_up(d, get);
+        }
         if let Some(d) = self.tile_drag.take() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -5250,7 +5133,7 @@ impl Settings {
             lane.insert(k.min(lane.len()), d.item);
             // The lanes change size: the rows under the board move.
             self.fit_dirty.set(true);
-            return Some(Change::Many(b.changes_kept(&lanes, get)));
+            return Some(Change::Many(b.changes(&lanes)));
         }
         let (i, v) = self.drag.take()?;
         unsafe {
@@ -5761,9 +5644,6 @@ impl Settings {
                         board::draw_slot(p, tx, ty);
                     }
                 }
-                if b.shape() == board::Shape::Bar && rects.len() >= 2 {
-                    board::draw_apps(p, f, rects[0], rects[1]);
-                }
                 // The dragged tile follows the pointer, lifted a little.
                 if let Some(d) = drag {
                     let (tx, ty) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
@@ -5992,7 +5872,8 @@ impl Settings {
             | Ctl::Links(_)
             | Ctl::Preview(_)
             | Ctl::Devices
-            | Ctl::Packages => {}
+            | Ctl::Packages
+            | Ctl::Widgets => {}
         }
         let value = match self.drag {
             Some((d, v)) if d == i => format!("{v}"),
@@ -6018,7 +5899,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages)
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6479,6 +6360,7 @@ impl Settings {
                 return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
             }
             Ctl::Packages => return self.pkg_height(),
+            Ctl::Widgets => return self.wb_height(get),
             _ => return 0.0,
         };
         let (cols, _, h) = self.grid(r, get);
@@ -6505,6 +6387,7 @@ impl Settings {
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
             Ctl::Packages => self.pkg_hit(i, area, lx, ly, get),
+            Ctl::Widgets => self.wb_hit(i, area, lx, ly, get),
             Ctl::Devices => {
                 let rep = crate::bt::report();
                 let mut y = area.1;
@@ -7236,6 +7119,7 @@ impl Settings {
             }
             Ctl::Devices => self.paint_devices(p, f, i, area),
             Ctl::Packages => self.paint_packages(p, f, i, area, get),
+            Ctl::Widgets => self.wb_paint(p, f, i, area, get),
             _ => {}
         }
     }
@@ -7509,28 +7393,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn boards_read_lists() {
-        let get = |k: &str| match k {
-            "taskbar_left" => "Weather, memory,bogus".to_string(),
-            "taskbar_right" => "cpu,gpu,gpu,weather".to_string(),
-            _ => String::new(),
-        };
-        let lanes = Board::Taskbar.read(&get);
-        assert_eq!(
-            lanes,
-            vec![vec!["weather", "ram"], vec!["cpu", "gpu"], vec!["music", "net", "desktops", "lang", "widgets"]]
-        );
-        let lanes = Board::Panel.read(&|_: &str| "stats,calendar,notifications".to_string());
-        assert_eq!(
-            lanes,
-            vec![
-                vec!["system", "calendar"],
-                vec!["media", "weather", "clipboard", "phone", "focus", "timer", "clocks", "storage", "recycle", "files"]
-            ]
-        );
-    }
-
-    #[test]
     fn start_board_orders_and_hides_the_left_column() {
         let get = |set: &'static [(&'static str, &'static str)]| {
             move |k: &str| {
@@ -7560,9 +7422,6 @@ mod tests {
         let out = Board::Start.changes(&[vec!["pinned"], vec!["recent", "tools"]]);
         assert!(out.contains(&("start_tools_place", "button".to_string())));
         assert!(!out.iter().any(|(k, _)| *k == "start_show_tools"));
-        // The other boards still write one list per lane.
-        let out = Board::Panel.changes(&[vec!["media", "system"], vec!["weather"]]);
-        assert_eq!(out, vec![("widgets_panel", "media,system".to_string())]);
     }
 
     #[test]
