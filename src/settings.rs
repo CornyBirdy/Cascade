@@ -2694,6 +2694,8 @@ fn pad_clear(area: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
 enum Hit {
     Nav(usize),
     Row(usize),
+    /// Only a `glow` key: the pointer is somewhere on row `0`'s card.
+    Over(usize),
     /// The arrow before the breadcrumbs: up to the page this one is on.
     Back,
     /// One of the breadcrumbs over the page: that page.
@@ -2904,6 +2906,10 @@ pub struct Settings {
     section: usize,
     scroll: f32,
     hovered: Option<Hit>,
+    /// Where the pointer is, and the row whose card it's on: that card
+    /// stays lit all over, not just on its control.
+    pointer: Option<(f32, f32)>,
+    over: Option<usize>,
     tracking: bool,
     drag: Option<(usize, f32)>,
     tile_drag: Option<TileDrag>,
@@ -3412,6 +3418,7 @@ impl Settings {
         self.scroll = 0.0;
         self.scroll_to = 0.0;
         self.hovered = None;
+        self.over = None;
         self.apply = None;
         // The sidebar scrolls to show the page.
         if let Some(pos) = nav_pos(section) {
@@ -3664,14 +3671,20 @@ impl Settings {
         follow(&mut self.scroll, self.scroll_to, 20.0);
         let mark = self.nav_target();
         follow(&mut self.nav_mark, mark, 18.0);
+        // Scrolling moves the cards under a still pointer.
+        if before != self.scroll {
+            self.over = self.card_at();
+        }
         let hovered = self.hovered;
-        if let Some(h) = hovered {
+        let over = self.over.map(Hit::Over);
+        let wanted = |g: Hit| Some(g) == hovered || Some(g) == over;
+        for h in [hovered, over].into_iter().flatten() {
             if !self.glow.iter().any(|(g, _)| *g == h) {
                 self.glow.push((h, 0.0));
             }
         }
         for (g, a) in &mut self.glow {
-            let to = if Some(*g) == hovered { 1.0 } else { 0.0 };
+            let to = if wanted(*g) { 1.0 } else { 0.0 };
             *a = if !motion {
                 to
             } else if to > *a {
@@ -3680,7 +3693,7 @@ impl Settings {
                 (*a - dt / 0.18).max(0.0)
             };
         }
-        self.glow.retain(|(g, a)| *a > 0.0 || Some(*g) == hovered);
+        self.glow.retain(|(g, a)| *a > 0.0 || wanted(*g));
         let step = |pos: &mut f32, to: f32, secs: f32| {
             *pos = if !motion {
                 to
@@ -3745,7 +3758,7 @@ impl Settings {
             || self.playing.get()
             || self.scroll != self.scroll_to
             || self.nav_mark != mark
-            || self.glow.iter().any(|(g, a)| *a < 1.0 && Some(*g) == hovered || *a > 0.0 && Some(*g) != hovered)
+            || self.glow.iter().any(|(g, a)| *a < 1.0 && wanted(*g) || *a > 0.0 && !wanted(*g))
             || self.knobs.borrow().values().any(|(p, t)| p != t)
             || self.fades.borrow().values().any(|(p, t)| p != t)
             || self.slides.borrow().values().any(|(p, t)| p != t)
@@ -3886,6 +3899,8 @@ impl Settings {
                 section: tree::HOME,
                 scroll: 0.0,
                 hovered: None,
+                pointer: None,
+                over: None,
                 tracking: false,
                 drag: None,
                 tile_drag: None,
@@ -4849,6 +4864,12 @@ impl Settings {
             }
             return;
         }
+        self.pointer = Some((x as f32 / self.k, y as f32 / self.k));
+        let over = self.card_at();
+        if over != self.over {
+            self.over = over;
+            self.redraw();
+        }
         // Pointing reads what drawing read (see `values`), not Windows afresh on every move.
         self.freshen();
         let h = {
@@ -4862,8 +4883,35 @@ impl Settings {
         }
     }
 
+    /// The row whose card the pointer is on, for the rows that are one
+    /// setting and its control.
+    fn card_at(&self) -> Option<usize> {
+        let (lx, ly) = self.pointer?;
+        let x0 = self.x0();
+        let off_page = lx < x0 || lx >= x0 + self.content_w() || ly < TOP - 8.0;
+        if off_page || self.apply.is_some() || self.in_setup() && ly >= self.view_h() {
+            return None;
+        }
+        let rows = self.rows();
+        let i = (0..rows.len()).find(|&i| ly >= self.row_y(i) && ly < self.row_y(i) + self.row_h(i))?;
+        let one = matches!(
+            rows[i].ctl,
+            Ctl::Toggle
+                | Ctl::Slider { .. }
+                | Ctl::Text { .. }
+                | Ctl::Choice(_)
+                | Ctl::Button(_)
+                | Ctl::Pick
+                | Ctl::More
+                | Ctl::Open(_)
+        );
+        one.then_some(i)
+    }
+
     pub fn on_leave(&mut self) {
         self.tracking = false;
+        self.pointer = None;
+        self.over = None;
         self.hovered = None;
         self.pressed = None;
         self.redraw();
@@ -4873,6 +4921,7 @@ impl Settings {
         let hit = self.hit(x, y, get)?;
         self.pressed = Some(hit);
         match hit {
+            Hit::Over(_) => None,
             Hit::Pick(..)
             | Hit::LookDel(..)
             | Hit::Card(..)
@@ -5355,7 +5404,11 @@ impl Settings {
             p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw, 24.0, Align::Left, Color::white(0.92));
             return;
         }
-        let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6).max(self.glow(Hit::Jump(i)) * 0.7);
+        let lit = self
+            .glow(Hit::Row(i))
+            .max(self.glow(Hit::Over(i)))
+            .max(self.glow(Hit::Reset(i)) * 0.6)
+            .max(self.glow(Hit::Jump(i)) * 0.7);
         // A card, as Windows 11's: a faint layer over the backdrop
         // with a hairline edge, a touch lighter under the pointer.
         if matches!(r.ctl, Ctl::More) {
@@ -5448,16 +5501,15 @@ impl Settings {
                 let ty = cy + ch / 2.0;
                 let held = self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
                 if r.key == "ducker_threshold" {
-                    // Discord's input sensitivity: the trigger app's level now
-                    // runs along the slider's own track, on the same scale.
+                    // The trigger app's level now runs along the slider's
+                    // own track, on the same scale.
                     let level = self.duck_db.map_or(0.0, |db| (db - min) / (max - min));
-                    p.level_track(cx, ty, cwid, t, level, 1.0);
-                    p.level_knob(cx + cwid * t, ty, 8.0, held, 1.0);
+                    p.level_track(cx, ty, cwid, t, level, theme::accent(), 1.0);
                 } else {
                     p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
                     p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
-                    p.circle(cx + cwid * t, ty, 7.5 + 1.5 * held, Color::white(1.0));
                 }
+                p.circle(cx + cwid * t, ty, 7.5 + 1.5 * held, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
             Ctl::Text { .. } => {
