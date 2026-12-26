@@ -2971,6 +2971,12 @@ impl App for Clips {
                 self.mix_done(*done);
             }
             shots::SHOT_LOADED => self.shot_loaded(),
+            // A shortcut box in Clips' settings reads its keys (see `keygrab`).
+            m if m == crate::keygrab::message() => {
+                if let Some(s) = &mut self.settings {
+                    s.grabbed();
+                }
+            }
             m if self.share_message(m, lp) => {}
             OPEN_SETTINGS => {
                 let key = wp.0.checked_sub(1).and_then(|i| super::clipset::ROWS.get(i)).map(|r| r.key);

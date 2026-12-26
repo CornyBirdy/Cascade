@@ -54,6 +54,7 @@ mod icons;
 mod ics;
 mod intro;
 mod intromath;
+mod keygrab;
 mod keyhook;
 mod lang;
 mod launcher;
