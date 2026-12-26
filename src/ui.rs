@@ -2375,6 +2375,8 @@ impl App {
         self.deskicons = Some(d);
         crate::deskicons::watch();
         crate::deskicons::spawn_load();
+        // The shell's menu handlers, loaded before the desktop's first right-click.
+        crate::deskicons::warm_menus(std::time::Duration::from_secs(5));
     }
 
     /// A menu the desktop asked for, shown once its handler has returned (it waits for a pick).
@@ -2425,6 +2427,12 @@ impl App {
             WM_CAPTURECHANGED => {
                 let (x, y) = (i32::MIN, i32::MIN);
                 d.on_release(x, y, false, false);
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(paths) = d.menu_paths_at(x, y) {
+                    crate::deskicons::prefetch_menu(paths);
+                }
             }
             WM_RBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
