@@ -9,7 +9,10 @@
 //! level (`Detector`): short sounds (a click, a laugh, one word on an open
 //! mic) don't count, stray blips don't count, and
 //! neither does a steady hiss or hum that sits over the threshold (a friend's
-//! open mic in a quiet call). Others fade down to `level` of what they were
+//! open mic in a quiet call). Nor does sound that is only a copy of another
+//! app's (`echo_of`): Discord playing your own music back, as when you watch
+//! your own stream with its sound on, follows that app's level a moment
+//! later, and is let go while it does. Others fade down to `level` of what they were
 //! and back up again. Which app a session belongs to is read from the session
 //! itself (its exe path), not looked up by process id, since Windows hands a
 //! closed process's id to the next one. Volumes you change by hand while
@@ -44,6 +47,14 @@ const ABOVE_BACKGROUND: f32 = 10.0;
 const BACKGROUND: usize = 38;
 /// What a session with nothing playing (or none at all) reads as, in dB.
 const SILENT: f32 = -100.0;
+/// How many recent looks (about 2 s) are compared to tell an echo of another
+/// app, how far behind the other app it may run (about 300 ms), and how
+/// closely its level has to follow (Pearson's r on the dB readings).
+const ECHO_LOOKS: usize = 25;
+const ECHO_LAG: usize = 4;
+const ECHO_R: f32 = 0.75;
+/// Readings are floored here for that comparison, so silence doesn't weigh more than sound.
+const ECHO_FLOOR: f32 = -60.0;
 /// "Ducking for..." goes in the log at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(30);
 /// How long a full fade down or up takes.
@@ -142,6 +153,10 @@ struct State {
     /// When "ducking for..." was last logged, and how many ducks since.
     logged: Option<Instant>,
     unlogged: u32,
+    /// Each session's recent readings in dB (newest last), for `echo_of`.
+    history: HashMap<String, std::collections::VecDeque<f32>>,
+    /// When an echo was last logged.
+    echo_logged: Option<Instant>,
 }
 
 /// Whether the trigger is really making sound, from one reading (its loudest
@@ -158,8 +173,9 @@ impl Detector {
     /// Takes this look's reading `db` and says whether the trigger is making
     /// sound with the threshold at `threshold` dB, counting only sound that
     /// lasts `attack`.
-    fn feed(&mut self, db: f32, threshold: f32, attack: Duration) -> bool {
-        let loud = db > threshold && db >= self.background(db) + ABOVE_BACKGROUND;
+    /// An `echo` (sound that's a copy of another app's) is never loud.
+    fn feed(&mut self, db: f32, threshold: f32, attack: Duration, echo: bool) -> bool {
+        let loud = !echo && db > threshold && db >= self.background(db) + ABOVE_BACKGROUND;
         self.levels.push_back(db);
         while self.levels.len() > BACKGROUND {
             self.levels.pop_front();
@@ -178,6 +194,38 @@ impl Detector {
         self.recent = 0;
         self.levels.clear();
     }
+}
+
+/// How closely `a` follows `b` (Pearson's r, -1 to 1) with `a` running `lag`
+/// looks behind; both newest last. None when either is flat or too short.
+fn follows(a: &[f32], b: &[f32], lag: usize) -> Option<f32> {
+    let n = a.len().min(b.len().saturating_sub(lag));
+    if n < ECHO_LOOKS / 2 {
+        return None;
+    }
+    let a = &a[a.len() - n..];
+    let b = &b[b.len() - lag - n..b.len() - lag];
+    let floor = |v: f32| v.max(ECHO_FLOOR);
+    let ma = a.iter().map(|&v| floor(v)).sum::<f32>() / n as f32;
+    let mb = b.iter().map(|&v| floor(v)).sum::<f32>() / n as f32;
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for (&x, &y) in a.iter().zip(b) {
+        let (dx, dy) = (floor(x) - ma, floor(y) - mb);
+        sab += dx * dy;
+        saa += dx * dx;
+        sbb += dy * dy;
+    }
+    // Under about a dB of movement either way is too flat to compare.
+    (saa > n as f32 && sbb > n as f32).then(|| sab / (saa * sbb).sqrt())
+}
+
+/// Whether readings `trigger` are only a copy of one of `others` (another
+/// app's sound played back a moment later): which one and how closely.
+fn echo_of<'a>(trigger: &[f32], others: impl Iterator<Item = (&'a str, &'a [f32])>) -> Option<(&'a str, f32)> {
+    others
+        .filter_map(|(name, b)| (0..=ECHO_LAG).filter_map(|lag| follows(trigger, b, lag)).reduce(f32::max).map(|r| (name, r)))
+        .filter(|&(_, r)| r >= ECHO_R)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// For sound that lasts `attack`: how many loud looks it takes, out of how
@@ -290,7 +338,40 @@ fn tick(st: &mut State, p: &Params, dt: Duration, names: &mut HashMap<String, St
     let now = Instant::now();
     let loudest = list.iter().filter(|s| s.active && listed(&s.name, &p.trigger)).max_by(|a, b| a.peak.total_cmp(&b.peak));
     let level = loudest.map_or(SILENT, |s| db(s.peak));
-    if st.sound.feed(level, db(p.loud), p.attack) {
+
+    // Every session's recent levels, to tell whether the trigger's sound is
+    // only another app's played back.
+    for s in &list {
+        let h = st.history.entry(s.id.clone()).or_default();
+        h.push_back(if s.active { db(s.peak) } else { SILENT });
+        while h.len() > ECHO_LOOKS + ECHO_LAG {
+            h.pop_front();
+        }
+    }
+    st.history.retain(|id, _| list.iter().any(|s| s.id == *id));
+    let echo = loudest.filter(|_| level > db(p.loud)).and_then(|t| {
+        let recent = |id: &str| st.history.get(id).map(|h| h.iter().copied().collect::<Vec<f32>>());
+        let mine = recent(&t.id)?;
+        // Cascade's own sessions (Clips recording an app) copy whatever
+        // they record, the trigger included, so they're never compared.
+        let others: Vec<(&str, Vec<f32>)> = list
+            .iter()
+            .filter(|s| s.active && !listed(&s.name, &p.trigger) && s.name != "cascade")
+            .filter_map(|s| Some((s.name.as_str(), recent(&s.id)?)))
+            .collect();
+        echo_of(&mine, others.iter().map(|(n, h)| (*n, h.as_slice()))).map(|(name, r)| (name.to_string(), r))
+    });
+    if let Some((app, r)) = &echo {
+        if st.echo_logged.is_none_or(|t| now.duration_since(t) >= LOG_EVERY) {
+            crate::config::log(&format!(
+                "ducker: not counting {}'s sound, it follows {app}'s (r = {r:.2}): {app} played back through it",
+                loudest.map_or("", |s| s.name.as_str())
+            ));
+            st.echo_logged = Some(now);
+        }
+    }
+
+    if st.sound.feed(level, db(p.loud), p.attack, echo.is_some()) {
         // Only sound that lasts holds the others down: a stray blip during
         // the release doesn't start it over.
         st.last_loud = Some(now);
@@ -554,7 +635,7 @@ mod tests {
 
     /// Readings for `d` with the threshold at -22 dB; what it said for each.
     fn hear(d: &mut Detector, levels: &[f32]) -> Vec<bool> {
-        levels.iter().map(|&l| d.feed(l, -22.0, SHORT)).collect()
+        levels.iter().map(|&l| d.feed(l, -22.0, SHORT, false)).collect()
     }
 
     /// The shortest sound setting, so these tests look at loudness alone.
@@ -572,7 +653,7 @@ mod tests {
         let heard = hear(&mut d, &[-12.0, -10.0, -30.0, -9.0, -14.0, -45.0, -11.0]);
         assert_eq!(heard, [false, false, false, true, true, false, true]);
         // And it stops counting once it's mostly quiet again.
-        assert!(!d.feed(SILENT, -22.0, SHORT));
+        assert!(!d.feed(SILENT, -22.0, SHORT, false));
     }
 
     #[test]
@@ -599,13 +680,13 @@ mod tests {
         let mut heard = false;
         for _ in 0..3 {
             for l in hiss.iter().chain(&burst).chain(&hiss) {
-                heard |= d.feed(*l, -22.0, second);
+                heard |= d.feed(*l, -22.0, second, false);
             }
         }
         assert!(!heard);
         // A friend talking for a couple of seconds (short dips between words) does.
         let talk: Vec<f32> = (0..30).map(|i| if i % 5 == 4 { -30.0 } else { -12.0 }).collect();
-        assert!(talk.iter().any(|&l| d.feed(l, -22.0, second)));
+        assert!(talk.iter().any(|&l| d.feed(l, -22.0, second, false)));
     }
 
     #[test]
@@ -613,5 +694,40 @@ mod tests {
         assert_eq!(looks(Duration::from_millis(1000)), (13, 19));
         assert_eq!(looks(Duration::from_millis(100)), (2, 3));
         assert_eq!(looks(Duration::from_secs(60)), (42, 63));
+    }
+
+    /// Measured on 2026-12-26 with music in Opera: Discord's session played
+    /// it back about 9 dB lower and a look later (watching one's own stream).
+    const OPERA: [f32; 25] = [
+        -32.5, -33.3, -28.0, -28.1, -30.6, -30.3, -31.8, -33.8, -34.2, -32.1, -33.6, -36.9, -30.7, -29.7, -29.2, -30.9, -32.9,
+        -33.5, -32.7, -33.1, -34.7, -36.0, -33.6, -27.5, -27.8,
+    ];
+    const DISCORD: [f32; 25] = [
+        -40.4, -41.9, -39.8, -37.0, -38.6, -40.4, -41.7, -41.2, -42.7, -41.0, -41.1, -44.8, -45.9, -38.4, -37.7, -40.5, -39.7,
+        -40.9, -42.0, -41.5, -42.6, -44.4, -43.0, -39.7, -36.5,
+    ];
+
+    #[test]
+    fn an_app_played_back_through_discord_is_an_echo() {
+        let found = echo_of(&DISCORD, [("opera", &OPERA[..])].into_iter());
+        assert_eq!(found.map(|(n, _)| n), Some("opera"));
+    }
+
+    #[test]
+    fn a_friend_talking_over_music_is_not_an_echo() {
+        // Speech: loud words with gaps, nothing like the music's shape.
+        let talk: Vec<f32> = (0..25).map(|i| if i % 6 < 4 { -12.0 - (i % 3) as f32 * 2.0 } else { -50.0 }).collect();
+        assert_eq!(echo_of(&talk, [("opera", &OPERA[..])].into_iter()), None);
+        // Silence or a flat hum can't be compared, so it's never called an echo.
+        assert_eq!(echo_of(&[-40.0; 25], [("opera", &OPERA[..])].into_iter()), None);
+    }
+
+    #[test]
+    fn follows_finds_the_lag() {
+        let b: Vec<f32> = (0..29).map(|i| ((i * 7) % 11) as f32 * -3.0).collect();
+        let a: Vec<f32> = b[..27].iter().map(|v| v - 9.0).collect();
+        // a is b two looks late.
+        assert!(follows(&a, &b, 2).unwrap() > 0.99);
+        assert!(follows(&a, &b, 0).unwrap() < 0.5);
     }
 }
