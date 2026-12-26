@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -71,16 +71,38 @@ fn default_layout() -> Value {
     })
 }
 
-/// The layout read last, and the file's time then (read again when it changes,
-/// as the package's editor saves it too).
-static CACHE: Mutex<Option<(Option<SystemTime>, Value)>> = Mutex::new(None);
+/// The layout as Settings knows it.
+struct Known {
+    /// The file's time when this was read (or, for one just saved, the time
+    /// it had then).
+    stamp: Option<SystemTime>,
+    layout: Value,
+    /// Just saved, not in the file yet: kept until the file changes (the
+    /// package saved it, or Settings did when the package wasn't running),
+    /// or until this time, whichever comes first.
+    held: Option<Instant>,
+}
+
+/// The layout read last. Read again when the file changes, as the phone's
+/// editor saves it too.
+static CACHE: Mutex<Option<Known>> = Mutex::new(None);
+
+/// How long a layout just saved wins over the file, waiting for the package
+/// to write it.
+const HOLD: Duration = Duration::from_secs(5);
+
+fn stamp_now() -> Option<SystemTime> {
+    std::fs::metadata(file()).and_then(|m| m.modified()).ok()
+}
 
 fn layout() -> Value {
-    let stamp = std::fs::metadata(file()).and_then(|m| m.modified()).ok();
+    let stamp = stamp_now();
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, l)) = cache.as_ref() {
-        if *at == stamp {
-            return l.clone();
+    if let Some(k) = cache.as_ref() {
+        // The file hasn't changed since: what's known stands (one just
+        // saved too, until the package has had time to write it).
+        if k.stamp == stamp && k.held.is_none_or(|until| Instant::now() < until) {
+            return k.layout.clone();
         }
     }
     let l = std::fs::read_to_string(file())
@@ -88,7 +110,7 @@ fn layout() -> Value {
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .filter(Value::is_object)
         .unwrap_or_else(default_layout);
-    *cache = Some((stamp, l.clone()));
+    *cache = Some(Known { stamp, layout: l.clone(), held: None });
     l
 }
 
@@ -175,20 +197,20 @@ fn with_tiles(mut l: Value, tiles: &[Tile]) -> Value {
 pub fn save(tiles: &[Tile]) {
     let l = with_tiles(layout(), tiles);
     {
-        // Shown at once, before the package has saved it.
+        // Shown at once and kept, before the package has saved it: the file
+        // as it is now is older than this. Once the file changes, what's in
+        // it is read (the package's copy is the one that counts).
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        *cache = Some((None, l.clone()));
+        *cache = Some(Known { stamp: stamp_now(), layout: l.clone(), held: Some(Instant::now() + HOLD) });
     }
+    // One at a time, in order, so a quick second change isn't overtaken by
+    // the first.
+    static SENDING: Mutex<()> = Mutex::new(());
     std::thread::spawn(move || {
+        let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         if !post(&l) {
             let _ = std::fs::create_dir_all(home());
             let _ = std::fs::write(file(), serde_json::to_string_pretty(&l).unwrap_or_default());
-        }
-        // Read from the file again next time (the package's copy is the one that counts).
-        let stamp = std::fs::metadata(file()).and_then(|m| m.modified()).ok();
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, _)) = cache.as_mut() {
-            *at = stamp;
         }
     });
 }

@@ -443,6 +443,7 @@ const clone = v => JSON.parse(JSON.stringify(v));
 
 // ---------- layout ----------
 function layout() { return draft || S.layout || { orientation: "landscape", theme: "dark", tiles: [] }; }
+let dropped = null; // the tile just let go and where (it glides on from there)
 function applyLayout() {
   const L = layout();
   const g = document.getElementById("grid"), stage = document.getElementById("stage");
@@ -453,6 +454,12 @@ function applyLayout() {
   document.body.classList.toggle("pc", PC);
   g.className = L.orientation === "portrait" ? "portrait" : "landscape";
   stage.className = g.className;
+  // Where each tile was, so the ones that move glide to their new place.
+  const was = new Map(), seen = {};
+  const keyOf = t => { const k = t.kind + (t.card || ""); seen[k] = (seen[k] || 0) + 1; return k + "#" + seen[k]; };
+  tiles.forEach(x => was.set(keyOf(x.t), x.el === dropped?.el ? dropped.rect : x.el.getBoundingClientRect()));
+  dropped = null;
+  for (const k in seen) delete seen[k];
   g.textContent = "";
   tiles.length = 0;
   const [mw, mh] = maxSize();
@@ -463,13 +470,27 @@ function applyLayout() {
     const el = h("div", { class: "tile " + t.kind + gaugeKind + cls, style: `grid-column: span ${w}; grid-row: span ${hh}` });
     if (w === 1 && hh === 1) el.classList.add("small");
     el.dataset.i = i;
+    el.dataset.key = keyOf(t);
     g.append(el);
     tiles.push({ t, el, kind: t.kind, i });
   });
   if (!tiles.length) g.append(h("div", { class: "tile", style: "grid-column: span 2; grid-row: span 2; justify-content:center; align-items:center; gap:14px; text-align:center" },
     h("div", { class: "dim" }, editing ? "Nothing here yet" : "Nothing on the dashboard yet"),
     h("button", { class: "chip", onclick: e => { e.stopPropagation(); if (!editing) startEdit(); openAdd(); } }, "Add a widget")));
-  setTimeout(() => { fitPages(); g[port() ? "scrollTop" : "scrollLeft"] = keep; pages(); });
+  setTimeout(() => { fitPages(); g[port() ? "scrollTop" : "scrollLeft"] = keep; pages(); glide(was); });
+}
+// Tiles that moved slide from where they were (others making room when one
+// is added, moved or taken away); new ones fade in.
+function glide(was) {
+  if (!was.size || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  for (const { el } of tiles) {
+    const a = was.get(el.dataset.key), b = el.getBoundingClientRect();
+    if (!a) { el.animate([{ opacity: 0, transform: "scale(.92)" }, { opacity: 1, transform: "none" }], { duration: 220, easing: "ease-out" }); continue; }
+    const dx = a.left - b.left, dy = a.top - b.top;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(a.width - b.width) < 1 && Math.abs(a.height - b.height) < 1) continue;
+    el.animate([{ transform: `translate(${dx}px, ${dy}px) scale(${a.width / b.width}, ${a.height / b.height})`, transformOrigin: "0 0" },
+                { transform: "none", transformOrigin: "0 0" }], { duration: 260, easing: "cubic-bezier(.2,.8,.2,1)" });
+  }
 }
 const port = () => document.getElementById("grid").classList.contains("portrait");
 // Pages: the grid scrolls a whole screen at a time (four columns, or four rows).
@@ -919,6 +940,7 @@ function onDragEnd(e) {
   clearInterval(d.edgeT);
   for (const ev of ["pointermove", "pointerup", "pointercancel", "lostpointercapture"]) d.el.removeEventListener(ev, ev === "pointermove" ? onDragMove : onDragEnd);
   if (d.target) d.target.classList.remove("target");
+  if (d.what === "tile" && d.moved) dropped = { el: d.el, rect: d.el.getBoundingClientRect() };
   d.el.classList.remove("lift", "sizing");
   d.el.style.transform = "";
   if (e.type === "pointercancel" && !d.moved) return;
