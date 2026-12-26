@@ -596,9 +596,9 @@ fn app_window(h: HWND, own_pid: u32, any_desktop: bool) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
         // Cascade's own settings and snip editor windows are normal app
-        // windows, and so is the progress of a copy started on the desktop
+        // windows, and so is the progress of a copy or zip started on the desktop
         // (it's Files', see `own_app_of`).
-        if pid == own_pid && !matches!(class.as_str(), "CascadeSettings" | "CascadeSnipEditor" | PROGRESS_CLASS) {
+        if pid == own_pid && !matches!(class.as_str(), "CascadeSettings" | "CascadeSnipEditor") && !is_progress(h) {
             return false;
         }
         !matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
@@ -804,6 +804,11 @@ fn window_class(h: HWND) -> String {
     String::from_utf16_lossy(&class[..n])
 }
 
+/// A progress box for files: Windows' copy one, or Cascade's zip one.
+fn is_progress(h: HWND) -> bool {
+    window_class(h) == PROGRESS_CLASS || !unsafe { GetPropW(h, crate::archive::PROGRESS_PROP) }.is_invalid()
+}
+
 /// One of Cascade's own apps (Files, Photos...) as its own app, not "Cascade".
 fn own_app_of(h: HWND, path: &str) -> Option<String> {
     let own = std::env::current_exe().ok()?;
@@ -813,9 +818,9 @@ fn own_app_of(h: HWND, path: &str) -> Option<String> {
     if let Some(aumid) = app_user_model_id(h).filter(|a| crate::appwin::own_app(a).is_some()) {
         return Some(crate::appwin::own_app_id(&aumid));
     }
-    // A copy, move or delete's progress is Files', wherever in Cascade it was
+    // A copy, move, delete or zip's progress is Files', wherever in Cascade it was
     // started (Files, the desktop), as Explorer's is File Explorer's.
-    (window_class(h) == PROGRESS_CLASS).then(|| crate::appwin::own_app_id("Cascade.Files"))
+    is_progress(h).then(|| crate::appwin::own_app_id("Cascade.Files"))
 }
 
 pub(crate) fn app_user_model_id(h: HWND) -> Option<String> {
