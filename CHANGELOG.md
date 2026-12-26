@@ -8,6 +8,7 @@ Settings > Cascade > What's new shows the latest.
 
 **Fixed**
 - **Clips are the length you asked for** (untested on Windows): a clip sometimes came out about a second too long (a 30 s clip saved as 0:31). A clip has to start on a keyframe, which the encoder makes once a second, and Cascade always took the one before the point you asked for, so a clip could run up to a second over. It now takes the nearest keyframe, so a clip is within half a second of its length either way and the notch says the length you set.
+- **The auto ducker ignores short sounds on someone's open mic** (untested on Windows): in a Discord call, Opera went down every few seconds even when nobody was really talking. A measurement on the PC showed Discord was the only thing it heard, never Opera: a friend's open mic with a faint hiss and short bursts (a click, a laugh, one word) of under a second, each loud enough to count. The trigger app now has to make sound for a second before the others go down, so talking still ducks them and those bursts don't. The new **Ignore sounds shorter than** slider (Sound > Auto ducker, `ducker_attack`, 0.1 to 3 s) sets how long; turn it down if you want it to react quicker.
 
 ## 2026-12-25
 
