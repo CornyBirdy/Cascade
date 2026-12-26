@@ -7,6 +7,7 @@
 //! uses the same interface Windows' own sound settings use to make a device
 //! the default (it has no public name, but has been the same since Windows 7).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 
 use windows::core::{Interface, Result, GUID, HSTRING, PWSTR};
@@ -32,7 +33,10 @@ pub struct App {
     pub name: String,
     pub level: f32,
     pub muted: bool,
-    control: ISimpleAudioVolume,
+    /// Its sessions' volumes (all set together), and whether the one shown
+    /// was playing when read.
+    controls: Vec<ISimpleAudioVolume>,
+    active: bool,
     /// Its sessions' level meters.
     meters: Vec<IAudioMeterInformation>,
     /// How loud it is now, as a place along its slider (0 to 1).
@@ -76,8 +80,46 @@ fn app_name(pid: u32) -> String {
     })
 }
 
+/// Adds `device`'s apps to `apps`, one row per app (a browser plays through
+/// several sessions, and Discord may have them on two outputs).
+unsafe fn add_sessions(device: &IMMDevice, apps: &mut Vec<App>, names: &mut HashMap<u32, String>) -> Result<()> {
+    let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+    let sessions = manager.GetSessionEnumerator()?;
+    for i in 0..sessions.GetCount()? {
+        let Ok(session) = sessions.GetSession(i) else { continue };
+        let Ok(session2) = session.cast::<IAudioSessionControl2>() else { continue };
+        let state = session.GetState().unwrap_or(AudioSessionStateInactive);
+        if state == AudioSessionStateExpired {
+            continue;
+        }
+        let Ok(control) = session.cast::<ISimpleAudioVolume>() else { continue };
+        let pid = session2.GetProcessId().unwrap_or(0);
+        let name = names
+            .entry(pid)
+            .or_insert_with(|| if pid == 0 { "System sounds".to_string() } else { app_name(pid) })
+            .clone();
+        let meter = session.cast::<IAudioMeterInformation>().ok();
+        let active = state == AudioSessionStateActive;
+        let level = control.GetMasterVolume().unwrap_or(1.0);
+        let muted = control.GetMute().map(|m| m.as_bool()).unwrap_or(false);
+        if let Some(a) = apps.iter_mut().find(|a| a.name == name) {
+            // The row shows a session that is playing, if any is.
+            if active && !a.active {
+                (a.level, a.muted, a.active) = (level, muted, true);
+            }
+            a.controls.push(control);
+            a.meters.extend(meter);
+            continue;
+        }
+        let meters = meter.into_iter().collect();
+        apps.push(App { name, level, muted, controls: vec![control], active, meters, heard: 0.0 });
+    }
+    Ok(())
+}
+
 impl Mixer {
-    /// The apps playing through the default output, and the outputs there are.
+    /// The apps with sound on any output, playing or not, and the outputs
+    /// there are.
     pub fn read() -> Self {
         Self::try_read().unwrap_or_default()
     }
@@ -103,28 +145,17 @@ impl Mixer {
             }
             let current = outputs.iter().position(|o| o.id == default_id).unwrap_or(0);
 
+            // Every output, the default first: an app can be set to play to
+            // another one (Discord's own Output Device).
             let mut apps = Vec::new();
-            let manager: IAudioSessionManager2 = default.Activate(CLSCTX_ALL, None)?;
-            let sessions = manager.GetSessionEnumerator()?;
-            for i in 0..sessions.GetCount()? {
-                let Ok(session) = sessions.GetSession(i) else { continue };
-                let Ok(session2) = session.cast::<IAudioSessionControl2>() else { continue };
-                if session.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
-                    continue;
+            let mut names = HashMap::new();
+            add_sessions(&default, &mut apps, &mut names)?;
+            for i in 0..devices.GetCount()? {
+                let Ok(d) = devices.Item(i) else { continue };
+                if d.GetId().map(|p| take(p)).is_ok_and(|id| id != default_id) {
+                    // One that can't be read is left out, not the whole mixer.
+                    let _ = add_sessions(&d, &mut apps, &mut names);
                 }
-                let Ok(control) = session.cast::<ISimpleAudioVolume>() else { continue };
-                let pid = session2.GetProcessId().unwrap_or(0);
-                let name = if pid == 0 { "System sounds".to_string() } else { app_name(pid) };
-                let meter = session.cast::<IAudioMeterInformation>().ok();
-                // One row per app (a browser plays through several sessions).
-                if let Some(a) = apps.iter_mut().find(|a: &&mut App| a.name == name) {
-                    a.meters.extend(meter);
-                    continue;
-                }
-                let level = control.GetMasterVolume().unwrap_or(1.0);
-                let muted = control.GetMute().map(|m| m.as_bool()).unwrap_or(false);
-                let meters = meter.into_iter().collect();
-                apps.push(App { name, level, muted, control, meters, heard: 0.0 });
             }
             // The system's own sounds last.
             apps.sort_by_key(|a| a.name == "System sounds");
@@ -150,12 +181,17 @@ impl Mixer {
     pub fn set_level(&mut self, i: usize, level: f32) {
         let Some(a) = self.apps.get_mut(i) else { return };
         a.level = level.clamp(0.0, 1.0);
-        unsafe {
-            if a.muted && level > 0.0 {
-                a.muted = false;
-                let _ = a.control.SetMute(false, std::ptr::null());
+        let unmute = a.muted && level > 0.0;
+        if unmute {
+            a.muted = false;
+        }
+        for c in &a.controls {
+            unsafe {
+                if unmute {
+                    let _ = c.SetMute(false, std::ptr::null());
+                }
+                let _ = c.SetMasterVolume(a.level, std::ptr::null());
             }
-            let _ = a.control.SetMasterVolume(a.level, std::ptr::null());
         }
     }
 
@@ -163,8 +199,10 @@ impl Mixer {
     pub fn toggle_mute(&mut self, i: usize) {
         let Some(a) = self.apps.get_mut(i) else { return };
         a.muted = !a.muted;
-        unsafe {
-            let _ = a.control.SetMute(a.muted, std::ptr::null());
+        for c in &a.controls {
+            unsafe {
+                let _ = c.SetMute(a.muted, std::ptr::null());
+            }
         }
     }
 

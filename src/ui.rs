@@ -9196,7 +9196,7 @@ const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
 const MIX_SLIDER_X: f32 = 160.0;
-const MIX_APPS: usize = 5;
+const MIX_APPS: usize = 16;
 
 /// Height of the open notch's tab bar, and the room it takes at the bottom.
 const TAB_H: f32 = 30.0;
