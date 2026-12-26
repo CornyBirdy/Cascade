@@ -1013,30 +1013,22 @@ impl Painter<'_> {
         }
     }
 
-    /// A Discord-style level slider's track, centred on `cy`: amber up to
-    /// the handle's place (`split`), green past it, and the sound heard now
-    /// (`level`) as a darker shade running along both. All 0 to 1.
-    pub fn level_track(&self, x: f32, cy: f32, w: f32, split: f32, level: f32, alpha: f32) {
+    /// A slider's track with a level meter in it (as Discord's input
+    /// sensitivity slider), centred on `cy`: `fill` up to the handle's place
+    /// (`split`), grey past it, and the sound heard now (`level`) as a darker
+    /// shade running along both. All 0 to 1.
+    pub fn level_track(&self, x: f32, cy: f32, w: f32, split: f32, level: f32, fill: Color, alpha: f32) {
         const H: f32 = 6.0;
         let (y, r) = (cy - H / 2.0, H / 2.0);
-        self.rrect(x, y, w, H, r, Color(0.243, 0.608, 0.376, alpha));
-        let amber = w * split.clamp(0.0, 1.0);
-        if amber > 0.5 {
-            self.rrect(x, y, amber, H, r, Color(0.988, 0.718, 0.239, alpha));
+        // Light enough for the shade to show on it.
+        self.rrect(x, y, w, H, r, Color::white(0.30 * alpha));
+        let filled = w * split.clamp(0.0, 1.0);
+        if filled > 0.5 {
+            self.rrect(x, y, filled, H, r, fill.alpha(alpha));
         }
         let heard = w * level.clamp(0.0, 1.0);
         if heard > 0.5 {
-            self.rrect(x, y, heard, H, r, Color(0.0, 0.0, 0.0, 0.26 * alpha));
-        }
-    }
-
-    /// That slider's white handle: it grows and takes a blue ring as `held`
-    /// (pointed at or dragged) goes from 0 to 1.
-    pub fn level_knob(&self, cx: f32, cy: f32, r: f32, held: f32, alpha: f32) {
-        let r = r + 2.0 * held;
-        self.circle(cx, cy, r, Color::white(alpha));
-        if held > 0.0 {
-            self.stroke_circle(cx, cy, r, Color(0.0, 0.659, 0.988, held * alpha), 2.5);
+            self.rrect(x, y, heard, H, r, Color(0.0, 0.0, 0.0, 0.30 * alpha));
         }
     }
 

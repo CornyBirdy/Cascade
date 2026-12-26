@@ -28,6 +28,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod mix;
+mod mixer;
 mod share;
 mod shots;
 
@@ -56,7 +57,7 @@ const WELL_GAP: f32 = 8.0;
 /// The volume slider inside the playback well: where it starts and how long.
 const VOL_X: f32 = SIDE + 4.0 + SKIP_W + 2.0 + 36.0 + 2.0 + SKIP_W + 8.0 + 32.0 + 2.0;
 /// The skip back and forward buttons either side of play: how wide, and how far they go.
-const SKIP_W: f32 = 32.0;
+const SKIP_W: f32 = 52.0;
 const SKIP_SECS: f64 = 5.0;
 const VOL_W: f32 = 96.0;
 /// The playback speeds on offer (1x is the clip as it was).
@@ -99,6 +100,8 @@ const SHOW: u32 = 13;
 const DELETE: u32 = 14;
 const WHOLE: u32 = 15;
 const SETTINGS: u32 = 16;
+/// Star the clip open (a favourite), or not.
+const FAVORITE: u32 = 19;
 /// Skip back and forward (`SKIP_SECS`), either side of play.
 const SKIP_BACK: u32 = 17;
 const SKIP_FWD: u32 = 18;
@@ -111,8 +114,8 @@ const DONE: u32 = 25;
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
 const SPEED: u32 = 33;
-/// Editing's Sound button: its drop-down ticks the tracks played (and saved).
-const SOUND: u32 = 99;
+/// The gallery's Favourites chip.
+const FAV_CHIP: u32 = 98;
 const CHIP: u32 = 100;
 const CARD: u32 = 1000;
 /// The Timeline tab's row: jump to a game (by its place in `tl_games`), or to the latest moment.
@@ -184,8 +187,9 @@ struct Anim {
     /// From watching (0) to editing (1): the panel grows, the editing tools
     /// come in over the viewer's, the part picked and its handles fade in.
     edit: Spring,
-    /// The Share panel sliding in (1) or out (0).
+    /// The Share panel sliding in (1) or out (0), and the Sound mixer.
     share: Spring,
+    mixer: Spring,
     /// The bar under the picked tab (its middle, in pixels), and whether
     /// it's yet to be drawn (it starts where it goes).
     tab_x: Spring,
@@ -223,6 +227,7 @@ impl Anim {
             scene: Spring::reveal(1.0),
             edit: Spring::reveal(0.0),
             share: Spring::reveal(0.0),
+            mixer: Spring::reveal(0.0),
             tab_x: Spring::new(0.0, 520.0, 42.0).pixels(),
             tab_new: true,
             scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
@@ -278,7 +283,7 @@ impl Anim {
 
     fn busy(&self) -> bool {
         let springs =
-            [&self.scene, &self.edit, &self.share, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+            [&self.scene, &self.edit, &self.share, &self.mixer, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
         springs.iter().any(|s| !s.settled()) || self.glow.values().any(|s| !s.settled()) || self.timed()
     }
 
@@ -294,6 +299,7 @@ impl Anim {
             &mut self.scene,
             &mut self.edit,
             &mut self.share,
+            &mut self.mixer,
             &mut self.tab_x,
             &mut self.scroll,
             &mut self.head,
@@ -324,6 +330,8 @@ struct Card {
     secs: Option<f64>,
     recording: bool,
     marks: usize,
+    /// Starred (a favourite).
+    fav: bool,
 }
 
 /// A clip's thumbnail (premultiplied BGRA, `THUMB_PX` square) and length.
@@ -398,6 +406,8 @@ struct Clips {
     clips: Vec<Clip>,
     /// The game picked over the gallery (None: all).
     filter: Option<String>,
+    /// Only the clips starred (the Favourites chip).
+    favs_only: bool,
     scroll: f32,
     max_scroll: f32,
     loaded: Loaded,
@@ -446,20 +456,18 @@ struct Clips {
     resume: bool,
     /// Game clips' settings, open over the gallery (the gear).
     settings: Option<super::clipset::View>,
-    /// The editor's sound: how loud, muted, and which tracks are ticked (by
-    /// their place among `track_names`; the Mix is always): what's heard
-    /// with the video and what a saved, cut or exported clip takes (see `mix`).
+    /// The viewer's sound: how loud, muted, and each app's volume in the
+    /// mixer (by name; full when not there): what's heard with the video and
+    /// what a saved, cut or exported clip takes (see `mix`, `mixer`).
     volume: f32,
     muted: bool,
-    keep: Vec<bool>,
-    /// None of the ticked apps is in the file playing: it plays muted.
-    silent: bool,
+    vols: std::collections::BTreeMap<String, f32>,
+    /// How loud the file playing goes for the apps' volumes (0: silent).
+    gain: f32,
     /// Mixes made of only the apps ticked (see `mix`).
     remakes: mix::Remakes,
     /// A timeline's pieces: the apps whose sound each holds (`Piece::tracks`).
     piece_apps: HashMap<PathBuf, Vec<String>>,
-    /// Where editing's Sound button is (for its drop-down).
-    sound_btn: (f32, f32, f32, f32),
     /// The timeline zoomed in: the part shown (where it starts, how long),
     /// or None for all of it (see `view`).
     zoom: Option<(f64, f64)>,
@@ -470,8 +478,9 @@ struct Clips {
     /// The volume slider: held, and under the pointer.
     vol_drag: bool,
     hover_vol: bool,
-    /// The Share panel (see `share`).
+    /// The Share panel (see `share`), and the Sound mixer (see `mixer`).
     share: share::Share,
+    mixer: mixer::Mixer,
     /// The Screenshots tab, its screenshots, and the one open big (see `shots`).
     shots_tab: bool,
     shots: Vec<Shot>,
@@ -542,6 +551,15 @@ fn timeline_clip_path(root: &Path, game: &str) -> PathBuf {
 }
 
 /// A file's time as Windows' short date and time.
+/// Whether a clip's name still has the date and time it was saved at
+/// ("cs2 2026-12-22 14-23-05"): one not renamed.
+fn has_stamp(name: &str) -> bool {
+    let b = name.as_bytes();
+    let shape = b"0000-00-00 00-00-00";
+    b.windows(shape.len())
+        .any(|w| w.iter().zip(shape).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == s }))
+}
+
 fn when(t: std::time::SystemTime) -> String {
     let unix = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0) as u64;
     crate::filesio::date_text(unix + 116_444_736_000_000_000)
@@ -592,6 +610,9 @@ impl Clips {
         self.shots = crate::clips::shots(&self.root);
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
             self.filter = None;
+        }
+        if !self.clips.iter().any(|c| c.side.favorite) {
+            self.favs_only = false;
         }
         // Thumbnails and lengths for the ones not asked for yet, on a thread.
         let want: Vec<PathBuf> = self
@@ -660,7 +681,10 @@ impl Clips {
     }
 
     fn shown(&self) -> Vec<usize> {
-        (0..self.clips.len()).filter(|&i| self.filter.as_ref().is_none_or(|g| &self.clips[i].game == g)).collect()
+        (0..self.clips.len())
+            .filter(|&i| self.filter.as_ref().is_none_or(|g| &self.clips[i].game == g))
+            .filter(|&i| !self.favs_only || self.clips[i].side.favorite)
+            .collect()
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -675,6 +699,21 @@ impl Clips {
         self.anim.scroll.snap(0.0);
         self.anim.born.clear();
         self.anim.restart_scene();
+    }
+
+    /// Stars the clip open (a favourite), or takes its star away; kept in its side file.
+    fn toggle_favorite(&mut self) {
+        let Some(clip) = &mut self.open else { return };
+        if self.tl.is_some() {
+            return;
+        }
+        clip.side.favorite = !clip.side.favorite;
+        clip.side.save(&clip.path);
+        let (path, fav) = (clip.path.clone(), clip.side.favorite);
+        if let Some(c) = self.clips.iter_mut().find(|c| c.path == path) {
+            c.side.favorite = fav;
+        }
+        self.say(if fav { "Added to Favourites" } else { "Taken out of Favourites" });
     }
 
     /// Something opened in the editor: its panel comes in, the marks are where they go.
@@ -730,7 +769,7 @@ impl Clips {
             // While the panel grows or shrinks, the picture is moved every
             // frame: Windows' player draws it again (UpdateVideo) rather than
             // the window flashing black first.
-            let still = self.anim.edit.settled() && self.anim.share.settled();
+            let still = self.anim.edit.settled() && self.anim.share.settled() && self.anim.mixer.settled();
             // The Share panel takes room at the right.
             let share = (self.share_w() * k).round() as i32;
             let (aw, ah) = ((r.right - 2 * side - share).max(1), (r.bottom - top - panel - gap).max(1));
@@ -778,8 +817,8 @@ impl Clips {
         } else {
             format!("{} \u{2014} Clips", clip.name())
         };
-        let (file, track, silent) = self.heard(&path);
-        self.silent = silent;
+        let (file, track, gain) = self.heard(&path);
+        self.gain = gain;
         let opened = Video::open(self.hwnd, self.video, &file, at, track);
         if self.start(opened) {
             unsafe {
@@ -799,7 +838,7 @@ impl Clips {
                     v.set_rate(self.speed);
                     self.speed_check = Some(Instant::now());
                 }
-                v.set_sound(self.volume, self.sound_off());
+                v.set_sound(self.volume * self.gain, self.sound_off());
                 self.player = Some(v);
                 self.playing = true;
                 true
@@ -817,8 +856,8 @@ impl Clips {
         let Some((path, start)) = self.pieces.get(self.piece).cloned() else { return };
         let (was, at) = (self.playing, (self.pos - start).max(0.0));
         self.player = None;
-        let (file, track, silent) = self.heard(&path);
-        self.silent = silent;
+        let (file, track, gain) = self.heard(&path);
+        self.gain = gain;
         let opened = Video::open_old(self.video, &file, at, track);
         if self.start(opened) && !was {
             self.toggle();
@@ -829,7 +868,7 @@ impl Clips {
     fn edit(&mut self, clip: Clip) {
         self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
-        self.keep = vec![true; clip.side.audio_tracks.len()];
+        self.vols = clip.side.volumes.clone();
         self.piece_apps.clear();
         self.zoom = None;
         self.pieces = vec![(clip.path.clone(), 0.0)];
@@ -923,16 +962,9 @@ impl Clips {
             codec: last.as_ref().map(|g| g.sess.codec.clone()).unwrap_or_default(),
             audio_tracks: crate::clips::Piece { tracks: apps, ..Default::default() }.sound_names(),
             bookmarks: marks,
+            ..Default::default()
         };
         let fresh = self.tl.is_none();
-        // Read again (Refresh): the apps unticked stay unticked.
-        let off: Vec<String> = if fresh {
-            Vec::new()
-        } else {
-            let names = self.track_names();
-            names.iter().zip(&self.keep).filter(|(_, k)| !**k).map(|(n, _)| n.clone()).collect()
-        };
-        let keep: Vec<bool> = side.audio_tracks.iter().map(|n| !off.contains(n)).collect();
         self.open = Some(Clip {
             path: crate::clips::timeline_root(&self.root),
             game: side.game.clone(),
@@ -944,7 +976,10 @@ impl Clips {
             self.forget_mix();
         }
         self.tl = Some(segs);
-        self.keep = keep;
+        // The apps' volumes as last set on the timeline (read again: as they are).
+        if fresh {
+            self.vols = self.timeline_vols();
+        }
         self.renaming = None;
         let start = from.unwrap_or((len - 60.0).max(0.0)).clamp(0.0, len);
         if fresh {
@@ -988,6 +1023,9 @@ impl Clips {
         self.share.open = false;
         self.share.typing = None;
         self.anim.share.snap(0.0);
+        self.mixer.open = false;
+        self.mixer.drag = None;
+        self.anim.mixer.snap(0.0);
         self.tl = None;
         self.zoom = None;
         self.drawn_seg = None;
@@ -1024,10 +1062,10 @@ impl Clips {
             return;
         }
         self.speed = speed;
-        let off = self.sound_off();
+        let (off, loud) = (self.sound_off(), self.volume * self.gain);
         if let Some(v) = &mut self.player {
             v.set_rate(speed);
-            v.set_sound(self.volume, off);
+            v.set_sound(loud, off);
             self.speed_check = (speed != 1.0).then(Instant::now);
         }
         let note = if speed < SOUND_MIN_SPEED { " (sound is off this slow)" } else { "" };
@@ -1054,7 +1092,7 @@ impl Clips {
         if (got - self.speed).abs() > 0.01 {
             self.speed = 1.0;
             v.set_rate(1.0);
-            v.set_sound(self.volume, self.muted || self.silent);
+            v.set_sound(self.volume * self.gain, self.muted || self.gain <= 0.0);
             self.say("Windows' player can't play this clip at that speed");
         }
     }
@@ -1076,13 +1114,13 @@ impl Clips {
     /// Whether the player's sound is off: muted, too slow, or none of the
     /// apps ticked is in what's playing.
     fn sound_off(&self) -> bool {
-        self.muted || self.speed < SOUND_MIN_SPEED || self.silent
+        self.muted || self.speed < SOUND_MIN_SPEED || self.gain <= 0.0
     }
 
     fn apply_sound(&mut self) {
-        let muted = self.sound_off();
+        let (muted, loud) = (self.sound_off(), self.volume * self.gain);
         if let Some(v) = &mut self.player {
-            v.set_sound(self.volume, muted);
+            v.set_sound(loud, muted);
         }
     }
 
@@ -1105,55 +1143,6 @@ impl Clips {
             self.toggle();
         }
         self.pos = at;
-    }
-
-    /// The apps ticked, in a few words: for the Sound button and what's said.
-    fn ticked_label(&self) -> String {
-        let apps = self.apps();
-        let on: Vec<&str> =
-            apps.iter().filter(|(i, _)| self.keep.get(*i).copied().unwrap_or(true)).map(|(_, n)| n.as_str()).collect();
-        match on.len() {
-            0 => "No sound".into(),
-            n if n == apps.len() => "All tracks".into(),
-            1 | 2 => on.join(", "),
-            n => format!("{n} of {} tracks", apps.len()),
-        }
-    }
-
-    /// Editing's Sound drop-down: a tick for each app's track. Those ticked
-    /// are heard with the video, and are what a saved, cut or exported clip
-    /// takes. Several can be ticked: the list stays open until it's left.
-    fn sound_menu(&mut self, k: f32) {
-        let names = self.track_names();
-        if self.keep.len() != names.len() {
-            self.keep = vec![true; names.len()];
-        }
-        const TICK: usize = 1;
-        let mut entries = vec![crate::menu::Entry::Header("Playing with the video".into())];
-        for (i, n) in self.apps() {
-            entries.push(crate::menu::toggle(TICK + i, n, self.keep[i]));
-        }
-        // Under the button, as a drop-down list.
-        let (x, y, w, h) = self.sound_btn;
-        let mut tl = POINT { x: (x * k) as i32, y: (y * k) as i32 };
-        let mut br = POINT { x: ((x + w) * k) as i32, y: ((y + h) * k) as i32 };
-        unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut tl);
-            let _ = ClientToScreen(self.hwnd, &mut br);
-        }
-        let place = crate::menu::Place::Below(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y });
-        let (_, ticks) = crate::menu::show_checks(self.hwnd, entries, place);
-        let mut changed = false;
-        for (id, on) in ticks {
-            if let Some(k) = id.checked_sub(TICK).and_then(|i| self.keep.get_mut(i)) {
-                changed |= *k != on;
-                *k = on;
-            }
-        }
-        if changed {
-            self.tracks_changed();
-            self.say(format!("Playing: {}", self.ticked_label()));
-        }
     }
 
     fn seek(&mut self, secs: f64) {
@@ -1366,7 +1355,8 @@ impl Clips {
             return;
         }
         // The whole clip again is only worth it with some of its sound left out.
-        let all_sound = self.keep.iter().all(|k| *k);
+        let keep = self.keep_for(&self.track_names());
+        let all_sound = keep.iter().all(|g| (g - 1.0).abs() < 0.001);
         if !in_place && from_session.is_none() && all_sound && from <= 0.5 && to >= self.len - 0.5 {
             self.say("That's the whole clip: move the start or end, or leave out a sound track");
             return;
@@ -1386,8 +1376,7 @@ impl Clips {
         // pieces, with one sound track of the apps ticked (each piece's own
         // tracks, by place; all the Mix: copied as it is).
         let root = self.root.clone();
-        let keep = self.keep.clone();
-        let places: HashMap<PathBuf, Vec<usize>> = from_session
+        let places: HashMap<PathBuf, Vec<(usize, f32)>> = from_session
             .as_ref()
             .map(|(_, pieces, _)| pieces.iter().map(|(p, _)| (p.clone(), self.places_for(p))).collect())
             .unwrap_or_default();
@@ -1403,13 +1392,13 @@ impl Clips {
             let owner = HWND(hwnd as *mut _);
             let done: Done = if let Some((s, pieces, marks)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
-                let joined = if places.values().all(|v| v == &[0]) {
+                let joined = if places.values().all(|v| v == &[(0, 1.0)]) {
                     // The Mix alone (later pieces can hold more tracks than the first).
-                    let mix_only: Vec<bool> = (0..64).map(|i| i == 0).collect();
+                    let mix_only: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
                     crate::clips::join(&pieces, &dst, from, to, &mix_only, &[])
                 } else {
                     crate::clips::join_picking(&pieces, &dst, from, to, &|p| {
-                        places.get(p).cloned().unwrap_or_else(|| vec![0])
+                        places.get(p).cloned().unwrap_or_else(|| vec![(0, 1.0)])
                     })
                 };
                 match joined {
@@ -1420,6 +1409,7 @@ impl Clips {
                             codec: s.codec.clone(),
                             audio_tracks: vec!["Mix".into()],
                             bookmarks: marks,
+                            ..Default::default()
                         };
                         side.cut(real, real + len).save(&dst);
                         Ok((dst, len, false))
@@ -1465,7 +1455,7 @@ impl Clips {
                     if let Some(c) = &mut self.open {
                         c.side = Side::load(&path).unwrap_or_default();
                     }
-                    self.keep = vec![true; self.track_names().len()];
+                    self.vols = self.open.as_ref().map(|c| c.side.volumes.clone()).unwrap_or_default();
                     self.len = len;
                     self.zoom = None;
                     self.sel = (0.0, None);
@@ -1562,18 +1552,18 @@ impl Clips {
             return self.shot_card(i);
         }
         let c = &self.clips[i];
-        let mut line = when(c.modified);
-        if self.filter.is_none() && !c.game.is_empty() {
-            line = format!("{} \u{00B7} {line}", c.game);
-        }
+        // The game, then when and how big (a clip renamed keeps its name).
+        let name = c.name();
+        let title = if c.game.is_empty() || !has_stamp(&name) { name } else { c.game.clone() };
         Card {
             id: CARD + i as u32,
             thumb: c.path.clone(),
-            title: c.name(),
-            line: format!("{line} \u{00B7} {}", crate::appwin::size_text(c.bytes)),
+            title,
+            line: format!("{} \u{00B7} {}", when(c.modified), crate::appwin::size_text(c.bytes)),
             secs: None,
             recording: c.is_recording(),
             marks: c.side.bookmarks.len(),
+            fav: c.side.favorite,
         }
     }
 
@@ -1637,15 +1627,27 @@ impl Clips {
         kit.round(p, f, w - 68.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Game clips' settings.
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE713, Look::Plain, SETTINGS);
-        let tabs = self.draw_tabs(p, f, kit, w - 224.0 - 16.0);
+        // The timeline open: Share, by the folder.
+        let viewing = self.timeline_tab && self.tl.is_some() && self.open.is_some();
+        let mut right = w - 224.0;
+        if viewing {
+            self.draw_share_button(p, f, right - 8.0, kit);
+            right -= 8.0 + 112.0;
+        }
+        let tabs = self.draw_tabs(p, f, kit, right - 16.0);
         let sub = if self.timeline_tab {
             let (on, secs) = self.timeline;
             let shown = self.tl.as_ref().and_then(|v| v.last()).map_or(0.0, |g| g.end);
+            // What was being played where the playhead is, and when.
+            let now = match self.seg_at(self.pos).and_then(|i| self.tl.as_ref()?.get(i)) {
+                Some(g) if viewing => format!(" \u{00B7} {}, {}", g.game, when(g.wall(self.pos))),
+                _ => String::new(),
+            };
             if !on {
                 "The timeline is off".to_string()
             } else if shown > 0.0 {
                 format!(
-                    "The last {} you played \u{00B7} keeps {}",
+                    "The last {} you played \u{00B7} keeps {}{now}",
                     hms(shown),
                     crate::capture::settings::show_secs(secs)
                 )
@@ -1743,6 +1745,7 @@ impl Clips {
             p.translate(0.0, 0.0);
         });
         self.draw_share(p, f, w, h, TOP + CHIPS, kit);
+        self.draw_mixer(p, f, w, h, TOP + CHIPS, kit);
     }
 
     /// The Timeline tab's games, to jump to (the one the playhead is in is
@@ -1780,14 +1783,23 @@ impl Clips {
             let mut x = 24.0;
             let all =
                 std::iter::once(("All".to_string(), None)).chain(games.iter().map(|g| (g.clone(), Some(g.clone()))));
+            let favs = !self.shots_tab && self.clips.iter().any(|c| c.side.favorite);
             for (j, (label, game)) in all.enumerate() {
                 let cw = p.measure(&label, &f.body) + 28.0;
                 if x + cw > w - 24.0 {
                     break;
                 }
-                let on = self.filter == game;
+                let on = self.filter == game && !self.favs_only;
                 self.choice(p, f, kit, x, y, cw, 30.0, &label, None, on, CHIP + j as u32, None);
                 x += cw + 8.0;
+                // Favourites, after All.
+                if j == 0 && favs {
+                    let fw = p.measure("Favourites", &f.body) + 28.0 + 22.0;
+                    if x + fw <= w - 24.0 {
+                        self.choice(p, f, kit, x, y, fw, 30.0, "Favourites", Some(0xE735), self.favs_only, FAV_CHIP, None);
+                        x += fw + 8.0;
+                    }
+                }
             }
         }
 
@@ -1971,6 +1983,11 @@ impl Clips {
                     if card.marks > 0 {
                         badge(bx, &card.marks.to_string(), Some(Color(1.0, 0.76, 0.2, 1.0)));
                     }
+                    // A favourite's star, at the top left of the picture.
+                    if card.fav {
+                        p.circle(tx + 18.0, ty + 18.0, 13.0, Color(0.0, 0.0, 0.0, 0.62));
+                        glyph(p, f, 0xE735, tx + 10.0, ty + 10.0, 16.0, Color(1.0, 0.76, 0.2, 1.0));
+                    }
                     // Its name, then the game, when and how big.
                     p.text(&card.title, &f.body, cx + 12.0, ty + tth + 6.0, cw - 24.0, 22.0, Align::Left, st.ink(0.92));
                     p.text(
@@ -1991,7 +2008,7 @@ impl Clips {
                 // costs a frame its time, a picture is one copy.
                 use std::hash::{Hash, Hasher};
                 let mut key = std::collections::hash_map::DefaultHasher::new();
-                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks)
+                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav)
                     .hash(&mut key);
                 (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), gen, cw.to_bits(), ch.to_bits())
                     .hash(&mut key);
@@ -2032,6 +2049,7 @@ impl Clips {
             p.translate(0.0, 0.0);
         });
         self.draw_share(p, f, w, h, TOP, kit);
+        self.draw_mixer(p, f, w, h, TOP, kit);
     }
 
     fn draw_head(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
@@ -2039,7 +2057,13 @@ impl Clips {
         let Some(clip) = self.open.clone() else { return };
         // The header: back, the name (or the box it's typed in), and what can be done to it.
         kit.round(p, f, 32.0, 32.0, 16.0, 0xE72B, Look::Plain, BACK);
-        let right = w - 24.0 - 3.0 * 128.0 - 16.0;
+        // Right of the name: the star (a favourite), then Share, by Rename.
+        let share_right = w - 24.0 - 3.0 * 128.0 - 16.0 - 8.0;
+        self.draw_share_button(p, f, share_right, kit);
+        let star_x = share_right - 112.0 - 8.0 - 16.0;
+        let (star, look) = if clip.side.favorite { (0xE735, Look::Chosen) } else { (0xE734, Look::Plain) };
+        kit.round(p, f, star_x, 32.0, 16.0, star, look, FAVORITE);
+        let right = star_x - 16.0 - 8.0;
         let nx = 60.0;
         match &self.renaming {
             Some(name) => {
@@ -2062,9 +2086,6 @@ impl Clips {
                 let tracks = self.apps().len();
                 if tracks > 1 && self.tl.is_none() {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
-                }
-                if tracks > 1 && self.keep.iter().any(|k| !*k) {
-                    sub = format!("{sub} \u{00B7} playing {}", self.ticked_label());
                 }
                 p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
             }
@@ -2263,12 +2284,13 @@ impl Clips {
         let play_w = VOL_X - SIDE + VOL_W + 12.0;
         self.well(p, SIDE, y, play_w);
         let mut bx = SIDE + 4.0;
-        kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "", Some(0xEB9E), Look::Plain, SKIP_BACK);
+        // A turning arrow and the seconds (not the previous/next video's arrows).
+        kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "5", Some(0xE7A7), Look::Plain, SKIP_BACK);
         bx += SKIP_W + 2.0;
         let icon = if self.playing { 0xE769 } else { 0xE768 };
         kit.round(p, f, bx + 18.0, cy, 18.0, icon, Look::Accent, PLAY);
         bx += 36.0 + 2.0;
-        kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "", Some(0xEB9D), Look::Plain, SKIP_FWD);
+        kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "5", Some(0xE7A6), Look::Plain, SKIP_FWD);
         bx += SKIP_W + 8.0;
         let speaker = if self.muted || self.volume <= 0.0 { 0xE74F } else { 0xE767 };
         kit.button(p, f, bx, cy - 16.0, 32.0, 32.0, "", Some(speaker), Look::Plain, VOLUME);
@@ -2310,28 +2332,20 @@ impl Clips {
     }
 
     /// Watching: a line on what Edit is for, and Edit.
+    /// Watching: Sound (the mixer) and Edit (on the timeline, Clip: it's
+    /// where a part is saved as a clip); what just happened beside them.
     fn draw_watch_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
         let edit_x = w - SIDE - 120.0;
-        kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, "Edit", Some(0xE70F), Look::Accent, EDIT);
-        let edit_x = self.draw_share_button(p, f, edit_x, y, kit);
-        // On the timeline: what was being played there, and when.
-        let idle = match self.seg_at(self.pos).and_then(|i| self.tl.as_ref()?.get(i)) {
-            Some(g) => {
-                format!("{} \u{00B7} {} \u{00B7} Edit to save part of it as a clip", g.game, when(g.wall(self.pos)))
-            }
-            None if self.tl.is_some() => "Edit to save a part as a clip".to_string(),
-            None => "Edit to trim or save a part".to_string(),
-        };
-        self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
+        let (label, icon) = if self.tl.is_some() { ("Clip", 0xE8C6) } else { ("Edit", 0xE70F) };
+        kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, label, Some(icon), Look::Accent, EDIT);
+        let edit_x = self.draw_sound_button(p, f, edit_x, y, kit);
+        self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, "", 0.55);
     }
 
-    /// Share, left of Edit or Done (which starts at `right`): lit while its
-    /// panel's open. Returns where it starts.
-    fn draw_share_button(&mut self, p: &Painter, f: &Fonts, right: f32, y: f32, kit: &mut Kit) -> f32 {
-        let x = right - 8.0 - 112.0;
-        let look = if self.share.open { Look::Chosen } else { Look::Soft };
-        kit.button(p, f, x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Share", Some(0xE72D), look, share::SHARE);
-        x
+    /// Share, in the header (`right`: where it ends): lit while its panel's open.
+    fn draw_share_button(&mut self, p: &Painter, f: &Fonts, right: f32, kit: &mut Kit) {
+        let look = if self.share.open { Look::Chosen } else { Look::Key };
+        kit.button(p, f, right - 112.0, 16.0, 112.0, 32.0, "Share", Some(0xE72D), look, share::SHARE);
     }
 
     /// Editing: what just happened (the part picked is shown in the row
@@ -2339,7 +2353,7 @@ impl Clips {
     fn draw_edit_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
         let done_x = w - SIDE - 112.0;
         kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
-        let done_x = self.draw_share_button(p, f, done_x, y, kit);
+        let done_x = self.draw_sound_button(p, f, done_x, y, kit);
         let (s, e) = (self.sel.0, self.sel_end());
         let idle = format!("{} picked", hms(e - s));
         self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
@@ -2363,9 +2377,8 @@ impl Clips {
         });
     }
 
-    /// Editing's second row, in three groups: the part picked (start, end,
-    /// all, and how long it is), the sound (one button: what's heard, and
-    /// how many tracks are left out; its menu has the rest), and saving.
+    /// Editing's second row, in two groups: the part picked (start, end,
+    /// all, and how long it is), and saving.
     fn draw_edit_row(&mut self, p: &Painter, f: &Fonts, w: f32, y: f32, kit: &mut Kit) {
         let st = super::style();
         let cy = y + WELL / 2.0;
@@ -2379,40 +2392,7 @@ impl Clips {
             sx += 138.0;
         }
         kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
-        // The sound, left of saving: a drop-down of the apps' tracks to play
-        // (and save), when there's more than one to pick from.
-        let mut right = save_x - WELL_GAP;
-        let names = self.track_names();
-        if self.keep.len() != names.len() {
-            self.keep = vec![true; names.len()];
-        }
-        if self.apps().len() > 1 {
-            let picked = self.ticked_label();
-            let label = if self.mixing() { format!("{picked} \u{00B7} mixing\u{2026}") } else { picked };
-            let tw = p.measure(&label, &f.body).min(180.0);
-            let bw = 12.0 + 16.0 + 8.0 + tw + 10.0 + 12.0 + 12.0;
-            let sound_x = right - (bw + 8.0);
-            self.well(p, sound_x, y, bw + 8.0);
-            let (bx, by) = (sound_x + 4.0, cy - 16.0);
-            self.sound_btn = (bx, by, bw, 32.0);
-            // A plain button drawn by hand: speaker, the tracks playing, and a
-            // chevron (the list drops down under it).
-            kit.button(p, f, bx, by, bw, 32.0, "", None, Look::Plain, SOUND);
-            let ink = st.ink(0.92);
-            let all = self.keep.iter().all(|k| *k);
-            let none = self.apps().iter().all(|(i, _)| !self.keep.get(*i).copied().unwrap_or(true));
-            let (icon, speaker) = if none {
-                (0xE74F, st.ink(0.6))
-            } else if all {
-                (0xE767, ink)
-            } else {
-                (0xE767, st.accent)
-            };
-            glyph(p, f, icon, bx + 12.0, by + 8.0, 16.0, speaker);
-            p.text(&label, &f.body, bx + 36.0, by, tw + 4.0, 32.0, Align::Left, ink);
-            glyph(p, f, 0xE70D, bx + bw - 24.0, by + 10.0, 12.0, st.ink(0.6));
-            right = sound_x - WELL_GAP;
-        }
+        let right = save_x - WELL_GAP;
         // The part, at the left: where it starts and ends, and how long it is.
         let (s, e) = (self.sel.0, self.sel_end());
         let picked = format!("{} \u{2013} {}", hms(s), hms(e));
@@ -2493,6 +2473,11 @@ impl App for Clips {
             ctx.redraw();
             return;
         }
+        if mixer::IDS.contains(&id) {
+            self.mixer_press(id);
+            ctx.redraw();
+            return;
+        }
         if share::IDS.contains(&id) {
             self.share_press(id);
             ctx.redraw();
@@ -2506,7 +2491,6 @@ impl App for Clips {
             EDIT => self.set_editing(true),
             DONE => self.set_editing(false),
             VOLUME => self.toggle_mute(),
-            SOUND => self.sound_menu(ctx.k),
             id if (SPEED..SPEED + SPEEDS.len() as u32).contains(&id) => self.set_speed(SPEEDS[(id - SPEED) as usize]),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
             // The timeline read again (a game still playing has added to it), staying where it was.
@@ -2569,9 +2553,16 @@ impl App for Clips {
                     self.edit(c);
                 }
             }
+            FAV_CHIP => {
+                self.filter = None;
+                self.favs_only = true;
+                self.reset_view();
+            }
+            FAVORITE => self.toggle_favorite(),
             id if id >= CHIP => {
                 let j = (id - CHIP) as usize;
                 self.filter = if j == 0 { None } else { self.chip_games().get(j - 1).cloned() };
+                self.favs_only = false;
                 self.reset_view();
             }
             _ => {}
@@ -2585,6 +2576,9 @@ impl App for Clips {
         }
         if self.open.is_none() {
             return false;
+        }
+        if let Some(redraw) = self.mixer_mouse(ev, x, y) {
+            return redraw;
         }
         let (w, h) = ctx.size();
         let (tx, ty, tw, th) = self.timeline(w, h);
@@ -2744,7 +2738,7 @@ impl App for Clips {
             return None;
         }
         // The Share panel (and its export's progress) is beside the picture, not under it.
-        if self.share.open || !self.anim.share.settled() {
+        if self.share.open || !self.anim.share.settled() || self.mixer.open || !self.anim.mixer.settled() {
             return None;
         }
         // The Timeline tab: the header's tabs and the games' row change too
@@ -2876,6 +2870,7 @@ impl App for Clips {
         match key {
             // Esc closes the Share panel first.
             VK_ESCAPE if self.share.open => self.set_share(false),
+            VK_ESCAPE if self.mixer.open => self.set_mixer(false),
             // Ctrl+C copies the clip; S saves the frame showing as a screenshot.
             VK_C if ctrl && self.tl.is_none() => self.press(share::COPY_CLIP, ctx),
             VK_S if !ctrl => self.frame(true),
@@ -2905,6 +2900,7 @@ impl App for Clips {
                 self.press(SET_END, ctx);
             }
             VK_M => self.add_mark(),
+            VK_F if !ctrl => self.toggle_favorite(),
             // [ and ] slow it down and speed it up; up and down are the volume.
             VK_OEM_4 => self.step_speed(false),
             VK_OEM_6 => self.step_speed(true),
@@ -3074,6 +3070,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             root: s.folder(),
             clips: Vec::new(),
             filter: None,
+            favs_only: false,
             scroll: 0.0,
             max_scroll: 0.0,
             loaded: Arc::new(Mutex::new(HashMap::new())),
@@ -3103,11 +3100,10 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             hover_h: None,
             volume: 1.0,
             muted: false,
-            keep: Vec::new(),
-            silent: false,
+            vols: std::collections::BTreeMap::new(),
+            gain: 1.0,
             remakes: mix::Remakes::default(),
             piece_apps: HashMap::new(),
-            sound_btn: (0.0, 0.0, 0.0, 0.0),
             zoom: None,
             speed: 1.0,
             speed_check: None,
@@ -3118,6 +3114,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             resume: false,
             settings: None,
             share: share::Share::new(&s),
+            mixer: mixer::Mixer::default(),
             shots_tab: false,
             shots: Vec::new(),
             shot: None,

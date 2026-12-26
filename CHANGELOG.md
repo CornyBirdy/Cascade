@@ -4,6 +4,32 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-26
+
+**Added**
+- **Pictures in the widget bank** (untested on Windows): each widget in **Settings > Personalisation > Widgets** now shows a small picture of what it looks like (music with its cover and buttons, the weather, PC stats graphs, the clock, the calendar and so on). Taskbar widgets show as their pill on a bit of taskbar.
+
+**Changed**
+- **Clips' Sound mixer** (untested on Windows): the **Sound** button now sits on the viewer's bar all the time (where Share was), watching or editing. It opens a panel beside the video with a volume slider and a mute button for each app's track (Game, Microphone, Discord...), in place of the list of ticks. What you set is what you hear and what's saved, cut and exported, and it's remembered: mute Discord on a clip, leave, come back, and it's still muted. The Timeline tab has its own settings, kept for the timeline (apps only have their own tracks in minutes recorded since the last update).
+- **Share is at the top right** of a clip, beside its name (and on the Timeline tab, by Open folder). Its export can now be **Sound only (.m4a)**.
+- **Favourite clips**: the star by a clip's name (or **F**) adds it to Favourites. Favourites have a star on their card and a **Favourites** chip in the gallery.
+- **Clip cards** show the game, then when and how big (a clip you renamed keeps its name).
+- On the **Timeline** tab, **Edit** is now **Clip**, and the game and time where the playhead is moved from the bar to the header.
+- The **skip** buttons are a turning arrow with a 5, so they don't look like previous/next video.
+- **Every app is in the volume mixer** (untested on Windows): the mixer on the notch's Controls listed only the first five apps on the default output, so Discord and others could be missing. It now lists them all, from every output, whether or not they are making sound (five show at a time, and the mouse wheel scrolls to the rest, so the notch stays the same size), and a row's volume and mute apply to all of that app's sound.
+- **Settings cards stay lit under the pointer** (untested on Windows): a card with a slider, switch or other control lit up only while the pointer was on the control itself, so it blinked as you moved around the slider. It now stays lit anywhere on the card.
+- **Sound meters in Cascade's own colours** (untested on Windows): the meters in the volume mixer and on the Auto ducker's slider are no longer Discord's amber and green. The mixer is white like the volume and brightness sliders above it, the ducker slider uses your accent colour, and the blue ring on the handle is gone. The live level still runs along the track as a darker shade.
+
+**Fixed**
+- The widgets panel's resize corner in edit mode could jump to the taskbar's side when the panel was nearly as tall as the screen (most often with the taskbar at the top). Dragging it then moved the whole panel away from the taskbar instead of resizing it. The corner now always stays on the side away from the taskbar.
+- **Clock** and **Empty space** had no icon in the widget bank and on the phone's picture.
+- **The auto ducker ignores short sounds on someone's open mic** (untested on Windows): in a Discord call, Opera went down every few seconds even when nobody was really talking. A measurement on the PC showed Discord was the only thing it heard, never Opera: a friend's open mic with a faint hiss and short bursts (a click, a laugh, one word) of under a second, each loud enough to count. The trigger app now has to make sound for a second before the others go down, so talking still ducks them and those bursts don't. The new **Ignore sounds shorter than** slider (Sound > Auto ducker, `ducker_attack`, 0.1 to 3 s) sets how long; turn it down if you want it to react quicker.
+- **Clips are the length you asked for** (untested on Windows): a clip sometimes came out about a second too long (a 30 s clip saved as 0:31). A clip has to start on a keyframe, which the encoder makes once a second, and Cascade always took the one before the point you asked for, so a clip could run up to a second over. It now takes the nearest keyframe, so a clip is within half a second of its length either way and the notch says the length you set.
+- The phone in **Settings > Personalisation > Widgets** could fall out of step with the real dashboard: a widget dropped on it could vanish, and one taken off could stay. Each change now shows at once and stays, and reaches the phone even when several come quickly.
+- Dragging a widget over the phone in **Personalisation > Widgets** didn't always make room for it: it now goes where you let go (the phone fills gaps, so it used to land somewhere else), and near the phone's edge counts as on it.
+- Widgets in **Personalisation > Widgets** now slide out of the way when you carry one in or move one (taskbar, panel and phone), and the Desk dashboard's own tiles glide to their new places when one is added, moved or taken off.
+- A package's settings window (such as Desk dashboard's) cut its last options off under **Saved as you go** and **Done** when there were more than fit. The options now scroll (mouse wheel), and the window opens tall enough for more of them.
+
 ## 2026-12-25
 
 **Added**

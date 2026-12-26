@@ -59,6 +59,7 @@ impl Clips {
             secs: None,
             recording: false,
             marks: 0,
+            fav: false,
         }
     }
 

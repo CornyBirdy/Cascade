@@ -1515,10 +1515,7 @@ impl Widgets {
         let POINT { x, y } = self.anchor.place(pw, ph, 0);
         // Which way it grows when it gets taller or wider: its cards are kept
         // from that side, and the corners there resize them.
-        let (up, left) = (
-            self.anchor.place(pw, ph + (CELL_H * k) as i32, 0).y < y,
-            self.anchor.place(pw + (CELL_W * k) as i32, ph, 0).x < x,
-        );
+        let (up, left) = self.anchor.grows(pw, ph, ((CELL_W * k) as i32, (CELL_H * k) as i32));
         let turned = (up, left) != (self.grows_up, self.grows_left);
         (self.grows_up, self.grows_left) = (up, left);
         let (dx, dy) = self.anchor.slide(slide);

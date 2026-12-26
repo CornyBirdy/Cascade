@@ -358,6 +358,7 @@ pub const PAGES: &[Page] = &[
         "ducker_trigger",
         "ducker_targets",
         "ducker_threshold",
+        "ducker_attack",
         "ducker_level",
         "ducker_release",
     ]),

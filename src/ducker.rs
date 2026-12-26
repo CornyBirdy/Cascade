@@ -4,8 +4,10 @@
 //!
 //! A thread of its own looks at Windows' audio sessions a few times a second.
 //! An app counts as speaking when its session is active and its meter is above
-//! the threshold (`ducker_threshold`) for most of a short window, and well
-//! above its own background level (`Detector`): stray blips don't count, and
+//! the threshold (`ducker_threshold`) for most of a window as long as
+//! `ducker_attack` (a second by default), and well above its own background
+//! level (`Detector`): short sounds (a click, a laugh, one word on an open
+//! mic) don't count, stray blips don't count, and
 //! neither does a steady hiss or hum that sits over the threshold (a friend's
 //! open mic in a quiet call). Others fade down to `level` of what they were
 //! and back up again. Which app a session belongs to is read from the session
@@ -27,12 +29,12 @@ use windows::Win32::System::Com::*;
 
 /// How often the sessions are looked at.
 const TICK: Duration = Duration::from_millis(80);
-/// The trigger counts as making sound when it was loud on at least `NEEDED`
-/// of the last `WINDOW` looks (3 of 5, about 400 ms): speech stays up across a
-/// window like that, while the odd spike or click doesn't. It's also how long
-/// the trigger has to be loud before the others go down.
-const WINDOW: u32 = 5;
-const NEEDED: u32 = 3;
+/// The trigger counts as making sound when it was loud on two thirds of the
+/// looks in a window half as long again as `Params::attack` (so for at least
+/// `attack` in all): talking stays up across it, gaps between words and all,
+/// while a click, a laugh or a word on an open mic is over too soon. The most
+/// looks a window can hold.
+const MAX_WINDOW: u32 = 64;
 /// A look is loud only when it's this many dB over the trigger's background
 /// level: the quietest reading of the last `BACKGROUND` looks (about 3 s).
 /// Talking dips between words and phrases, so its background stays low and
@@ -60,6 +62,9 @@ pub struct Params {
     pub level: f32,
     /// How long after the trigger goes quiet the others come back.
     pub release: Duration,
+    /// How long the trigger has to make sound before the others go down
+    /// (`ducker_attack`): shorter sounds are let go.
+    pub attack: Duration,
     /// A meter reading above this is sound (`ducker_threshold`, in dB, as a
     /// share of full scale: -34 dB is 0.02).
     pub loud: f32,
@@ -143,23 +148,25 @@ struct State {
 /// session's peak, in dB) per look.
 #[derive(Default, Clone)]
 struct Detector {
-    /// The last `WINDOW` looks, loud or not, as bits.
-    recent: u32,
+    /// The last looks, loud or not, as bits (newest lowest).
+    recent: u64,
     /// The last `BACKGROUND` readings, oldest first.
     levels: std::collections::VecDeque<f32>,
 }
 
 impl Detector {
     /// Takes this look's reading `db` and says whether the trigger is making
-    /// sound with the threshold at `threshold` dB.
-    fn feed(&mut self, db: f32, threshold: f32) -> bool {
+    /// sound with the threshold at `threshold` dB, counting only sound that
+    /// lasts `attack`.
+    fn feed(&mut self, db: f32, threshold: f32, attack: Duration) -> bool {
         let loud = db > threshold && db >= self.background(db) + ABOVE_BACKGROUND;
         self.levels.push_back(db);
         while self.levels.len() > BACKGROUND {
             self.levels.pop_front();
         }
-        self.recent = ((self.recent << 1) | loud as u32) & ((1 << WINDOW) - 1);
-        self.recent.count_ones() >= NEEDED
+        let (needed, window) = looks(attack);
+        self.recent = (self.recent << 1) | loud as u64;
+        (self.recent & ((1u64 << window) - 1)).count_ones() >= needed
     }
 
     /// The quietest of the recent readings and `now`.
@@ -171,6 +178,13 @@ impl Detector {
         self.recent = 0;
         self.levels.clear();
     }
+}
+
+/// For sound that lasts `attack`: how many loud looks it takes, out of how
+/// many recent ones (two thirds of a window half as long again).
+fn looks(attack: Duration) -> (u32, u32) {
+    let needed = ((attack.as_secs_f32() / TICK.as_secs_f32()).round() as u32).clamp(2, MAX_WINDOW * 2 / 3);
+    (needed, (needed * 3 / 2).min(MAX_WINDOW))
 }
 
 /// A meter reading (0 to 1) in dB.
@@ -276,7 +290,7 @@ fn tick(st: &mut State, p: &Params, dt: Duration, names: &mut HashMap<String, St
     let now = Instant::now();
     let loudest = list.iter().filter(|s| s.active && listed(&s.name, &p.trigger)).max_by(|a, b| a.peak.total_cmp(&b.peak));
     let level = loudest.map_or(SILENT, |s| db(s.peak));
-    if st.sound.feed(level, db(p.loud)) {
+    if st.sound.feed(level, db(p.loud), p.attack) {
         // Only sound that lasts holds the others down: a stray blip during
         // the release doesn't start it over.
         st.last_loud = Some(now);
@@ -540,8 +554,11 @@ mod tests {
 
     /// Readings for `d` with the threshold at -22 dB; what it said for each.
     fn hear(d: &mut Detector, levels: &[f32]) -> Vec<bool> {
-        levels.iter().map(|&l| d.feed(l, -22.0)).collect()
+        levels.iter().map(|&l| d.feed(l, -22.0, SHORT)).collect()
     }
+
+    /// The shortest sound setting, so these tests look at loudness alone.
+    const SHORT: Duration = Duration::from_millis(240);
 
     #[test]
     fn stray_blips_are_not_sound() {
@@ -553,10 +570,9 @@ mod tests {
         let mut d = Detector::default();
         hear(&mut d, &[SILENT; 5]);
         let heard = hear(&mut d, &[-12.0, -10.0, -30.0, -9.0, -14.0, -45.0, -11.0]);
-        assert_eq!(heard, [false, false, false, true, true, true, true]);
+        assert_eq!(heard, [false, false, false, true, true, false, true]);
         // And it stops counting once it's mostly quiet again.
-        assert!(d.feed(SILENT, -22.0));
-        assert!(!d.feed(SILENT, -22.0));
+        assert!(!d.feed(SILENT, -22.0, SHORT));
     }
 
     #[test]
@@ -569,5 +585,33 @@ mod tests {
         // Someone talking over it still counts.
         let talk: Vec<f32> = (0..20).map(|i| if i % 4 == 3 { -22.0 } else { -6.0 }).collect();
         assert!(hear(&mut d, &talk).iter().filter(|&&h| h).count() >= 15);
+    }
+
+    #[test]
+    fn short_sounds_on_an_open_mic_are_let_go() {
+        // From a measurement on 2026-12-26, in a call: an open mic's hiss at
+        // about -33 dB with bursts up to -15 dB for under a second (a word, a
+        // laugh, a click), threshold -22. With the default second, none count.
+        let second = Duration::from_millis(1000);
+        let hiss = [-33.0, -32.6, -31.6, -34.2, -30.5, -33.3, -32.5, -29.1, -33.1, -32.1];
+        let burst = [-15.4, -14.8, -17.6, -17.7, -18.0, -22.6, -20.5, -19.4];
+        let mut d = Detector::default();
+        let mut heard = false;
+        for _ in 0..3 {
+            for l in hiss.iter().chain(&burst).chain(&hiss) {
+                heard |= d.feed(*l, -22.0, second);
+            }
+        }
+        assert!(!heard);
+        // A friend talking for a couple of seconds (short dips between words) does.
+        let talk: Vec<f32> = (0..30).map(|i| if i % 5 == 4 { -30.0 } else { -12.0 }).collect();
+        assert!(talk.iter().any(|&l| d.feed(l, -22.0, second)));
+    }
+
+    #[test]
+    fn the_window_fits_the_setting() {
+        assert_eq!(looks(Duration::from_millis(1000)), (13, 19));
+        assert_eq!(looks(Duration::from_millis(100)), (2, 3));
+        assert_eq!(looks(Duration::from_secs(60)), (42, 63));
     }
 }
