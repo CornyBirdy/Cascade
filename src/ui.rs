@@ -640,6 +640,10 @@ struct App {
     /// its list of outputs is open.
     mixer: Mixer,
     outputs_open: bool,
+    /// The mixer's app list: the first row showing, and wheel travel not yet
+    /// a whole row.
+    mix_scroll: usize,
+    mix_wheel: i32,
     /// Whether the theme bends light, and whether its refresh timer runs.
     lens_wanted: bool,
     lens_on: bool,
@@ -1809,6 +1813,8 @@ impl App {
             perf: Perf::new(cfg.perf_log),
             mixer: Mixer::default(),
             outputs_open: false,
+            mix_scroll: 0,
+            mix_wheel: 0,
             lens_wanted: false,
             lens_on: false,
             update_available: None,
@@ -4435,6 +4441,8 @@ impl App {
     /// Reads the mixer (the apps playing and the outputs) for Controls.
     fn read_mixer(&mut self) {
         self.outputs_open = false;
+        self.mix_scroll = 0;
+        self.mix_wheel = 0;
         self.mixer = if self.cfg.controls_mixer { Mixer::read() } else { Mixer::default() };
         if !self.mixer.apps.is_empty() {
             unsafe {
@@ -4681,8 +4689,51 @@ impl App {
         self.retarget();
     }
 
+    /// Where the mixer's app rows start.
+    fn mix_apps_top(&self) -> f32 {
+        let list = if self.outputs_open { self.mixer.outputs.len() as f32 * MIX_ITEM_H } else { 0.0 };
+        MIX_TOP + self.quick2_h() + MIX_GAP + MIX_ROW + list
+    }
+
+    /// The wheel over a list of more apps than fit scrolls it (and doesn't
+    /// flip tabs, even at its ends). True if the pointer is there.
+    fn scroll_mixer(&mut self, delta: i16) -> bool {
+        let apps = self.mixer.apps.len();
+        let listed = self.mode == Mode::Controls && !(self.wifi_open || self.bt_open) && !self.mixer.outputs.is_empty();
+        if !listed || apps <= MIX_APPS {
+            return false;
+        }
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+            let _ = ScreenToClient(self.hwnd, &mut at);
+        }
+        let ly = at.y as f32 / self.k - self.origin_y;
+        let top = self.mix_apps_top();
+        if ly < top || ly >= top + MIX_APPS as f32 * MIX_ROW {
+            return false;
+        }
+        if self.dragging.is_some() {
+            return true;
+        }
+        // A touchpad sends a notch in small pieces.
+        self.mix_wheel += i32::from(delta);
+        let rows = self.mix_wheel / 120;
+        self.mix_wheel -= rows * 120;
+        let to = (self.mix_scroll as i32 - rows).clamp(0, (apps - MIX_APPS) as i32) as usize;
+        if to != self.mix_scroll {
+            self.mix_scroll = to;
+            self.hovered = self.hit(at.x, at.y);
+            self.dirty = true;
+        }
+        true
+    }
+
     fn on_wheel(&mut self, delta: i16) {
-        if self.expanded {
+        if self.expanded && self.scroll_mixer(delta) {
+            // A swipe that runs on past the list shouldn't flip the tab.
+            self.last_wheel = Instant::now();
+        } else if self.expanded {
             // Scroll flips between notch modes.
             if self.last_wheel.elapsed() < Duration::from_millis(220) {
                 return;
@@ -9084,7 +9135,7 @@ impl App {
                 y += MIX_ITEM_H;
             }
         }
-        for i in 0..self.mixer.apps.len().min(MIX_APPS) {
+        for i in (self.mix_scroll..self.mixer.apps.len()).take(MIX_APPS) {
             out.push((Hot::AppMute(i), y, MIX_ROW));
             out.push((Hot::AppBar(i), y, MIX_ROW));
             y += MIX_ROW;
@@ -9102,6 +9153,15 @@ impl App {
         let dim = Color::white(0.55 * alpha);
         if !self.mixer.outputs.is_empty() {
             p.rrect(ox + 18.0, MIX_TOP + self.quick2_h() + MIX_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
+        }
+        // More apps than rows: a thin bar says where in the list these are.
+        let apps = self.mixer.apps.len();
+        if apps > MIX_APPS {
+            let (top, h) = (self.mix_apps_top(), MIX_APPS as f32 * MIX_ROW);
+            let (x, thumb) = (ox + tw - 10.0, h * MIX_APPS as f32 / apps as f32);
+            let at = (h - thumb) * self.mix_scroll as f32 / (apps - MIX_APPS) as f32;
+            p.rrect(x, top + 2.0, 3.0, h - 4.0, 1.5, Color::white(0.08 * alpha));
+            p.rrect(x, top + 2.0 + at * (h - 4.0) / h, 3.0, thumb * (h - 4.0) / h, 1.5, Color::white(0.45 * alpha));
         }
         for (hot, y, h) in self.mixer_rows() {
             let cy = y + h / 2.0;
@@ -9182,7 +9242,8 @@ pub(crate) fn pop_out(t: f32) -> f32 {
 
 /// The mixer on the Controls tab: where it starts (under the sliders), the
 /// gap above it, its rows (the output, each app), the rows of the list of
-/// outputs, where the apps' sliders start, and the most apps it lists.
+/// outputs, where the apps' sliders start, and the most apps shown at once
+/// (the wheel scrolls to the rest).
 /// Controls' Wi-Fi list: a network's row, how many show, the buttons under
 /// them, the switch in its header and the chevron on the Wi-Fi tile.
 const WIFI_ROW: f32 = 36.0;
@@ -9196,7 +9257,7 @@ const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
 const MIX_SLIDER_X: f32 = 160.0;
-const MIX_APPS: usize = 16;
+const MIX_APPS: usize = 5;
 
 /// Height of the open notch's tab bar, and the room it takes at the bottom.
 const TAB_H: f32 = 30.0;
