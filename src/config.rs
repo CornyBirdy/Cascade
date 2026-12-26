@@ -176,6 +176,9 @@ ducker_targets =
 ducker_level = 0.25
 # How long after it stops they come back, in milliseconds.
 ducker_release = 1500
+# How long it has to make sound before they go down, in milliseconds: shorter
+# sounds (a click, a laugh, one word on an open mic) are let go.
+ducker_attack = 1000
 # How loud it has to be to count as making sound, in dB (-60 hears a whisper,
 # -10 only loud sound).
 ducker_threshold = -34
@@ -659,6 +662,7 @@ pub struct Config {
     pub ducker_targets: String,
     pub ducker_level: f32,
     pub ducker_release: u32,
+    pub ducker_attack: u32,
     pub ducker_threshold: f32,
     pub live_activity: bool,
     pub visualizer: bool,
@@ -860,6 +864,7 @@ impl Default for Config {
             ducker_targets: String::new(),
             ducker_level: 0.25,
             ducker_release: 1500,
+            ducker_attack: 1000,
             ducker_threshold: -34.0,
             live_activity: true,
             visualizer: true,
@@ -1067,6 +1072,7 @@ impl Config {
             targets: crate::ducker::parse_list(&self.ducker_targets),
             level: self.ducker_level,
             release: std::time::Duration::from_millis(self.ducker_release as u64),
+            attack: std::time::Duration::from_millis(self.ducker_attack as u64),
             loud: 10f32.powf(self.ducker_threshold / 20.0),
         })
     }
@@ -1248,6 +1254,7 @@ impl Config {
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
                 "ducker_level" => set_f(&mut c.ducker_level, 0.0, 1.0),
                 "ducker_release" => set_u(&mut c.ducker_release, 200.0, 10000.0),
+                "ducker_attack" => set_u(&mut c.ducker_attack, 100.0, 3000.0),
                 "ducker_threshold" => set_f(&mut c.ducker_threshold, -60.0, -6.0),
                 "live_activity" => set_b(&mut c.live_activity),
                 "visualizer" => set_b(&mut c.visualizer),
@@ -1488,6 +1495,7 @@ impl Config {
             "ducker_targets" => self.ducker_targets.clone(),
             "ducker_level" => self.ducker_level.to_string(),
             "ducker_release" => self.ducker_release.to_string(),
+            "ducker_attack" => self.ducker_attack.to_string(),
             "ducker_threshold" => self.ducker_threshold.to_string(),
             "live_activity" => b(self.live_activity),
             "visualizer" => b(self.visualizer),

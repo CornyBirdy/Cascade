@@ -1863,6 +1863,12 @@ fn rows(section: usize) -> Vec<Row> {
                 slider(-60.0, -10.0, 1.0, Unit::Db),
             ),
             row(
+                "ducker_attack",
+                "Ignore sounds shorter than",
+                "A click, a laugh or one word on someone's open mic won't turn the others down.",
+                slider(100.0, 3000.0, 100.0, Unit::Ms),
+            ),
+            row(
                 "ducker_level",
                 "Turn them down to",
                 "A share of their own volume.",
@@ -2472,7 +2478,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (2, "hide_windows_flyout") => on("volume_osd") || on("brightness_osd"),
         (2, "usb_unplug" | "edit_devices") => get("usb_popups") != "off",
         (page::KEYS, "autoplay_forget") => on("autoplay"),
-        (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_level" | "ducker_release") => {
+        (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_attack" | "ducker_level" | "ducker_release") => {
             on("ducker")
         }
         // Taskbar.

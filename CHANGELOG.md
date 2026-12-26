@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-26
+
+**Fixed**
+- **The auto ducker ignores short sounds on someone's open mic** (untested on Windows): in a Discord call, Opera went down every few seconds even when nobody was really talking. A measurement on the PC showed Discord was the only thing it heard, never Opera: a friend's open mic with a faint hiss and short bursts (a click, a laugh, one word) of under a second, each loud enough to count. The trigger app now has to make sound for a second before the others go down, so talking still ducks them and those bursts don't. The new **Ignore sounds shorter than** slider (Sound > Auto ducker, `ducker_attack`, 0.1 to 3 s) sets how long; turn it down if you want it to react quicker.
+
 ## 2026-12-25
 
 **Added**
