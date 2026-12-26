@@ -382,8 +382,13 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             // Alt+Tab.
             if TAB_ON.load(Ordering::Relaxed) {
                 if vk == VK_TAB.0 && ALT_DOWN.load(Ordering::Relaxed) && !CTRL_DOWN.load(Ordering::Relaxed) {
-                    // Games and fullscreen video keep Windows' own Alt+Tab.
-                    if down && handled_here() && !crate::shell::fullscreen_now() {
+                    // With Explorer running, games and fullscreen video keep
+                    // Windows' own Alt+Tab. In shell mode there is none to keep:
+                    // Explorer draws it (Windows 11 24H2 dropped the classic one
+                    // that used to stand in), so Windows just flips to the last
+                    // window with nothing on screen. Cascade's switcher takes it
+                    // there, games included.
+                    if down && handled_here() && (crate::shellmode::active() || !crate::shell::fullscreen_now()) {
                         TAB_ACTIVE.store(true, Ordering::Relaxed);
                         TAB_CANCEL.store(false, Ordering::Relaxed);
                         notify(msg::SWITCH, SHIFT_DOWN.load(Ordering::Relaxed) as usize);
@@ -677,7 +682,7 @@ fn start() -> Option<(u32, JoinHandle<()>)> {
     let handle = std::thread::spawn(move || unsafe {
         // Keys are waiting on it: it goes first.
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        // For the shell's fullscreen check (Alt+Tab leaves games alone).
+        // For the shell's fullscreen check (with Explorer, Alt+Tab leaves games alone).
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut m = MSG::default();
         // Makes its message queue, so it can be told to stop.
