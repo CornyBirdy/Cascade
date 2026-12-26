@@ -235,6 +235,7 @@ pub(super) fn side_file(shared: &Shared, path: &std::path::Path, kind: &str, cod
         codec: codec.to_string(),
         audio_tracks: tracks.to_vec(),
         bookmarks: marks,
+        ..Default::default()
     };
     side.save(path);
 }
