@@ -7,6 +7,7 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-26
 
 **Added**
+- **Progress while zipping** (untested on Windows): **Compress to ZIP file** and **Extract all...** now put up Windows' progress box, with the time left and **Cancel**, when they take more than a moment. It shows on the taskbar under Files.
 - **Pictures in the widget bank** (untested on Windows): each widget in **Settings > Personalisation > Widgets** now shows a small picture of what it looks like (music with its cover and buttons, the weather, PC stats graphs, the clock, the calendar and so on). Taskbar widgets show as their pill on a bit of taskbar.
 
 **Changed**
