@@ -7751,7 +7751,7 @@ mod tests {
     }
 
     #[test]
-    fn home_keeps_built_in_and_saved_looks_apart() {
+    fn home_shows_saved_looks_not_the_built_in_ones() {
         let home = rows(page::HOME);
         assert!(!home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true) | Ctl::Cards(_))));
         assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(false))));
