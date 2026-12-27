@@ -673,7 +673,7 @@ enum Ctl {
     Looks(bool),
     /// Cards with a picture and a switch (see `library::Card`).
     Cards(Shelf),
-    /// Pictures that open other pages: (label, page).
+    /// Shortcut cards that open other pages: (label, page).
     Links(&'static [(&'static str, usize)]),
     /// The page's part of Cascade drawn as it's set up now (true: with Start open).
     Preview(bool),
@@ -701,8 +701,6 @@ enum Shelf {
     Features,
     /// The animations.
     Motion,
-    /// A few features that are off, for Home.
-    Suggested,
     /// The extras first-run setup offers.
     Setup,
 }
@@ -1718,16 +1716,13 @@ fn rows(section: usize) -> Vec<Row> {
         // Windows' settings added since (see `winrows`).
         8 => winrows::rows(),
         9 => vec![],
-        // The pages people go to most come first; the looks follow in one
-        // slim row (on Home, see `compact_looks`), not two rows of big cards.
+        // The pages people go to most, then only the looks you've saved: the
+        // built-in ones are offered by first-run setup.
         page::HOME => vec![
             heading("h_yours", "Make it yours"),
             row("home_links", "", "", Links(&[("Taskbar", tree::TASKBAR), ("Start menu", tree::START), ("Theme & colour", tree::THEME), ("Notch", tree::NOTCH), ("Motion", tree::MOTION), ("Features", tree::FEATURES)])),
-            row("looks", "Looks", "Whole setups to switch to. Point at one to see what it is; clicking asks which parts to take, and can be undone.", Looks(true)),
             row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
             row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
-            heading("h_suggested", "You might like"),
-            row("suggested", "", "", Cards(Shelf::Suggested)),
             row(
                 "setup_again",
                 "First-run setup",
@@ -2475,7 +2470,6 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
         (page::MOTION, "wobbly_strength" | "wobbly_friction") => on("animations") && on("wobbly"),
-        (page::HOME, "suggested" | "h_suggested") => !suggestions(get).is_empty(),
         // Your looks only once there's one (Save my current look, under it, makes one).
         (page::HOME, "my_looks") => library::all_looks().len() > library::LOOKS.len(),
         // Check first; Update now once there's something to update to.
@@ -2574,18 +2568,6 @@ fn visible_rows(section: usize, get: &dyn Fn(&str) -> String) -> Vec<Row> {
         out.pop();
     }
     out
-}
-
-/// Features that are off and could be on, for Home's suggestions (the first few).
-fn suggestions(get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
-    const PICKS: [&str; 7] =
-        ["super_drag", "shortcut_win_v", "ducker", "file_index", "shortcut_win_tab", "quickshare", "wobbly"];
-    PICKS
-        .iter()
-        .filter_map(|k| library::feature(k))
-        .filter(|c| !c.is_on(get) && shown(c.page, c.key, get))
-        .take(3)
-        .collect()
 }
 
 /// Descriptions that depend on other settings: what a row does with the
@@ -6116,6 +6098,9 @@ fn columns(w: f32, min: f32, most: usize) -> (usize, f32) {
     (cols, (w - GRID_GAP * (cols - 1) as f32) / cols as f32)
 }
 
+/// How tall a shortcut card is.
+const LINK_H: f32 = 56.0;
+
 /// How tall "Your looks" is with none saved.
 const LOOKS_EMPTY_H: f32 = 56.0;
 
@@ -6324,7 +6309,6 @@ impl Settings {
     fn shelf(&self, shelf: Shelf, get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
         match shelf {
             Shelf::Motion => library::MOTION.iter().collect(),
-            Shelf::Suggested => suggestions(get),
             Shelf::Setup => library::SETUP_FEATURES
                 .iter()
                 .filter_map(|k| library::feature(k))
@@ -6392,9 +6376,10 @@ impl Settings {
                 let (cols, cw) = columns(w, 116.0, p.options().len());
                 (cols, cw, cw * p.aspect() + 30.0)
             }
+            // Three across: the six on Home make two even rows.
             Ctl::Links(l) => {
-                let (cols, cw) = columns(w, 140.0, l.len());
-                (cols, cw, cw * 0.5 + 30.0)
+                let (cols, cw) = columns(w, 180.0, l.len().min(3));
+                (cols, cw, LINK_H)
             }
             Ctl::Looks(_) if self.compact_looks() => {
                 // Small: the picture and the name, all six in a row when there's room.
@@ -6951,43 +6936,9 @@ impl Settings {
                     // Lifts a little under the pointer, and settles back when pressed.
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
                     self.card(p, x, y, w, h, 7.0, if held { lit * 0.4 } else { lit });
-                    let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
-                    let tone = k;
-                    let page = *page;
-                    self.thumb(p, hash_of((r.key, k, wall.is_some())), px, py, pw, ph, |q, pw, ph| {
-                        let (px, py) = (0.0, 0.0);
-                        match page {
-                            tree::TASKBAR => library::desk(
-                                q,
-                                px,
-                                py,
-                                pw,
-                                ph,
-                                get,
-                                &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
-                            ),
-                            tree::START => library::desk(
-                                q,
-                                px,
-                                py,
-                                pw,
-                                ph,
-                                get,
-                                &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
-                            ),
-                            tree::NOTCH => {
-                                library::wallpaper(q, px, py, pw, ph, wall, tone);
-                                library::notch(q, px, py, pw, ph, get, 2.2);
-                            }
-                            tree::MOTION => library::art(q, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
-                            tree::FEATURES => library::art(q, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
-                            _ => {
-                                library::wallpaper(q, px, py, pw, ph, wall, tone);
-                                library::glass_panel(q, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
-                            }
-                        }
-                    });
-                    p.text(label, &f.body, x, y + h - 30.0, w, 26.0, Align::Center, Color::white(0.85 + 0.1 * lit));
+                    let c = Color::white(0.85 + 0.1 * lit);
+                    page_icon(p, f, *page, x + 28.0, y + h / 2.0, c);
+                    p.text(label, &f.body, x + OPEN_PAD, y, w - OPEN_PAD - 12.0, h, Align::Left, c);
                 }
             }
             Ctl::Looks(builtin) => {
@@ -7802,13 +7753,13 @@ mod tests {
     #[test]
     fn home_keeps_built_in_and_saved_looks_apart() {
         let home = rows(page::HOME);
-        assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true))));
+        assert!(!home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true) | Ctl::Cards(_))));
         assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(false))));
         assert!(home.iter().any(|r| r.key == "setup_again"));
         // The pages come first, the looks after them, not at the top.
         let at = |k: &str| home.iter().position(|r| r.key == k).unwrap();
-        assert!(at("home_links") < at("looks") && at("looks") < at("my_looks"));
-        // Small looks: all six in one row across the widest page.
+        assert!(at("home_links") < at("my_looks"));
+        // Small looks: six in one row across the widest page.
         let (cols, w) = columns(MAX_CONTENT, LOOK_MIN, 6);
         assert_eq!(cols, library::LOOKS.len());
         assert!(look_pic_h(w) + LOOK_PAD + LOOK_NAME_H < 140.0);

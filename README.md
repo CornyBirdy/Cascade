@@ -19,7 +19,7 @@ Cascade is the Windows desktop with the bloat taken out. It replaces the taskbar
 - **Files:** Cascade's own file manager, with Explorer's look, tabs, a preview pane, undo for deletes and more.
 - **Windows management:** Win+Tab Task View that zooms, clipboard history with pins, snap layouts and snap suggestions, Alt+Tab in four looks, Win+drag.
 - **Shell-mode replacements:** Run box, AutoPlay box, Open with menu, lock screen, sign-in animation, emoji panel, snipping and screen recording.
-- **Settings:** a Windows-style drill-down with search that jumps to the setting, and Home with ready-made looks.
+- **Settings:** a Windows-style drill-down with search that jumps to the setting, and a Home of shortcuts and your saved looks.
 
 ## Notch
 
@@ -213,7 +213,7 @@ Settings > Bluetooth & devices > Pen tablet: a driver built in for 10moon, Vinsa
 
 ## Settings
 
-Settings opens on **Home** with ready-made looks, then seven categories (Personalisation, Desktop, System, Network & devices, Apps & gaming, Privacy & security, Cascade), each a list of pages that go deeper, as Windows' Settings does. Search results say where a setting lives and jump to it, lit up. The Lock screen page sets Cascade's own lock and the sign-in animation.
+Settings opens on **Home** (shortcuts to the pages used most, and your saved looks; the ready-made looks are in first-run setup), then seven categories (Personalisation, Desktop, System, Network & devices, Apps & gaming, Privacy & security, Cascade), each a list of pages that go deeper, as Windows' Settings does. Search results say where a setting lives and jump to it, lit up. The Lock screen page sets Cascade's own lock and the sign-in animation.
 
 Search **Cascade Settings** in Cascade's Start menu or the Windows one, or right-click the notch, taskbar or tray icon and choose **Settings…**. The box at the top of the sidebar searches every page by a setting's name, description or page; a result works just like the setting on its own page. Every option has a toggle, slider, choice or text box, and changes apply immediately. A ↺ button appears next to anything you've changed; it puts that setting back to its default. Settings that wouldn't do anything as things are set up stay out of the way: the lip's length shows only in Lip style, the notch's width only in Notch style, the custom colour only with Custom picked, the Start menu's parts only with Cascade's Start menu on, and so on. They come back as soon as they'd make a difference. When one needs something on another page (Win+N needs Cascade's taskbar), its description says so, in amber. Starting Cascade again while it's already running also opens Settings.
 

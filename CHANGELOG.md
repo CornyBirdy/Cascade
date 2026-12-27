@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-27
+
+**Changed**
+- **A simpler Settings Home** (untested on Windows): the **Looks** gallery and **You might like** are gone, and the **Make it yours** shortcuts are plain cards with an icon and a name. Your saved looks and **Save my current look** stay; the built-in looks can still be picked from **First-run setup > Run setup**.
+
 ## 2026-12-26
 
 **Added**
