@@ -4,6 +4,21 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-27
+
+**Added**
+- **Resize widgets on the Widgets page** (untested on Windows): in **Settings > Personalisation > Widgets**, drag the corner of a widgets panel card or a Desk dashboard tile to make it bigger or smaller. The picture shows its size and how the others move as you drag.
+- **The whole dashboard is set up there too**: **Sizes and look…**, which opened a page in your browser, is gone. By the phone you now pick lying down or standing up, dark, black or light, and a 12 or 24-hour clock. Clicking one of its tiles shows that tile's settings under the picture (graphs, which graphics card, rows shown and so on). Holding a tile on the phone still edits it there.
+
+**Changed**
+- **PC stats has its graphs everywhere** (untested on Windows): on the phone it only had bars, whatever its size. It now has a graph each for CPU, GPU, memory and network at every size (its **Graphs** setting brings the bars back). The small CPU, GPU, Memory and Network tiles have theirs too, and the Network graph also shows uploads. In the widgets panel, a PC stats card one row tall now has graphs under its figures. The picture on the Widgets page shows them where they'll be.
+- The Storage tile on the phone shows how full each drive is as a bar.
+- Desk dashboard is version 1.1.0: update it in **Settings > Cascade > Packages** to get the graphs on the phone.
+
+**Fixed**
+- Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
+- Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
+
 ## 2026-12-26
 
 **Added**

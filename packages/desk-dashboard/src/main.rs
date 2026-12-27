@@ -741,7 +741,11 @@ fn load_layout() -> Value {
 
 fn save_layout(l: &Value) {
     let _ = std::fs::create_dir_all(adb::home());
-    let _ = std::fs::write(layout_file(), serde_json::to_string_pretty(l).unwrap_or_default());
+    // Whole or not at all: Cascade's Settings reads it too.
+    let part = adb::home().join("layout.json.tmp");
+    if std::fs::write(&part, serde_json::to_string_pretty(l).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&part, layout_file());
+    }
 }
 
 /// Where the running copy serves, for the Start entries (`--on` and so on).

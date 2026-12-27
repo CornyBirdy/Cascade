@@ -271,8 +271,9 @@ per command), turns the phone's screen on and off with `power` lines
 (`input keyevent 224` / `223`, `svc power stayon usb` so it doesn't time
 out), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
 memory, network, weather, Cascade's own panel cards, other packages'
-cards, each with a few settings of its own in `opts`) is changed on the
-phone by holding a tile, or at `http://localhost:8777/?edit`, and kept in
+cards, each with a few settings of its own in `opts`) is changed in Settings >
+Personalisation > Widgets, on the phone by holding a tile, or at
+`http://localhost:8777/?edit`, and kept in
 `%APPDATA%\Cascade\desk-dashboard\layout.json`. The CPU's temperature
 comes from LibreHardwareMonitor's web server when that's turned on, as
 Windows gives it to no program.
