@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-27
+
+**Added**
+- **Choose which game Clips records with two open** (untested on Windows): **Clips > settings > With two games open** can **Follow the one in front** (as before, the default) or **Stay on the first**. When Clips moves to a second game the notch's pop-up has **Switch back**, which keeps recording the first one until it closes; when it stays on the first, the pop-up has **Switch**. The **Record this window** key also switches to the game in front.
+
 ## 2026-12-26
 
 **Added**

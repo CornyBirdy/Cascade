@@ -294,6 +294,11 @@ enum CapKind {
     /// A downloaded update waits for a recording to end; its chip, Update
     /// anyway, restarts into it now (see `App::update_anyway`).
     Update,
+    /// Two games: the one in front is recording now; its chip goes back to
+    /// the one before and stays there.
+    SwitchBack,
+    /// Two games: the recording stayed put; its chip moves it to the new one.
+    Switch,
 }
 
 struct CapNote {
@@ -3844,6 +3849,8 @@ impl App {
         }
         // Two games open: which one a clip is of, and which is on hold.
         let held = self.capture.held_game().map(str::to_string);
+        // A game was put on hold by itself: the pop-up can go back to it.
+        let offer_back = held.is_some() && !self.capture.stays();
         let of = |what: &str| match &held {
             Some(_) => format!("{what} of {game}"),
             None => what.to_string(),
@@ -3861,7 +3868,7 @@ impl App {
                     self.hold_line(format!("Recording {game}"));
                     return;
                 }
-                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+                two_games_note(text, offer_back)
             }
             Event::Started { .. } if popups == "all" && !self.cfg.clips.background() => {
                 let text = format!("{game} \u{2014} {} records", self.cfg.clips.record_key);
@@ -3884,7 +3891,16 @@ impl App {
                     self.hold_line(format!("Recording {game}"));
                     return;
                 }
-                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+                two_games_note(text, offer_back)
+            }
+            // Staying on one game, and another came to the front.
+            Event::Other if popups == "all" => {
+                if self.quiet() {
+                    return;
+                }
+                let Some(on) = self.capture.recording_game().map(str::to_string) else { return };
+                let text = format!("Still recording {on} \u{2014} {game} is open");
+                CapNote { kind: CapKind::Switch, text, path: None, hot: false, ms: 6000 }
             }
             Event::Recording => {
                 let text = format!("Recording \u{2014} {} again to stop", self.cfg.clips.record_key);
@@ -4125,6 +4141,12 @@ impl App {
         if n.kind == CapKind::Update {
             self.update_anyway();
             return;
+        }
+        // (The helper's answer brings the next pop-up.)
+        match n.kind {
+            CapKind::SwitchBack => return self.capture.switch_back(),
+            CapKind::Switch => return self.capture.switch(),
+            _ => {}
         }
         // A package's pop-up: its file, else the package (Settings' Packages page for a problem).
         if let Some(id) = self.pkg_from.take() {
@@ -8629,7 +8651,7 @@ impl App {
     /// A problem too long for one line of the clips pop-up gets two, so its
     /// reason can be read whole (the pop-up is as wide as it is either way).
     fn cap_two_lines(&self) -> bool {
-        let Some(n) = self.cap_note.as_ref().filter(|n| matches!(n.kind, CapKind::Problem | CapKind::Update)) else {
+        let Some(n) = self.cap_note.as_ref().filter(|n| matches!(n.kind, CapKind::Problem | CapKind::Update | CapKind::SwitchBack | CapKind::Switch)) else {
             return false;
         };
         let fonts = &self.gfx.fonts;
@@ -8645,7 +8667,9 @@ impl App {
         let cy = th / 2.0;
         let x = ox + 22.0;
         match n.kind {
-            CapKind::Recording => p.circle(x, cy, 6.0, Color(1.0, 0.27, 0.23, alpha)),
+            CapKind::Recording | CapKind::SwitchBack | CapKind::Switch => {
+                p.circle(x, cy, 6.0, Color(1.0, 0.27, 0.23, alpha))
+            }
             CapKind::Saved => {
                 let c = GREEN.alpha(alpha);
                 p.line(x - 6.0, cy, x - 2.0, cy + 4.5, c, 2.2);
@@ -9670,6 +9694,13 @@ fn wifi(p: &Painter, cx: f32, cy: f32, c: Color) {
 }
 
 /// Signal strength: four bars rising to the right, `n` of them lit.
+/// The "Recording <game>" pop-up, with Switch back (and longer to press it)
+/// when another game was just put on hold for this one.
+fn two_games_note(text: String, offer_back: bool) -> CapNote {
+    let (kind, ms) = if offer_back { (CapKind::SwitchBack, 6000) } else { (CapKind::Recording, 2500) };
+    CapNote { kind, text, path: None, hot: false, ms }
+}
+
 /// The chip a clips pop-up offers to click (the whole pop-up takes the click).
 fn cap_action(n: &CapNote) -> Option<&'static str> {
     match n.kind {
@@ -9677,6 +9708,8 @@ fn cap_action(n: &CapNote) -> Option<&'static str> {
         CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
         CapKind::Problem => Some("Settings"),
         CapKind::Update => Some("Update anyway"),
+        CapKind::SwitchBack => Some("Switch back"),
+        CapKind::Switch => Some("Switch"),
         _ => None,
     }
 }

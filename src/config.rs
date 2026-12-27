@@ -502,6 +502,9 @@ clips_shot_copy = true
 # any app that fills its screen) or everything (the main screen, all the time,
 # the desktop included).
 clips_target = games
+# With two games open: front records the one in front (the other is put on
+# hold), first stays on the game already recording until it closes.
+clips_two_games = front
 # Seconds the replay keeps (5 to 1800).
 clips_seconds = 60
 # auto: the memory is sized from the clip length and the quality; manual: at

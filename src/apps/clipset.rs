@@ -130,6 +130,12 @@ pub const ROWS: &[Row] = &[
         "By hand: only recordings you start.",
         Kind::Choice(&[("background", "In the background"), ("manual", "By hand")]),
     ),
+    row(
+        "clips_two_games",
+        "With two games open",
+        "The notch's pop-up can switch, and so can the Record this window key.",
+        Kind::Choice(&[("front", "Follow the one in front"), ("first", "Stay on the first")]),
+    ),
     row("clips_seconds", "Clip length", "", Kind::Calc { min: MIN_SECONDS, max: MAX_SECONDS, disk: false }),
     head("h_clips_timeline", "Timeline"),
     row(
@@ -286,7 +292,7 @@ pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
         "clips_audio_include" => get("clips_audio") == "picked",
         "clips_audio_exclude" => get("clips_audio") != "game_mic",
         // Everything's recorded: no window to pick, no games to find.
-        "clips_this_key" | "clips_launchers" | "clips_games" | "clips_add_game" | "clips_blocked" => {
+        "clips_two_games" | "clips_this_key" | "clips_launchers" | "clips_games" | "clips_add_game" | "clips_blocked" => {
             get("clips_target") != "everything"
         }
         // By hand, nothing is kept to save: no clip key, no length, no timeline.
