@@ -639,11 +639,20 @@ impl App {
     }
 
     fn open_settings_at(&mut self, page: usize) {
+        self.open_setting(page, "");
+    }
+
+    /// Settings at `key`'s page with its row lit, or at `page`.
+    pub(super) fn open_setting(&mut self, page: usize, key: &str) {
         self.expanded = false;
+        if crate::settings::in_clips(key) {
+            crate::settings::open_in_clips(Some(key));
+            return;
+        }
         self.open_settings();
         let cfg = &self.cfg;
         if let Some(s) = &mut self.settings {
-            s.show_setting(page, "", &|k: &str| setting_value(cfg, k));
+            s.show_setting(page, key, &|k: &str| setting_value(cfg, k));
         }
     }
 

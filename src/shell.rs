@@ -684,6 +684,9 @@ pub enum MenuCmd {
 
 pub struct MenuState {
     pub update_label: String,
+    /// What was right-clicked has settings of its own (a notch button, say):
+    /// their name, and Settings… opens them.
+    pub settings_of: Option<&'static str>,
     pub notch: bool,
     pub dock: bool,
     pub dock_autohide: bool,
@@ -770,7 +773,11 @@ pub fn show_menu(hwnd: HWND, state: MenuState) -> MenuCmd {
         let Ok(menu) = CreatePopupMenu() else { return MenuCmd::None };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Cascade"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 11, w!("Settings\u{2026}"));
+        let settings = match state.settings_of {
+            Some(name) => format!("{name} settings\u{2026}"),
+            None => "Settings\u{2026}".to_string(),
+        };
+        let _ = AppendMenuW(menu, MF_STRING, 11, &HSTRING::from(settings));
         let _ = AppendMenuW(menu, MF_STRING, 12, w!("Open Start menu"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, check(state.notch), 1, w!("Show notch"));

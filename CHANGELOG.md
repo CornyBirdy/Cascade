@@ -9,6 +9,9 @@ Settings > Cascade > What's new shows the latest.
 **Added**
 - **Pictures in the widget bank** (untested on Windows): each widget in **Settings > Personalisation > Widgets** now shows a small picture of what it looks like (music with its cover and buttons, the weather, PC stats graphs, the clock, the calendar and so on). Taskbar widgets show as their pill on a bit of taskbar.
 
+**Fixed**
+- **Settings from a notch button** (untested on Windows): right-clicking a button or slider in the notch now offers that button's own settings (**Auto duck settings…**, **Wi-Fi settings…** and so on) and opens its page with the row lit up, instead of opening Settings at Home.
+
 **Changed**
 - **Clips' Sound mixer** (untested on Windows): the **Sound** button now sits on the viewer's bar all the time (where Share was), watching or editing. It opens a panel beside the video with a volume slider and a mute button for each app's track (Game, Microphone, Discord...), in place of the list of ticks. What you set is what you hear and what's saved, cut and exported, and it's remembered: mute Discord on a clip, leave, come back, and it's still muted. The Timeline tab has its own settings, kept for the timeline (apps only have their own tracks in minutes recorded since the last update).
 - **Share is at the top right** of a clip, beside its name (and on the Timeline tab, by Open folder). Its export can now be **Sound only (.m4a)**.

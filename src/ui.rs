@@ -866,7 +866,8 @@ unsafe extern "system" fn own_move_event(
 }
 
 enum RightClick {
-    General,
+    /// Cascade's own menu, and the setting behind what was clicked, if any.
+    General(Option<SettingAt>),
     App { id: String, name: String, pinned: bool, windows: usize },
     LauncherApp {
         target: String,
@@ -877,11 +878,52 @@ enum RightClick {
     Nothing,
 }
 
+/// A setting something in the notch stands for.
+#[derive(Clone, Copy)]
+struct SettingAt {
+    /// How the menu names it ("Auto duck settings\u{2026}").
+    name: &'static str,
+    /// The page to open if `key` isn't listed on one.
+    page: usize,
+    /// The setting to show and light up.
+    key: &'static str,
+}
+
+/// Where a notch button's or slider's settings are.
+fn setting_of(hot: Hot) -> Option<SettingAt> {
+    use crate::settings::tree;
+    let at = |name, page, key| Some(SettingAt { name, page, key });
+    match hot {
+        Hot::Wifi | Hot::WifiMore => at("Wi-Fi", tree::NETWORK, "win_wifi"),
+        Hot::Bluetooth | Hot::BtMore => at("Bluetooth", tree::BLUETOOTH, "win_bt"),
+        Hot::Notifications => at("Notification", tree::NOTIFICATIONS, "win_toasts"),
+        Hot::Quick(i) => match QUICK.get(i)? {
+            (name, key @ "win_airplane") => at(name, tree::NETWORK, key),
+            (name, key @ "win_night") => at(name, tree::DISPLAY, key),
+            (name, key @ "win_dnd") => at(name, tree::NOTIFICATIONS, key),
+            (name, key @ "ducker") => at(name, tree::SOUND, key),
+            _ => None,
+        },
+        Hot::Quick2(i) => match crate::winset::quick::ROW.get(i)?.1 {
+            "vpn" => at("VPN", tree::NETWORK, "win_vpn"),
+            "project" => at("Display", tree::DISPLAY, ""),
+            "access" => at("Accessibility", tree::ACCESS, ""),
+            _ => None,
+        },
+        Hot::VolumeBar | Hot::Output | Hot::OutputItem(_) => at("Sound", tree::SOUND, "win_output"),
+        Hot::AppMute(_) | Hot::AppBar(_) => at("Sound", tree::SOUND, "win_mixer"),
+        Hot::BrightnessBar => at("Brightness", tree::DISPLAY, "win_brightness"),
+        Hot::Battery => at("Battery", tree::POWER, "win_battery"),
+        _ => None,
+    }
+}
+
 fn right_click(hwnd: HWND) {
     let Some(target) = with_app(|a| a.right_click_target(hwnd)) else { return };
     match target {
-        RightClick::General => {
-            let Some(state) = with_app(|a| a.menu_state()) else { return };
+        RightClick::General(setting) => {
+            let Some(mut state) = with_app(|a| a.menu_state()) else { return };
+            state.settings_of = setting.map(|s| s.name);
             let cmd = shell::show_menu(hwnd, state);
             if cmd == MenuCmd::Quit {
                 // Shell mode: Explorer takes over once Cascade has gone.
@@ -897,7 +939,10 @@ fn right_click(hwnd: HWND) {
                 if cmd == MenuCmd::FullRestart && !shell::spawn_full_restart() {
                     config::log("full restart: couldn't start the command that does it");
                 }
-                with_app(|a| a.on_menu(cmd));
+                with_app(|a| match setting {
+                    Some(s) if cmd == MenuCmd::Settings => a.open_setting(s.page, s.key),
+                    _ => a.on_menu(cmd),
+                });
             }
         }
         RightClick::App { id, name, pinned, windows } => {
@@ -5217,10 +5262,24 @@ impl App {
             || self.screens.iter().any(|d| d.trigger == hwnd)
             || self.top_bar.as_ref().is_some_and(|t| t.trigger == hwnd);
         if hwnd == self.hwnd || on_dock.is_some() || on_trigger {
-            RightClick::General
+            RightClick::General(self.setting_under_pointer(hwnd))
         } else {
             RightClick::Nothing
         }
+    }
+
+    /// The setting behind the open notch's button or slider under the
+    /// pointer (taken now: the menu takes the pointer off it).
+    fn setting_under_pointer(&self, hwnd: HWND) -> Option<SettingAt> {
+        if hwnd != self.hwnd || !self.expanded {
+            return None;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(hwnd, &mut p);
+        }
+        setting_of(self.hit(p.x, p.y)?)
     }
 
     fn menu_state(&self) -> MenuState {
@@ -5234,6 +5293,7 @@ impl App {
         };
         MenuState {
             update_label,
+            settings_of: None,
             hide_taskbar_allowed: self.cfg.dock,
             notch: self.cfg.notch,
             dock: self.cfg.dock,
@@ -9806,5 +9866,24 @@ pub(crate) fn weather_icon(p: &Painter, cx: f32, cy: f32, s: f32, code: u32, day
             }
         }
         _ => cloud(p, cx, cy, s, cloud_c),
+    }
+}
+
+#[cfg(test)]
+mod setting_of_tests {
+    use super::*;
+
+    #[test]
+    fn every_notch_button_has_a_settings_page() {
+        let mut hots = vec![Hot::Wifi, Hot::Bluetooth, Hot::Notifications, Hot::VolumeBar, Hot::BrightnessBar];
+        hots.extend([Hot::Output, Hot::AppBar(0), Hot::Battery]);
+        hots.extend((0..QUICK.len()).map(Hot::Quick));
+        hots.extend((0..crate::winset::quick::ROW.len()).map(Hot::Quick2));
+        for hot in hots {
+            let at = setting_of(hot).expect("no settings for a button");
+            if !at.key.is_empty() {
+                assert!(crate::settings::tree::home_of(at.key).is_some(), "{} is on no page", at.key);
+            }
+        }
     }
 }
