@@ -241,7 +241,7 @@ impl Clips {
     }
 
     fn start_export(&mut self) {
-        if self.share.running.is_some() {
+        if self.share.running.is_some() || self.still_saving() {
             return;
         }
         // A size typed but not yet kept with Enter counts.
@@ -286,6 +286,7 @@ impl Clips {
             sound: vec![(0, 1.0)],
             by_piece,
             limit: if audio_only { None } else { limit },
+            exact: self.solo,
             audio_only,
             dst,
         };
@@ -341,7 +342,7 @@ impl Clips {
         if crate::recui::copy_file(self.hwnd, &c.path) {
             self.say("Copied: paste it in a chat or a folder");
         } else {
-            self.say("Couldn't copy the clip");
+            self.say(format!("Couldn't copy the {}", self.noun()));
         }
     }
 
@@ -357,6 +358,7 @@ impl Clips {
         let s = crate::config::Config::load().clips;
         let (root, copy, hwnd) = (self.root.clone(), s.shot_copy, self.hwnd.0 as isize);
         let game = if clip.game.is_empty() { clip.name() } else { clip.game.clone() };
+        let solo = self.solo;
         crate::named("clips frame", move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -366,6 +368,13 @@ impl Clips {
             }
             let done: FrameDone = match crate::clips::frame_at(&path, at) {
                 None => ("Couldn't take the frame".into(), None),
+                // A recording's goes with the other screenshots of the screen.
+                Some((px, w, h)) if save && solo => match crate::snip::screenshots_path() {
+                    Some(p) if unsafe { crate::snip::save_image(&p, &px, w as i32, h as i32) } => {
+                        ("Saved in Pictures\\Screenshots".into(), Some(p))
+                    }
+                    _ => ("Couldn't save the screenshot".into(), None),
+                },
                 Some((mut px, w, h)) if save => match crate::capture::shot::save(&root, &game, &mut px, w, h, copy) {
                     Ok((p, true)) => ("Screenshot saved and copied".into(), Some(p)),
                     Ok((p, false)) => ("Screenshot saved in Screenshots".into(), Some(p)),
@@ -418,11 +427,17 @@ impl Clips {
             Ok((_, a, b, part)) => (a, b, part),
             Err(e) => return (e, true),
         };
-        let what = if part { format!("Part picked \u{00B7} {}", hms(to - from)) } else { format!("Whole clip \u{00B7} {}", hms(to - from)) };
+        let whole = if self.solo { "Whole recording" } else { "Whole clip" };
+        let what = format!("{} \u{00B7} {}", if part { "Part picked" } else { whole }, hms(to - from));
         let Some((_, Some((w, h, fps, h264)))) = &self.share.source else { return (what, false) };
         let limit = clipexport::limit_bytes(self.share.mb);
         if limit.is_none() {
-            let how = if *h264 { "copied as it is" } else { "as H.264, plays everywhere" };
+            let how = match h264 {
+                // From inside a recording it may have to be encoded (see `Job::exact`).
+                true if self.solo && from > 0.0 => "at full quality",
+                true => "copied as it is",
+                false => "as H.264, plays everywhere",
+            };
             return (format!("{what} \u{00B7} {how}"), false);
         }
         if self.share.audio {
@@ -467,7 +482,8 @@ impl Clips {
             self.plate(p, cx, y, cw, 44.0);
             let bw = (cw - 8.0 - 4.0) / 2.0;
             if self.tl.is_none() {
-                kit.button(p, f, cx + 4.0, y + 6.0, bw, 32.0, "Clip", Some(0xE8C8), Look::Soft, COPY_CLIP);
+                let what = if self.solo { "Video" } else { "Clip" };
+                kit.button(p, f, cx + 4.0, y + 6.0, bw, 32.0, what, Some(0xE8C8), Look::Soft, COPY_CLIP);
                 kit.button(p, f, cx + 8.0 + bw, y + 6.0, bw, 32.0, "This frame", Some(0xEB9F), Look::Soft, COPY_FRAME);
             } else {
                 kit.button(p, f, cx + 4.0, y + 6.0, cw - 8.0, 32.0, "This frame", Some(0xEB9F), Look::Soft, COPY_FRAME);

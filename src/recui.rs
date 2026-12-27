@@ -580,12 +580,18 @@ enum Pv {
     Thumb,
     Close,
     Play,
+    Edit,
     Folder,
     Copy,
     Delete,
 }
 
+/// What can be pressed, in the order their fades are kept (`Preview::lit`).
+const PRESSABLE: [Pv; 7] = [Pv::Thumb, Pv::Close, Pv::Play, Pv::Edit, Pv::Folder, Pv::Copy, Pv::Delete];
+
 const CARD_W: f32 = 344.0;
+/// A recording's has a button more (Play and Edit).
+const CARD_W_VIDEO: f32 = 412.0;
 /// How long the preview stays (not counting while the pointer's on it).
 const STAY: f32 = 10.0;
 
@@ -604,7 +610,7 @@ struct Preview {
     left: f32,
     hot: Option<Pv>,
     inside: bool,
-    lit: [f32; 6],
+    lit: [f32; PRESSABLE.len()],
     copied: Option<Instant>,
     closing: Option<Instant>,
     corner: POINT,
@@ -615,8 +621,16 @@ thread_local! {
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
 }
 
+fn card_w(p: &Preview) -> f32 {
+    if p.still.is_some() {
+        CARD_W
+    } else {
+        CARD_W_VIDEO
+    }
+}
+
 fn thumb_h(p: &Preview) -> f32 {
-    let w = CARD_W - 24.0;
+    let w = card_w(p) - 24.0;
     p.thumb.as_ref().map_or(150.0, |t| (w * t.h as f32 / t.w as f32).clamp(110.0, 220.0))
 }
 
@@ -637,14 +651,13 @@ fn draw_preview(pv: &mut Preview) -> bool {
     if out >= 1.0 {
         return false;
     }
-    let order = [Pv::Thumb, Pv::Close, Pv::Play, Pv::Folder, Pv::Copy, Pv::Delete];
-    for (i, b) in order.iter().enumerate() {
+    for (i, b) in PRESSABLE.iter().enumerate() {
         let to = if pv.hot == Some(*b) { 1.0 } else { 0.0 };
         pv.lit[i] += (to - pv.lit[i]) * (1.0 - (-18.0 * dt).exp());
     }
     let ent = ease(pv.shown.elapsed().as_secs_f32() / 0.3);
     let k = pv.s.k;
-    let (cw, ch) = (CARD_W, card_h(pv));
+    let (cw, ch) = (card_w(pv), card_h(pv));
     let (ww, wh) = (cw + 2.0 * SHADOW, ch + 2.0 * SHADOW);
     let slide = ((1.0 - ent) * 48.0 + out * 24.0) * k;
     let pos = POINT { x: pv.corner.x - (ww * k) as i32 + slide as i32, y: pv.corner.y - (wh * k) as i32 };
@@ -710,16 +723,19 @@ fn draw_preview(pv: &mut Preview) -> bool {
             // What to do with it.
             let by = iy + 48.0;
             let gap = 6.0;
-            let bw = (cw - 24.0 - 3.0 * gap) / 4.0;
             let buttons = [
-                if still { (Pv::Play, 0xE70F, "Edit") } else { (Pv::Play, 0xE768, "Play") },
+                (Pv::Play, 0xE768, "Play"),
+                (Pv::Edit, 0xE70F, "Edit"),
                 (Pv::Folder, 0xE8B7, "Folder"),
                 (Pv::Copy, if copied { 0xE73E } else { 0xE8C8 }, if copied { "Copied" } else { "Copy" }),
                 (Pv::Delete, 0xE74D, "Delete"),
             ];
+            // A screenshot has nothing to play.
+            let buttons = &buttons[still as usize..];
+            let bw = (cw - 24.0 - (buttons.len() - 1) as f32 * gap) / buttons.len() as f32;
             for (i, (b, g, label)) in buttons.iter().enumerate() {
                 let bx = x + 12.0 + i as f32 * (bw + gap);
-                let l = lit[i + 2];
+                let l = PRESSABLE.iter().position(|q| q == b).map_or(0.0, |n| lit[n]);
                 let fill = if *b == Pv::Delete {
                     mix(Color::white(0.07), Color(0.77, 0.17, 0.11, 0.9), l)
                 } else {
@@ -778,9 +794,11 @@ pub(crate) fn copy_file(owner: HWND, path: &std::path::Path) -> bool {
 fn press(pv: &mut Preview, b: Pv) {
     let path = pv.path.clone();
     match b {
-        Pv::Thumb | Pv::Play => {
+        Pv::Thumb | Pv::Play | Pv::Edit => {
             match &pv.still {
                 Some((px, w, h)) => crate::snipedit::open(px.clone(), *w, *h, Some(path)),
+                // A recording in Clips' editor (it works with the Clips package off too).
+                None if b == Pv::Edit => crate::appwin::launch(&["--edit-recording", &path.to_string_lossy()]),
                 None => crate::shell::open(&path.to_string_lossy()),
             }
             pv.closing = Some(Instant::now());
@@ -927,7 +945,7 @@ fn show_preview(path: PathBuf, thumb: Option<Thumb>, still: Option<(Vec<u32>, i3
                 left: STAY,
                 hot: None,
                 inside: false,
-                lit: [0.0; 6],
+                lit: [0.0; PRESSABLE.len()],
                 copied: None,
                 closing: None,
                 corner,

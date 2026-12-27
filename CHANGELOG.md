@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-27
+
+**Added**
+- **Edit a screen recording** (untested on Windows): the pop-up after a recording now has **Edit** beside Play. It opens the recording in the editor from Clips: drag the start and end on the timeline, then **Trim this** (the original goes to the Recycle Bin) or **Save as new** (kept beside it). Playback speeds, renaming and **Share** are there too: copy the video or a frame, or export it to fit a size limit such as Discord's 10 MB. It works with the Clips package turned off.
+  - A trimmed recording starts exactly where you put the handle. A recording can only be copied from certain frames, so unless the start is on one, the part is encoded again at full quality, and the editor shows how far along it is. Trimming only the end is a straight copy.
+
 ## 2026-12-26
 
 **Added**

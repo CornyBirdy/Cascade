@@ -368,6 +368,12 @@ fn main() {
         apps::player::run(file);
         return;
     }
+    // A screen recording in Clips' editor (Edit on the pop-up after one). It's
+    // part of recording the screen, so it's there with the Clips package off.
+    if let Some(Some(file)) = after("--edit-recording") {
+        apps::clips::run_recording(file);
+        return;
+    }
     // Clips while its package is off: it's as good as uninstalled, so its
     // command lines open Settings > Cascade > Packages, on Clips, instead.
     let clips_args = args.iter().any(|a| a == "--clips" || a == "--clips-import");
