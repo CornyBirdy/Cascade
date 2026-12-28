@@ -400,6 +400,8 @@ const QUICK2_H: f32 = QUICK_BTN_H + 8.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// What packages said that the app hasn't heard yet (see `package_said`).
+    static SAID: RefCell<Vec<(String, crate::packages::host::Said)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on the app unless it is already borrowed further up the stack
@@ -409,6 +411,30 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         Ok(mut app) => app.as_mut().map(f),
         Err(_) => None,
     })
+}
+
+/// Hands the app what a package said, in order. While the app is busy (a
+/// menu or a question of its own is up) it's kept and tried again shortly:
+/// a message from the phone mustn't be lost to an open menu. None: try again.
+fn package_said(said: Option<(String, crate::packages::host::Said)>) {
+    let again = said.is_none();
+    let waiting = SAID.with(|q| {
+        let mut q = q.borrow_mut();
+        q.extend(said);
+        q.len()
+    });
+    let heard = with_app(|a| {
+        for (id, said) in SAID.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+            a.on_package_said(id, said);
+        }
+    });
+    // (One retry at a time, started by the first that had to wait.)
+    if heard.is_none() && (again || waiting == 1) {
+        crate::named("package retry", || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            msg::post(msg::PACKAGE_SAID, 0, 0);
+        });
+    }
 }
 
 struct App {
@@ -1208,9 +1234,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::PACKAGE_SAID => {
-            let b = Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said));
-            let (id, said) = *b;
-            with_app(move |a| a.on_package_said(id, said));
+            let said = (lp.0 != 0).then(|| *Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said)));
+            package_said(said);
             return LRESULT(0);
         }
         msg::NOTE => {

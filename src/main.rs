@@ -239,7 +239,7 @@ pub mod msg {
     /// them again. wParam `packages::install::LET_GO`: first stop what runs
     /// from packages, one's being updated or removed.
     pub const PACKAGES: u32 = WM_APP + 61;
-    /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what).
+    /// A host package said something (a boxed `(String, packages::host::Said)`: its id and what; 0: hear what waited).
     pub const PACKAGE_SAID: u32 = WM_APP + 62;
     /// A touchpad gesture asks for something of Cascade's (wParam: one of
     /// `gestures::ask`; lParam 1 for right or up).
