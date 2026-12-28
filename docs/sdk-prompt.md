@@ -130,6 +130,8 @@ From the package (stdout):
 | --- | --- |
 | `card <widget>\t<json>` | What that widget's card shows now (JSON below). Send it again whenever it changes; the last one stands |
 | `popup <kind>\t<text>[\t<file>]` | A pop-up in the notch. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked |
+| `notify <json>` | A notification in the notch and the Notifications list: `{"id": "42", "app": "Mail", "title": "Sam", "text": "Hi", "icon": "<full path of a PNG>", "reply": "Reply to Sam", "actions": ["Archive"], "silent": false, "urgent": false}`. Only `id` and a `title` or `text` are needed. `reply` (what the empty box says) adds a reply box, `actions` up to three buttons; Dismiss is always there. The same `id` again replaces it. `silent`: listed only. `urgent`: shown in Quiet hours too, only for something the person is waiting for right now |
+| `unnotify <id>` | Takes it back |
 | `log <text>` | A line in Cascade's log (%APPDATA%\Cascade\cascade.log) |
 
 From Cascade (stdin):
@@ -141,6 +143,7 @@ From Cascade (stdin):
 | `panel open` / `panel closed` | The widgets panel opened or closed |
 | `refresh` / `refresh <widget>` | Read again now (the refresh button, or new options) |
 | `click <widget>\t<action>` | A card row with that `action` was clicked |
+| `noted <id>\t<what>` | What was done with a notification: `open`, `dismiss`, `reply\t<text>` or `action\t<button>`. After a reply or a button it stays listed until `unnotify` |
 | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
 | `quit` | Stop now. After 5 seconds the package is ended |
 
@@ -301,6 +304,11 @@ The rest of kit:
   `.icon("E8C7")`, `.url("https://...")`, `.action("name")`.
 - `kit::send(widget, &card)`, `kit::popup(kind, text)`, `kit::log(text)`,
   `kit::say(raw_line)`.
+- `kit::notify(&Note { id, app, title, text, icon, reply, actions, silent,
+  urgent })` (Strings, `actions: Vec<String>`, two bools; `..Default::default()`
+  for the rest) and `kit::unnotify(id)`. What's done with it is `Said::Noted(id,
+  Did)`, `Did` being `Open`, `Dismiss`, `Reply(text)` or `Action(button)`, from
+  `kit::listen()` (not passed on by `run`).
 - `kit::listen() -> Receiver<Said>` for packages that don't use `run`: `Said`
   is `Option(key, value)`, `Widgets(Vec<String>)`, `Panel(open)`,
   `Refresh(Option<widget>)`, `Click(widget, action)`, `Foreground(pid,

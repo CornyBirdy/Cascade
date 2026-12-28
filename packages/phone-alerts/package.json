@@ -1,0 +1,42 @@
+{
+  "id": "phone-alerts",
+  "name": "Phone alerts",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Your Android phone's notifications pop out of the notch as they arrive, with the app's icon, a reply box for messages and the notification's own buttons. Dismiss one here and it goes from the phone. Uses the free KDE Connect app on the phone, straight over your own Wi-Fi: no account, no cloud, no Phone Link.",
+  "icon": "E8F2",
+  "entry": "phone-alerts.exe",
+  "host": { "args": [], "events": ["power"] },
+  "widgets": [
+    { "id": "phone", "name": "Phone alerts", "icon": "E8F2", "description": "Your phone: connected or not, its battery, and its notifications", "min": [2, 1], "max": [4, 9] }
+  ],
+  "options": [
+    {
+      "key": "show",
+      "label": "What the notch shows",
+      "description": "Handy if other people can see your screen.",
+      "kind": "choice",
+      "choices": [["all", "Everything"], ["title", "Who it's from, not the message"], ["app", "Only which app"]],
+      "default": "all"
+    },
+    {
+      "key": "mute",
+      "label": "Quiet apps",
+      "description": "Apps that never pop up, by name with commas between: Spotify, Steam. They're still on the widget. To leave an app out completely, turn it off in KDE Connect on the phone (Notification sync).",
+      "kind": "text"
+    },
+    {
+      "key": "more",
+      "label": "Look for another phone",
+      "description": "With a phone paired, this PC only talks to that one. Turn this on to pair another, then off again.",
+      "kind": "toggle",
+      "default": "false"
+    },
+    {
+      "key": "address",
+      "label": "Phone's IP address",
+      "description": "Leave empty: the phone is found by itself. Only for a network that hides devices from each other's searches. The phone shows it in its Wi-Fi settings, under the network's details.",
+      "kind": "text"
+    }
+  ]
+}
