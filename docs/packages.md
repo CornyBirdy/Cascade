@@ -106,6 +106,7 @@ Packages says on each card what its package can see.
 | `stats` | `stats <json>` each second, only while you're `showing` | `showing on` / `showing off` |
 | `weather` | `weather <json>`, each new reading (every 30 minutes) | |
 | `cards` | `cards-list <json>` (other packages' widgets, at the start and when packages change), `card-of <pkg>.<widget>\t<json>` (a card you watch, now and on each change) | `watch <pkg>.<widget>,…`, `press <pkg>.<widget>\t<action>` (a row's action on a watched card, as if clicked in the panel; only actions that card offers), `showing on` / `showing off` |
+| `controls` | `mic muted` / `mic on`, after each `do mic` or `do mic-state` | `do clip`, `do shot`, `do record`, `do mark` (as if the game clips keys were pressed: save a clip, a screenshot, start or stop a recording, a bookmark), `do mic` (mute or unmute the default microphone, with a note in the notch), `do mic-state` |
 
 `showing` is the debloated promise again: while you say your own screen is
 on show, Cascade reads stats each second and tells the packages whose cards
@@ -262,7 +263,7 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
-| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time) |
+| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
 
 Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
 and passes it to the phone with `adb reverse` (over USB or Wi-Fi); the
@@ -270,7 +271,7 @@ phone opens it in its browser. It talks to adb's server in its own protocol
 (no adb.exe per command), turns the phone's screen on and off with `power`
 lines (`input keyevent 224` / `223`, `svc power stayon true` so it doesn't
 time out while on any charger), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
-memory, network, weather, Cascade's own panel cards, other packages'
+memory, network, weather, 3D printer, button deck, Cascade's own panel cards, other packages'
 cards, each with a few settings of its own in `opts`) is changed in Settings >
 Personalisation > Widgets, on the phone by holding a tile, or at
 `http://localhost:8777/?edit`, and kept in
@@ -287,6 +288,29 @@ from mDNS (`adb mdns services`). With no phone, it looks every 10 seconds:
 the kept address, then mDNS (`_adb._tcp` named for its serial, or
 `_adb-tls-connect._tcp`). adb.exe runs only for these; moving between USB
 and Wi-Fi doesn't open the page again.
+
+The **3D printer** tile reads a Bambu Lab printer (a P2S, say) on the same
+network, the way Bambu Studio does in LAN mode: MQTT over TLS on port 8883,
+user `bblp` and the printer's access code, `device/<serial>/report` merged
+report by report after a `pushall`. It's connected only while a printer
+tile can be seen. Its camera is RTSP over TLS on port 322 (LAN Only
+Liveview on); FFmpeg turns it into pictures served at `/printer/cam`
+(`multipart/x-mixed-replace`), and runs only while a page watches it.
+
+The **button deck**'s buttons (`b1` to `b6` in its `opts`; a game's key in
+`g1` to `g6`) go back to Cascade with the `controls` event: save a clip,
+screenshot, record, bookmark, mute the mic. Play/pause, next and previous
+are media keys, and a game is one of the Steam or Epic games found on the
+PC, started by its own launcher.
+
+`layout.json` can hold named layouts besides the main tiles:
+`"layouts": [{"name": "Gaming", "tiles": [...]}]`, and `"using": "Gaming"`
+says which shows (missing, or `"main"`, is the main tiles; `main` is kept
+for those). Editing, on the phone or in Settings, changes the one showing.
+Cascade's routines switch it: `POST /do` on the dashboard's port (written
+to `%APPDATA%\Cascade\desk-dashboard\port`) with the `X-Desk-Dash: 1`
+header and `{"do": "use", "layout": "Gaming"}`. `desk-dashboard.exe
+--layout Gaming` does the same. A name it doesn't have is ignored.
 
 Discord's friends card needs the `relationships.read` scope, which Discord
 may only grant to apps it has approved; the call card works for an app's

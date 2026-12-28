@@ -104,6 +104,8 @@ const BUILT_IN: &[(&str, &str, u8)] = &[
     ("storage", "Storage", PANEL | DASH),
     ("recycle", "Recycle Bin", PANEL | DASH),
     ("files", "Recent files", PANEL | DASH),
+    ("printer", "3D printer", DASH),
+    ("deck", "Button deck", DASH),
     ("desktops", "Desktops", TASKBAR),
     ("lang", "Language", TASKBAR),
     ("widgets", "Widgets button", TASKBAR),

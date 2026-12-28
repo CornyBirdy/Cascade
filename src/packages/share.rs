@@ -33,6 +33,10 @@
 //!   it were clicked in the panel (only actions that card offers).
 //! - `media <play-pause|next|previous|source>`: the media keys.
 //! - `power done`.
+//! - `do <clip|shot|record|mark|mic|mic-state>` (`"controls"`): as if the
+//!   game clips keys were pressed (save a clip, a screenshot, start or stop
+//!   a recording, a bookmark), or the microphone muted or unmuted. `mic`
+//!   and `mic-state` are answered with `mic muted` or `mic on`.
 
 use serde::Serialize;
 
@@ -46,6 +50,7 @@ pub const MEDIA: &str = "media";
 pub const STATS: &str = "stats";
 pub const WEATHER: &str = "weather";
 pub const CARDS: &str = "cards";
+pub const CONTROLS: &str = "controls";
 
 #[derive(Serialize)]
 struct Media<'a> {
@@ -253,6 +258,7 @@ pub fn sees(events: &[String]) -> String {
         (WEATHER, "the weather"),
         (CARDS, "other packages' cards"),
         (POWER, "sleep and shutdown"),
+        (CONTROLS, "clips, screenshots and the microphone"),
     ];
     let list: Vec<&str> = names.iter().filter(|(e, _)| events.iter().any(|x| x == e)).map(|(_, n)| *n).collect();
     list.join(", ")
@@ -267,6 +273,20 @@ pub enum Ask {
     Press(String, String, String),
     Media(MediaKey),
     PowerDone,
+    Do(Control),
+}
+
+/// What a package can have Cascade do (`"controls"`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Control {
+    Clip,
+    Shot,
+    Record,
+    Mark,
+    /// Mutes or unmutes the default microphone.
+    Mic,
+    /// Says whether it's muted.
+    MicState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -305,6 +325,17 @@ pub fn parse(line: &str) -> Option<Ask> {
         }
         return Some(Ask::Press(p.into(), w.into(), action.into()));
     }
+    if let Some(r) = line.strip_prefix("do ") {
+        return Some(Ask::Do(match r.trim() {
+            "clip" => Control::Clip,
+            "shot" | "screenshot" => Control::Shot,
+            "record" => Control::Record,
+            "mark" | "bookmark" => Control::Mark,
+            "mic" => Control::Mic,
+            "mic-state" => Control::MicState,
+            _ => return None,
+        }));
+    }
     if let Some(r) = line.strip_prefix("media ") {
         return Some(Ask::Media(match r.trim() {
             "play-pause" | "play" | "pause" => MediaKey::PlayPause,
@@ -325,6 +356,7 @@ pub fn allowed(ask: &Ask, events: &[String]) -> bool {
         Ask::Watch(_) | Ask::Press(..) => has(CARDS),
         Ask::Media(_) => has(MEDIA),
         Ask::PowerDone => has(POWER),
+        Ask::Do(_) => has(CONTROLS),
     }
 }
 
@@ -350,6 +382,10 @@ mod tests {
         assert_eq!(parse("media louder"), None);
         assert_eq!(parse("power done"), Some(Ask::PowerDone));
         assert_eq!(parse("popup info\thi"), None);
+        assert_eq!(parse("do clip"), Some(Ask::Do(Control::Clip)));
+        assert_eq!(parse("do screenshot"), Some(Ask::Do(Control::Shot)));
+        assert_eq!(parse("do mic-state"), Some(Ask::Do(Control::MicState)));
+        assert_eq!(parse("do format c:"), None);
     }
 
     #[test]
@@ -358,6 +394,8 @@ mod tests {
         assert!(allowed(&Ask::Media(MediaKey::Next), &ev));
         assert!(!allowed(&Ask::Watch(vec![]), &ev));
         assert!(!allowed(&Ask::PowerDone, &ev));
+        assert!(!allowed(&Ask::Do(Control::Clip), &ev));
+        assert!(allowed(&Ask::Do(Control::Mic), &["controls".to_string()]));
     }
 
     #[test]

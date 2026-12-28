@@ -11,13 +11,21 @@
 //! - shows a card in the widgets panel to turn the screen on or off, open
 //!   the dashboard on the phone or change its layout.
 //!
-//! Run with `--on`, `--off` or `--edit` (its Start entries) it asks the
-//! copy running in the background to do that, through the same server.
+//! - shows a Bambu Lab printer's progress and camera (`printer`, `camera`),
+//!   and has deck buttons that save clips, take screenshots, mute the
+//!   microphone (Cascade's `controls`) or start a game (`games`).
+//!
+//! Run with `--on`, `--off` or `--edit` (its Start entries), or `--layout
+//! <name>` (show one of its layouts; `main` is the first), it asks the copy
+//! running in the background to do that, through the same server.
 
 #![windows_subsystem = "windows"]
 
 mod adb;
+mod camera;
+mod games;
 mod png;
+mod printer;
 mod server;
 
 use std::collections::HashMap;
@@ -48,6 +56,12 @@ enum Ev {
     /// The phone's screen: on, off, or couldn't tell.
     Screen(String, Option<bool>),
     CpuTemp(Option<f32>),
+    /// The printer, as the page shows it (`printer::summary`, or why not).
+    Printer(Value),
+    /// The games found (`games::scan`).
+    Games(Vec<games::Game>),
+    /// Cascade's word on the microphone (`mic muted` / `mic on`).
+    Mic(bool),
 }
 
 /// Jobs for the phone's thread (adb commands, one at a time).
@@ -86,6 +100,10 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("--on") => return ask_running(json!({"do": "screen", "on": true})),
         Some("--off") => return ask_running(json!({"do": "screen", "on": false})),
+        Some("--layout") => {
+            let name = args.get(1).map_or("main", String::as_str);
+            return ask_running(json!({"do": "use", "layout": name}));
+        }
         Some("--edit") => {
             if let Some(port) = running_port() {
                 open_url(&format!("http://localhost:{port}/?edit"));
@@ -131,6 +149,12 @@ struct App {
     adb_alive: Arc<AtomicBool>,
     /// The panel's card as last sent (so it's only sent on a change).
     sent: String,
+    /// The printer's thread, what it was last told, and the games found
+    /// (looked for again when a page opens, at most once a minute).
+    printer: Sender<printer::Want>,
+    printer_told: (Option<printer::Printer>, bool),
+    games: Vec<games::Game>,
+    games_at: Option<Instant>,
 }
 
 impl App {
@@ -166,6 +190,11 @@ impl App {
             }
         });
         let wifi_busy = Arc::new(AtomicBool::new(false));
+        let (ptx, prx) = mpsc::channel();
+        let fwd = tx.clone();
+        printer::run(prx, 8883, move |v| {
+            let _ = fwd.send(Ev::Printer(v));
+        });
         let mut app = App {
             tx: tx.clone(),
             jobs: phone_thread(tx.clone()),
@@ -191,6 +220,10 @@ impl App {
             temp_at: Instant::now(),
             adb_alive: Arc::new(AtomicBool::new(false)),
             sent: String::new(),
+            printer: ptx,
+            printer_told: (None, false),
+            games: Vec::new(),
+            games_at: None,
         };
         if let Err(e) = server::start(hub) {
             kit::log(&format!("couldn't serve on port {port} ({e})"));
@@ -200,6 +233,9 @@ impl App {
         }
         app.hub.state.lock().unwrap().layout = app.layout.clone();
         app.watch_layout();
+        app.set_printer();
+        app.find_games();
+        kit::say("do mic-state");
         app.start_adb();
         app.send_card();
         for ev in early {
@@ -242,6 +278,9 @@ impl App {
         match ev {
             Ev::Cascade(s) => self.on_cascade(s),
             Ev::Server(Note::Listening(n)) => {
+                if n > self.listening {
+                    self.find_games();
+                }
                 self.listening = n;
                 let showing = n > 0;
                 if showing != self.showing {
@@ -250,6 +289,7 @@ impl App {
                     if !showing {
                         self.cpu_temp = None;
                     }
+                    self.show_printer();
                 }
             }
             Ev::Server(Note::Cmd(c)) => self.on_cmd(c),
@@ -270,6 +310,29 @@ impl App {
                 }
             }
             Ev::CpuTemp(t) => self.cpu_temp = t,
+            Ev::Printer(mut v) => {
+                // The camera's word goes with it.
+                if let Some(o) = v.as_object_mut() {
+                    let cam = if !self.hub.camera.ready() {
+                        json!(if camera::find_ffmpeg(self.opt("ffmpeg")).is_none() { "ffmpeg" } else { "off" })
+                    } else {
+                        json!(self.hub.camera.problem.lock().unwrap().clone())
+                    };
+                    o.insert("camera".into(), cam);
+                }
+                self.hub.state.lock().unwrap().printer = v.clone();
+                self.hub.tell("printer", &v);
+            }
+            Ev::Games(list) => {
+                let v: Value = list.iter().map(games::Game::json).collect();
+                self.games = list;
+                self.hub.state.lock().unwrap().games = v.clone();
+                self.hub.tell("games", &v);
+            }
+            Ev::Mic(muted) => {
+                self.hub.state.lock().unwrap().mic = json!(muted);
+                self.hub.tell("mic", &json!(muted));
+            }
         }
     }
 
@@ -279,10 +342,14 @@ impl App {
                 let was = (self.opt("model").to_string(), self.port);
                 let adb = k == "adb" && self.opt("adb") != v.trim();
                 let wifi_was = self.wifi();
+                let printer = ["printer_ip", "printer_serial", "printer_code", "ffmpeg"].contains(&k.as_str());
                 let pair = (k == "pair" && !v.trim().is_empty()).then(|| v.trim().to_string());
                 self.opts.insert(k, v);
                 if let Some(code) = pair {
                     let _ = self.wifi_jobs.send(WifiJob::Pair(code));
+                }
+                if printer {
+                    self.set_printer();
                 }
                 if wifi_was != self.wifi() {
                     let wired = self.phone.as_ref().filter(|p| !p.wireless()).map(|p| p.serial.clone());
@@ -409,21 +476,82 @@ impl App {
             }
             Cmd::Screen(on) => self.screen_to(on),
             Cmd::Open => self.open_on_phone(),
-            Cmd::Layout(l) => {
-                let l = clean_layout(&l);
-                save_layout(&l);
-                self.layout = l.clone();
-                self.hub.state.lock().unwrap().layout = l.clone();
-                self.hub.tell("layout", &l);
-                self.watch_layout();
+            Cmd::Layout(l) => self.set_layout(clean_layout(&l)),
+            Cmd::Use(name) => {
+                // An unknown name changes nothing (a routine's old name, say).
+                let known = name.eq_ignore_ascii_case("main")
+                    || self.layout["layouts"].as_array().into_iter().flatten().any(|l| l["name"] == name.as_str());
+                if known {
+                    let mut l = self.layout.clone();
+                    l["using"] = json!(if name.eq_ignore_ascii_case("main") { "main" } else { name.as_str() });
+                    if l != self.layout {
+                        kit::log(&format!("showing layout {name}"));
+                        self.set_layout(l);
+                    }
+                }
             }
+            Cmd::Deck(what, game) => match what.as_str() {
+                "clip" | "shot" | "record" | "mark" | "mic" => kit::say(&format!("do {what}")),
+                "play-pause" | "next" | "previous" => kit::media(&what),
+                "game" => {
+                    // Only games found on this PC: the page names one, it doesn't say what to run.
+                    if let Some(g) = game.and_then(|k| self.games.iter().find(|g| g.key == k)) {
+                        kit::log(&format!("starting {}", g.name));
+                        games::launch(g);
+                    }
+                }
+                _ => {}
+            },
         }
+    }
+
+    /// A new layout: kept, shown, and its cards and printer looked after.
+    fn set_layout(&mut self, l: Value) {
+        save_layout(&l);
+        self.layout = l.clone();
+        self.hub.state.lock().unwrap().layout = l.clone();
+        self.hub.tell("layout", &l);
+        self.watch_layout();
+        self.show_printer();
+    }
+
+    /// The printer from the options, to its thread and the camera.
+    fn set_printer(&mut self) {
+        let p = printer::Printer::from(self.opt("printer_ip"), self.opt("printer_serial"), self.opt("printer_code"));
+        let ff = camera::find_ffmpeg(self.opt("ffmpeg"));
+        self.hub.camera.set_source(p.as_ref().zip(ff).map(|(p, f)| (p.camera_url(), f)));
+        if p != self.printer_told.0 {
+            self.printer_told.0 = p.clone();
+            let _ = self.printer.send(printer::Want::Printer(p));
+        }
+        self.show_printer();
+    }
+
+    /// The printer's connected only while a printer tile can be seen.
+    fn show_printer(&mut self) {
+        let on = self.showing && shown_tiles(&self.layout).iter().any(|t| t["kind"] == "printer");
+        if on != self.printer_told.1 {
+            self.printer_told.1 = on;
+            let _ = self.printer.send(printer::Want::Shown(on));
+        }
+    }
+
+    /// Looks for games again (on a thread), unless it did a minute ago.
+    fn find_games(&mut self) {
+        if self.games_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.games_at = Some(Instant::now());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::Games(games::scan()));
+        });
     }
 
     /// Tells Cascade which other packages' cards the layout shows.
     fn watch_layout(&mut self) {
         let mut cards: Vec<String> = Vec::new();
-        for t in self.layout["tiles"].as_array().into_iter().flatten() {
+        for t in shown_tiles(&self.layout) {
             // A package's card, or one of Cascade's own panel cards
             // (`cascade.<kind>`, which Cascade makes only while watched).
             let card = match t["kind"].as_str() {
@@ -625,6 +753,11 @@ fn listen_cascade(tx: Sender<Ev>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
+            // Cascade's answer to `do mic` (kit doesn't know it).
+            if let Some(m) = line.trim().strip_prefix("mic ") {
+                let _ = tx.send(Ev::Mic(m.trim() == "muted"));
+                continue;
+            }
             if let Some(s) = kit::parse(&line) {
                 let quit = s == Said::Quit;
                 if tx.send(Ev::Cascade(s)).is_err() || quit {
@@ -895,7 +1028,15 @@ fn default_layout() -> Value {
 }
 
 /// The tiles the page draws itself (from `media`, `stats` and `weather`).
-const KINDS: &[&str] = &["clock", "media", "stats", "cpu", "gpu", "ram", "net", "weather", "card", "blank"];
+const KINDS: &[&str] =
+    &["clock", "media", "stats", "cpu", "gpu", "ram", "net", "weather", "card", "printer", "deck", "blank"];
+
+/// The tiles showing now: the main ones, or the layout `using` names.
+fn shown_tiles(l: &Value) -> Vec<Value> {
+    let using = l["using"].as_str().unwrap_or("main");
+    let other = l["layouts"].as_array().into_iter().flatten().find(|x| x["name"] == using);
+    other.unwrap_or(l)["tiles"].as_array().cloned().unwrap_or_default()
+}
 
 /// Cascade's own widgets panel cards, by their panel names: Cascade sends
 /// them as `cascade.<name>` cards.
@@ -916,7 +1057,7 @@ fn clean_opts(o: &Value) -> Option<Value> {
                     _ => false,
                 }
         })
-        .take(12)
+        .take(16)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     (!kept.is_empty()).then_some(Value::Object(kept))
@@ -932,30 +1073,46 @@ fn clean_layout(l: &Value) -> Value {
             d.to_string()
         }
     };
-    let tiles: Vec<Value> = l["tiles"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k) || BUILTIN.contains(&k)))
-        .take(24)
-        .map(|t| {
-            let n = |k: &str, max: u64| t[k].as_u64().unwrap_or(1).clamp(1, max);
-            let mut o = json!({"kind": t["kind"], "w": n("w", 4), "h": n("h", 4)});
-            if let Some(c) = t["card"].as_str().filter(|c| c.len() < 80) {
-                o["card"] = c.into();
-            }
-            if let Some(opts) = clean_opts(&t["opts"]) {
-                o["opts"] = opts;
-            }
-            o
-        })
-        .collect();
-    json!({
+    let tiles = |list: &Value| -> Vec<Value> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k) || BUILTIN.contains(&k)))
+            .take(24)
+            .map(|t| {
+                let n = |k: &str, max: u64| t[k].as_u64().unwrap_or(1).clamp(1, max);
+                let mut o = json!({"kind": t["kind"], "w": n("w", 4), "h": n("h", 4)});
+                if let Some(c) = t["card"].as_str().filter(|c| c.len() < 80) {
+                    o["card"] = c.into();
+                }
+                if let Some(opts) = clean_opts(&t["opts"]) {
+                    o["opts"] = opts;
+                }
+                o
+            })
+            .collect()
+    };
+    // Other layouts (for routines to switch to): named, not "main", each once.
+    let mut layouts: Vec<Value> = Vec::new();
+    for x in l["layouts"].as_array().into_iter().flatten().take(8) {
+        let Some(name) = x["name"].as_str().map(str::trim).filter(|n| !n.is_empty() && n.len() <= 32) else { continue };
+        if name.eq_ignore_ascii_case("main") || layouts.iter().any(|o| o["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))) {
+            continue;
+        }
+        layouts.push(json!({"name": name, "tiles": tiles(&x["tiles"])}));
+    }
+    let using = l["using"].as_str().filter(|u| layouts.iter().any(|x| x["name"] == *u)).unwrap_or("main");
+    let mut out = json!({
         "orientation": pick("orientation", &["landscape", "portrait"], "landscape"),
         "theme": pick("theme", &["dark", "black", "light"], "dark"),
         "clock24": l["clock24"].as_bool().unwrap_or(false),
-        "tiles": tiles,
-    })
+        "tiles": tiles(&l["tiles"]),
+    });
+    if !layouts.is_empty() {
+        out["layouts"] = layouts.into();
+        out["using"] = using.into();
+    }
+    out
 }
 
 fn layout_file() -> std::path::PathBuf {
@@ -1069,6 +1226,30 @@ mod tests {
         assert_eq!(l["tiles"][0]["h"], 1);
         assert_eq!(l["tiles"][1]["card"], "discord.voice");
         assert_eq!(clean_layout(&default_layout()), default_layout());
+    }
+
+    #[test]
+    fn layouts_for_routines() {
+        let l = clean_layout(&json!({
+            "tiles": [{"kind": "clock"}],
+            "layouts": [
+                {"name": "Gaming", "tiles": [{"kind": "deck", "opts": {"b1": 1}}, {"kind": "printer"}]},
+                {"name": "main", "tiles": []},
+                {"name": "gaming", "tiles": []},
+                {"name": "", "tiles": []},
+                {"name": "Night", "tiles": "nope"}
+            ],
+            "using": "Gaming"
+        }));
+        let names: Vec<&str> = l["layouts"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Gaming", "Night"]);
+        assert_eq!(l["using"], "Gaming");
+        assert_eq!(shown_tiles(&l).len(), 2);
+        assert_eq!(shown_tiles(&l)[0]["opts"]["b1"], 1);
+        // An unknown one shows the main tiles.
+        let l = clean_layout(&json!({"tiles": [{"kind": "clock"}], "using": "Gone"}));
+        assert!(l.get("using").is_none());
+        assert_eq!(shown_tiles(&l)[0]["kind"], "clock");
     }
 
     #[test]

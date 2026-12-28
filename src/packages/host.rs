@@ -69,6 +69,8 @@ pub enum Then {
     /// A press on one of Cascade's own cards (see `builtin`): its name and
     /// the row's action.
     Builtin(String, String),
+    /// Something of Cascade's own to do (`share::Control`).
+    Control(share::Control),
 }
 
 /// One line of a host package's output.
@@ -370,6 +372,15 @@ impl Hosts {
             }
             Ask::Media(key) => Then::Media(key),
             Ask::PowerDone => Then::Nothing,
+            Ask::Do(c) => Then::Control(c),
+        }
+    }
+
+    /// The microphone's mute, to the packages with `"controls"`.
+    pub fn mic(&mut self, muted: bool) {
+        let line = if muted { "mic muted" } else { "mic on" };
+        for r in self.running.iter_mut().filter(|r| r.has(share::CONTROLS)) {
+            r.say(line);
         }
     }
 

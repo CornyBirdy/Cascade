@@ -272,6 +272,40 @@ body.pc #phoneline { display: block; }
 .chip:active { background: var(--line); }
 .chip.arm { background: var(--bad); color: #fff; }
 .card .list + .chips { margin-top: 1.5cqh; }
+
+/* 3D printer: the camera behind, the progress over it */
+.printer { padding: 0; }
+.printer .cam { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
+.printer .shade { position: absolute; inset: 0; background: linear-gradient(to bottom, rgba(0,0,0,.55), transparent 32%, transparent 42%, rgba(0,0,0,.82)); }
+.printer .info { position: relative; height: 100%; padding: 18px 20px; display: flex; flex-direction: column; gap: .5cqh; min-height: 0; }
+.tile.small.printer .info { padding: 14px 16px; }
+.printer.withcam { color: #fff; }
+.printer.withcam .label, .printer.withcam .dim { color: rgba(255,255,255,.8); }
+.printer .pct { font-size: min(26cqh, 20cqw); display: flex; align-items: baseline; gap: .3em; }
+.printer .pct small { font-size: .3em; font-weight: 600; letter-spacing: 0; }
+.printer .sub { font-size: clamp(11px, 6cqmin, 16px); }
+.printer .pbar { height: max(4px, 1.8cqh); border-radius: 99px; background: rgba(127,127,127,.35); overflow: hidden; margin-top: .6cqh; flex: none; }
+.printer .pbar i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .6s ease; }
+.printer .pbar i.good { background: var(--good); } .printer .pbar i.bad { background: var(--bad); } .printer .pbar i.warn { background: var(--warn); }
+.printer .temps { display: flex; gap: 1em; flex-wrap: wrap; font-size: clamp(11px, 5.5cqmin, 15px); font-variant-numeric: tabular-nums; margin-top: .6cqh; }
+.printer .temps b { font-weight: 600; }
+.printer .note { font-size: clamp(11px, 5.5cqmin, 14px); color: var(--warn); }
+.tile.small.printer .temps, .tile.small.printer .note, .tile.small.printer .label { display: none; }
+
+/* Button deck */
+.deck { padding: 10px; }
+.deck .keys { flex: 1; display: grid; gap: 8px; min-height: 0; grid-auto-rows: minmax(0, 1fr); }
+.deck .key { background: var(--tile2); border-radius: 14px; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: .4em; min-width: 0; min-height: 0; padding: 4px; font-size: clamp(11px, 5cqmin, 15px); font-weight: 600; transition: background .15s, transform .1s; }
+.deck .key svg { width: min(38%, 34px); height: auto; max-height: 50%; }
+.deck .key span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.deck .key:active { transform: scale(.95); background: var(--line); }
+.deck .key.on { background: var(--bad); color: #fff; }
+.deck .key.hit { background: var(--accent); color: #000; }
+.deck .empty { color: var(--dim); margin: auto; text-align: center; font-size: max(12px, 6cqmin); padding: 0 10px; }
+select.pickone { font: inherit; font-size: 15px; color: var(--text); background: var(--bg); border: 0; border-radius: 10px; min-height: 40px; padding: 0 10px; max-width: 55%; }
+input.name { font: inherit; font-size: 15px; color: var(--text); background: var(--bg); border: 0; border-radius: 10px; min-height: 40px; padding: 0 12px; width: 55%; user-select: text; -webkit-user-select: text; }
+.sheetnote { color: var(--dim); font-size: 13px; padding: 2px 4px 6px; }
 </style>
 </head>
 <body class="dark">
@@ -291,7 +325,7 @@ body.pc #phoneline { display: block; }
 <script>
 "use strict";
 const PC = new URLSearchParams(location.search).has("edit");   // the editor on the PC
-const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {} };
+const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null };
 let draft = null;          // the layout being edited
 let editing = false, dirty = false;
 const hist = { cpu: [], down: [], up: [], ram: [] };   // and gpu0, gpu1... a graphics card each
@@ -319,6 +353,8 @@ const OWN = {
   ram: ["Memory", "A gauge of memory in use"],
   net: ["Network", "Download and upload speed"],
   weather: ["Weather", "Now and the days ahead"],
+  printer: ["3D printer", "Progress and time left, with its camera"],
+  deck: ["Button deck", "Save a clip, screenshot, mute, start a game"],
   blank: ["Empty space", "A gap, to arrange the rest"],
 };
 const isBuiltin = k => Object.prototype.hasOwnProperty.call(BUILTIN, k);
@@ -327,6 +363,11 @@ const opt = (t, k, d) => (t.opts && t.opts[k] !== undefined ? t.opts[k] : d);
 function setOpt(t, k, v) { t.opts = Object.assign({}, t.opts || {}, { [k]: v }); }
 // Biggest a tile can be: the screen is 4 cells by 2 (or 2 by 4 standing up).
 function maxSize() { return layout().orientation === "portrait" ? [2, 4] : [4, 2]; }
+// Which tiles show: the main ones, or a named layout's. "using" picks it, and
+// Cascade's routines switch it (a gaming layout while a game runs, say).
+// Editing changes the one showing.
+function namedOf(L) { const u = L && L.using; return u && u !== "main" ? (L.layouts || []).find(x => x.name === u) || null : null; }
+function shown(L) { const n = namedOf(L); return n ? (n.tiles || (n.tiles = [])) : (L.tiles || (L.tiles = [])); }
 
 // ---------- helpers ----------
 function h(tag, attrs, ...kids) {
@@ -359,6 +400,15 @@ const ICONS = {
   down: '<path d="M12 19l-6-7h4V5h4v7h4z" fill="currentColor"/>',
   x: '<path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
 };
+Object.assign(ICONS, {
+  clip: '<rect x="3.5" y="6" width="17" height="12" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10.2 9.4v5.2l4.4-2.6z" fill="currentColor"/>',
+  shot: '<path d="M4 9a1.6 1.6 0 0 1 1.6-1.6h2.2L9.2 5.4h5.6l1.4 2h2.2A1.6 1.6 0 0 1 20 9v8.4a1.6 1.6 0 0 1-1.6 1.6H5.6A1.6 1.6 0 0 1 4 17.4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="13" r="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/>',
+  record: '<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="4.2" fill="currentColor"/>',
+  mark: '<path d="M6.5 20.5V4.5M6.5 5h10.5l-2.4 3.7L17 12.4H6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>',
+  mic: '<rect x="9" y="3.5" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  micoff: '<rect x="9" y="3.5" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5M4.5 4.5l15 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  pad: '<path d="M7.6 7h8.8a4.4 4.4 0 0 1 4.3 5.3l-.8 4.1a2.4 2.4 0 0 1-4.2 1.1L14 15.6h-4l-1.7 1.9a2.4 2.4 0 0 1-4.2-1.1l-.8-4.1A4.4 4.4 0 0 1 7.6 7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.2 9.8v3.2M6.6 11.4h3.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.4" cy="10.6" r="1.1" fill="currentColor"/><circle cx="17.2" cy="12.8" r="1.1" fill="currentColor"/>',
+});
 function icon(name, cls) { return svg("0 0 24 24", ICONS[name], cls); }
 function weatherIcon(code, day) {
   const sun = '<circle cx="24" cy="24" r="8" fill="#ffc83d"/><g stroke="#ffc83d" stroke-width="3" stroke-linecap="round"><path d="M24 6v4M24 38v4M6 24h4M38 24h4M11.3 11.3l2.8 2.8M33.9 33.9l2.8 2.8M11.3 36.7l2.8-2.8M33.9 14.1l2.8-2.8"/></g>';
@@ -440,13 +490,20 @@ function connect() {
     applyLayout(); updateAll();
   });
   on("phone", d => { S.phone = d; phoneLine(); refreshSheet(); });
+  on("printer", d => { S.printer = d; update("printer"); });
+  on("games", d => { S.games = d || []; update("deck"); refreshSheet(); });
+  on("mic", d => { S.mic = d; update("deck"); });
   es.onerror = () => status(true);
 }
 function status(bad) { document.getElementById("status").classList.toggle("on", bad); }
 // The page listening is what tells the PC the dashboard is on show: let go
 // while hidden (the phone's screen is off), so nothing is read for it.
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) { if (es) { es.close(); es = null; } }
+  if (document.hidden) {
+    if (es) { es.close(); es = null; }
+    // The camera too: its picture comes on a connection of its own.
+    for (const x of tiles) if (x.kind === "printer") { x.el.dataset.k = ""; x.el.querySelector("img.cam")?.removeAttribute("src"); }
+  }
   else { connect(); keepAwake(); }
 });
 let lock = null;
@@ -485,7 +542,7 @@ function applyLayout() {
   g.textContent = "";
   tiles.length = 0;
   const [mw, mh] = maxSize();
-  (L.tiles || []).forEach((t, i) => {
+  shown(L).forEach((t, i) => {
     const w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
     const gaugeKind = ["cpu", "gpu", "ram"].includes(t.kind) ? " gauge" : "";
     const cls = cardOf(t) ? " card" : "";
@@ -571,7 +628,7 @@ function goPage(i) {
   g.addEventListener("scroll", () => { clearTimeout(t); t = setTimeout(settle, 140); }, { passive: true });
   addEventListener("resize", () => setTimeout(fitPages));
 }
-const FEEDS = { clock: "clock", media: "media", stats: "stats", cpu: "stats", gpu: "stats", ram: "stats", net: "stats", weather: "weather", card: "card", blank: "none" };
+const FEEDS = { clock: "clock", media: "media", stats: "stats", cpu: "stats", gpu: "stats", ram: "stats", net: "stats", weather: "weather", card: "card", printer: "printer", deck: "deck", blank: "none" };
 function update(feed, cardId) {
   for (const x of tiles) {
     const f = isBuiltin(x.kind) ? "card" : FEEDS[x.kind];
@@ -744,8 +801,123 @@ const DRAW = {
     if (!list.length && !c.value && !c.error) kids.push(h("div", { class: "empty" }, c.empty || "Nothing here"));
     return kids;
   },
+  // The 3D printer: built once, then its words change in place, so the
+  // camera's picture (a stream of its own) isn't started again each report.
+  printer(t, el) {
+    const P = S.printer;
+    const camOk = !!P && P.online && P.camera !== "ffmpeg" && P.camera !== "off";
+    const cam = opt(t, "camera", true) && camOk && !document.hidden;
+    const key = [cam, opt(t, "temps", true), editing, t.w, t.h].join("|");
+    if (el.dataset.k !== key) {
+      el.dataset.k = key;
+      el.classList.toggle("withcam", cam);
+      const r = el._p = {
+        label: h("div", { class: "label" }, ""), pct: h("div", { class: "big pct" }), sub: h("div", { class: "sub dim ellip" }),
+        bar: h("i"), temps: opt(t, "temps", true) ? h("div", { class: "temps" }) : null, note: h("div", { class: "note" }),
+      };
+      const kids = [];
+      if (cam) {
+        const img = h("img", { class: "cam", alt: "", src: "/printer/cam" });
+        // A stream that drops (the printer's camera restarting): try again.
+        img.addEventListener("error", () => setTimeout(() => { if (img.isConnected && !document.hidden) img.src = "/printer/cam?" + Date.now(); }, 5000));
+        kids.push(img, h("div", { class: "shade" }));
+      }
+      kids.push(h("div", { class: "info" }, r.label, h("div", { class: "grow" }), r.pct, r.sub, h("div", { class: "pbar" }, r.bar), r.temps, r.note));
+      fillPrinter(r, P);
+      return kids;
+    }
+    fillPrinter(el._p, P);
+    return null;
+  },
+  deck(t, el) {
+    const keys = deckKeys(t);
+    const key = JSON.stringify([keys, S.mic, t.w, t.h, (S.games || []).length]);
+    if (el.dataset.k === key) return null;
+    el.dataset.k = key;
+    if (!keys.length) return h("div", { class: "empty" }, "No buttons yet: pick them in this widget's settings");
+    const w = t.w || 1, hh = t.h || 1;
+    const cols = Math.max(1, Math.min(keys.length, Math.round(Math.sqrt(keys.length * w / hh)) || 1));
+    const box = h("div", { class: "keys", style: `grid-template-columns: repeat(${cols}, minmax(0, 1fr))` });
+    for (const k of keys) {
+      const muted = k.what === "mic" && S.mic === true;
+      const b = h("button", { class: "key" + (muted ? " on" : ""), "aria-label": k.label }, icon(muted ? "micoff" : k.icon), h("span", {}, muted ? "Mic muted" : k.label));
+      b.addEventListener("click", () => {
+        if (editing) return;
+        post({ do: "deck", what: k.what, game: k.game });
+        // A flash to say it went (the PC shows its own pop-up too).
+        if (k.what !== "mic") { b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 450); }
+      });
+      box.append(b);
+    }
+    return box;
+  },
   blank() { return []; },
 };
+// The deck's buttons, as Cascade's Settings numbers them (b1 to b6), and a
+// game's key for each (g1 to g6), picked on the phone.
+const DECK = [null,
+  { what: "clip", label: "Save clip", icon: "clip" }, { what: "shot", label: "Screenshot", icon: "shot" },
+  { what: "record", label: "Record", icon: "record" }, { what: "mark", label: "Bookmark", icon: "mark" },
+  { what: "mic", label: "Mute mic", icon: "mic" }, { what: "play-pause", label: "Play/pause", icon: "play" },
+  { what: "next", label: "Next", icon: "next" }, { what: "previous", label: "Previous", icon: "prev" },
+  { what: "game", label: "Game", icon: "pad" }];
+const DECK_DEFAULT = [1, 2, 5, 6, 0, 0];
+function deckKeys(t) {
+  const out = [];
+  for (let n = 1; n <= 6; n++) {
+    const d = DECK[opt(t, "b" + n, DECK_DEFAULT[n - 1])];
+    if (!d) continue;
+    if (d.what === "game") {
+      const g = opt(t, "g" + n, "");
+      if (!g) continue;
+      const found = (S.games || []).find(x => x.key === g);
+      out.push({ what: "game", game: g, label: found ? found.name : "Game", icon: "pad" });
+    } else out.push({ what: d.what, label: d.label, icon: d.icon });
+  }
+  return out;
+}
+const PRINTING = { IDLE: "Ready", PREPARE: "Getting ready", SLICING: "Slicing", RUNNING: "Printing", PAUSE: "Paused", FINISH: "Done", FAILED: "Failed" };
+function minutes(m) {
+  m = Math.max(0, Math.round(m || 0));
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`;
+}
+function fillPrinter(r, P) {
+  if (!P || !P.online) {
+    const why = P && P.problem;
+    r.label.textContent = "3D printer";
+    r.pct.textContent = "Offline";
+    r.pct.style.fontSize = "min(13cqh, 10cqw)";
+    r.sub.textContent = !why ? "Waiting for the PC…" : why === "Not set up"
+      ? "Add its IP, serial number and access code in the Desk dashboard package's options (Settings > Cascade > Packages)" : why;
+    r.sub.classList.remove("ellip");
+    r.bar.parentNode.style.visibility = "hidden";
+    if (r.temps) r.temps.textContent = "";
+    r.note.textContent = "";
+    return;
+  }
+  r.pct.style.fontSize = ""; r.sub.classList.add("ellip"); r.bar.parentNode.style.visibility = "";
+  const state = P.state || "", busy = ["RUNNING", "PAUSE", "PREPARE", "SLICING"].includes(state);
+  const word = PRINTING[state] || "Connected";
+  r.label.textContent = P.name && (busy || state === "FINISH" || state === "FAILED") ? P.name : "3D printer";
+  r.pct.textContent = "";
+  if (busy || state === "FINISH") r.pct.append(`${Math.round(P.percent || (state === "FINISH" ? 100 : 0))}%`, h("small", {}, word));
+  else r.pct.append(word);
+  const bits = [];
+  if (busy && P.left != null) bits.push(`${minutes(P.left)} left`);
+  if (busy && P.layers) bits.push(`Layer ${P.layer || 0} of ${P.layers}`);
+  if (P.error) { const x = Math.round(P.error).toString(16).toUpperCase().padStart(8, "0"); bits.unshift(`Error ${x.slice(0, 4)}-${x.slice(4)}`); }
+  r.sub.textContent = bits.join(" · ");
+  r.bar.style.width = `${busy || state === "FINISH" ? Math.max(0, Math.min(100, P.percent || (state === "FINISH" ? 100 : 0))) : 0}%`;
+  r.bar.className = state === "FAILED" || P.error ? "bad" : state === "PAUSE" ? "warn" : state === "FINISH" ? "good" : "";
+  if (r.temps) {
+    const t = (n, v, to) => v == null ? null : h("span", {}, n + " ", h("b", {}, `${Math.round(v)}°`), to ? ` / ${Math.round(to)}°` : "");
+    r.temps.textContent = "";
+    r.temps.append(...[t("Nozzle", P.nozzle, P.nozzle_to), t("Bed", P.bed, P.bed_to), t("Chamber", P.chamber, 0)].filter(Boolean));
+  }
+  const c = P.camera;
+  r.note.textContent = c === "ffmpeg" ? "The camera needs FFmpeg: get it from Cascade's Tools, or say where it is in the package's options"
+    : c && c !== "off" ? c : "";
+}
 // Presses that can't be taken back ask twice.
 const CONFIRM = { "cascade.recycle:empty": "Tap again to empty", "cascade.notifications:clear": "Tap again to clear" };
 function press(id, action, el) {
@@ -801,7 +973,7 @@ document.addEventListener("gesturestart", e => e.preventDefault());
 
 // ---------- editing: on the phone (hold a tile) and on the PC (?edit) ----------
 const SIZES = { media: [2, 2], clock: [2, 1], stats: [2, 1], weather: [2, 1], notifications: [2, 2], calendar: [2, 2], files: [2, 2],
-  focus: [2, 1], timer: [2, 1], clocks: [1, 2], storage: [1, 2], recycle: [1, 2], clipboard: [1, 2], phone: [1, 2], card: [1, 2] };
+  focus: [2, 1], timer: [2, 1], clocks: [1, 2], storage: [1, 2], recycle: [1, 2], clipboard: [1, 2], phone: [1, 2], card: [1, 2], printer: [2, 2], deck: [2, 1] };
 const ROWS = ["rows", "Rows shown", "seg", 0, [[0, "All"], [3, "3"], [5, "5"], [8, "8"]]];
 const BUTTONS = ["buttons", "Buttons", "bool", true];
 // Each widget's own settings: [key, label, kind, default, choices].
@@ -815,6 +987,7 @@ const SETTINGS = {
   net: [["graph", "Graph", "bool", true]],
   weather: [["forecast", "Days ahead", "bool", true], ["days", "How many days", "seg", 5, [[2, "2"], [3, "3"], [5, "5"]]]],
   card: [ROWS, BUTTONS],
+  printer: [["camera", "Camera", "bool", true], ["temps", "Temperatures", "bool", true]],
 };
 for (const k of Object.keys(BUILTIN)) SETTINGS[k] = [ROWS, BUTTONS];
 SETTINGS.focus = SETTINGS.timer = SETTINGS.recycle = [BUTTONS];
@@ -823,7 +996,7 @@ function startEdit() {
   if (editing) return;
   editing = true;
   draft = clone(S.layout || { orientation: "landscape", theme: "dark", clock24: false, tiles: [] });
-  draft.tiles = draft.tiles || [];
+  shown(draft);
   applyLayout(); updateAll();
 }
 async function finishEdit(save) {
@@ -849,7 +1022,7 @@ function nameOf(t) {
   return n ? [n[0], isBuiltin(t.kind) ? "Cascade" : null] : [t.kind, null];
 }
 function addTile(t) {
-  draft.tiles.push(t);
+  shown(draft).push(t);
   changed();
   closeSheet();
   // Show where it went.
@@ -859,7 +1032,7 @@ function addTile(t) {
   }, 30);
 }
 function moveTile(i, j) {
-  const L = draft.tiles;
+  const L = shown(draft);
   j = Math.max(0, Math.min(L.length - 1, j));
   if (i === j) return;
   const [t] = L.splice(i, 1);
@@ -975,7 +1148,7 @@ function onDragEnd(e) {
   d.el.style.transform = "";
   if (e.type === "pointercancel" && !d.moved) return;
   if (!d.moved) {
-    if (d.what === "rm") { draft.tiles.splice(d.i, 1); changed(); }
+    if (d.what === "rm") { shown(draft).splice(d.i, 1); changed(); }
     else openTile(d.i);
     return;
   }
@@ -985,7 +1158,7 @@ function onDragEnd(e) {
     else {
       // Let go on an empty part of the grid: it goes last.
       const under = document.elementFromPoint(d.px, d.py);
-      if (under && (under === grid || under === stage)) moveTile(d.i, draft.tiles.length - 1);
+      if (under && (under === grid || under === stage)) moveTile(d.i, shown(draft).length - 1);
     }
   }
 }
@@ -1036,7 +1209,7 @@ const optRow = (label, ctl, sub) => h("div", { class: "opt" }, h("span", {}, lab
 
 function openTile(i) {
   openSheet(() => {
-    const t = draft && draft.tiles[i];
+    const t = draft && shown(draft)[i];
     if (!t) return null;
     const [name, sub] = nameOf(t), [mw, mh] = maxSize();
     const kids = [h("h3", {}, "Size"),
@@ -1047,6 +1220,25 @@ function openTile(i) {
       kids.push(h("div", { class: "picks" }, (S.list || []).map(c => h("button", { class: "pick" + (c.id === t.card ? " on" : ""),
         onclick: () => { t.card = c.id; changed(); } }, h("b", {}, c.name), h("small", {}, c.package)))));
       if (!(S.list || []).length) kids.push(h("div", { class: "dim", style: "padding:4px" }, "No package widgets are on."));
+    }
+    if (t.kind === "deck") {
+      kids.push(h("h3", {}, "Buttons"));
+      const games = S.games || [];
+      for (let n = 1; n <= 6; n++) {
+        const b = opt(t, "b" + n, DECK_DEFAULT[n - 1]);
+        const pick = h("select", { class: "pickone", "aria-label": `Button ${n}` },
+          DECK.map((d, v) => h("option", { value: v, selected: v === b ? "" : null }, d ? d.label : "Off")));
+        pick.addEventListener("change", () => { setOpt(t, "b" + n, +pick.value); changed(); });
+        kids.push(optRow(`Button ${n}`, pick));
+        if (DECK[b] && DECK[b].what === "game") {
+          const g = opt(t, "g" + n, "");
+          const which = h("select", { class: "pickone", "aria-label": `Button ${n}'s game` },
+            h("option", { value: "", selected: g ? null : "" }, games.length ? "Pick a game" : "No games found"),
+            games.map(x => h("option", { value: x.key, selected: x.key === g ? "" : null }, x.name)));
+          which.addEventListener("change", () => { setOpt(t, "g" + n, which.value); changed(); });
+          kids.push(optRow("Game", which, "Steam and Epic games on the PC"));
+        }
+      }
     }
     const list = SETTINGS[t.kind] || [];
     if (list.length) kids.push(h("h3", {}, "Show"));
@@ -1064,8 +1256,8 @@ function openTile(i) {
     kids.push(h("h3", {}, "Place"));
     kids.push(h("div", { class: "btns" },
       h("button", { class: "wide", disabled: i === 0 ? "" : null, onclick: () => { moveTile(i, i - 1); i--; refreshSheet(); } }, "Move earlier"),
-      h("button", { class: "wide", disabled: i >= draft.tiles.length - 1 ? "" : null, onclick: () => { moveTile(i, i + 1); i++; refreshSheet(); } }, "Move later")));
-    kids.push(h("button", { class: "wide bad", onclick: () => { draft.tiles.splice(i, 1); changed(); closeSheet(); } }, "Remove from the dashboard"));
+      h("button", { class: "wide", disabled: i >= shown(draft).length - 1 ? "" : null, onclick: () => { moveTile(i, i + 1); i++; refreshSheet(); } }, "Move later")));
+    kids.push(h("button", { class: "wide bad", onclick: () => { shown(draft).splice(i, 1); changed(); closeSheet(); } }, "Remove from the dashboard"));
     return [name, sub, kids];
   });
 }
@@ -1094,6 +1286,7 @@ function openDash() {
       optRow("Screen", seg([["landscape", "Lying down"], ["portrait", "Standing up"]], L.orientation, v => { L.orientation = v; changed(); })),
       optRow("Look", seg([["dark", "Dark"], ["black", "Black"], ["light", "Light"]], L.theme, v => { L.theme = v; changed(); })),
       optRow("24-hour clock", sw(!!L.clock24, v => { L.clock24 = v; changed(); })),
+      ...layoutsPart(L),
       h("h3", {}, "Phone"),
       h("div", { class: "btns" },
         h("button", { class: "wide", onclick: () => post({ do: "screen", on: false }) }, "Screen off"),
@@ -1101,6 +1294,44 @@ function openDash() {
       PC ? h("button", { class: "wide", onclick: () => post({ do: "open" }) }, "Open the dashboard on the phone") : null,
     ]];
   });
+}
+// Named layouts: the one picked shows, and is the one edited. Cascade's
+// routines can switch them for you too.
+function layoutsPart(L) {
+  const named = L.layouts || [], cur = namedOf(L);
+  const pick = (name, label, sub) => h("button", { class: "pick" + ((cur ? cur.name : "main") === name ? " on" : ""),
+    onclick: () => { L.using = name; changed(); } }, h("b", {}, label), h("small", {}, sub));
+  const kids = [h("h3", {}, "Layouts"),
+    h("div", { class: "sheetnote" }, "The one picked shows on the phone and is the one you're editing. Cascade's routines can switch them for you, such as when a game starts."),
+    h("div", { class: "picks" }, pick("main", "Main", `${(L.tiles || []).length} widgets`),
+      named.map(x => pick(x.name, x.name, `${(x.tiles || []).length} widgets`)))];
+  if (named.length < 8) kids.push(h("button", { class: "wide", onclick: () => {
+    let n = named.length + 1, name;
+    const taken = v => v.toLowerCase() === "main" || named.some(x => x.name.toLowerCase() === v.toLowerCase());
+    do name = `Layout ${n++}`; while (taken(name));
+    // It starts as a copy of the one showing.
+    L.layouts = [...named, { name, tiles: clone(shown(L)) }];
+    L.using = name;
+    changed();
+  } }, "New layout"));
+  if (cur) {
+    const box = h("input", { class: "name", value: cur.name, maxlength: 32, "aria-label": "Layout name" });
+    box.addEventListener("change", () => {
+      const v = box.value.trim().slice(0, 32);
+      const clash = !v || v.toLowerCase() === "main" || named.some(x => x !== cur && x.name.toLowerCase() === v.toLowerCase());
+      if (!clash && v !== cur.name) { cur.name = v; L.using = v; changed(); } else refreshSheet();
+    });
+    kids.push(optRow("Name", box, "Routines find it by this name"));
+    const del = h("button", { class: "wide bad" }, `Delete ${cur.name}`);
+    del.addEventListener("click", () => {
+      if (!del.classList.contains("arm")) { del.classList.add("arm"); del.textContent = "Tap again to delete"; setTimeout(() => { if (del.isConnected) { del.classList.remove("arm"); del.textContent = `Delete ${cur.name}`; } }, 3000); return; }
+      L.layouts = named.filter(x => x !== cur);
+      L.using = "main";
+      changed();
+    });
+    kids.push(del);
+  }
+  return kids;
 }
 function phoneLine() {
   const p = S.phone || {}, el = document.getElementById("phoneline");

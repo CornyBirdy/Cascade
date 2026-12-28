@@ -193,6 +193,19 @@ const ROWS: Opt = ("rows", "Rows shown", Kind::Pick(&[(0, "All"), (3, "3"), (5, 
 const BUTTONS: Opt = ("buttons", "Buttons", Kind::Switch(Some(true)));
 const GRAPH: Opt = ("graph", "Graph", Kind::Switch(Some(true)));
 const GPU: Opt = ("gpu", "Graphics card", Kind::Gpu);
+/// What a deck button does (`b1`…`b6`), as the page numbers them. A game
+/// (9) is picked on the phone, where the games found are listed.
+const DECK: &[(i64, &str)] = &[
+    (0, "Off"),
+    (1, "Save clip"),
+    (2, "Screenshot"),
+    (3, "Record"),
+    (4, "Bookmark"),
+    (5, "Mute mic"),
+    (6, "Play/pause"),
+    (7, "Next"),
+    (8, "Previous"),
+];
 
 /// The settings the dashboard's page knows for widget `id` (the board's
 /// name): the same as its own editor offers (`SETTINGS` in dash.html).
@@ -220,6 +233,15 @@ pub fn options(id: &str) -> &'static [Opt] {
             &[("forecast", "Days ahead", ON), ("days", "How many days", Kind::Pick(&[(2, "2"), (3, "3"), (5, "5")], 5))]
         }
         "focus" | "timer" | "recycle" => &[BUTTONS],
+        "printer" => &[("camera", "Camera", ON), ("temps", "Temperatures", ON)],
+        "deck" => &[
+            ("b1", "Button 1", Kind::Pick(DECK, 1)),
+            ("b2", "Button 2", Kind::Pick(DECK, 2)),
+            ("b3", "Button 3", Kind::Pick(DECK, 5)),
+            ("b4", "Button 4", Kind::Pick(DECK, 6)),
+            ("b5", "Button 5", Kind::Pick(DECK, 0)),
+            ("b6", "Button 6", Kind::Pick(DECK, 0)),
+        ],
         "blank" => &[],
         _ => &[ROWS, BUTTONS],
     }
@@ -265,8 +287,23 @@ pub fn tiles() -> Vec<Tile> {
     tiles_in(&layout())
 }
 
+/// Which layout's tiles are showing: the main ones (None), or the place in
+/// `layouts` of the one `using` names (Cascade's routines switch it).
+fn showing(l: &Value) -> Option<usize> {
+    let using = l["using"].as_str().filter(|u| *u != "main")?;
+    l["layouts"].as_array()?.iter().position(|x| x["name"] == using)
+}
+
+/// The tiles showing, as they're kept.
+fn shown(l: &Value) -> &Value {
+    match showing(l) {
+        Some(i) => &l["layouts"][i]["tiles"],
+        None => &l["tiles"],
+    }
+}
+
 fn tiles_in(l: &Value) -> Vec<Tile> {
-    l["tiles"]
+    shown(l)
         .as_array()
         .into_iter()
         .flatten()
@@ -280,7 +317,8 @@ fn tiles_in(l: &Value) -> Vec<Tile> {
 /// How big a widget is when it's first put on the dashboard.
 pub fn first_size(id: &str) -> (u8, u8) {
     match id {
-        "music" | "calendar" | "notifications" | "phone" | "clipboard" | "files" => (2, 2),
+        "music" | "calendar" | "notifications" | "phone" | "clipboard" | "files" | "printer" => (2, 2),
+        "deck" => (2, 1),
         "system" | "clock" | "focus" | "timer" | "clocks" | "storage" => (2, 1),
         c if c.contains('.') => (2, 1),
         _ => (1, 1),
@@ -306,8 +344,15 @@ fn with_tiles(mut l: Value, tiles: &[Tile]) -> Value {
             o
         })
         .collect();
-    if let Some(o) = l.as_object_mut() {
-        o.insert("tiles".into(), Value::Array(list));
+    // The layout showing is the one changed; the rest (other layouts, which
+    // one is showing) stays as it is.
+    match showing(&l) {
+        Some(i) => l["layouts"][i]["tiles"] = Value::Array(list),
+        None => {
+            if let Some(o) = l.as_object_mut() {
+                o.insert("tiles".into(), Value::Array(list));
+            }
+        }
     }
     l
 }
@@ -374,6 +419,27 @@ fn post(layout: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layouts_for_routines_are_kept() {
+        let l = json!({
+            "tiles": [{"kind": "clock"}],
+            "layouts": [{"name": "Gaming", "tiles": [{"kind": "deck", "w": 2, "h": 1, "opts": {"b1": 1}}]}],
+            "using": "Gaming"
+        });
+        let t = tiles_in(&l);
+        assert_eq!(t.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["deck"]);
+        let back = with_tiles(l.clone(), &[t[0].clone(), Tile { id: "printer".into(), w: 2, h: 2, extra: None }]);
+        assert_eq!(back["using"], "Gaming");
+        assert_eq!(back["tiles"], json!([{"kind": "clock"}]));
+        assert_eq!(back["layouts"][0]["tiles"][0]["opts"]["b1"], 1);
+        assert_eq!(back["layouts"][0]["tiles"][1]["kind"], "printer");
+        // Showing the main tiles: those change, the others don't.
+        let main = json!({"tiles": [], "layouts": [{"name": "Gaming", "tiles": [{"kind": "deck"}]}], "using": "main"});
+        let back = with_tiles(main, &[Tile { id: "clock".into(), w: 2, h: 1, extra: None }]);
+        assert_eq!(back["tiles"][0]["kind"], "clock");
+        assert_eq!(back["layouts"][0]["tiles"][0]["kind"], "deck");
+    }
 
     #[test]
     fn tiles_go_both_ways() {

@@ -230,6 +230,27 @@ pub(super) fn draw(p: &Painter, f: &Fonts, id: &str, glyph: Option<u32>, r: Rect
                 p.rrect(ix + iw - 18.0, cy - 1.5, 18.0, 3.0, 1.5, white(0.25));
             }
         }
+        "printer" => {
+            // The camera's picture (a print on the bed), its progress beside it.
+            let cw = (ih * 1.25).min(iw * 0.45);
+            p.gradient_rrect(ix, iy, cw, ih, 4.0, &[(0.0, Color(0.24, 0.26, 0.30, a)), (1.0, Color(0.08, 0.09, 0.10, a))]);
+            p.rrect(ix + cw * 0.32, iy + ih * 0.42, cw * 0.36, ih * 0.42, 2.0, Color(0.92, 0.55, 0.22, a));
+            p.rrect(ix + cw * 0.12, iy + ih * 0.84, cw * 0.76, 2.0, 1.0, white(0.35));
+            let (tx, tw) = (ix + cw + 8.0, iw - cw - 8.0);
+            p.text("42%", &f.title, tx, iy, tw, ih * 0.55, Align::Left, white(0.95));
+            p.text("1 h 23 min left", small, tx, iy + ih * 0.5, tw, 14.0, Align::Left, white(0.55));
+            meter(p, tx, iy + ih - 5.0, tw, 0.42, white(0.15), acc);
+        }
+        "deck" => {
+            // Save clip, screenshot, the microphone, a game.
+            let gap = 4.0;
+            let kw = (iw - 3.0 * gap) / 4.0;
+            for (k, g) in [0xE714_u32, 0xE722, 0xE720, 0xE7FC].into_iter().enumerate() {
+                let kx = ix + k as f32 * (kw + gap);
+                p.rrect(kx, iy, kw, ih, 5.0, if k == 2 { Color(1.0, 0.42, 0.42, 0.9 * a) } else { white(0.10) });
+                p.glyph_at(g, kx + kw / 2.0, iy + ih / 2.0, 11.0, white(0.9));
+            }
+        }
         "blank" => {
             // Room left empty: a dashed outline.
             let dash = 6.0;

@@ -1137,6 +1137,8 @@ fn tile_glyph(item: &str) -> Option<char> {
         "notes" => 0xE70B,
         "clipboard" => 0xE77F,
         "notifications" => 0xEA8F,
+        "printer" => 0xE749,
+        "deck" => 0xE80A,
         _ => return None,
     };
     char::from_u32(code)
