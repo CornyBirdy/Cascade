@@ -431,6 +431,11 @@ pub(crate) fn wifi_line() -> Option<String> {
     wifi_now().map(|(_, line)| line)
 }
 
+/// The Wi-Fi network this PC is on (for Scenes).
+pub(crate) fn wifi_name() -> Option<String> {
+    wifi_now().map(|(name, _)| name)
+}
+
 static WIFI: super::Slow<Option<(String, String)>> = super::Slow::new();
 static METERED: super::Slow<Option<bool>> = super::Slow::new();
 static PROXY: super::Slow<Proxy> = super::Slow::new();

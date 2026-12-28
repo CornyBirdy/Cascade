@@ -286,6 +286,10 @@ pub const PAGES: &[Page] = &[
         "run_open",
         "shortcuts_note",
     ]),
+    // Scenes: when something happens, do something (see `crate::scenes`).
+    part("pg_scenes", "Scenes", "When something happens, change your settings and put them back after", 0xE945, "", &[
+        "scenes",
+    ]),
     // System: Windows' own settings for this PC.
     list("pg_system", "System", "Display, sound, power, storage, notifications, time and accessibility", 0xE770, ""),
     part("pg_display", "Display", "Screens, scale, resolution, refresh rate and night light", 0xE7F4, "pg_system", &[
@@ -858,6 +862,7 @@ pub const START: usize = id("pg_start");
 pub const NOTCH: usize = id("pg_notch");
 pub const WIDGETS: usize = id("pg_widgets");
 pub const KEYS: usize = id("pg_keys");
+pub const SCENES: usize = id("pg_scenes");
 pub const SYSTEM: usize = id("pg_system");
 pub const DISPLAY: usize = id("pg_display");
 pub const NIGHT: usize = id("pg_night");

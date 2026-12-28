@@ -69,6 +69,18 @@ fn default_id(input: bool) -> Option<String> {
     unsafe { enumerator()?.GetDefaultAudioEndpoint(flow(input), eConsole).ok()?.GetId().ok().map(|p| take(p)) }
 }
 
+/// The device sound plays through, by its id (for Scenes).
+pub(crate) fn output_id() -> Option<String> {
+    default_id(false)
+}
+
+/// Plays sound through `id` from now on (for Scenes).
+pub(crate) fn use_output(id: &str) {
+    let ok = set_default(id);
+    config::log(&format!("sound: a scene changed the output (took: {ok})"));
+    super::changed();
+}
+
 /// Makes `id` the default device for every role, as Windows' sound settings do.
 fn set_default(id: &str) -> bool {
     let id = HSTRING::from(id);

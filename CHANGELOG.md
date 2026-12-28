@@ -4,6 +4,17 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-28
+
+**Added**
+- **Scenes** (untested on Windows): a new page in Settings, like the modes and routines on a phone. A scene has a **When** (what brings it on) and a **Do** (what it changes), and puts everything back when it ends.
+  - **When**: a time of day, a game or an app being open or in front, something being full screen, the microphone or camera being in use, music playing, the focus timer, a calendar event, being away from the PC, the PC being locked, a Wi-Fi network, a Bluetooth device, a sound output, a second screen, being plugged in or the battery running low. A scene can need all of them or any one. It can also run once at a set time, when you unlock, or when you sign in.
+  - **Do**: Do not disturb, volume, microphone, sound output, the auto ducker, brightness, night light, light or dark, HDR, the theme, taskbar auto-hide, the notch, animations, the wallpaper, power mode, Wi-Fi, Bluetooth, airplane mode and game clipping. It can also open or close an app, open a website, play or pause the music, start or stop the focus timer, show a message in the notch, and lock, sleep or turn off the screen.
+  - With the **Desk dashboard** package on, a scene can show one of its layouts (a gaming one while a game is open, say) or turn its screen on or off.
+  - Anything you change yourself while a scene is on stays as you left it. When two scenes change the same thing, the one that came on last wins.
+  - **Gaming**, **Bedtime**, **In a call**, **Focus**, **Movie** and **Battery low** are there to start from.
+  - Scenes can be turned on and off by hand on the page, from **Scenes** in Cascade's right-click menu, or with `cascade.exe --scene "<name>"` (for a shortcut or a button deck).
+
 ## 2026-12-26
 
 **Added**
