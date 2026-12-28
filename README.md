@@ -198,6 +198,7 @@ Cascade brings its own versions of Windows' everyday apps, each in a process of 
 - **Calculator** (`--calc`): Standard and Scientific, the answer as you type, history.
 - **Camera** (`--camera`): photos and video (with sound) to Pictures\Camera Roll, mirror, self-timer, more than one camera.
 - **Notepad** (`--notepad`), **Clock** (`--clock`: timers, stopwatch, alarms, world clock), **Media Player** (`--player`), **Sound Recorder** (`--soundrec`) and **Paint** (`--paint`).
+- **Unsaved work** in Notepad, Paint and the snip and photo editors is kept in `%APPDATA%\Cascade\drafts` as you go, and offered back in the app's next window (which still opens blank). Saving deletes its copy; the rest go after 30 days.
 
 ## Quick Share
 

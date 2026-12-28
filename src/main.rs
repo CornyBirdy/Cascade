@@ -34,6 +34,7 @@ mod dictate;
 mod diskmap;
 mod disktree;
 mod dock;
+mod drafts;
 mod editbox;
 mod eject;
 mod drop;
@@ -301,6 +302,8 @@ fn main() {
         return;
     }
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned());
+    // Unsaved work for the app to bring back, instead of a file (see `drafts`).
+    let recover = after("--recover").flatten();
     // Snip runs in the Cascade that's running: tell it to start one.
     // Sending with Quick Share: the files after the flag.
     if let Some(i) = args.iter().position(|a| a == "--quickshare-send") {
@@ -356,7 +359,7 @@ fn main() {
         return;
     }
     if let Some(file) = after("--notepad") {
-        apps::notepad::run(file);
+        apps::notepad::run(file.filter(|_| recover.is_none()), recover);
         return;
     }
     // Game clips' capture helper, for one game (see `capture::helper`).
@@ -430,7 +433,7 @@ fn main() {
         return;
     }
     if let Some(file) = after("--paint") {
-        apps::paint::run(file);
+        apps::paint::run(file.filter(|_| recover.is_none()), recover);
         return;
     }
     if let Some(path) = after("--files") {

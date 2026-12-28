@@ -4,6 +4,21 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-28
+
+**Added**
+- **Unsaved work can be brought back** (untested on Windows) in Notepad, Paint, the snip editor and the photo editor. While something isn't saved, a copy of it is kept on this PC a moment after each change, so a crash, a restart or a power cut no longer loses it.
+  - The apps still open blank. If there's unsaved work from before, a slim strip above the status line says so (what it was, and how long ago) with **Recover**. It's part of the app's window, covers nothing, and stays until you dismiss it.
+  - With more than one, **See them** lists them with their first line or a small picture, to recover or delete one at a time. After the strip is dismissed the list is still there, behind **Unsaved notes** (or pictures) on the status line.
+  - Closing with **No** to saving keeps a copy too, in case that was a mistake. They're all deleted after 30 days, and saving deletes its copy straight away.
+  - Changes to a file go back to that file, unless it has changed since: then they come back as a new one, so nothing newer is saved over.
+  - The snip and photo editors offer theirs the next time one of them opens, newest first. Marks drawn before then are part of the picture.
+- **Sound Recorder** puts right a recording that was cut off by a crash or a power cut (the sound was in the file, but nothing would play it), and says so along the foot of its window.
+
+**Fixed**
+- **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.
+- **Paint**: closing with a pasted picture not put down yet, or after an undo since the last save, didn't ask to save.
+
 ## 2026-12-26
 
 **Added**
