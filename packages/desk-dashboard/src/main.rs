@@ -6,7 +6,7 @@
 //! - turns the phone's screen on and off with the PC (Cascade's `power`
 //!   lines: sleep, wake, shutdown, the monitors, locking),
 //! - serves the dashboard page on localhost and passes it to the phone over
-//!   USB (`server`), fed with what Cascade shares: what's playing, stats,
+//!   USB or Wi-Fi (`server`, `wifi_thread`), fed with what Cascade shares: what's playing, stats,
 //!   the weather and other packages' cards,
 //! - shows a card in the widgets panel to turn the screen on or off, open
 //!   the dashboard on the phone or change its layout.
@@ -35,6 +35,8 @@ use adb::Device;
 use server::{Cmd, Hub, Note};
 
 const DEFAULT_PORT: u16 = 8777;
+/// The port the phone's adbd listens on over Wi-Fi once set up over USB.
+const TCP_PORT: u16 = 5555;
 
 /// Everything the main loop hears.
 enum Ev {
@@ -65,6 +67,20 @@ enum Job {
     Query(String),
 }
 
+/// Jobs for the Wi-Fi thread (slow ones: connecting can take seconds).
+enum WifiJob {
+    /// This phone is on USB: note its Wi-Fi address, have adbd listen there
+    /// too (`adb tcpip`), and connect to it, so unplugging it changes nothing.
+    Wired(String),
+    /// No phone: look for it on Wi-Fi (its address, or mDNS). The wireless
+    /// ones adb has gone offline on, to drop first.
+    Look(Vec<String>),
+    /// The pairing code typed in Settings (Wireless debugging, Android 11 and later).
+    Pair(String),
+    /// Wi-Fi was turned off: let go of it (and of adbd's port, when on USB).
+    Forget(Option<String>),
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -87,6 +103,13 @@ struct App {
     hub: Arc<Hub>,
     port: u16,
     jobs: Sender<Job>,
+    wifi_jobs: Sender<WifiJob>,
+    /// A Look is under way, and when the last began.
+    wifi_busy: Arc<AtomicBool>,
+    wifi_at: Instant,
+    /// The phone that went last, and when (back soon, as when it moves
+    /// between USB and Wi-Fi, it isn't opened on the page again).
+    lost: Option<(String, Instant)>,
     /// The PC is on and awake (so the phone's screen should be too).
     pc_on: bool,
     devices: Vec<Device>,
@@ -142,9 +165,14 @@ impl App {
                 }
             }
         });
+        let wifi_busy = Arc::new(AtomicBool::new(false));
         let mut app = App {
             tx: tx.clone(),
             jobs: phone_thread(tx.clone()),
+            wifi_jobs: wifi_thread(wifi_busy.clone()),
+            wifi_busy,
+            wifi_at: Instant::now(),
+            lost: None,
             opts,
             hub: hub.clone(),
             port,
@@ -206,6 +234,10 @@ impl App {
         }
     }
 
+    fn wifi(&self) -> bool {
+        self.toggle("wifi", false)
+    }
+
     fn on(&mut self, ev: Ev) {
         match ev {
             Ev::Cascade(s) => self.on_cascade(s),
@@ -246,7 +278,20 @@ impl App {
             Said::Option(k, v) => {
                 let was = (self.opt("model").to_string(), self.port);
                 let adb = k == "adb" && self.opt("adb") != v.trim();
+                let wifi_was = self.wifi();
+                let pair = (k == "pair" && !v.trim().is_empty()).then(|| v.trim().to_string());
                 self.opts.insert(k, v);
+                if let Some(code) = pair {
+                    let _ = self.wifi_jobs.send(WifiJob::Pair(code));
+                }
+                if wifi_was != self.wifi() {
+                    let wired = self.phone.as_ref().filter(|p| !p.wireless()).map(|p| p.serial.clone());
+                    let _ = self.wifi_jobs.send(match (self.wifi(), wired) {
+                        (true, Some(s)) => WifiJob::Wired(s),
+                        (true, None) => WifiJob::Look(Vec::new()),
+                        (false, wired) => WifiJob::Forget(wired),
+                    });
+                }
                 // Another adb.exe: try again with it.
                 if adb && !self.adb_alive.load(Ordering::Acquire) {
                     self.start_adb();
@@ -399,24 +444,40 @@ impl App {
     /// Picks the phone to use from adb's list, and prepares a new one.
     fn pick_phone(&mut self) {
         let model = self.opt("model").to_string();
-        let now = adb::pick(&self.devices, &model).filter(|d| d.ready()).cloned();
+        // The phone in use stays while it's there (on USB or Wi-Fi), else
+        // the first that fits, on USB before Wi-Fi.
+        let ready: Vec<Device> = self.devices.iter().filter(|d| d.ready()).cloned().collect();
+        let keep =
+            self.phone.as_ref().and_then(|p| ready.iter().find(|d| d.serial == p.serial && adb::matches(d, &model)));
+        let now = keep.or_else(|| adb::pick(&ready, &model)).cloned();
         let same = now.as_ref().map(|d| &d.serial) == self.phone.as_ref().map(|d| &d.serial);
         if !same {
+            if let Some(old) = &self.phone {
+                self.lost = Some((old.model.clone(), Instant::now()));
+            }
             self.prepared = false;
             self.screen = None;
             self.phone = now;
             match &self.phone {
-                Some(p) => kit::log(&format!("phone connected: {} ({})", p.name(), p.serial)),
+                Some(p) => {
+                    let how = if p.wireless() { "Wi-Fi" } else { "USB" };
+                    kit::log(&format!("phone connected over {how}: {} ({})", p.name(), p.serial));
+                    if self.wifi() && !p.wireless() {
+                        let _ = self.wifi_jobs.send(WifiJob::Wired(p.serial.clone()));
+                    }
+                }
                 None => kit::log("no phone"),
             }
         }
         if let (Some(p), false) = (&self.phone, self.prepared) {
             self.prepared = true;
+            let back =
+                self.lost.as_ref().is_some_and(|(m, at)| *m == p.model && at.elapsed() < Duration::from_secs(30));
             let _ = self.jobs.send(Job::Prepare {
                 serial: p.serial.clone(),
                 port: self.port,
                 wake: self.pc_on && self.toggle("follow", true),
-                open: self.toggle("open", true),
+                open: self.toggle("open", true) && !back,
             });
         }
         self.tell_phone();
@@ -457,14 +518,22 @@ impl App {
             return None;
         }
         if self.devices.iter().any(|d| d.state == "unauthorized") {
-            return Some("Unlock the phone and allow USB debugging for this PC.".into());
+            return Some("Unlock the phone and allow debugging for this PC.".into());
         }
-        if self.devices.iter().any(|d| d.state == "offline") {
+        if self.devices.iter().any(|d| d.state == "offline" && !d.wireless()) {
             return Some("The phone is offline to adb: unplug it and plug it in again.".into());
         }
         let model = self.opt("model");
-        if !self.devices.is_empty() && !model.is_empty() {
+        if self.devices.iter().any(|d| !d.wireless()) && !model.is_empty() {
             return Some(format!("No phone whose model starts with {model} (see Settings)."));
+        }
+        if self.wifi() {
+            return Some(if wifi_memo()["ip"].as_str().is_some_and(|ip| !ip.is_empty()) {
+                "Looking for the phone on Wi-Fi. If it restarted, plug it in once (or turn Wireless debugging on)."
+                    .into()
+            } else {
+                "Plug the phone in once to set up Wi-Fi, or pair it in Settings.".into()
+            });
         }
         Some("Plug the phone in with USB debugging on.".into())
     }
@@ -480,9 +549,10 @@ impl App {
                     None => "Connected".into(),
                 };
                 card.tone = if self.screen == Some(true) { "good".into() } else { String::new() };
+                let over = if p.wireless() { " \u{b7} Wi-Fi" } else { "" };
                 card.sub = match self.listening {
-                    0 => format!("{} \u{b7} dashboard not open", p.name()),
-                    _ => format!("{} \u{b7} showing the dashboard", p.name()),
+                    0 => format!("{}{over} \u{b7} dashboard not open", p.name()),
+                    _ => format!("{}{over} \u{b7} showing the dashboard", p.name()),
                 };
                 card.rows = vec![
                     if self.screen == Some(true) {
@@ -514,6 +584,23 @@ impl App {
     /// Once a second: LibreHardwareMonitor's CPU temperature while the
     /// dashboard is showing and it's asked for.
     fn tick(&mut self) {
+        // No phone with Wi-Fi on: look for it every 10 seconds.
+        if self.wifi()
+            && self.phone.is_none()
+            && self.adb_alive.load(Ordering::Acquire)
+            && self.adb_problem.is_none()
+            && self.wifi_at.elapsed() >= Duration::from_secs(10)
+            && !self.wifi_busy.swap(true, Ordering::AcqRel)
+        {
+            self.wifi_at = Instant::now();
+            let stale = self
+                .devices
+                .iter()
+                .filter(|d| d.wireless() && d.state == "offline")
+                .map(|d| d.serial.clone())
+                .collect();
+            let _ = self.wifi_jobs.send(WifiJob::Look(stale));
+        }
         if !(self.showing && self.toggle("lhm", false)) || self.temp_at.elapsed() < Duration::from_secs(2) {
             return;
         }
@@ -587,6 +674,7 @@ fn adb_thread(tx: Sender<Ev>, given: String, alive: Arc<AtomicBool>) {
         };
         let mut said = false;
         loop {
+            adb::set_exe(&adb);
             if let Err(e) = adb::start_server(&adb) {
                 if !said {
                     kit::log(&format!("adb: {e}"));
@@ -644,6 +732,149 @@ fn phone_thread(tx: Sender<Ev>) -> Sender<Job> {
                 std::thread::sleep(Duration::from_millis(250));
             }
             let _ = tx.send(Ev::Screen(serial.clone(), adb::screen_on(serial)));
+        }
+    });
+    jobs
+}
+
+/// What the Wi-Fi thread remembers (`wifi.json`): the phone's USB serial
+/// and Wi-Fi address from when it was last plugged in, and the last pairing
+/// code tried (so a code left in Settings isn't tried again at each start).
+fn wifi_memo() -> Value {
+    std::fs::read_to_string(adb::home().join("wifi.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(json!({}))
+}
+
+fn save_wifi_memo(v: &Value) {
+    let _ = std::fs::create_dir_all(adb::home());
+    let _ = std::fs::write(adb::home().join("wifi.json"), v.to_string());
+}
+
+/// The Wi-Fi thread: setting the phone up for Wi-Fi while it's on USB,
+/// finding it again on the network, and pairing (each can take seconds, so
+/// not on the phone's thread, which turns the screen on and off).
+fn wifi_thread(busy: Arc<AtomicBool>) -> Sender<WifiJob> {
+    let (jobs, rx): (Sender<WifiJob>, Receiver<WifiJob>) = mpsc::channel();
+    std::thread::spawn(move || {
+        for job in rx {
+            // adb.exe comes from adb's thread (maybe downloaded first).
+            let until = Instant::now() + Duration::from_secs(120);
+            while adb::exe().is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let mut memo = wifi_memo();
+            let str_of = |m: &Value, k: &str| m[k].as_str().unwrap_or("").to_string();
+            match job {
+                WifiJob::Wired(serial) => {
+                    let Some(ip) = adb::wifi_ip(&serial) else {
+                        kit::log("wifi: the phone isn't on Wi-Fi");
+                        continue;
+                    };
+                    memo["serial"] = json!(serial);
+                    memo["ip"] = json!(ip);
+                    save_wifi_memo(&memo);
+                    if adb::tcp_port(&serial) != Some(TCP_PORT) {
+                        // adbd restarts: the phone leaves USB for a moment.
+                        if let Err(e) = adb::tcpip(&serial, TCP_PORT) {
+                            kit::log(&format!("wifi: adb tcpip: {e}"));
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    let addr = format!("{ip}:{TCP_PORT}");
+                    if adb::connect_to(&addr) {
+                        kit::log(&format!("wifi: ready at {addr}"));
+                    } else {
+                        kit::log(&format!("wifi: couldn't connect to {addr}"));
+                    }
+                }
+                WifiJob::Look(stale) => {
+                    for s in &stale {
+                        adb::disconnect(s);
+                    }
+                    let (serial, ip) = (str_of(&memo, "serial"), str_of(&memo, "ip"));
+                    let mut found = !ip.is_empty() && adb::connect_to(&format!("{ip}:{TCP_PORT}"));
+                    if !found {
+                        // mDNS: its adbd on the network (instance "adb-<serial>"),
+                        // or Wireless debugging (paired phones only answer).
+                        for (instance, service, addr) in adb::mdns() {
+                            let ours = !serial.is_empty() && instance.starts_with(&format!("adb-{serial}"));
+                            let tls = service.starts_with("_adb-tls-connect");
+                            if ((ours && service.starts_with("_adb._tcp")) || tls) && adb::connect_to(&addr) {
+                                if ours && !tls {
+                                    // A new address (DHCP): kept for next time.
+                                    memo["ip"] = json!(addr.rsplit_once(':').map_or("", |a| a.0));
+                                    save_wifi_memo(&memo);
+                                }
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if found {
+                        kit::log("wifi: found the phone");
+                    }
+                    busy.store(false, Ordering::Release);
+                }
+                WifiJob::Pair(text) => {
+                    if str_of(&memo, "code") == text {
+                        continue;
+                    }
+                    memo["code"] = json!(text);
+                    save_wifi_memo(&memo);
+                    let Some((addr, code)) = adb::parse_code(&text) else {
+                        kit::popup("problem", "Desk dashboard: type the 6-digit pairing code the phone shows.");
+                        continue;
+                    };
+                    // The phone offers pairing on mDNS while it shows the code.
+                    let serial = str_of(&memo, "serial");
+                    let mut addr = addr;
+                    for _ in 0..8 {
+                        if addr.is_some() {
+                            break;
+                        }
+                        let offers: Vec<_> =
+                            adb::mdns().into_iter().filter(|(_, s, _)| s.starts_with("_adb-tls-pairing")).collect();
+                        let best = offers
+                            .iter()
+                            .find(|(i, _, _)| !serial.is_empty() && i.contains(&serial))
+                            .or(offers.first());
+                        addr = best.map(|(_, _, a)| a.clone());
+                        if addr.is_none() {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                    let Some(addr) = addr else {
+                        kit::popup(
+                            "problem",
+                            "Desk dashboard: no phone is waiting to pair. On the phone, open Wireless debugging > Pair device with pairing code, then type the new code.",
+                        );
+                        continue;
+                    };
+                    match adb::pair(&addr, &code) {
+                        Ok(()) => {
+                            kit::log(&format!("wifi: paired with {addr}"));
+                            kit::popup("done", "Desk dashboard: paired with the phone over Wi-Fi");
+                        }
+                        Err(e) => {
+                            kit::log(&format!("wifi: pairing with {addr}: {e}"));
+                            kit::popup("problem", &format!("Desk dashboard couldn't pair with the phone: {e}"));
+                        }
+                    }
+                }
+                WifiJob::Forget(wired) => {
+                    let ip = str_of(&memo, "ip");
+                    if !ip.is_empty() {
+                        adb::disconnect(&format!("{ip}:{TCP_PORT}"));
+                    }
+                    if let Some(s) = wired {
+                        // adbd back to USB only (it restarts).
+                        let _ = adb::run(&["-s", &s, "usb"], 10);
+                    }
+                }
+            }
         }
     });
     jobs

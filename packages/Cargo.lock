@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "desk-dashboard"
-version = "1.0.0"
+version = "1.2.0"
 dependencies = [
  "cascade-kit",
  "serde_json",

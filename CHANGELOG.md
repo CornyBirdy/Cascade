@@ -4,6 +4,16 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-28
+
+**Added**
+- **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
+  - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
+  - The panel's card says when the phone is on Wi-Fi.
+
+**Changed**
+- The Desk dashboard phone's screen now stays on while it's on any charger, not only on the PC's USB.
+
 ## 2026-12-26
 
 **Added**

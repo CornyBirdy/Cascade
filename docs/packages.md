@@ -262,20 +262,30 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
-| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB with USB debugging on; adb comes from Google the first time) |
+| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time) |
 
 Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
-and passes it to the phone over USB with `adb reverse`; the phone opens it
-in its browser. It talks to adb's server in its own protocol (no adb.exe
-per command), turns the phone's screen on and off with `power` lines
-(`input keyevent 224` / `223`, `svc power stayon usb` so it doesn't time
-out), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
+and passes it to the phone with `adb reverse` (over USB or Wi-Fi); the
+phone opens it in its browser. It talks to adb's server in its own protocol
+(no adb.exe per command), turns the phone's screen on and off with `power`
+lines (`input keyevent 224` / `223`, `svc power stayon true` so it doesn't
+time out while on any charger), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
 memory, network, weather, Cascade's own panel cards, other packages'
 cards, each with a few settings of its own in `opts`) is changed on the
 phone by holding a tile, or at `http://localhost:8777/?edit`, and kept in
 `%APPDATA%\Cascade\desk-dashboard\layout.json`. The CPU's temperature
 comes from LibreHardwareMonitor's web server when that's turned on, as
 Windows gives it to no program.
+
+With **Connect over Wi-Fi** on, a phone plugged in is set up for Wi-Fi
+(`adb tcpip 5555`, its `wlan0` address kept in `wifi.json`) and connected
+to there too, so it can be unplugged; that lasts until the phone restarts.
+Without USB it pairs with Wireless debugging (Android 11 and later): the
+code typed in its settings goes to `adb pair`, the phone's address coming
+from mDNS (`adb mdns services`). With no phone, it looks every 10 seconds:
+the kept address, then mDNS (`_adb._tcp` named for its serial, or
+`_adb-tls-connect._tcp`). adb.exe runs only for these; moving between USB
+and Wi-Fi doesn't open the page again.
 
 Discord's friends card needs the `relationships.read` scope, which Discord
 may only grant to apps it has approved; the call card works for an app's
