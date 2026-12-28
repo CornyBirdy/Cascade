@@ -3044,6 +3044,9 @@ pub struct Settings {
     /// (from the row's corner), drawn and aimed at, so widgets slide aside
     /// when one is carried in or moved (see `widgetboard`).
     wb_slides: RefCell<widgetboard::Slides>,
+    /// The Desk dashboard tile whose settings show on the Widgets page: its
+    /// place and widget.
+    wb_tile: Option<(usize, String)>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
     /// The PIN being typed for a Bluetooth pairing that asks for one.
@@ -3982,6 +3985,7 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 wb_slides: RefCell::default(),
+                wb_tile: None,
                 pressed: None,
                 bt_pin: String::new(),
                 bt_remove: None,

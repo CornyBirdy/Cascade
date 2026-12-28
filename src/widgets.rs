@@ -375,6 +375,29 @@ pub fn board_cells(name: &str, styles: &str) -> Cells {
     limits(card).clamp(content, 4)
 }
 
+/// What a card can be resized to on Settings' Widgets page, the same as in edit mode.
+pub fn board_limits(name: &str) -> Limits {
+    parse_cards(name).into_iter().next().map_or(Limits { min: (1, 1), max: (4, 6) }, limits)
+}
+
+/// The `widgets_style` setting with card `name` made `size`: its corners,
+/// and the other cards (those of packages that are off too), stay as they are.
+pub fn board_resized(name: &str, styles: &str, size: Cells) -> String {
+    let card = parse_cards(name).into_iter().next();
+    let mut shape = 0;
+    let mut out: Vec<String> = Vec::new();
+    for part in styles.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let of = part.split(':').next().unwrap_or("");
+        if of == name || (card.is_some() && parse_cards(of).into_iter().next() == card) {
+            shape = parse_styles(part).first().map_or(0, |s| s.1.shape);
+        } else {
+            out.push(part.to_string());
+        }
+    }
+    out.push(format!("{name}:{}x{}:{shape}", size.0, size.1));
+    out.join(",")
+}
+
 /// "media,system" -> the cards, in that order (unknown names and repeats ignored).
 fn parse_cards(list: &str) -> Vec<Card> {
     let mut out = Vec::new();
@@ -2278,7 +2301,7 @@ struct SysRow<'a> {
 }
 
 /// System stats, to suit its size: one row is a few numbers side by side,
-/// and a taller card adds graphs, a row of each at a time (CPU, memory, each
+/// each over its graph, and a taller card has a row of each (CPU, memory, each
 /// graphics card, disk, network, then the battery).
 fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
     let (st, h) = (&ctx.sampler.stats, &ctx.sampler.hist);
@@ -2373,8 +2396,18 @@ fn system_card(p: &Painter, f: &Fonts, ctx: &Ctx, x: f32, y: f32, s: Sz) {
             let cx = x + 6.0 + i as f32 * col;
             // Just the figure that matters (the load, the speed).
             let value = r.value.split("  ").next().unwrap_or(&r.value).to_string();
-            p.text(&r.label, &f.small, cx, y + 8.0, col, 16.0, Align::Center, Color::white(0.55));
-            p.text(&value, &f.title, cx, y + 24.0, col, 28.0, Align::Center, Color::white(0.95));
+            p.text(&r.label, &f.small, cx, y + 4.0, col, 15.0, Align::Center, Color::white(0.55));
+            p.text(&value, &f.title, cx, y + 18.0, col, 21.0, Align::Center, Color::white(0.95));
+            // Its graph (or the battery's bar) under the figure.
+            let (gx, gw, gy, gh) = (cx + 7.0, col - 14.0, y + 41.0, (s.h - 41.0 - 6.0).max(4.0));
+            match (r.hist, r.bar) {
+                (Some(hist), _) => spark(p, hist, gx, gy, gw, gh, r.max, r.color),
+                (None, Some(fill)) => {
+                    p.rrect(gx, gy + gh / 2.0 - 2.0, gw, 4.0, 2.0, Color::white(0.12));
+                    p.rrect(gx, gy + gh / 2.0 - 2.0, (gw * fill).max(4.0), 4.0, 2.0, r.color);
+                }
+                _ => {}
+            }
         }
         return;
     }
@@ -2845,6 +2878,18 @@ mod tests {
             parse_styles(&w),
             styles.iter().filter(|(_, s)| *s != Style::default()).cloned().collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn settings_resizes_a_card_and_keeps_the_rest() {
+        assert_eq!(board_resized("system", "", (2, 3)), "system:2x3:0");
+        // Its corners stay, and so do other cards (a package's that is off too).
+        assert_eq!(
+            board_resized("media", "media:2x2:1,off.card:3x2:2,system:auto:2", (4, 1)),
+            "off.card:3x2:2,system:auto:2,media:4x1:1"
+        );
+        assert_eq!(board_cells("media", "media:4x1:1"), (4, 1));
+        assert_eq!(board_limits("clipboard").min, (2, 1));
     }
 
     #[test]

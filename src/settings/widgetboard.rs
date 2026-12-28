@@ -6,7 +6,12 @@
 //! taskbar (either side of the apps), the panel or the phone; drag a placed
 //! one to move it, or off the picture to take it away. Clicking one in the
 //! bank puts it in the first place it can go that doesn't have it yet;
-//! clicking a placed one opens its settings, and its × takes it off.
+//! clicking a placed one opens its settings, and its × takes it off. A
+//! panel card or a dashboard tile is resized by dragging its corner.
+//!
+//! The dashboard is set up here completely: by the phone are its
+//! orientation, theme and clock, and clicking one of its tiles shows that
+//! tile's settings between the picture and the bank (`Inspect`).
 //!
 //! The picture is drawn here rather than the real taskbar and panel being
 //! dragged onto, so everything is in one window, nothing on the desktop
@@ -267,6 +272,15 @@ impl Placed {
         Dest::ALL.iter().filter(|d| self.has(**d, id)).fold(0, |a, d| a | d.home())
     }
 
+    /// The slot at `at` made `size` cells.
+    pub fn resized(&self, at: (Dest, usize), size: (u8, u8)) -> Placed {
+        let mut p = self.clone();
+        if let Some(s) = p.lists[at.0.n()].get_mut(at.1) {
+            (s.w, s.h) = size;
+        }
+        p
+    }
+
     /// The slot at `from` taken out.
     pub fn without(&self, from: (Dest, usize)) -> (Placed, Option<Slot>) {
         let mut p = self.clone();
@@ -388,8 +402,20 @@ const PANEL_HEAD: f32 = 20.0;
 const PHONE_BEZEL: f32 = 6.0;
 const DASH_PAD: f32 = 5.0;
 const DASH_GAP: f32 = 4.0;
-/// The line under the phone (its name, Edit sizes).
+/// The phone's name, under it.
 const CAPTION_H: f32 = 24.0;
+/// The dashboard's own settings by the phone: a choice's height, the gap
+/// between two kinds, and how wide they are beside an upright phone.
+const LOOK_H: f32 = 24.0;
+const LOOK_GAP: f32 = 6.0;
+const LOOK_W: f32 = 84.0;
+/// A tile's settings: the box's padding, its title line, and a chip.
+const INSPECT_PAD: f32 = 12.0;
+const INSPECT_HEAD: f32 = 30.0;
+const CHIP_H: f32 = 26.0;
+const CHIP_GAP: f32 = 6.0;
+/// How big the corner that resizes a placed widget is.
+const GRIP: f32 = 13.0;
 /// The bank: its title, a tile (a picture of the widget over its name),
 /// the gap between tiles, a group's name and the line under the tiles
 /// saying what's pointed at. A widget being carried shrinks to a pill
@@ -410,7 +436,107 @@ const HINT_H: f32 = 30.0;
 pub struct Look {
     /// The panel's columns (each two cells).
     pub columns: usize,
-    pub portrait: bool,
+    pub dash: deskdash::Look,
+    /// How much room a tile's settings take under the picture (0: none shown).
+    pub inspect: f32,
+}
+
+/// The dashboard's settings by the phone, a group a row: each choice's name
+/// and what it makes of the look.
+type LookChoice = (&'static str, fn(&mut deskdash::Look));
+const LOOKS: [&[LookChoice]; 3] = [
+    &[("Lying down", |l| l.portrait = false), ("Standing up", |l| l.portrait = true)],
+    &[("Dark", |l| l.theme = 0), ("Black", |l| l.theme = 1), ("Light", |l| l.theme = 2)],
+    &[("12-hour", |l| l.clock24 = false), ("24-hour", |l| l.clock24 = true)],
+];
+
+/// What a chip in a tile's settings does.
+#[derive(Clone, Debug, PartialEq)]
+enum Do {
+    /// Nothing: it names the choices after it.
+    Name,
+    Set(&'static str, serde_json::Value),
+    /// The widget's settings elsewhere in Settings (or its package's).
+    More,
+}
+
+/// One thing in a tile's settings: its words, whether it's on (None: a
+/// button), what it does, and its box from the settings' corner.
+#[derive(Clone, Debug)]
+struct Chip {
+    label: String,
+    on: Option<bool>,
+    act: Do,
+    at: Rect,
+}
+
+/// The settings of the dashboard tile that was clicked.
+#[derive(Clone, Debug)]
+struct Inspect {
+    /// Its place on the dashboard.
+    tile: usize,
+    chips: Vec<Chip>,
+    h: f32,
+}
+
+/// The chips for a tile of widget `s`: its settings as they are, then a
+/// button. `gpus` are the graphics cards' names; `more` says it has
+/// settings elsewhere too.
+fn chips_for(s: &Slot, gpus: &[String], more: bool) -> Vec<Chip> {
+    let chip = |label: &str, on: Option<bool>, act: Do| Chip { label: label.into(), on, act, at: Rect::default() };
+    let mut out = Vec::new();
+    for &(key, label, kind) in deskdash::options(&s.id) {
+        let now = deskdash::opt(&s.extra, key);
+        match kind {
+            deskdash::Kind::Switch(def) => {
+                let on = now.and_then(|v| v.as_bool()).or(def).unwrap_or(s.w > 1 || s.h > 1);
+                out.push(chip(label, Some(on), Do::Set(key, (!on).into())));
+            }
+            deskdash::Kind::Pick(choices, def) => {
+                let is = now.and_then(|v| v.as_i64()).unwrap_or(def);
+                out.push(chip(label, None, Do::Name));
+                out.extend(choices.iter().map(|&(v, l)| chip(l, Some(v == is), Do::Set(key, v.into()))));
+            }
+            deskdash::Kind::Gpu if gpus.len() > 1 => {
+                let is = now.and_then(|v| v.as_u64()).unwrap_or(0).min(gpus.len() as u64 - 1);
+                out.push(chip(label, None, Do::Name));
+                out.extend(gpus.iter().zip(0u64..).map(|(g, k)| chip(g, Some(k == is), Do::Set(key, k.into()))));
+            }
+            deskdash::Kind::Gpu => {}
+        }
+    }
+    if more {
+        out.push(chip("More settings\u{2026}", None, Do::More));
+    }
+    out
+}
+
+/// Puts `chips` in rows `w` wide (`text_w` is a label's width), a name kept
+/// with the choice after it, and says how tall they are.
+fn place_chips(chips: &mut [Chip], w: f32, text_w: &dyn Fn(&str) -> f32) -> f32 {
+    let wide = |c: &Chip| text_w(&c.label) + if c.act == Do::Name { 4.0 } else { 22.0 };
+    let (mut x, mut y) = (0.0, 0.0);
+    for k in 0..chips.len() {
+        let cw = wide(&chips[k]).min(w);
+        let with = match chips.get(k + 1) {
+            Some(next) if chips[k].act == Do::Name => cw + CHIP_GAP + wide(next),
+            _ => cw,
+        };
+        if x > 0.0 && x + with > w {
+            x = 0.0;
+            y += CHIP_H + CHIP_GAP;
+        } else if x > 0.0 && chips[k].act == Do::Name {
+            // A little air before a new set of choices.
+            x += CHIP_GAP;
+        }
+        chips[k].at = (x, y, cw, CHIP_H);
+        x += cw + CHIP_GAP;
+    }
+    if chips.is_empty() {
+        0.0
+    } else {
+        y + CHIP_H
+    }
 }
 
 /// Where everything on the picture is.
@@ -426,8 +552,15 @@ pub struct Layout {
     /// The phone's screen, and its cell count across and down (pages of four).
     pub screen: Rect,
     pub dash_grid: (usize, usize),
-    /// Edit sizes, under the phone.
-    pub edit: Option<Rect>,
+    /// The dashboard's settings by the phone: (group, choice) of `LOOKS` and its box.
+    pub looks: Vec<((usize, usize), Rect)>,
+    /// How far apart two cells start, on the panel and on the phone, and how
+    /// many cells across the panel is.
+    pub panel_pitch: (f32, f32),
+    pub dash_pitch: (f32, f32),
+    pub panel_cells: u8,
+    /// Where a tile's settings go (no height: none shown).
+    pub inspect: Rect,
     /// Each placed widget: its place, its index there, its box, and whether
     /// it's only its glyph (a crowded taskbar, a small card).
     pub items: Vec<(Dest, usize, Rect, bool)>,
@@ -585,7 +718,7 @@ pub fn layout(
     let label = |id: &str| bank.iter().find(|b| b.id == id).map_or(id, |b| b.label.as_str()).to_string();
     // The phone beside the screen when there's room, under it when not.
     let side = placed.dash && w >= 620.0;
-    let phone_col = if side { (w * 0.30).clamp(200.0, 300.0) } else { 0.0 };
+    let phone_col = if side { (w * 0.32).clamp(210.0, 340.0) } else { 0.0 };
     let mon_w = if side { w - phone_col - 28.0 } else { w };
     let desk_w = mon_w - 2.0 * BEZEL;
 
@@ -647,6 +780,8 @@ pub fn layout(
     }
     // The panel opens off the bar's far end.
     l.panel = (dx + desk_w - DESK_PAD - panel_w, by - 10.0 - panel_h, panel_w, panel_h);
+    l.panel_pitch = (cw + CELL_GAP, ch + CELL_GAP);
+    l.panel_cells = cells;
     let (gx, gy) = (l.panel.0 + PANEL_PAD, l.panel.1 + PANEL_HEAD + PANEL_PAD);
     for (k, (&(c, r), &(sw, sh))) in at.iter().zip(&sizes).enumerate() {
         let rect = (gx + c as f32 * (cw + CELL_GAP), gy + r as f32 * (ch + CELL_GAP), span(sw, cw), span(sh, ch));
@@ -655,29 +790,64 @@ pub fn layout(
     let mut bottom = l.monitor.1 + l.monitor.3 + STAND;
 
     if placed.dash {
-        let (pw, ph) = if look.portrait {
-            let ph = if side { l.monitor.3.min(phone_col * 20.0 / 9.0) } else { 300.0 };
+        // Its settings go under it lying down, and beside it standing up.
+        let portrait = look.dash.portrait;
+        let looks_h = LOOKS.len() as f32 * (LOOK_H + LOOK_GAP);
+        let (pw, ph) = if portrait {
+            let ph = if side { (l.monitor.3 - CAPTION_H).min((phone_col - LOOK_W - 10.0) * 20.0 / 9.0) } else { 300.0 };
             (ph * 9.0 / 20.0, ph)
         } else {
             let pw = if side { phone_col } else { w.min(340.0) };
             (pw, pw * 9.0 / 20.0)
         };
+        let (group_w, group_h) =
+            if portrait { (pw + 10.0 + LOOK_W, ph + CAPTION_H) } else { (pw, ph + CAPTION_H + looks_h) };
         let (px, py) = if side {
-            (x + w - phone_col + (phone_col - pw) / 2.0, l.monitor.1 + l.monitor.3 - ph)
+            // Level with the screen's middle.
+            (x + w - phone_col + (phone_col - group_w) / 2.0, l.monitor.1 + ((l.monitor.3 - group_h) / 2.0).max(0.0))
         } else {
-            (x + (w - pw) / 2.0, bottom + 14.0)
+            (x + (w - group_w) / 2.0, bottom + 14.0)
         };
         let phone = (px, py, pw, ph);
         l.phone = Some(phone);
         l.screen = (px + PHONE_BEZEL, py + PHONE_BEZEL, pw - 2.0 * PHONE_BEZEL, ph - 2.0 * PHONE_BEZEL);
-        let (rects, grid) = dash_rects(l.screen, placed.list(Dest::Dash), look.portrait);
+        let (rects, grid) = dash_rects(l.screen, placed.list(Dest::Dash), portrait);
         l.dash_grid = grid;
+        l.dash_pitch = (
+            (l.screen.2 - 2.0 * DASH_PAD + DASH_GAP) / grid.0 as f32,
+            (l.screen.3 - 2.0 * DASH_PAD + DASH_GAP) / grid.1 as f32,
+        );
         for (k, rect) in rects.into_iter().enumerate() {
             l.items.push((Dest::Dash, k, rect, rect.2 < 70.0 || rect.3 < 30.0));
         }
-        let cap_y = py + ph + 4.0;
-        l.edit = Some((px + pw / 2.0 - 60.0, cap_y + CAPTION_H - 2.0, 120.0, 22.0));
-        bottom = bottom.max(cap_y + CAPTION_H + 22.0);
+        if portrait {
+            // A column of choices beside the phone, a gap between kinds.
+            let count = LOOKS.iter().map(|g| g.len()).sum::<usize>() as f32;
+            let tall = count * LOOK_H + (LOOKS.len() - 1) as f32 * LOOK_GAP * 2.0;
+            let mut ly = py + ((ph - tall) / 2.0).max(0.0);
+            for (g, group) in LOOKS.iter().enumerate() {
+                for k in 0..group.len() {
+                    l.looks.push(((g, k), (px + pw + 10.0, ly, LOOK_W, LOOK_H)));
+                    ly += LOOK_H;
+                }
+                ly += LOOK_GAP * 2.0;
+            }
+            bottom = bottom.max(ly);
+        } else {
+            for (g, group) in LOOKS.iter().enumerate() {
+                let each = pw / group.len() as f32;
+                let ly = py + ph + CAPTION_H + LOOK_GAP + g as f32 * (LOOK_H + LOOK_GAP);
+                for k in 0..group.len() {
+                    l.looks.push(((g, k), (px + k as f32 * each, ly, each, LOOK_H)));
+                }
+            }
+        }
+        bottom = bottom.max(py + group_h);
+    }
+
+    l.inspect = (x, bottom + 14.0, w, look.inspect);
+    if look.inspect > 0.0 {
+        bottom += 14.0 + look.inspect;
     }
 
     // The bank, wrapping; packages' widgets after Cascade's, under their own name.
@@ -718,8 +888,34 @@ pub enum WPart {
     Placed(Dest, usize),
     /// A placed widget's ×.
     Remove(Dest, usize),
-    /// Edit sizes, under the phone.
-    EditDash,
+    /// A placed widget's corner, dragged to resize it.
+    Size(Dest, usize),
+    /// One of the dashboard's settings by the phone (see `LOOKS`).
+    Look(usize, usize),
+    /// Something in the clicked tile's settings, by its place there, and
+    /// the button that puts them away.
+    Chip(usize),
+    Close,
+}
+
+/// A placed widget being resized: its size when its corner was picked up,
+/// how far apart cells are there, and what it can be.
+#[derive(Clone, Copy, Debug)]
+struct Sizing {
+    cells: grid::Cells,
+    pitch: (f32, f32),
+    limits: grid::Limits,
+    /// How many cells across its place is.
+    across: u8,
+}
+
+impl Sizing {
+    /// The size once the corner has gone (`dx`, `dy`): whole cells.
+    fn at(&self, dx: f32, dy: f32) -> grid::Cells {
+        let to = |n: u8, d: f32, pitch: f32| (n as f32 + (d / pitch.max(1.0)).round()).clamp(1.0, 24.0) as u8;
+        let size = (to(self.cells.0, dx, self.pitch.0), to(self.cells.1, dy, self.pitch.1));
+        self.limits.clamp(size, self.across)
+    }
 }
 
 /// A widget being dragged: where from, which, where the pointer is and
@@ -733,11 +929,19 @@ pub struct WbDrag {
     at: (f32, f32),
     grab: (f32, f32),
     moved: bool,
+    /// Its corner is what's held: it's resized, not carried.
+    sizing: Option<Sizing>,
 }
 
 /// Where a placed widget's × is: (centre x, centre y, radius).
 fn remove_dot(r: Rect) -> (f32, f32, f32) {
     (r.0 + r.2 - 3.0, r.1 + 3.0, 7.0)
+}
+
+/// The corner of a placed widget that resizes it.
+fn grip(r: Rect) -> Rect {
+    let (w, h) = (GRIP.min(r.2 * 0.45), GRIP.min(r.3 * 0.6));
+    (r.0 + r.2 - w, r.1 + r.3 - h, w, h)
 }
 
 /// The setting a placed widget's click opens: a page ("pg_…") or a row.
@@ -755,6 +959,22 @@ fn settings_of(id: &str, d: Dest) -> Option<&'static str> {
     })
 }
 
+/// Whether `w` has settings outside this row: a page or row of Settings, or
+/// its package's own.
+fn has_more(w: &Widget, d: Dest) -> bool {
+    if w.package {
+        let pkg = w.id.split('.').next().unwrap_or("");
+        crate::packages::get(pkg).is_some_and(|p| !p.m.settings.is_empty() || !p.m.options.is_empty())
+    } else {
+        settings_of(&w.id, d).is_some()
+    }
+}
+
+/// The button that puts a tile's settings (in `r`) away.
+fn close_box(r: Rect) -> Rect {
+    (r.0 + r.2 - INSPECT_HEAD, r.1, INSPECT_HEAD, INSPECT_HEAD)
+}
+
 impl Settings {
     /// The bank and what's placed, as the settings and the dashboard's file say now.
     fn wb_state(&self, get: &dyn Fn(&str) -> String) -> (Vec<Widget>, Placed, Look) {
@@ -765,8 +985,30 @@ impl Settings {
         let cells = |id: &str| crate::widgets::board_cells(panel_name(id), &style);
         let placed = Placed::read(get, &bank, dash.then(deskdash::tiles), &cells);
         let columns = get("widgets_columns").trim().parse::<usize>().unwrap_or(1).clamp(1, 4);
-        let look = Look { columns, portrait: dash && deskdash::portrait() };
+        let mut look = Look { columns, dash: if dash { deskdash::look() } else { Default::default() }, inspect: 0.0 };
+        if let Some(n) = self.wb_inspect(&bank, &placed) {
+            look.inspect = n.h;
+        }
         (bank, placed, look)
+    }
+
+    /// The clicked tile's settings, laid out (None: no tile was clicked, or it's gone).
+    fn wb_inspect(&self, bank: &[Widget], placed: &Placed) -> Option<Inspect> {
+        let (at, id) = self.wb_tile.as_ref()?;
+        let tiles = placed.list(Dest::Dash);
+        // Where it was, or where it's gone since.
+        let tile = match tiles.get(*at) {
+            Some(s) if &s.id == id => *at,
+            _ => tiles.iter().position(|s| &s.id == id)?,
+        };
+        let w = bank.iter().find(|w| &w.id == id)?;
+        let mut chips = chips_for(&tiles[tile], &crate::sysmon::gpu_names(), has_more(w, Dest::Dash));
+        if chips.is_empty() {
+            return None;
+        }
+        let text_w = |s: &str| self.measure.as_ref().map_or(s.len() as f32 * 6.5, |m| m.width(s, &m.small));
+        let h = place_chips(&mut chips, self.content_w() - 2.0 * INSPECT_PAD, &text_w);
+        Some(Inspect { tile, chips, h: INSPECT_HEAD + h + INSPECT_PAD })
     }
 
     fn wb_label_w(&self, label: &str) -> f32 {
@@ -794,22 +1036,36 @@ impl Settings {
     ) -> Option<Hit> {
         let (bank, placed, look) = self.wb_state(get);
         let l = self.wb_layout_at((area.0, area.1, area.2), &placed, &bank, look);
-        if l.edit.is_some_and(|r| inside(r, lx, ly, 0.0)) {
-            return Some(Hit::Wb(i, WPart::EditDash));
+        if let Some(&((g, k), _)) = l.looks.iter().find(|(_, r)| inside(*r, lx, ly, 0.0)) {
+            return Some(Hit::Wb(i, WPart::Look(g, k)));
         }
+        if inside(l.inspect, lx, ly, 0.0) {
+            if inside(close_box(l.inspect), lx, ly, 0.0) {
+                return Some(Hit::Wb(i, WPart::Close));
+            }
+            let n = self.wb_inspect(&bank, &placed)?;
+            let (cx, cy) = (l.inspect.0 + INSPECT_PAD, l.inspect.1 + INSPECT_HEAD);
+            return n
+                .chips
+                .iter()
+                .position(|c| c.act != Do::Name && inside((cx + c.at.0, cy + c.at.1, c.at.2, c.at.3), lx, ly, 0.0))
+                .map(|k| Hit::Wb(i, WPart::Chip(k)));
+        }
+        let on = |d: Dest, k: usize| {
+            [WPart::Placed(d, k), WPart::Remove(d, k), WPart::Size(d, k)]
+                .iter()
+                .any(|&part| self.hovered == Some(Hit::Wb(i, part)))
+        };
         for &(d, k, r, _) in &l.items {
             let (cx, cy, rad) = remove_dot(r);
-            if (lx - cx).hypot(ly - cy) <= rad
-                && self
-                    .hovered
-                    .is_some_and(|h| h == Hit::Wb(i, WPart::Placed(d, k)) || h == Hit::Wb(i, WPart::Remove(d, k)))
-            {
+            if (lx - cx).hypot(ly - cy) <= rad && on(d, k) {
                 return Some(Hit::Wb(i, WPart::Remove(d, k)));
             }
         }
         for &(d, k, r, _) in &l.items {
             if inside(r, lx, ly, 0.0) {
-                return Some(Hit::Wb(i, WPart::Placed(d, k)));
+                let sized = matches!(d, Dest::Panel | Dest::Dash) && inside(grip(r), lx, ly, 0.0);
+                return Some(Hit::Wb(i, if sized { WPart::Size(d, k) } else { WPart::Placed(d, k) }));
             }
         }
         l.bank.iter().find(|(_, r)| inside(*r, lx, ly, 0.0)).map(|&(k, _)| Hit::Wb(i, WPart::Bank(k)))
@@ -829,8 +1085,63 @@ impl Settings {
         let l = self.wb_layout_at((area.0, area.1, area.2), &placed, &bank, look);
         let at = (x as f32 / self.k, y as f32 / self.k);
         match part {
-            WPart::EditDash => {
-                crate::shell::open(&deskdash::editor_url());
+            WPart::Look(g, k) => {
+                let mut look = look.dash;
+                (LOOKS.get(g)?.get(k)?.1)(&mut look);
+                deskdash::set_look(look);
+                // An upright phone takes more room.
+                self.fit_dirty.set(true);
+                self.invalidate();
+                None
+            }
+            WPart::Close => {
+                self.wb_tile = None;
+                self.hovered = None;
+                self.fit_dirty.set(true);
+                self.invalidate();
+                None
+            }
+            WPart::Chip(k) => {
+                let n = self.wb_inspect(&bank, &placed)?;
+                let mut now = placed.clone();
+                match &n.chips.get(k)?.act {
+                    Do::Name => return None,
+                    Do::Set(key, v) => {
+                        let s = &mut now.lists[Dest::Dash.n()][n.tile];
+                        s.extra = deskdash::with_opt(&s.extra, key, v.clone());
+                    }
+                    Do::More => {
+                        let id = &placed.list(Dest::Dash)[n.tile].id;
+                        let w = bank.iter().find(|w| &w.id == id)?.clone();
+                        self.wb_open(&w, Dest::Dash, get);
+                        return None;
+                    }
+                }
+                self.wb_commit(&placed, &now, get)
+            }
+            WPart::Size(d, k) => {
+                let s = placed.list(d).get(k)?;
+                let b = bank.iter().position(|w| w.id == s.id)?;
+                let (pitch, limits, across) = match d {
+                    Dest::Panel => (l.panel_pitch, crate::widgets::board_limits(panel_name(&s.id)), l.panel_cells),
+                    _ => {
+                        let max = deskdash::max_size(look.dash.portrait);
+                        (l.dash_pitch, grid::Limits { min: (1, 1), max }, max.0)
+                    }
+                };
+                // As it's drawn: no bigger than its place.
+                let cells = limits.clamp((s.w, s.h), across);
+                let sizing = Some(Sizing { cells, pitch, limits, across });
+                self.wb_start(WbDrag {
+                    row: i,
+                    from: Some((d, k)),
+                    bank: b,
+                    start: at,
+                    at,
+                    grab: (0.0, 0.0),
+                    moved: false,
+                    sizing,
+                });
                 None
             }
             WPart::Remove(d, k) => {
@@ -849,6 +1160,7 @@ impl Settings {
                     // Held by where it was picked up, scaled to the pill it shrinks to.
                     grab: (((at.0 - r.0) / r.2.max(1.0)) * TILE_W, ((at.1 - r.1) / r.3.max(1.0)) * TILE_H),
                     moved: false,
+                    sizing: None,
                 });
                 None
             }
@@ -858,7 +1170,16 @@ impl Settings {
                 let r = l.items.iter().find(|it| it.0 == d && it.1 == k)?.2;
                 // Held by where it was picked up, scaled to a bank tile.
                 let grab = (((at.0 - r.0) / r.2.max(1.0)) * TILE_W, ((at.1 - r.1) / r.3.max(1.0)) * TILE_H);
-                self.wb_start(WbDrag { row: i, from: Some((d, k)), bank: b, start: at, at, grab, moved: false });
+                self.wb_start(WbDrag {
+                    row: i,
+                    from: Some((d, k)),
+                    bank: b,
+                    start: at,
+                    at,
+                    grab,
+                    moved: false,
+                    sizing: None,
+                });
                 None
             }
         }
@@ -894,6 +1215,9 @@ impl Settings {
         look: Look,
         get: &dyn Fn(&str) -> String,
     ) -> (Placed, Option<(Dest, usize)>) {
+        if let (Some(s), Some(from)) = (d.sizing, d.from) {
+            return (placed.resized(from, s.at(d.at.0 - d.start.0, d.at.1 - d.start.1)), Some(from));
+        }
         let w = &bank[d.bank];
         let area = self.ctl_rect(d.row, &super::Ctl::Widgets);
         // Where it lands is found on the picture without it (so nothing
@@ -924,7 +1248,7 @@ impl Settings {
                 // A widget already there moves: it's placed among the others.
                 let others: Vec<Slot> =
                     base.list(Dest::Dash).iter().filter(|t| t.id != moved.id || t.id == "blank").cloned().collect();
-                let k = dash_insert_at(l.screen, &others, &moved, look.portrait, d.at.0, d.at.1);
+                let k = dash_insert_at(l.screen, &others, &moved, look.dash.portrait, d.at.0, d.at.1);
                 // Back to an index in the full list (`with` takes the old one out).
                 let mut seen = 0;
                 let mut full = base.list(Dest::Dash).len();
@@ -954,6 +1278,9 @@ impl Settings {
         self.invalidate();
         let (bank, placed, look) = self.wb_state(get);
         let w = bank.get(d.bank)?.clone();
+        if !d.moved && d.sizing.is_some() {
+            return None;
+        }
         if !d.moved {
             return match d.from {
                 // A click in the bank: into the first place that hasn't got it.
@@ -968,33 +1295,62 @@ impl Settings {
                     let (now, _) = placed.with(dest, at, slot(&w.id, size));
                     self.wb_commit(&placed, &now, get)
                 }
-                // A click on a placed one: its settings.
+                // A click on the dashboard's: its settings there, under the
+                // picture (or put away, if they were showing).
+                Some((Dest::Dash, k)) => {
+                    let shown = self.wb_inspect(&bank, &placed).is_some_and(|n| n.tile == k);
+                    self.wb_tile = (!shown).then_some((k, w.id));
+                    self.fit_dirty.set(true);
+                    None
+                }
+                // A click on another placed one: its settings.
                 Some((dest, _)) => {
-                    if w.package {
-                        let pkg = w.id.split('.').next().unwrap_or("");
-                        let has_own = crate::packages::get(pkg)
-                            .is_some_and(|p| !p.m.settings.is_empty() || !p.m.options.is_empty());
-                        if has_own {
-                            crate::packages::open_settings(pkg);
-                        } else {
-                            self.open_page(tree::PACKAGES, get);
-                        }
-                    } else if let Some(key) = settings_of(&w.id, dest) {
-                        match tree::by_key(key) {
-                            Some(page) => self.open_page(page, get),
-                            None => {
-                                let page = tree::home_of(key).unwrap_or(self.section);
-                                self.scrolled.insert(self.section, self.scroll_to);
-                                self.jump(page, key, get);
-                            }
-                        }
-                    }
+                    self.wb_open(&w, dest, get);
                     None
                 }
             };
         }
-        let (now, _) = self.wb_outcome(&d, &bank, &placed, look, get);
+        let (now, at) = self.wb_outcome(&d, &bank, &placed, look, get);
+        if let (Some(_), Some((Dest::Panel, k))) = (d.sizing, d.from) {
+            // A panel card's size is in the panel's own setting, with its look.
+            let s = &now.list(Dest::Panel)[k];
+            if placed.list(Dest::Panel)[k] == *s {
+                return None;
+            }
+            self.fit_dirty.set(true);
+            let style = crate::widgets::board_resized(panel_name(&s.id), &get("widgets_style"), (s.w, s.h));
+            return Some(Change::Many(vec![("widgets_style", style)]));
+        }
+        // The tile whose settings show may have moved (an empty space is
+        // only known by its place).
+        if let (Some((Dest::Dash, from)), Some((Dest::Dash, to))) = (d.from, at) {
+            if self.wb_tile.as_ref().is_some_and(|t| t.0 == from) {
+                self.wb_tile = Some((to, w.id));
+            }
+        }
         self.wb_commit(&placed, &now, get)
+    }
+
+    /// Opens the settings of `w`, placed at `dest`: its page or row here, or
+    /// its package's own.
+    fn wb_open(&mut self, w: &Widget, dest: Dest, get: &dyn Fn(&str) -> String) {
+        if w.package {
+            let pkg = w.id.split('.').next().unwrap_or("");
+            if has_more(w, dest) {
+                crate::packages::open_settings(pkg);
+            } else {
+                self.open_page(tree::PACKAGES, get);
+            }
+        } else if let Some(key) = settings_of(&w.id, dest) {
+            match tree::by_key(key) {
+                Some(page) => self.open_page(page, get),
+                None => {
+                    let page = tree::home_of(key).unwrap_or(self.section);
+                    self.scrolled.insert(self.section, self.scroll_to);
+                    self.jump(page, key, get);
+                }
+            }
+        }
     }
 
     /// Keeps `now`: the settings that changed, and the dashboard's tiles
@@ -1059,13 +1415,16 @@ impl Settings {
     ) {
         let (bank, placed, look) = self.wb_state(get);
         let drag = self.wb_drag.as_ref().filter(|d| d.row == i && d.moved);
+        let light = look.dash.theme == 2;
         // While one is carried, the picture shows where it would land.
         let (shown, ghost) = match drag {
             Some(d) => self.wb_outcome(d, &bank, &placed, look, get),
             None => (placed.clone(), None),
         };
         let l = self.wb_layout_at((area.0, area.1, area.2), &shown, &bank, look);
-        let homes = drag.map_or(0, |d| bank[d.bank].homes);
+        // The one whose corner is being dragged, and what's only being carried.
+        let sizing = drag.is_some_and(|d| d.sizing.is_some());
+        let homes = drag.filter(|_| !sizing).map_or(0, |d| bank[d.bank].homes);
         let target = ghost.map(|g| g.0);
         let label = |id: &str| bank.iter().find(|b| b.id == id).map_or(String::new(), |b| b.label.clone());
         let glyph = |id: &str| bank.iter().find(|b| b.id == id).and_then(|b| b.glyph);
@@ -1163,42 +1522,62 @@ impl Settings {
             p.rrect(fx, fy, fw, fh, 14.0, Color(0.02, 0.02, 0.025, 1.0));
             p.stroke_rrect(fx + 0.5, fy + 0.5, fw - 1.0, fh - 1.0, 14.0, Color::white(0.16), 1.0);
             let (sx, sy, sw, sh) = l.screen;
-            p.rrect(sx, sy, sw, sh, 9.0, Color(0.07, 0.07, 0.08, 1.0));
+            // In the dashboard's own colours.
+            let back = [Color(0.07, 0.07, 0.08, 1.0), Color(0.0, 0.0, 0.0, 1.0), Color(0.88, 0.89, 0.91, 1.0)];
+            p.rrect(sx, sy, sw, sh, 9.0, back[look.dash.theme as usize % 3]);
+            let rule = if light { Color(0.0, 0.0, 0.0, 0.14) } else { Color::white(0.10) };
             // Where its pages break (four columns, or four rows, a page).
             let (cols, rows) = l.dash_grid;
-            if look.portrait && rows > 4 {
+            if look.dash.portrait && rows > 4 {
                 let step = (sh - 2.0 * DASH_PAD + DASH_GAP) / rows as f32;
                 for b in (4..rows).step_by(4) {
                     let ly = sy + DASH_PAD + b as f32 * step - DASH_GAP / 2.0;
-                    p.line(sx + 4.0, ly, sx + sw - 4.0, ly, Color::white(0.10), 1.0);
+                    p.line(sx + 4.0, ly, sx + sw - 4.0, ly, rule, 1.0);
                 }
-            } else if !look.portrait && cols > 4 {
+            } else if !look.dash.portrait && cols > 4 {
                 let step = (sw - 2.0 * DASH_PAD + DASH_GAP) / cols as f32;
                 for b in (4..cols).step_by(4) {
                     let lx = sx + DASH_PAD + b as f32 * step - DASH_GAP / 2.0;
-                    p.line(lx, sy + 4.0, lx, sy + sh - 4.0, Color::white(0.10), 1.0);
+                    p.line(lx, sy + 4.0, lx, sy + sh - 4.0, rule, 1.0);
                 }
             }
             zone(p, (fx, fy, fw, fh), 14.0, Dest::Dash);
             if shown.list(Dest::Dash).is_empty() {
-                p.text("Empty", &f.small, sx, sy, sw, sh, Align::Center, Color::white(0.35));
+                let c = if light { Color(0.0, 0.0, 0.0, 0.5) } else { Color::white(0.35) };
+                p.text("Empty", &f.small, sx, sy, sw, sh, Align::Center, c);
             }
             let cap = fy + fh + 4.0;
             p.text("Desk dashboard", &f.small, fx - 40.0, cap, fw + 80.0, CAPTION_H, Align::Center, Color::white(0.6));
-            if let Some((ex, ey, ew, eh)) = l.edit {
-                let lit = self.glow(Hit::Wb(i, WPart::EditDash));
-                let c = if lit > 0.0 { accent } else { accent.alpha(0.85) };
-                p.text("Sizes and look\u{2026}", &f.small, ex, ey, ew, eh, Align::Center, c);
+            // How it's set: a strip of choices a kind, the one it has filled in.
+            for (g, group) in LOOKS.iter().enumerate() {
+                let boxes: Vec<Rect> = l.looks.iter().filter(|b| b.0 .0 == g).map(|b| b.1).collect();
+                let (Some(a), Some(z)) = (boxes.first(), boxes.last()) else { continue };
+                p.rrect(a.0, a.1, z.0 + z.2 - a.0, z.1 + z.3 - a.1, 6.0, Color::white(0.06));
+                for (k, (&(name, set), r)) in group.iter().zip(&boxes).enumerate() {
+                    let mut with = look.dash;
+                    set(&mut with);
+                    let on = with == look.dash;
+                    if on {
+                        p.rrect(r.0 + 2.0, r.1 + 2.0, r.2 - 4.0, r.3 - 4.0, 4.5, accent.alpha(0.30));
+                    } else if hovered(WPart::Look(g, k)) {
+                        p.rrect(r.0 + 2.0, r.1 + 2.0, r.2 - 4.0, r.3 - 4.0, 4.5, Color::white(0.08));
+                    }
+                    let ink = Color::white(if on { 0.95 } else { 0.62 });
+                    p.text(name, &f.small, r.0, r.1, r.2, r.3, Align::Center, ink);
+                }
             }
         }
 
         // The placed widgets, each sliding from where it was to where it is
         // now (so the others move aside as one is carried in).
         let eased = self.wb_ease(area, &l, &shown);
+        let inspect = self.wb_inspect(&bank, &placed);
         for (&(d, k, _, compact), &r) in l.items.iter().zip(&eased) {
             let Some(s) = shown.list(d).get(k) else { continue };
             let ghosted = is_ghost(d, k);
-            let hot = hovered(WPart::Placed(d, k)) || hovered(WPart::Remove(d, k));
+            let hot = hovered(WPart::Placed(d, k)) || hovered(WPart::Remove(d, k)) || hovered(WPart::Size(d, k));
+            // On a light dashboard, white tiles with dark writing.
+            let paper = light && d == Dest::Dash;
             let (fill, radius) = match d {
                 Dest::Left | Dest::Right => (0.12, PILL_H / 2.0),
                 Dest::Panel => (0.085, 5.0),
@@ -1208,14 +1587,32 @@ impl Settings {
                 p.rrect(r.0, r.1, r.2, r.3, radius, accent.alpha(0.20));
                 p.stroke_rrect(r.0 + 0.75, r.1 + 0.75, r.2 - 1.5, r.3 - 1.5, radius, accent, 1.5);
             } else {
-                p.rrect(r.0, r.1, r.2, r.3, radius, Color::white(fill + if hot { 0.06 } else { 0.0 }));
+                let c = if paper { 1.0 - if hot { 0.12 } else { 0.0 } } else { fill + if hot { 0.06 } else { 0.0 } };
+                p.rrect(r.0, r.1, r.2, r.3, radius, Color::white(c));
+                // The one whose settings show under the picture.
+                if d == Dest::Dash && drag.is_none() && inspect.as_ref().is_some_and(|n| n.tile == k) {
+                    p.stroke_rrect(r.0 + 0.75, r.1 + 0.75, r.2 - 1.5, r.3 - 1.5, radius, accent, 1.5);
+                }
             }
-            let ink = Color::white(if ghosted { 0.95 } else { 0.88 });
+            let shade = |a: f32| if paper { Color(0.08, 0.08, 0.10, a) } else { Color::white(a) };
+            let ink = shade(if ghosted { 0.95 } else { 0.88 });
+            // Widgets that are graphs show one wherever there's room, as they do there.
+            let off = deskdash::opt(&s.extra, "graph").is_some_and(|v| v == false);
+            let graphs = matches!(d, Dest::Panel | Dest::Dash) && wbpreview::has_graph(&s.id) && !off;
             if s.id == "blank" {
-                p.stroke_rrect(r.0 + 3.5, r.1 + 3.5, r.2 - 7.0, r.3 - 7.0, radius.min(4.0), Color::white(0.14), 1.0);
+                p.stroke_rrect(r.0 + 3.5, r.1 + 3.5, r.2 - 7.0, r.3 - 7.0, radius.min(4.0), shade(0.14), 1.0);
+            } else if (compact || r.2 < 60.0) && graphs && r.3 >= 30.0 {
+                icon(p, &s.id, r.0 + r.2 / 2.0, r.1 + r.3 * 0.34, ink);
+                wbpreview::graph(p, &s.id, (r.0 + 6.0, r.1 + r.3 * 0.62, r.2 - 12.0, r.3 * 0.38 - 5.0), 0.9, accent);
             } else if compact || r.2 < 60.0 {
                 icon(p, &s.id, r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, ink);
             } else {
+                if graphs && r.3 > 40.0 {
+                    wbpreview::graph(p, &s.id, (r.0 + 8.0, r.1 + 25.0, r.2 - 16.0, r.3 - 31.0), 0.9, accent);
+                } else if graphs && r.2 > 100.0 {
+                    let half = r.2 * 0.42;
+                    wbpreview::graph(p, &s.id, (r.0 + r.2 - half - 8.0, r.1 + 5.0, half, r.3 - 10.0), 0.9, accent);
+                }
                 let (gx, gy) = match d {
                     // Bigger cards and tiles: the glyph at the top, the name beside it.
                     Dest::Panel | Dest::Dash if r.3 > 40.0 => (r.0 + 13.0, r.1 + 13.0),
@@ -1230,14 +1627,66 @@ impl Settings {
                     (r.0 + r.2 - gx - 14.0).max(0.0),
                     20.0,
                     Align::Left,
-                    Color::white(0.82),
+                    shade(0.82),
                 );
+            }
+            // Its corner, to drag: hugging it, inside.
+            if (hot || (ghosted && sizing)) && matches!(d, Dest::Panel | Dest::Dash) {
+                let (gx, gy) = (r.0 + r.2 - 3.0, r.1 + r.3 - 3.0);
+                let on = sizing || hovered(WPart::Size(d, k));
+                let (arm, c) = if on { (9.0_f32, accent) } else { (7.0, shade(0.65)) };
+                let (ax, ay) = (arm.min(r.2 / 2.0), arm.min(r.3 / 2.0));
+                p.polyline(&[(gx - ax, gy), (gx - 1.0, gy), (gx, gy - 1.0), (gx, gy - ay)], false, c, 2.0);
+            }
+            if ghosted && sizing {
+                // How big it'd be.
+                let text = format!("{} \u{d7} {}", s.w, s.h);
+                let (bw, bh) = (38.0, 18.0);
+                let (bx, by) = (r.0 + (r.2 - bw) / 2.0, r.1 + (r.3 - bh) / 2.0);
+                p.rrect(bx, by, bw, bh, bh / 2.0, Color(0.08, 0.08, 0.10, 0.94));
+                p.text(&text, &f.small, bx, by, bw, bh, Align::Center, Color::white(0.95));
             }
             if hot && !ghosted {
                 let (cx, cy, rad) = remove_dot(r);
                 let on = self.hovered == Some(Hit::Wb(i, WPart::Remove(d, k)));
                 p.circle(cx, cy, rad, if on { Color(0.85, 0.28, 0.25, 1.0) } else { Color(0.25, 0.25, 0.27, 1.0) });
                 p.glyph_at(0xE711, cx, cy, 8.0, Color::white(0.92));
+            }
+        }
+
+        // The clicked tile's settings.
+        if let Some(n) = inspect.as_ref().filter(|_| l.inspect.3 > 0.0) {
+            let (nx, ny, nw, nh) = l.inspect;
+            let s = &placed.list(Dest::Dash)[n.tile];
+            p.rrect(nx, ny, nw, nh, 8.0, Color::white(0.05));
+            p.stroke_rrect(nx + 0.5, ny + 0.5, nw - 1.0, nh - 1.0, 8.0, Color::white(0.08), 1.0);
+            icon(p, &s.id, nx + INSPECT_PAD + 8.0, ny + INSPECT_HEAD / 2.0, Color::white(0.9));
+            let title = format!("{} on the desk dashboard", label(&s.id));
+            let tx = nx + INSPECT_PAD + 22.0;
+            p.text(&title, &f.body, tx, ny, nw - 80.0, INSPECT_HEAD, Align::Left, Color::white(0.9));
+            let x = close_box(l.inspect);
+            let c = Color::white(if hovered(WPart::Close) { 0.95 } else { 0.55 });
+            p.glyph_at(0xE711, x.0 + x.2 / 2.0, x.1 + x.3 / 2.0, 10.0, c);
+            for (k, c) in n.chips.iter().enumerate() {
+                let r = (nx + INSPECT_PAD + c.at.0, ny + INSPECT_HEAD + c.at.1, c.at.2, c.at.3);
+                if c.act == Do::Name {
+                    p.text(&c.label, &f.small, r.0, r.1, r.2, r.3, Align::Left, Color::white(0.55));
+                    continue;
+                }
+                let on = c.on == Some(true);
+                let hot = hovered(WPart::Chip(k));
+                let fill = if on {
+                    accent.alpha(if hot { 0.42 } else { 0.30 })
+                } else {
+                    Color::white(if hot { 0.12 } else { 0.06 })
+                };
+                p.rrect(r.0, r.1, r.2, r.3, CHIP_H / 2.0, fill);
+                if c.on == Some(false) {
+                    let edge = Color::white(0.12);
+                    p.stroke_rrect(r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0, CHIP_H / 2.0, edge, 1.0);
+                }
+                let ink = Color::white(if c.on == Some(false) { 0.6 } else { 0.92 });
+                p.text(&c.label, &f.small, r.0, r.1, r.2, r.3, Align::Center, ink);
             }
         }
 
@@ -1250,7 +1699,7 @@ impl Settings {
         for &(k, r) in &l.bank {
             let b = &bank[k];
             let hot = hovered(WPart::Bank(k));
-            let held = drag.is_some_and(|d| d.bank == k);
+            let held = drag.is_some_and(|d| d.bank == k && d.sizing.is_none());
             let lit = homes != 0 && !held;
             p.rrect(r.0, r.1, r.2, r.3, 10.0, Color::white(if hot { 0.12 } else { 0.06 }));
             let a = if lit { 0.45 } else { 1.0 };
@@ -1292,7 +1741,7 @@ impl Settings {
         p.text(&hint, &f.small, hx, hy, hw, hh, Align::Left, Color::white(0.5));
 
         // The held widget follows the pointer, as a bank tile, lifted.
-        if let Some(d) = drag {
+        if let Some(d) = drag.filter(|_| !sizing) {
             let b = &bank[d.bank];
             let (tx, ty) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
             let off = target.is_none() && d.from.is_some();
@@ -1334,6 +1783,10 @@ impl Settings {
         };
         if let Some(d) = drag {
             let b = &bank[d.bank];
+            if let Some(s) = d.sizing {
+                let (w, h) = s.at(d.at.0 - d.start.0, d.at.1 - d.start.1);
+                return format!("Let go to make {} {w} \u{d7} {h}.", b.label);
+            }
             return match (target, d.from) {
                 (Some(t), _) => format!("Let go to put {} on {}.", b.label, t.name()),
                 (None, Some(_)) => format!("Let go to take {} off.", b.label),
@@ -1351,20 +1804,24 @@ impl Settings {
                     _ => format!("{} is on {}. It can go on {} too.", b.label, places(on), places(left)),
                 }
             }
+            Some(Hit::Wb(row, WPart::Size(..))) if row == i => "Drag the corner to resize it.".into(),
             Some(Hit::Wb(row, WPart::Placed(d, k) | WPart::Remove(d, k))) if row == i => {
                 let id = placed.list(d).get(k).map_or("", |s| s.id.as_str());
-                let opens = bank.iter().any(|b| b.id == id && b.package) || settings_of(id, d).is_some();
-                if opens {
-                    "Click for its settings. Drag to move it, or off the picture to take it away.".into()
-                } else {
-                    "Drag to move it, or off the picture to take it away.".into()
-                }
+                let opens = d == Dest::Dash && !deskdash::options(id).is_empty()
+                    || bank.iter().any(|b| b.id == id && b.package)
+                    || settings_of(id, d).is_some();
+                let sized = matches!(d, Dest::Panel | Dest::Dash);
+                format!(
+                    "{}Drag to move it{}, or off the picture to take it away.",
+                    if opens { "Click for its settings. " } else { "" },
+                    if sized { ", by its corner to resize it" } else { "" },
+                )
             }
             // Cascade's taskbar (and with it the panel) is off: nothing placed shows.
             _ if get("dock") != "true" => {
                 "Cascade's taskbar is off, so the taskbar's widgets and the panel don't show: turn it on in Desktop > Taskbar.".into()
             }
-            _ => "Drag widgets from the bank onto the taskbar, the widgets panel or the desk dashboard. The dots show where each one is.".into(),
+            _ => "Drag widgets from the bank onto the taskbar, the widgets panel or the desk dashboard, and resize them by their corner. The dots show where each one is.".into(),
         }
     }
 }
@@ -1518,7 +1975,7 @@ mod tests {
 
     #[test]
     fn the_picture_has_room_for_everything() {
-        let look = Look { columns: 1, portrait: false };
+        let look = Look { columns: 1, dash: Default::default(), inspect: 0.0 };
         let (b, p) = sample(true);
         let l = layout(0.0, 0.0, 900.0, &p, &b, look, &|s| 40.0 + s.len() as f32 * 7.0);
         // The phone beside the screen, the panel over the taskbar, the bank under both.
@@ -1537,6 +1994,61 @@ mod tests {
     }
 
     #[test]
+    fn the_phones_settings_have_room() {
+        let (b, p) = sample(true);
+        for portrait in [false, true] {
+            for w in [420.0, 640.0, 900.0] {
+                let dash = deskdash::Look { portrait, ..Default::default() };
+                let l = layout(0.0, 0.0, w, &p, &b, Look { columns: 1, dash, inspect: 80.0 }, &|_| 80.0);
+                let phone = l.phone.unwrap();
+                assert_eq!(l.looks.len(), 7);
+                for &(_, r) in &l.looks {
+                    // On the page, off the phone, above the tile's settings.
+                    assert!(r.0 >= 0.0 && r.0 + r.2 <= w + 0.5, "{w} {portrait} {r:?}");
+                    assert!(r.1 >= phone.1 + phone.3 || r.0 >= phone.0 + phone.2);
+                    assert!(r.1 + r.3 <= l.inspect.1);
+                }
+                assert!(l.bank_top >= l.inspect.1 + 80.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_dragged_corner_resizes_in_whole_cells() {
+        let s =
+            Sizing { cells: (2, 1), pitch: (50.0, 40.0), limits: grid::Limits { min: (1, 1), max: (4, 2) }, across: 4 };
+        assert_eq!(s.at(10.0, 10.0), (2, 1));
+        assert_eq!(s.at(55.0, 38.0), (3, 2));
+        assert_eq!(s.at(-300.0, 900.0), (1, 2));
+        let p = Placed::default().with(Dest::Dash, 0, slot("cpu", (1, 1))).0;
+        let q = p.resized((Dest::Dash, 0), (2, 2));
+        assert_eq!((q.list(Dest::Dash)[0].w, q.list(Dest::Dash)[0].h), (2, 2));
+    }
+
+    #[test]
+    fn a_tiles_settings_say_how_they_are() {
+        let mut s = slot("system", (1, 1));
+        s.extra = deskdash::with_opt(&None, "graph", false.into());
+        let gpus = ["RTX 5070 Ti".to_string(), "GTX 1660 SUPER".to_string()];
+        let mut chips = chips_for(&s, &gpus, false);
+        let on = |chips: &[Chip], l: &str| chips.iter().find(|c| c.label == l).unwrap().on;
+        assert_eq!(on(&chips, "Graphs"), Some(false));
+        assert_eq!(on(&chips, "CPU"), Some(true));
+        // Network is for tiles bigger than one cell, until it's set.
+        assert_eq!(on(&chips, "Network"), Some(false));
+        assert_eq!(on(&chips_for(&slot("system", (2, 1)), &[], false), "Network"), Some(true));
+        assert_eq!(on(&chips, "RTX 5070 Ti"), Some(true));
+        // Nothing to set on an empty space.
+        assert!(chips_for(&slot("blank", (1, 1)), &gpus, false).is_empty());
+        // One graphics card: nothing to choose.
+        assert!(!chips_for(&s, &gpus[..1], false).iter().any(|c| c.label == "Graphics card"));
+        // They wrap, inside the width.
+        let h = place_chips(&mut chips, 300.0, &|t| t.len() as f32 * 7.0);
+        assert!(h > CHIP_H);
+        assert!(chips.iter().all(|c| c.at.0 + c.at.2 <= 300.0 && c.at.1 + c.at.3 <= h));
+    }
+
+    #[test]
     fn a_crowded_taskbar_shows_glyphs() {
         let (lay, compact, rows) = pills(&[80.0, 80.0, 80.0], 300.0);
         assert!(!compact);
@@ -1550,7 +2062,7 @@ mod tests {
 
     #[test]
     fn drops_land_where_pointed() {
-        let look = Look { columns: 1, portrait: false };
+        let look = Look { columns: 1, dash: Default::default(), inspect: 0.0 };
         let (b, p) = sample(true);
         let l = layout(0.0, 0.0, 900.0, &p, &b, look, &|s| 40.0 + s.len() as f32 * 7.0);
         let all = TASKBAR | PANEL | DASH;

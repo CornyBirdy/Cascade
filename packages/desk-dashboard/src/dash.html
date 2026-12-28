@@ -11,11 +11,11 @@
 :root {
   --bg: #0b0c0e; --tile: #17181c; --tile2: #1f2026; --line: #2a2c33;
   --text: #f2f3f5; --dim: #9a9ca5; --faint: #5d6069;
-  --accent: #4cc2ff; --good: #6ccb5f; --warn: #fcb440; --bad: #ff6b6b;
+  --accent: #4cc2ff; --mem: #b38cff; --net: #66cce6; --good: #6ccb5f; --warn: #fcb440; --bad: #ff6b6b;
   --gap: 10px; --pad: 10px; --r: 18px;
 }
 body.black { --bg: #000; --tile: #0d0d0f; --tile2: #151518; --line: #1d1e22; }
-body.light { --bg: #e9eaee; --tile: #fff; --tile2: #f2f3f6; --line: #dcdde2; --text: #17181c; --dim: #5d6069; --faint: #9a9ca5; --accent: #0067c0; --good: #0f7b0f; --warn: #9d5d00; --bad: #c42b1c; }
+body.light { --bg: #e9eaee; --tile: #fff; --tile2: #f2f3f6; --line: #dcdde2; --text: #17181c; --dim: #5d6069; --faint: #9a9ca5; --accent: #0067c0; --mem: #7a4fd0; --net: #0b7f9c; --good: #0f7b0f; --warn: #9d5d00; --bad: #c42b1c; }
 * { box-sizing: border-box; margin: 0; }
 html, body { height: 100%; background: var(--bg); color: var(--text); overflow: hidden;
   font-family: "Segoe UI Variable Text", "Segoe UI", Roboto, system-ui, sans-serif;
@@ -109,6 +109,18 @@ body.light .media .shade { background: linear-gradient(90deg, rgba(255,255,255,.
 .tile.small .stat .v small { display: none; }
 .stat .v small { font-size: .7em; color: var(--dim); font-weight: 500; margin-left: .3em; }
 .stat .meter { grid-column: 1 / -1; height: max(3px, 1.8cqh); border-radius: 99px; background: var(--tile2); overflow: hidden; margin-top: .3em; }
+/* With graphs: the name and figure over the graph, or (a wide, low tile) either side of it. */
+.stats.graphs .rows { gap: max(4px, 2.5cqh); justify-content: stretch; min-height: 0; }
+.stats.graphs .stat { flex: 1; min-height: 0; grid-template-rows: auto minmax(0, 1fr); gap: 2px 1em; }
+.stats.graphs .spark { grid-column: 1 / -1; height: 100%; margin: 0; min-height: 0; }
+.stats.graphs.inline .stat { font-size: clamp(11px, 9cqh, 17px); grid-template-columns: max(4.6em, 17cqw) minmax(0, 1fr) max(5.4em, 23cqw); grid-template-rows: minmax(0, 1fr); align-items: center; }
+.stats.graphs.inline .spark { grid-column: 2; grid-row: 1; }
+.stats.graphs.inline .v { grid-column: 3; grid-row: 1; text-align: right; }
+.stats.graphs.inline .stat .k, .stats.graphs.inline .stat .v { font-size: clamp(11px, 9cqh, 17px); }
+.stats.graphs:not(.inline) .stat .k, .stats.graphs:not(.inline) .stat .v { font-size: clamp(11px, 8.5cqmin, 18px); line-height: 1.2; }
+.crow .meter { height: 4px; border-radius: 99px; background: var(--line); overflow: hidden; margin-top: .35em; }
+.crow .meter i { display: block; height: 100%; border-radius: 99px; background: var(--accent); }
+.crow .meter i.warn { background: var(--warn); } .crow .meter i.bad { background: var(--bad); }
 .stat .meter i { display: block; height: 100%; border-radius: 99px; background: var(--accent); transition: width .6s ease; }
 
 /* Gauges */
@@ -124,7 +136,9 @@ body.light .media .shade { background: linear-gradient(90deg, rgba(255,255,255,.
 .gauge .side .kv { font-size: max(11px, min(8cqh, 6cqw)); color: var(--dim); }
 .gauge .side .kv b { display: block; color: var(--text); font-size: 1.45em; font-weight: 650; font-variant-numeric: tabular-nums; }
 .spark { width: 100%; height: 22cqh; margin-top: 2cqh; flex: none; }
-.tile.small .spark { display: none; }
+.tile.small .spark { height: 20cqh; margin-top: 1cqh; }
+.tile.small.gauge .wrap { padding: 1cqh 0; }
+.tile.small.net .stat .k, .tile.small.net .stat .v { font-size: max(11px, 9cqh); }
 
 /* Weather */
 .weather .now { display: flex; align-items: center; gap: 5cqw; flex: 1; min-height: 0; }
@@ -280,7 +294,7 @@ const PC = new URLSearchParams(location.search).has("edit");   // the editor on 
 const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {} };
 let draft = null;          // the layout being edited
 let editing = false, dirty = false;
-const hist = { cpu: [], gpu: [], down: [], up: [], ram: [] };
+const hist = { cpu: [], down: [], up: [], ram: [] };   // and gpu0, gpu1... a graphics card each
 const tiles = [];          // { t: layout tile, el, kind, i }
 
 // Cascade's own widgets panel cards: Cascade sends them as "cascade.<kind>".
@@ -372,15 +386,21 @@ function ring(pct, color) {
     `<circle cx="50" cy="50" r="${r}" fill="none" stroke="var(--tile2)" stroke-width="10" stroke-linecap="round" stroke-dasharray="${arc} ${c}"/>` +
     `<circle cx="50" cy="50" r="${r}" fill="none" stroke="${color}" stroke-width="10" stroke-linecap="round" stroke-dasharray="${arc * v} ${c}" style="transition:stroke-dasharray .6s ease"/>`);
 }
-function spark(values, color, max) {
+// A graph as wide and tall as the room it's given. `under` is a second
+// line drawn behind it (the network's upload), on the same scale.
+function spark(values, color, max, under) {
+  values = values || [];
   const n = values.length;
   if (n < 2) return svg("0 0 100 30", "", "spark");
-  const m = max || Math.max(1, ...values);
+  const m = max || Math.max(1, ...values, ...(under || []));
+  const line = under && under.length > 1 ? `<polyline points="${under.map((v, i) => `${(i / (under.length - 1) * 100).toFixed(2)},${(29 - (v / m) * 27).toFixed(2)}`).join(" ")}" fill="none" stroke="var(--dim)" stroke-width="1.3" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>` : "";
   const pts = values.map((v, i) => `${(i / (n - 1) * 100).toFixed(2)},${(29 - (v / m) * 27).toFixed(2)}`).join(" ");
-  return svg("0 0 100 30",
+  const e = svg("0 0 100 30", line +
     `<polyline points="0,30 ${pts} 100,30" fill="${color}" fill-opacity=".14" stroke="none"/>` +
     `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>`,
     "spark");
+  e.setAttribute("preserveAspectRatio", "none");   // stretched to fill, not kept in proportion
+  return e;
 }
 const fmtTime = s => { s = Math.max(0, Math.floor(s || 0)); const m = Math.floor(s / 60); return `${m}:${String(s % 60).padStart(2, "0")}`; };
 function speed(b) { const kb = (b || 0) / 1024; return kb < 1000 ? `${kb.toFixed(0)} KB/s` : `${(kb / 1024).toFixed(1)} MB/s`; }
@@ -434,9 +454,11 @@ async function keepAwake() {
   try { if ("wakeLock" in navigator && !lock) { lock = await navigator.wakeLock.request("screen"); lock.addEventListener("release", () => lock = null); } } catch (_) {}
 }
 function pushHist(d) {
-  const add = (k, v) => { if (v == null) return; hist[k].push(v); if (hist[k].length > 60) hist[k].shift(); };
+  const add = (k, v) => { if (v == null) return; if (!hist[k]) hist[k] = []; hist[k].push(v); if (hist[k].length > 60) hist[k].shift(); };
   add("cpu", d.cpu); add("ram", d.ram);
-  add("gpu", d.gpus && d.gpus[0] && d.gpus[0].load != null ? d.gpus[0].load : d.gpu);
+  const gpus = d.gpus || [];
+  if (gpus.length) gpus.forEach((g, i) => add("gpu" + i, g.load != null ? g.load : i === 0 ? d.gpu : null));
+  else add("gpu0", d.gpu);
   add("down", d.down); add("up", d.up);
 }
 const clone = v => JSON.parse(JSON.stringify(v));
@@ -579,10 +601,8 @@ function editBits(x) {
 }
 
 // ---------- tiles ----------
-function gpuOf(t) {
-  const s = S.stats || {}, list = s.gpus || [];
-  return list[Math.min(opt(t, "gpu", 0), Math.max(0, list.length - 1))];
-}
+function gpuAt(t) { return Math.min(opt(t, "gpu", 0), Math.max(0, ((S.stats || {}).gpus || []).length - 1)); }
+function gpuOf(t) { return ((S.stats || {}).gpus || [])[gpuAt(t)]; }
 const DRAW = {
   clock(t, el) {
     const L = layout(), d = new Date(), secs = opt(t, "seconds", false);
@@ -626,20 +646,28 @@ const DRAW = {
     return kids;
   },
   stats(t, el) {
-    const s = S.stats || {}, g = gpuOf(t), big = (t.h || 1) > 1 || (t.w || 1) > 1;
-    const temps = opt(t, "temps", true);
+    const s = S.stats || {}, g = gpuOf(t), wide = (t.w || 1) > 1, tall = (t.h || 1) > 1;
+    const temps = opt(t, "temps", true), graph = opt(t, "graph", true);
+    el.classList.toggle("graphs", graph);
+    el.classList.toggle("inline", graph && wide && !tall);
     const rows = [];
-    const row = (k, v, extra, fill, color) => h("div", { class: "stat" },
-      h("div", { class: "k" }, k), h("div", { class: "v" }, v, extra ? h("small", {}, extra) : null),
-      fill != null ? h("div", { class: "meter" }, h("i", { style: `width:${Math.max(0, Math.min(100, fill))}%;background:${color || "var(--accent)"}` })) : null);
-    if (opt(t, "cpu", true)) rows.push(row("CPU", pct(s.cpu), temps ? deg(s.cpu_temp) : null, s.cpu, heatColor(s.cpu_temp)));
+    // `hot`: a temperature that turns the row amber or red.
+    const row = (k, v, extra, fill, color, hot, series, max, under) => {
+      const c = hot >= 70 ? heatColor(hot) : color;
+      return h("div", { class: "stat" },
+        h("div", { class: "k" }, k), h("div", { class: "v" }, v, extra && !(graph && wide && !tall) ? h("small", {}, extra) : null),
+        graph ? spark(series, c, max, under)
+          : fill != null ? h("div", { class: "meter" }, h("i", { style: `width:${Math.max(0, Math.min(100, fill))}%;background:${c}` })) : null);
+    };
+    if (opt(t, "cpu", true)) rows.push(row("CPU", pct(s.cpu), temps ? deg(s.cpu_temp) : null, s.cpu, "var(--accent)", s.cpu_temp, hist.cpu, 100));
     if (opt(t, "gpu_row", true)) {
-      if (g) rows.push(row(g.name || "GPU", pct(g.load), temps ? deg(g.temp) : null, g.load, heatColor(g.temp)));
-      else if (s.gpu != null) rows.push(row("GPU", pct(s.gpu), null, s.gpu));
+      const series = hist["gpu" + gpuAt(t)];
+      if (g) rows.push(row(graph && wide && !tall ? "GPU" : g.name || "GPU", pct(g.load), temps ? deg(g.temp) : null, g.load, "var(--good)", g.temp, series, 100));
+      else if (s.gpu != null) rows.push(row("GPU", pct(s.gpu), null, s.gpu, "var(--good)", null, series, 100));
     }
-    if (opt(t, "ram", true)) rows.push(row("Memory", pct(s.ram), s.ram_total ? `${(s.ram_used || 0).toFixed(1)}/${Math.round(s.ram_total)} GB` : null, s.ram));
-    if (opt(t, "net", big)) rows.push(row("Network", `↓ ${speed(s.down)}`, `↑ ${speed(s.up)}`));
-    return [h("div", { class: "label" }, "PC"), h("div", { class: "rows" }, rows)];
+    if (opt(t, "ram", true)) rows.push(row("Memory", pct(s.ram), s.ram_total ? `${(s.ram_used || 0).toFixed(1)}/${Math.round(s.ram_total)} GB` : null, s.ram, "var(--mem)", null, hist.ram, 100));
+    if (opt(t, "net", wide || tall)) rows.push(row("Network", `↓ ${speed(s.down)}`, wide ? `↑ ${speed(s.up)}` : null, null, "var(--net)", null, hist.down, 0, hist.up));
+    return [graph && wide && !tall ? null : h("div", { class: "label" }, "PC"), h("div", { class: "rows" }, rows)];
   },
   cpu(t) {
     const s = S.stats || {};
@@ -655,7 +683,7 @@ const DRAW = {
       g.mem_total ? ["Video memory", `${(g.mem_used || 0).toFixed(1)} / ${Math.round(g.mem_total)} GB`] : null,
       g.power != null ? ["Power", `${Math.round(g.power)} W`] : null,
       g.fan != null ? ["Fan", `${Math.round(g.fan)}%`] : null,
-    ], opt(t, "gpu", 0) === 0 ? hist.gpu : [], 100);
+    ], hist["gpu" + gpuAt(t)], 100);
   },
   ram(t) {
     const s = S.stats || {};
@@ -669,7 +697,7 @@ const DRAW = {
       h("div", { class: "grow", style: "display:flex;flex-direction:column;justify-content:center;gap:3cqh" },
         h("div", { class: "stat" }, h("div", { class: "k" }, "Down"), h("div", { class: "v" }, speed(s.down))),
         h("div", { class: "stat" }, h("div", { class: "k" }, "Up"), h("div", { class: "v" }, speed(s.up)))),
-      opt(t, "graph", true) ? spark(hist.down, "var(--accent)") : null];
+      opt(t, "graph", true) ? spark(hist.down, "var(--accent)", 0, hist.up) : null];
   },
   weather(t) {
     const w = S.weather;
@@ -706,7 +734,9 @@ const DRAW = {
       kids.push(h("div", { class: "list" }, list.map(r => h("div", {
         class: "crow" + (r.action ? " act" : ""),
         onclick: r.action ? () => press(id, r.action) : null,
-      }, h("div", { class: "t" }, h("div", {}, r.text || ""), r.sub ? h("div", { class: "s" }, r.sub) : null),
+      }, h("div", { class: "t" }, h("div", {}, r.text || ""), r.sub ? h("div", { class: "s" }, r.sub) : null,
+          // Drives: how full, as a bar.
+          t.kind === "storage" && /^\d+%$/.test(r.value || "") ? h("div", { class: "meter" }, h("i", { class: toneClass(r.tone), style: `width:${r.value}` })) : null),
         r.value ? h("div", { class: "rv " + toneClass(r.tone) }, r.value) : null))));
     }
     if (chips.length && opt(t, "buttons", true)) kids.push(h("div", { class: "chips" }, chips.map(r =>
@@ -770,7 +800,7 @@ document.addEventListener("contextmenu", e => e.preventDefault());
 document.addEventListener("gesturestart", e => e.preventDefault());
 
 // ---------- editing: on the phone (hold a tile) and on the PC (?edit) ----------
-const SIZES = { media: [2, 2], clock: [2, 1], stats: [1, 2], weather: [2, 1], notifications: [2, 2], calendar: [2, 2], files: [2, 2],
+const SIZES = { media: [2, 2], clock: [2, 1], stats: [2, 1], weather: [2, 1], notifications: [2, 2], calendar: [2, 2], files: [2, 2],
   focus: [2, 1], timer: [2, 1], clocks: [1, 2], storage: [1, 2], recycle: [1, 2], clipboard: [1, 2], phone: [1, 2], card: [1, 2] };
 const ROWS = ["rows", "Rows shown", "seg", 0, [[0, "All"], [3, "3"], [5, "5"], [8, "8"]]];
 const BUTTONS = ["buttons", "Buttons", "bool", true];
@@ -778,10 +808,10 @@ const BUTTONS = ["buttons", "Buttons", "bool", true];
 const SETTINGS = {
   clock: [["seconds", "Seconds", "bool", false], ["date", "Date", "bool", true], ["@clock24", "24-hour clock", "bool", false]],
   media: [["cover", "Blurred cover behind", "bool", true], ["progress", "Progress bar", "bool", true]],
-  stats: [["cpu", "CPU", "bool", true], ["gpu_row", "GPU", "bool", true], ["ram", "Memory", "bool", true], ["net", "Network", "bool", null], ["temps", "Temperatures", "bool", true], ["gpu", "Which GPU", "gpu", 0]],
+  stats: [["graph", "Graphs", "bool", true], ["cpu", "CPU", "bool", true], ["gpu_row", "GPU", "bool", true], ["ram", "Memory", "bool", true], ["net", "Network", "bool", null], ["temps", "Temperatures", "bool", true], ["gpu", "Which GPU", "gpu", 0]],
   cpu: [["graph", "Graph", "bool", true]],
   ram: [["graph", "Graph", "bool", true]],
-  gpu: [["gpu", "Which GPU", "gpu", 0], ["details", "Details", "seg", 3, [[0, "None"], [1, "1"], [2, "2"], [4, "All"]]], ["graph", "Graph", "bool", true]],
+  gpu: [["gpu", "Which GPU", "gpu", 0], ["details", "Details", "seg", 3, [[0, "None"], [1, "1"], [2, "2"], [3, "3"], [4, "All"]]], ["graph", "Graph", "bool", true]],
   net: [["graph", "Graph", "bool", true]],
   weather: [["forecast", "Days ahead", "bool", true], ["days", "How many days", "seg", 5, [[2, "2"], [3, "3"], [5, "5"]]]],
   card: [ROWS, BUTTONS],

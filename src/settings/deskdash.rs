@@ -3,13 +3,14 @@
 //! that runs to take a new layout (so the phone shows it straight away), or,
 //! when it isn't running, by writing the file it reads when it starts.
 //!
-//! Only the tiles are Cascade's to change here; the layout's other parts
-//! (orientation, theme, the 24-hour clock) are kept as they are, and set in
-//! the package's own editor.
+//! Everything the dashboard's own editor (on the phone, or in a browser) can
+//! change is changed here too: which tiles, their sizes and settings
+//! (`options`), and the dashboard's orientation, theme and clock (`look`).
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -91,6 +92,10 @@ static CACHE: Mutex<Option<Known>> = Mutex::new(None);
 /// to write it.
 const HOLD: Duration = Duration::from_secs(5);
 
+/// Changes on their way to the package (or the file): until they're there,
+/// what's in the file is older than what's known.
+static SAVING: AtomicUsize = AtomicUsize::new(0);
+
 fn stamp_now() -> Option<SystemTime> {
     std::fs::metadata(file()).and_then(|m| m.modified()).ok()
 }
@@ -101,22 +106,138 @@ fn layout() -> Value {
     if let Some(k) = cache.as_ref() {
         // The file hasn't changed since: what's known stands (one just
         // saved too, until the package has had time to write it).
-        if k.stamp == stamp && k.held.is_none_or(|until| Instant::now() < until) {
+        if SAVING.load(Ordering::SeqCst) > 0 || k.stamp == stamp && k.held.is_none_or(|until| Instant::now() < until) {
             return k.layout.clone();
         }
     }
-    let l = std::fs::read_to_string(file())
+    let read = std::fs::read_to_string(file())
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(default_layout);
+        .filter(Value::is_object);
+    let l = match (read, cache.as_ref()) {
+        (Some(l), _) => l,
+        // There, but not whole: it's being written this moment. What was
+        // known stands, and it's read again next time (taking it for empty
+        // would put the default tiles in place of yours at the next change).
+        (None, Some(k)) if stamp.is_some() => return k.layout.clone(),
+        (None, _) => default_layout(),
+    };
     *cache = Some(Known { stamp, layout: l.clone(), held: None });
     l
 }
 
-/// Whether the phone stands upright (two columns, rows going down).
-pub fn portrait() -> bool {
-    layout()["orientation"] == "portrait"
+/// How the dashboard is set as a whole.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Look {
+    /// The phone stands upright (two columns, rows going down).
+    pub portrait: bool,
+    /// Its colours: an index into `THEMES`.
+    pub theme: u8,
+    pub clock24: bool,
+}
+
+/// The dashboard's themes, as its layout names them.
+pub const THEMES: [&str; 3] = ["dark", "black", "light"];
+
+pub fn look() -> Look {
+    look_in(&layout())
+}
+
+fn look_in(l: &Value) -> Look {
+    Look {
+        portrait: l["orientation"] == "portrait",
+        theme: THEMES.iter().position(|t| l["theme"] == *t).unwrap_or(0) as u8,
+        clock24: l["clock24"].as_bool().unwrap_or(false),
+    }
+}
+
+/// Changes how the dashboard is set as a whole.
+pub fn set_look(look: Look) {
+    save_layout(with_look(layout(), look));
+}
+
+fn with_look(mut l: Value, look: Look) -> Value {
+    if let Some(o) = l.as_object_mut() {
+        o.insert("orientation".into(), if look.portrait { "portrait" } else { "landscape" }.into());
+        o.insert("theme".into(), THEMES[look.theme as usize % THEMES.len()].into());
+        o.insert("clock24".into(), look.clock24.into());
+    }
+    l
+}
+
+/// The biggest a tile can be, in cells: the screen is 4 by 2, or 2 by 4 upright.
+pub fn max_size(portrait: bool) -> (u8, u8) {
+    if portrait {
+        (2, 4)
+    } else {
+        (4, 2)
+    }
+}
+
+/// What a tile's setting can be.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// On or off, and which it is when it was never set (None: on for a
+    /// tile bigger than one cell).
+    Switch(Option<bool>),
+    /// One of a few, by number, and which it is when it was never set.
+    Pick(&'static [(i64, &'static str)], i64),
+    /// Which graphics card, by its place.
+    Gpu,
+}
+
+/// A tile's own setting (in its `opts`): its key, name and what it can be.
+pub type Opt = (&'static str, &'static str, Kind);
+
+const ROWS: Opt = ("rows", "Rows shown", Kind::Pick(&[(0, "All"), (3, "3"), (5, "5"), (8, "8")], 0));
+const BUTTONS: Opt = ("buttons", "Buttons", Kind::Switch(Some(true)));
+const GRAPH: Opt = ("graph", "Graph", Kind::Switch(Some(true)));
+const GPU: Opt = ("gpu", "Graphics card", Kind::Gpu);
+
+/// The settings the dashboard's page knows for widget `id` (the board's
+/// name): the same as its own editor offers (`SETTINGS` in dash.html).
+pub fn options(id: &str) -> &'static [Opt] {
+    const ON: Kind = Kind::Switch(Some(true));
+    match id {
+        "clock" => &[("seconds", "Seconds", Kind::Switch(Some(false))), ("date", "Date", ON)],
+        "music" => &[("cover", "Blurred cover behind", ON), ("progress", "Progress bar", ON)],
+        "system" => &[
+            ("graph", "Graphs", ON),
+            ("cpu", "CPU", ON),
+            ("gpu_row", "GPU", ON),
+            ("ram", "Memory", ON),
+            ("net", "Network", Kind::Switch(None)),
+            ("temps", "Temperatures", ON),
+            GPU,
+        ],
+        "cpu" | "ram" | "net" => &[GRAPH],
+        "gpu" => &[
+            GRAPH,
+            ("details", "Details", Kind::Pick(&[(0, "None"), (1, "1"), (2, "2"), (3, "3"), (4, "All")], 3)),
+            GPU,
+        ],
+        "weather" => {
+            &[("forecast", "Days ahead", ON), ("days", "How many days", Kind::Pick(&[(2, "2"), (3, "3"), (5, "5")], 5))]
+        }
+        "focus" | "timer" | "recycle" => &[BUTTONS],
+        "blank" => &[],
+        _ => &[ROWS, BUTTONS],
+    }
+}
+
+/// A tile's setting `key`, from what else is on it (`Tile::extra`).
+pub fn opt<'a>(extra: &'a Option<Value>, key: &str) -> Option<&'a Value> {
+    extra.as_ref()?.get("opts")?.get(key)
+}
+
+/// What else is on a tile, with its setting `key` changed.
+pub fn with_opt(extra: &Option<Value>, key: &str, v: Value) -> Option<Value> {
+    let mut e = extra.clone().filter(Value::is_object).unwrap_or_else(|| json!({}));
+    if !e["opts"].is_object() {
+        e["opts"] = json!({});
+    }
+    e["opts"][key] = v;
+    Some(e)
 }
 
 /// A dashboard tile kind as the board's widget id.
@@ -156,11 +277,11 @@ fn tiles_in(l: &Value) -> Vec<Tile> {
         .collect()
 }
 
-/// How big a widget is when it's first put on the dashboard (its editor resizes it).
+/// How big a widget is when it's first put on the dashboard.
 pub fn first_size(id: &str) -> (u8, u8) {
     match id {
         "music" | "calendar" | "notifications" | "phone" | "clipboard" | "files" => (2, 2),
-        "clock" | "focus" | "timer" | "clocks" | "storage" => (2, 1),
+        "system" | "clock" | "focus" | "timer" | "clocks" | "storage" => (2, 1),
         c if c.contains('.') => (2, 1),
         _ => (1, 1),
     }
@@ -195,12 +316,16 @@ fn with_tiles(mut l: Value, tiles: &[Tile]) -> Value {
 /// the file and the phone redraws); when nothing answers, the file is
 /// written for it to read when it starts.
 pub fn save(tiles: &[Tile]) {
-    let l = with_tiles(layout(), tiles);
+    save_layout(with_tiles(layout(), tiles));
+}
+
+fn save_layout(l: Value) {
     {
         // Shown at once and kept, before the package has saved it: the file
         // as it is now is older than this. Once the file changes, what's in
         // it is read (the package's copy is the one that counts).
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        SAVING.fetch_add(1, Ordering::SeqCst);
         *cache = Some(Known { stamp: stamp_now(), layout: l.clone(), held: Some(Instant::now() + HOLD) });
     }
     // One at a time, in order, so a quick second change isn't overtaken by
@@ -210,19 +335,19 @@ pub fn save(tiles: &[Tile]) {
         let _one = SENDING.lock().unwrap_or_else(|e| e.into_inner());
         if !post(&l) {
             let _ = std::fs::create_dir_all(home());
-            let _ = std::fs::write(file(), serde_json::to_string_pretty(&l).unwrap_or_default());
+            // Whole or not at all, for whoever reads it meanwhile.
+            let part = home().join("layout.settings.tmp");
+            if std::fs::write(&part, serde_json::to_string_pretty(&l).unwrap_or_default()).is_ok() {
+                let _ = std::fs::rename(&part, file());
+            }
         }
+        SAVING.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
 /// The port the running copy serves on (it writes it when it starts).
 fn port() -> u16 {
     std::fs::read_to_string(home().join("port")).ok().and_then(|p| p.trim().parse().ok()).unwrap_or(DEFAULT_PORT)
-}
-
-/// The editor's address (sizes, orientation and theme are set there).
-pub fn editor_url() -> String {
-    format!("http://localhost:{}/?edit", port())
 }
 
 /// Sends the layout to the running package's `POST /do`; true when it took it.
@@ -277,6 +402,40 @@ mod tests {
         assert_eq!(back["tiles"][3], json!({"kind": "calendar", "w": 2, "h": 2, "opts": {"days": 3}}));
         assert_eq!(back["tiles"][2]["kind"], "stats");
         assert_eq!(tiles_in(&back), t);
+    }
+
+    #[test]
+    fn the_look_goes_both_ways() {
+        let l = json!({"orientation": "portrait", "theme": "light", "clock24": true, "tiles": [{"kind": "clock"}]});
+        let look = look_in(&l);
+        assert_eq!(look, Look { portrait: true, theme: 2, clock24: true });
+        assert_eq!(with_look(l.clone(), look), l);
+        let back = with_look(l, Look { theme: 1, ..Look::default() });
+        assert_eq!((&back["orientation"], &back["theme"]), (&json!("landscape"), &json!("black")));
+        // The tiles stay.
+        assert_eq!(back["tiles"], json!([{"kind": "clock"}]));
+        assert_eq!(look_in(&json!({})), Look::default());
+    }
+
+    #[test]
+    fn a_tiles_settings_change_one_at_a_time() {
+        let e = with_opt(&None, "graph", false.into());
+        assert_eq!(e, Some(json!({"opts": {"graph": false}})));
+        let e = with_opt(&e, "gpu", 1.into());
+        assert_eq!(opt(&e, "graph"), Some(&json!(false)));
+        assert_eq!(opt(&e, "gpu"), Some(&json!(1)));
+        assert_eq!(opt(&e, "net"), None);
+    }
+
+    /// The page reads every setting offered here.
+    #[test]
+    fn the_page_knows_the_settings() {
+        let page = include_str!("../../packages/desk-dashboard/src/dash.html");
+        for id in ["clock", "music", "system", "cpu", "gpu", "ram", "net", "weather", "focus", "files", "a.b"] {
+            for (key, ..) in options(id) {
+                assert!(page.contains(&format!("opt(t, \"{key}\"")), "{id}: {key}");
+            }
+        }
     }
 
     #[test]

@@ -7270,6 +7270,7 @@ impl App {
         if self.widgets.open {
             self.widgets.dirty = true;
         }
+        sysmon::remember_gpus(&self.sysmon.gpus);
         self.hosts.stats(&self.sysmon);
         self.share_builtins();
     }

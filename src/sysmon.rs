@@ -66,6 +66,23 @@ impl Stats {
     }
 }
 
+/// The graphics cards in the readings last shown, by name.
+static GPU_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps the names of the cards being shown, for Settings to list.
+pub fn remember_gpus(gpus: &[Gpu]) {
+    let mut names = GPU_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpus.is_empty() && !names.iter().eq(gpus.iter().map(|g| &g.name)) {
+        *names = gpus.iter().map(|g| g.name.clone()).collect();
+    }
+}
+
+/// The graphics cards last shown, in the order the readings have them (none
+/// before the first reading).
+pub fn gpu_names() -> Vec<String> {
+    GPU_NAMES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 #[derive(Clone, Default)]
 pub struct History {
     pub cpu: VecDeque<f32>,

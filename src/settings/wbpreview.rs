@@ -265,6 +265,32 @@ pub(super) fn draw(p: &Painter, f: &Fonts, id: &str, glyph: Option<u32>, r: Rect
     p.unclip();
 }
 
+/// The widgets that are a graph wherever they're put.
+pub(super) fn has_graph(id: &str) -> bool {
+    matches!(id, "system" | "cpu" | "ram" | "gpu" | "net")
+}
+
+/// A placed widget's graph on the picture of the PC, in `r`: the lines it
+/// has there, one under the other when there's height for them. Nothing for
+/// widgets that aren't graphs.
+pub(super) fn graph(p: &Painter, id: &str, r: Rect, a: f32, accent: Color) {
+    let lines: &[(u32, Color)] = match id {
+        "system" => &[(3, accent), (11, Color(0.38, 0.80, 0.55, 1.0)), (7, Color(0.62, 0.48, 0.95, 1.0))],
+        "cpu" => &[(5, accent)],
+        "ram" => &[(9, accent)],
+        "gpu" => &[(13, accent)],
+        "net" => &[(21, accent), (4, Color(0.55, 0.57, 0.62, 1.0))],
+        _ => return,
+    };
+    let (x, y, w, h) = r;
+    // The network's two share one graph; PC stats' get one each, as many as fit.
+    let rows = if id == "system" { ((h / 8.0).floor() as usize).clamp(1, lines.len()) } else { 1 };
+    let rh = h / rows as f32;
+    for (k, &(seed, c)) in lines.iter().enumerate().take(if id == "net" { 2 } else { rows }) {
+        spark(p, (x, y + (k % rows) as f32 * rh + 1.0, w, rh - 2.0), seed, c.alpha(a));
+    }
+}
+
 /// A level: a track `w` wide at `y`, filled to `frac`.
 fn meter(p: &Painter, x: f32, y: f32, w: f32, frac: f32, track: Color, fill: Color) {
     p.rrect(x, y, w, 4.0, 2.0, track);
