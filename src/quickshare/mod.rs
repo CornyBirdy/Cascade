@@ -264,7 +264,15 @@ fn receive(stream: TcpStream) -> io::Result<()> {
     crate::config::log(&format!("quickshare: {who} offers {}", summary(&offer)));
     let mut names: Vec<String> = offer.files.iter().map(|f| f.name.clone()).collect();
     names.extend(offer.texts.iter().map(|t| t.title.clone()));
-    let card = card::show(card::View::Ask { device: who.clone(), summary: summary(&offer), names, pin });
+    let total = offer.total().max(1);
+    let title = format!("Receiving from {who}");
+    // Nothing to ask: straight to how far it is.
+    let in_notch = crate::bgtasks::can_show();
+    let card = if setup.auto_accept {
+        card::show(card::View::Progress { title: title.clone(), done: 0, total }, in_notch)
+    } else {
+        card::show(card::View::Ask { device: who.clone(), summary: summary(&offer), names, pin }, false)
+    };
     // Waiting for an answer: keep-alives answered meanwhile (two minutes at most).
     let accepted = if setup.auto_accept {
         true
@@ -285,15 +293,22 @@ fn receive(stream: TcpStream) -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(100));
         }
     };
-    c.answer(accepted)?;
+    if let Err(e) = c.answer(accepted) {
+        card.set(card::View::Failed { title: "Not received".into(), detail: format!("The connection to {who} was lost.") });
+        return Err(e);
+    }
     if !accepted {
         return Ok(());
     }
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let dir = folder(&setup.folder);
-    let total = offer.total().max(1);
-    let title = format!("Receiving from {who}");
     card.set(card::View::Progress { title: title.clone(), done: 0, total });
+    // How far it is goes in the open notch, not in the way.
+    let row = in_notch.then(|| {
+        card.tuck();
+        let (now, stop) = (card.clone(), card.clone());
+        crate::bgtasks::follow(0xE72D, None, move || now.progress(), Some(Box::new(move || stop.cancel())))
+    });
     // The files, opened as they're offered.
     struct Incoming {
         id: i64,
@@ -379,6 +394,7 @@ fn receive(stream: TcpStream) -> io::Result<()> {
             card.set(card::View::Progress { title: title.clone(), done: got, total });
         }
     })();
+    drop(row);
     match result {
         Ok(()) => {
             let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();

@@ -9,6 +9,11 @@ Settings > Cascade > What's new shows the latest.
 **Changed**
 - **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
   - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
+  - **Zipping and extracting** from the right-click menu, with an × to cancel. Cascade only falls back to Windows' progress box when the notch is turned off.
+  - **Quick Share**: once you accept, the card gets out of the way and the open notch shows how far it is. The card comes back when the files have arrived (or didn't). Sending has a row as well as its window, so you can minimise it.
+  - **Steam downloads** (Steam package 1.1.0): how far each one is and how fast. Click it for Steam's own downloads page. It's read from Steam's files on this PC, so nothing goes online; **Downloads in the notch** in the package's settings turns it off.
+  - **3D prints** (Desk dashboard package 1.4.0): what your Bambu Lab printer is printing, how far it is and the time left. It needs the printer set up in the package's settings, and then keeps one quiet connection to it on your own network, even with the dashboard closed. **Prints in the notch** turns it off.
+- **Packages can put their own jobs there** (untested on Windows): a package can show a long job in the open notch with how far it is, and a stop button if it has one. See "Jobs in the notch" in `docs/packages.md`; cascade-kit has `kit::job`, and `cascade-pkg dev` shows and checks them.
 
 ## 2026-12-28
 
@@ -43,7 +48,6 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-26
 
 **Added**
-- **Progress while zipping** (untested on Windows): **Compress to ZIP file** and **Extract all...** now put up Windows' progress box, with the time left and **Cancel**, when they take more than a moment. It shows on the taskbar under Files.
 - **Pictures in the widget bank** (untested on Windows): each widget in **Settings > Personalisation > Widgets** now shows a small picture of what it looks like (music with its cover and buttons, the weather, PC stats graphs, the clock, the calendar and so on). Taskbar widgets show as their pill on a bit of taskbar.
 
 **Changed**

@@ -5,8 +5,9 @@
 //!
 //! The printer sends `device/<serial>/report` messages, each only what
 //! changed, so they're merged into one picture of it; a `pushall` asks for
-//! everything at the start. It's only connected while a printer tile is on
-//! the dashboard and the dashboard is on show.
+//! everything at the start. It's connected while a printer tile is on show,
+//! and in between if prints go in Cascade's notch (`job_of`): one quiet
+//! connection on the network at home.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -43,7 +44,8 @@ impl Printer {
 pub enum Want {
     /// The printer to use (None: not set up).
     Printer(Option<Printer>),
-    /// Whether anyone can see a printer tile now.
+    /// Whether anyone wants to know: a printer tile's on show, or prints go
+    /// in the notch.
     Shown(bool),
 }
 
@@ -173,6 +175,36 @@ pub fn summary(known: &Value) -> Value {
     })
 }
 
+/// A print under way as a row in Cascade's open notch, from `summary`.
+pub fn job_of(s: &Value) -> Option<kit::Job> {
+    if s["online"] != true {
+        return None;
+    }
+    let verb = match s["state"].as_str()? {
+        "RUNNING" => "Printing",
+        "PAUSE" => "Paused:",
+        "PREPARE" | "SLICING" => "Getting ready to print",
+        _ => return None,
+    };
+    let name = s["name"].as_str().unwrap_or("").trim();
+    let name = name.trim_end_matches(".3mf").trim_end_matches(".gcode");
+    let mut j = kit::Job::new(format!("{verb} {}", if name.is_empty() { "a model" } else { name }));
+    let percent = s["percent"].as_f64().filter(|_| s["state"] != "PREPARE" && s["state"] != "SLICING");
+    let mut note = Vec::new();
+    if let Some(p) = percent {
+        j = j.progress(p as f32 / 100.0);
+        note.push(format!("{p:.0}%"));
+    }
+    if let Some(m) = s["left"].as_f64().filter(|&m| m >= 1.0 && percent.is_some()) {
+        note.push(match (m as u64 / 60, m as u64 % 60) {
+            (0, m) => format!("{m} min left"),
+            (h, 0) => format!("{h} h left"),
+            (h, m) => format!("{h} h {m} min left"),
+        });
+    }
+    Some(j.note(note.join(" \u{b7} ")))
+}
+
 fn offline(problem: &str) -> Value {
     json!({"online": false, "problem": problem})
 }
@@ -270,6 +302,8 @@ fn session(p: &Printer, port: u16, tell: &dyn Fn(Value), rx: &Receiver<Want>, pe
     let mut dirty = false;
     loop {
         match rx.try_recv() {
+            // Already connected: that's what it asks for.
+            Ok(Want::Shown(true)) => {}
             Ok(w) => {
                 pending.push(w);
                 return End::Told;
@@ -351,6 +385,8 @@ pub fn run(rx: Receiver<Want>, port: u16, tell: impl Fn(Value) + Send + 'static)
         let (mut printer, mut shown) = (None::<Printer>, false);
         let mut pending: Vec<Want> = Vec::new();
         let mut wait = Duration::from_secs(5);
+        // The problem last logged: a printer that's off all day says it once.
+        let mut logged = String::new();
         loop {
             let next = if pending.is_empty() {
                 if printer.is_some() && shown {
@@ -385,7 +421,10 @@ pub fn run(rx: Receiver<Want>, port: u16, tell: impl Fn(Value) + Send + 'static)
             match session(&p, port, &tell, &rx, &mut pending) {
                 End::Told => {}
                 End::Problem(why) => {
-                    kit::log(&format!("printer: {why}"));
+                    if why != logged {
+                        kit::log(&format!("printer: {why}"));
+                        logged.clone_from(&why);
+                    }
                     tell(offline(&why));
                     // Try again soon, then less often; anything told cuts the wait short.
                     if let Ok(w) = rx.recv_timeout(wait) {
@@ -434,6 +473,21 @@ mod tests {
         assert_eq!(s["nozzle"], 219.5);
         assert_eq!(s["name"], "Benchy");
         assert_eq!(s["error"], Value::Null);
+    }
+
+    #[test]
+    fn a_print_as_the_notch_shows_it() {
+        let mut s = json!({"online": true, "state": "RUNNING", "name": "Benchy.gcode.3mf", "percent": 42.0, "left": 72.0});
+        let j = job_of(&s).unwrap();
+        assert_eq!((j.title.as_str(), j.note.as_str()), ("Printing Benchy", "42% \u{b7} 1 h 12 min left"));
+        assert_eq!((j.progress, j.stop), (Some(0.42), false));
+        s["state"] = json!("PREPARE");
+        assert_eq!(job_of(&s).unwrap().progress, None);
+        for over in ["FINISH", "IDLE", "FAILED", ""] {
+            s["state"] = json!(over);
+            assert_eq!(job_of(&s), None);
+        }
+        assert_eq!(job_of(&offline("x")), None);
     }
 
     #[test]

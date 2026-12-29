@@ -77,6 +77,29 @@ struct Job {
     socket: Option<std::net::TcpStream>,
 }
 
+/// Stops a send: Cancel in the window, or its stop in the notch.
+fn cancel(job: &Mutex<Job>) {
+    let mut j = job.lock().unwrap_or_else(|e| e.into_inner());
+    j.cancel = true;
+    // Waiting on their answer: the connection closed under it.
+    if let Some(s) = &j.socket {
+        if matches!(j.state, State::Connecting | State::Pin(_)) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// How far a send is, for the open notch (nothing until they've accepted).
+fn progress(job: &Mutex<Job>) -> Option<crate::bgtasks::State> {
+    let j = job.lock().unwrap_or_else(|e| e.into_inner());
+    let State::Sending { done, total, .. } = &j.state else { return None };
+    Some(crate::bgtasks::State {
+        title: format!("Sending to {}", j.to),
+        note: String::new(),
+        frac: Some(*done as f32 / (*total).max(1) as f32),
+    })
+}
+
 struct Sender {
     files: Vec<PathBuf>,
     found: FoundList,
@@ -114,7 +137,7 @@ impl Sender {
         self.files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
     }
 
-    fn start(&mut self, to: Found) {
+    fn start(&mut self, to: Found, window: HWND) {
         let job = Arc::new(Mutex::new(Job {
             to: to.device.name.clone(),
             state: State::Connecting,
@@ -123,8 +146,16 @@ impl Sender {
         }));
         self.job = Some(job.clone());
         let files = self.files.clone();
+        let (now, stop) = (job.clone(), job.clone());
+        let row = crate::bgtasks::follow(
+            0xE72D,
+            Some(window),
+            move || progress(&now),
+            Some(Box::new(move || cancel(&stop))),
+        );
         std::thread::spawn(move || {
             let result = send(&to, &files, &job);
+            drop(row);
             let mut j = job.lock().unwrap_or_else(|e| e.into_inner());
             j.state = match result {
                 Ok(()) => State::Done,
@@ -357,14 +388,7 @@ impl App for Sender {
             }
             2 => {
                 if let Some(job) = &self.job {
-                    let mut j = job.lock().unwrap_or_else(|e| e.into_inner());
-                    j.cancel = true;
-                    // Waiting on their answer: the connection closed under it.
-                    if let Some(s) = &j.socket {
-                        if matches!(j.state, State::Connecting | State::Pin(_)) {
-                            let _ = s.shutdown(std::net::Shutdown::Both);
-                        }
-                    }
+                    cancel(job);
                 }
             }
             3 => unsafe {
@@ -377,7 +401,7 @@ impl App for Sender {
                 }
                 let found = self.found.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(d) = found.get((n - 100) as usize) {
-                    self.start(d.clone());
+                    self.start(d.clone(), ctx.hwnd);
                 }
             }
             _ => {}

@@ -153,6 +153,9 @@ struct App {
     /// (looked for again when a page opens, at most once a minute).
     printer: Sender<printer::Want>,
     printer_told: (Option<printer::Printer>, bool),
+    printer_tile: bool,
+    /// The print under way, in Cascade's notch.
+    prints: kit::Jobs,
     games: Vec<games::Game>,
     games_at: Option<Instant>,
 }
@@ -222,6 +225,8 @@ impl App {
             sent: String::new(),
             printer: ptx,
             printer_told: (None, false),
+            printer_tile: false,
+            prints: kit::Jobs::default(),
             games: Vec::new(),
             games_at: None,
         };
@@ -311,6 +316,8 @@ impl App {
             }
             Ev::CpuTemp(t) => self.cpu_temp = t,
             Ev::Printer(mut v) => {
+                let print = printer::job_of(&v).filter(|_| self.prints_in_notch());
+                self.prints.show(print.map(|j| ("print".to_string(), j)).into_iter().collect());
                 // The camera's word goes with it.
                 if let Some(o) = v.as_object_mut() {
                     let cam = if !self.hub.camera.ready() {
@@ -351,6 +358,10 @@ impl App {
                 if printer {
                     self.set_printer();
                 }
+                if !self.prints_in_notch() {
+                    self.prints.show(Vec::new());
+                }
+                self.show_printer();
                 if wifi_was != self.wifi() {
                     let wired = self.phone.as_ref().filter(|p| !p.wireless()).map(|p| p.serial.clone());
                     let _ = self.wifi_jobs.send(match (self.wifi(), wired) {
@@ -426,7 +437,7 @@ impl App {
                 self.hub.state.lock().unwrap().cards.insert(id.clone(), card.clone());
                 self.hub.tell("card", &json!({"id": id, "card": card}));
             }
-            Said::Foreground(..) | Said::Quit => {}
+            Said::Foreground(..) | Said::JobStop(_) | Said::JobOpen(_) | Said::Quit => {}
         }
     }
 
@@ -515,6 +526,10 @@ impl App {
         self.show_printer();
     }
 
+    fn prints_in_notch(&self) -> bool {
+        self.toggle("prints", true)
+    }
+
     /// The printer from the options, to its thread and the camera.
     fn set_printer(&mut self) {
         let p = printer::Printer::from(self.opt("printer_ip"), self.opt("printer_serial"), self.opt("printer_code"));
@@ -527,10 +542,15 @@ impl App {
         self.show_printer();
     }
 
-    /// The printer's connected only while a printer tile can be seen.
+    /// The printer's connected while a printer tile can be seen, or all the
+    /// time it's set up if prints go in the notch.
     fn show_printer(&mut self) {
-        let on = self.showing && shown_tiles(&self.layout).iter().any(|t| t["kind"] == "printer");
-        if on != self.printer_told.1 {
+        let tile = self.showing && shown_tiles(&self.layout).iter().any(|t| t["kind"] == "printer");
+        let on = tile || self.prints_in_notch();
+        // (A tile that's just come on show is said again: it cuts a wait
+        // before the next try short.)
+        let new_tile = tile && !std::mem::replace(&mut self.printer_tile, tile);
+        if on != self.printer_told.1 || new_tile {
             self.printer_told.1 = on;
             let _ = self.printer.send(printer::Want::Shown(on));
         }

@@ -194,6 +194,7 @@ kit = { package = "cascade-kit", git = "https://github.com/CornyBirdy/Cascade", 
 | `Service::read`, `click`, `every`, `tick`, `options_changed` | What a card shows, a clicked row, how often to read, cards pushed as things happen, new options |
 | `kit::Card`, `kit::Row` | A card and its rows; `Card::problem(text, setup)`, `Card::from_error(&e, "Service")` |
 | `kit::send`, `kit::popup`, `kit::log`, `kit::say` | Send a card, a notch pop-up, a log line, any line |
+| `kit::job`, `kit::job_end`, `kit::Jobs` | A long job as a row in the open notch, with a stop if it has one (`Service::job_stop`, `job_open`) |
 | `kit::listen()` | Cascade's lines as `Said` values, for packages that don't use `run` |
 | `kit::http` | `get_json`, `post_json`, `request` over Windows' own WinHTTP (HTTPS only) |
 | `kit::seal` | Small secrets encrypted to the Windows account, deleted with the package |

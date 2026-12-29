@@ -6,6 +6,8 @@
 //!   `done`, `recording`, `problem`. A `done` pop-up with a file opens it.
 //! - `log <text>`: a line in cascade.log.
 //! - `card <widget>\t<json>`: what one of its widgets panel cards shows (see `cards`).
+//! - `job <id>\t<json>` / `job-end <id>`: a long job it's doing, as a row in
+//!   the open notch, and that it's over (see `jobs`).
 //!
 //! To the package (its stdin):
 //! - `option <key>\t<value>`: each of its options (see `options`), first
@@ -17,6 +19,8 @@
 //!   runs for what you can't see), and send the cards again when it opens.
 //! - `refresh <widget>`: the card's refresh was clicked.
 //! - `click <widget>\t<action>`: a row with an `action` was clicked.
+//! - `job-stop <id>` / `job-open <id>`: its job's × was pressed, or its row
+//!   clicked.
 //! - `foreground <pid>\t<exe path>`: a window came to the front (only if
 //!   its `host.events` has "foreground").
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
@@ -53,6 +57,9 @@ pub enum Said {
         widget: String,
         card: Box<super::cards::Card>,
     },
+    /// A long job of its own, as it is now or over (see `jobs`), and the run
+    /// it's from.
+    Job(u32, super::jobs::News),
     /// It asked for something of Cascade's (see `share`), allowed by its `host.events`.
     Ask(Ask),
     /// Its process ended (the run's number, see `Run::n`).
@@ -237,6 +244,8 @@ impl Hosts {
                     crate::config::log(&format!("{tag}: {text}"));
                 } else if let Some((widget, card)) = super::cards::parse_line(&line) {
                     post(&tag, Said::Card { widget, card: Box::new(card) });
+                } else if let Some(job) = super::jobs::parse(&line) {
+                    post(&tag, Said::Job(n, job));
                 } else if let Some(s) = parse(&line) {
                     post(&tag, s);
                 } else if let Some(ask) = share::parse(&line).filter(|a| share::allowed(a, &events)) {
@@ -506,6 +515,15 @@ impl Hosts {
                 r.say("refresh");
             }
         }
+    }
+
+    /// Whether package `id` is running, and whether that's its run `n`.
+    pub fn running(&self, id: &str) -> bool {
+        self.running.iter().any(|r| r.id == id)
+    }
+
+    pub fn is_run(&self, id: &str, n: u32) -> bool {
+        self.running.iter().any(|r| r.id == id && r.n == n)
     }
 
     /// A line to package `id`, if it's running (a card's refresh or a row's click).

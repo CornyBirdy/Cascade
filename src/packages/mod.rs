@@ -30,6 +30,7 @@ pub mod catalog;
 pub mod dev;
 pub mod host;
 pub mod install;
+pub mod jobs;
 pub mod options;
 pub mod share;
 

@@ -4028,6 +4028,7 @@ impl App {
         crate::tools::refresh();
         if let_go {
             self.hosts.let_go();
+            self.sweep_package_jobs();
             if crate::packages::role_package("clips").is_some() {
                 self.capture.stop();
             }
@@ -4043,6 +4044,7 @@ impl App {
         self.launcher.set_cards(&self.pkg_cards);
         self.hosts.set_panel(self.widgets.open, widgets::Widgets::package_cards_in(&self.cfg.widgets_panel));
         self.hosts.sync();
+        self.sweep_package_jobs();
     }
 
     /// Linked packages (Developer mode) to start again from their newest
@@ -4057,6 +4059,9 @@ impl App {
             .map(|(_, p)| (p.m.id.clone(), p.m.name.clone()))
             .collect();
         for (id, name) in ids {
+            let before = self.tasks.list().len();
+            self.tasks.package_done(&id, None);
+            self.tasks_changed(before);
             let text = if self.hosts.restart(&id) {
                 format!("{name} reloaded")
             } else {
@@ -4074,6 +4079,13 @@ impl App {
         let (kind, text, file) = match said {
             Said::Ended(n) => {
                 self.hosts.ended(&id, n);
+                self.sweep_package_jobs();
+                return;
+            }
+            Said::Job(n, news) => {
+                if self.hosts.is_run(&id, n) {
+                    self.on_package_job(&id, news);
+                }
                 return;
             }
             Said::Card { widget, card } => {
@@ -4696,13 +4708,23 @@ impl App {
                 crate::winset::quick::pick(key, self.hwnd);
             }
             Hot::Task(i) => {
-                if let Some(t) = self.tasks.list().get(i).filter(|t| t.window != 0) {
-                    dock::focus_window(HWND(t.window as *mut _));
+                if let Some(t) = self.tasks.list().get(i).filter(|t| t.opens()).cloned() {
+                    if let Some((pkg, job)) = t.package.as_ref().filter(|_| t.open) {
+                        self.hosts.tell(pkg, &format!("job-open {job}"));
+                    } else if !t.link.is_empty() {
+                        crate::shell::open(&t.link);
+                    } else {
+                        dock::focus_window(HWND(t.window as *mut _));
+                    }
                     self.expanded = false;
                     self.hovered = None;
                 }
             }
-            Hot::TaskStop(i) => self.tasks.stop(i),
+            Hot::TaskStop(i) => {
+                if let Some((pkg, job)) = self.tasks.stop(i) {
+                    self.hosts.tell(&pkg, &format!("job-stop {job}"));
+                }
+            }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
             // The Wi-Fi and Bluetooth lists' own (taken by `net_click`).
             Hot::WifiMore
@@ -8379,7 +8401,7 @@ impl App {
             if t.can_stop && !t.stopping {
                 out.push((Hot::TaskStop(i), tw - 18.0 - TASK_STOP, y, TASK_STOP + 4.0, TASK_ROW));
             }
-            if t.window != 0 {
+            if t.opens() {
                 out.push((Hot::Task(i), 14.0, y, tw - 28.0, TASK_ROW));
             }
         }
@@ -8891,6 +8913,37 @@ impl App {
     fn on_task(&mut self, line: &str) -> usize {
         let before = self.tasks.list().len();
         let answer = self.tasks.hear(line);
+        self.tasks_changed(before);
+        answer
+    }
+
+    /// A package's job (see `packages::jobs`), as it is now or over.
+    fn on_package_job(&mut self, id: &str, news: crate::packages::jobs::News) {
+        use crate::packages::jobs::News;
+        let before = self.tasks.list().len();
+        match news {
+            News::Now(job, j) => {
+                let glyph = match crate::packages::get(id) {
+                    Some(p) if j.icon.is_empty() => p.glyph(),
+                    _ => crate::packages::glyph(&j.icon),
+                };
+                self.tasks.package_job(id, &job, j, glyph);
+            }
+            News::End(job) => self.tasks.package_done(id, Some(&job)),
+        }
+        self.tasks_changed(before);
+    }
+
+    /// Jobs of packages that stopped running go with them.
+    fn sweep_package_jobs(&mut self) {
+        let before = self.tasks.list().len();
+        self.tasks.keep_packages(|p| self.hosts.running(p));
+        self.tasks_changed(before);
+    }
+
+    /// The background jobs changed (there were `before` of them): the open
+    /// notch shows it.
+    fn tasks_changed(&mut self, before: usize) {
         if self.view == View::Expanded {
             if self.tasks.list().len() != before {
                 self.hovered = None;
@@ -8898,7 +8951,6 @@ impl App {
             }
             self.dirty = true;
         }
-        answer
     }
 
     /// The background jobs (see `bgtasks`), over the tab bar on every tab:

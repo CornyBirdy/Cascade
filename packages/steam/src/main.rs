@@ -6,7 +6,8 @@
 //! `appmanifest_<id>.acf`), so that card never goes online. Friends and
 //! recent games need a Web API key the user makes; the wishlist and its
 //! prices are public and need none. Like every package, it only goes online
-//! while the panel is open (see `kit::run`).
+//! while the panel is open (see `kit::run`). A download under way is also a
+//! row in the open notch.
 
 #![windows_subsystem = "windows"]
 
@@ -16,7 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use kit::{fmt, http, Card, Ctx, Row, Service};
+use kit::{fmt, http, Card, Ctx, Job, Jobs, Row, Service};
 use serde_json::{json, Value};
 
 const API: &str = "https://api.steampowered.com";
@@ -317,6 +318,37 @@ fn downloads_card(list: &[Download], speed: &HashMap<u64, f64>) -> Card {
     }
 }
 
+/// A download as a row in the open notch.
+fn job_of(d: &Download, speed: Option<f64>) -> Job {
+    let j = Job::new(format!("Downloading {}", d.name)).icon("E896").opens();
+    if d.total == 0 {
+        return j.note("Starting");
+    }
+    let share = d.done as f64 / d.total as f64;
+    let rate = speed.filter(|&s| s >= 1000.0).map(|s| format!(" \u{b7} {}/s", bytes(s as u64))).unwrap_or_default();
+    j.progress(share as f32).note(format!("{:.0}%{rate}", (share * 100.0).floor()))
+}
+
+/// A download whose bytes haven't moved for this long isn't shown in the
+/// notch: Steam leaves its files saying so when it's closed, or waits its turn.
+const STALLED: Duration = Duration::from_secs(180);
+
+/// What Steam has part of on this PC (each library's `downloading` folder):
+/// quick to read, so a new download is noticed soon after it starts.
+fn parts(libs: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    let mut out: Vec<_> = libs
+        .iter()
+        .filter_map(|l| std::fs::read_dir(l.join("downloading")).ok())
+        .flat_map(|d| d.flatten().map(|e| e.file_name()))
+        .collect();
+    out.sort();
+    out
+}
+
+fn steam_running() -> bool {
+    reg::number(reg::USER, "Software\\Valve\\Steam\\ActiveProcess", "pid").is_some_and(|p| p != 0)
+}
+
 /// A store item's price on sale: (now, before, percent off), or None when
 /// it isn't on sale.
 fn sale_of(item: &Value, cur: &str) -> Option<(String, String, u64)> {
@@ -400,6 +432,12 @@ struct Steam {
     dl_at: Option<Instant>,
     speed: HashMap<u64, f64>,
     dl_card: Option<Card>,
+    /// The downloads in the notch, when each one's bytes last moved, and
+    /// what Steam had part of when that was last looked at.
+    jobs: Jobs,
+    moved: HashMap<u64, Instant>,
+    parts: Vec<std::ffi::OsString>,
+    parts_at: Option<Instant>,
 }
 
 fn call(path: &str) -> Result<Value, http::Error> {
@@ -609,9 +647,16 @@ impl Steam {
                 }
             }
         }
+        self.moved.retain(|id, _| now.iter().any(|d| d.appid == *id && d.state == State::Downloading));
+        for d in now.iter().filter(|d| d.state == State::Downloading) {
+            if !self.moved.contains_key(&d.appid) || !self.dl.contains(d) {
+                self.moved.insert(d.appid, Instant::now());
+            }
+        }
         self.dl = now;
         self.dl_at = Some(Instant::now());
         self.speed = speed;
+        self.show_jobs(ctx);
         let card = downloads_card(&self.dl, &self.speed);
         if self.dl_card.as_ref() == Some(&card) {
             return None;
@@ -621,12 +666,37 @@ impl Steam {
     }
 }
 
+impl Steam {
+    /// The downloads under way, in the notch (none when that's off).
+    fn show_jobs(&mut self, ctx: &Ctx) {
+        let on = ctx.opt("notch") != "false" && steam_running();
+        let live = |d: &&Download| self.moved.get(&d.appid).is_some_and(|t| t.elapsed() < STALLED);
+        let now = self.dl.iter().filter(|_| on).filter(live);
+        let now = now.map(|d| (d.appid.to_string(), job_of(d, self.speed.get(&d.appid).copied()))).collect();
+        self.jobs.show(now);
+    }
+
+    /// Steam has part of something new (looked at every 10 seconds).
+    fn new_parts(&mut self) -> bool {
+        if self.parts_at.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return false;
+        }
+        self.parts_at = Some(Instant::now());
+        self.find_steam();
+        let now = parts(&self.libs);
+        let new = now.iter().any(|p| !self.parts.contains(p));
+        self.parts = now;
+        new
+    }
+}
+
 impl Service for Steam {
     fn every(&self) -> u64 {
         60
     }
 
-    fn options_changed(&mut self, _ctx: &Ctx) {
+    fn options_changed(&mut self, ctx: &Ctx) {
+        self.show_jobs(ctx);
         self.account = None;
         self.friends = None;
         self.players = None;
@@ -654,16 +724,27 @@ impl Service for Steam {
         false
     }
 
+    fn job_open(&mut self, _id: &str, _ctx: &Ctx) {
+        shell::open("steam://open/downloads");
+    }
+
     fn tick(&mut self, ctx: &Ctx) -> Vec<(String, Card)> {
-        // Every 3 s while the card is open; every 15 s for the pop-up, and
-        // only while something's downloading (or once a minute to notice).
+        // Every 3 s while the card is open; every 5 s for the notch's row and
+        // 15 s for the pop-up, and only while something's downloading (or
+        // once a minute, or when Steam starts on something, to notice).
         let shown = ctx.open && ctx.on("downloads");
-        let watching = ctx.opt("popups") != "false";
-        let every = match (shown, watching, self.dl.iter().any(|d| d.state == State::Downloading)) {
-            (true, _, _) => 3,
-            (false, true, true) => 15,
-            (false, true, false) => 60,
-            (false, false, _) => return Vec::new(),
+        let notch = ctx.opt("notch") != "false";
+        if !shown && !notch && ctx.opt("popups") == "false" {
+            return Vec::new();
+        }
+        let busy = self.dl.iter().any(|d| d.state == State::Downloading);
+        let moving = self.moved.values().any(|t| t.elapsed() < STALLED);
+        let every = match (shown, busy) {
+            (true, _) => 3,
+            (false, true) if notch && moving => 5,
+            (false, true) => 15,
+            (false, false) if notch && self.new_parts() => 0,
+            (false, false) => 60,
         };
         if self.dl_at.is_some_and(|t| t.elapsed() < Duration::from_secs(every)) {
             return Vec::new();
@@ -802,6 +883,17 @@ mod tests {
         assert_eq!(download_of(&installed), None);
         assert_eq!(download_of(&ACF.replace("1026", "6")).unwrap().state, State::Waiting);
         assert_eq!(download_of(&ACF.replace("1026", "1542")).unwrap().state, State::Paused);
+    }
+
+    #[test]
+    fn a_download_as_the_notch_shows_it() {
+        let mut d = download_of(ACF).unwrap();
+        let j = job_of(&d, Some(35_400_000.0));
+        assert_eq!((j.title.as_str(), j.note.as_str()), ("Downloading Baldur's Gate 3", "25% \u{b7} 35 MB/s"));
+        assert_eq!((j.progress, j.open, j.stop), (Some(0.25), true, false));
+        assert_eq!(job_of(&d, Some(0.0)).note, "25%");
+        d.total = 0;
+        assert_eq!((job_of(&d, None).note.as_str(), job_of(&d, None).progress), ("Starting", None));
     }
 
     #[test]

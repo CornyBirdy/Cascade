@@ -2,13 +2,16 @@
 //! as Windows 11's Explorer has them. Windows 11 draws those two from its
 //! own new-style menu, which a shell menu read the classic way never holds,
 //! so Cascade adds them and does the work with the `tar.exe` Windows ships
-//! (it writes and reads zips). Runs on a thread of its own, tar hidden, with
-//! Windows' progress box up once it takes more than a moment.
+//! (it writes and reads zips). Runs on a thread of its own, tar hidden, and
+//! once it takes more than a moment it's a background job in the open notch
+//! (see `bgtasks`), or Windows' progress box when there's no notch.
 
 use std::ffi::OsStr;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID, HSTRING};
@@ -123,33 +126,53 @@ fn bytes_read(child: &Child) -> u64 {
     }
 }
 
-/// Runs tar over `total` bytes of input, with the progress box and its Cancel.
+/// Runs tar over `total` bytes of input, with how far it is in the open notch
+/// and its stop (or, with no notch to show it, Windows' box and its Cancel).
 fn run(args: &[&OsStr], total: u64, title: &str, what: &str, to: &str) -> Outcome {
     let Ok(mut child) = crate::tools::jobs::quiet(&tar()).args(args).spawn() else { return Outcome::Failed };
     let started = Instant::now();
+    let total = total.max(1);
+    let read = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let row = crate::bgtasks::can_show().then(|| {
+        let (read, stop, title) = (read.clone(), stop.clone(), what.to_string());
+        crate::bgtasks::follow(
+            0xE8B7,
+            None,
+            move || {
+                let frac = read.load(Ordering::Relaxed) as f32 / total as f32;
+                Some(crate::bgtasks::State { title: title.clone(), note: String::new(), frac: Some(frac) })
+            },
+            Some(Box::new(move || stop.store(true, Ordering::Relaxed))),
+        )
+    });
     let mut shown: Option<Progress> = None;
     let mut tagged = false;
-    let total = total.max(1);
     loop {
         match child.try_wait() {
             Ok(Some(s)) if s.success() => return Outcome::Done,
             Ok(Some(_)) | Err(_) => return Outcome::Failed,
             Ok(None) => {}
         }
-        if shown.is_none() && started.elapsed() >= SHOW_AFTER {
+        // Never full before tar is done: it still has the last of it to write.
+        let done = bytes_read(&child).min(total - total / 100);
+        read.store(done, Ordering::Relaxed);
+        if row.is_none() && shown.is_none() && started.elapsed() >= SHOW_AFTER {
             shown = Progress::show(title, what, to);
         }
         if let Some(p) = &shown {
             tagged = tagged || p.tag();
             unsafe {
-                // Never full before tar is done: it still has the last of it to write.
-                let _ = p.0.SetProgress64(bytes_read(&child).min(total - total / 100), total);
+                let _ = p.0.SetProgress64(done, total);
                 if p.0.HasUserCancelled().as_bool() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Outcome::Cancelled;
+                    stop.store(true, Ordering::Relaxed);
                 }
             }
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Outcome::Cancelled;
         }
         std::thread::sleep(Duration::from_millis(50));
     }

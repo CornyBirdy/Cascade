@@ -22,6 +22,8 @@ Commands (what Cascade would do):
   widgets <a>,<b>            which of its widgets are on the panel (empty: none)
   refresh [<widget>]         a card's refresh button
   click <widget> <action>    a row with that action was clicked
+  stop [<job>]               the × on its job in the notch
+  job [<job>]                its job's row was clicked
   option <key> <value>       sets an option (kept in .cascade-dev.json)
   fg <exe path>              a window of that program came to the front
   say <line>                 sends a line as it is
@@ -64,6 +66,8 @@ struct Host {
     placed: Vec<String>,
     open: bool,
     cards: HashMap<String, Value>,
+    /// Its jobs in the notch, by id.
+    jobs: BTreeMap<String, Value>,
     /// Warnings already shown, so a card sent every few seconds says each once.
     warned: HashSet<String>,
     run: Option<Running>,
@@ -106,6 +110,7 @@ pub fn run(dir: &Path, release: bool, build: bool) -> Result<(), String> {
         placed,
         open: true,
         cards: HashMap::new(),
+        jobs: BTreeMap::new(),
         warned: HashSet::new(),
         run: None,
         starts: 0,
@@ -195,6 +200,7 @@ impl Host {
 
     fn stop(&mut self) {
         let Some(mut r) = self.run.take() else { return };
+        self.jobs.clear();
         r.say("quit");
         drop(r.input);
         let t = Instant::now();
@@ -272,6 +278,18 @@ impl Host {
                 Some((w, a)) => self.say(&format!("click {w}\t{a}")),
                 None => println!("click <widget> <action>"),
             },
+            "stop" | "job" => {
+                // As its × or its row in the notch.
+                let id = if rest.is_empty() { self.jobs.keys().next().cloned().unwrap_or_default() } else { rest.to_string() };
+                let can = |k: &str| self.jobs.get(&id).and_then(|j| j.get(k)).and_then(Value::as_bool) == Some(true);
+                match (self.jobs.contains_key(&id), cmd) {
+                    (false, _) => println!("There's no job \"{id}\" in the notch."),
+                    (_, "stop") if can("stop") => self.say(&format!("job-stop {id}")),
+                    (_, "stop") => println!("Job {id} has no stop (\"stop\": true)."),
+                    _ if can("open") => self.say(&format!("job-open {id}")),
+                    _ => println!("A click on job {id} isn't for the package (\"open\": true)."),
+                }
+            }
             "option" => {
                 let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
                 if !self.p.m.options.iter().any(|o| o.key == k) {
@@ -336,6 +354,29 @@ impl Host {
             }
             let file = if file.is_empty() { String::new() } else { format!("  (opens {file})") };
             println!("\x1b[36m[notch pop-up, {kind}] {text}{file}\x1b[0m");
+        } else if let Some(id) = line.strip_prefix("job-end ") {
+            let id = id.trim();
+            if self.jobs.remove(id).is_none() {
+                self.warn_once(format!("job-end {id}: there's no such job in the notch"));
+            } else {
+                println!("\x1b[36m[notch job over, {id}]\x1b[0m");
+            }
+        } else if let Some(rest) = line.strip_prefix("job ") {
+            let Some((id, json)) = rest.split_once('\t') else {
+                self.warn_once("a job line needs a tab between its id and the JSON".into());
+                return;
+            };
+            let id = id.trim().to_string();
+            match serde_json::from_str::<Value>(json) {
+                Ok(job) => {
+                    for problem in job_problems(&id, &job) {
+                        self.warn_once(problem);
+                    }
+                    println!("\x1b[36m[notch job, {id}] {}\x1b[0m", job_text(&job));
+                    self.jobs.insert(id, job);
+                }
+                Err(e) => self.warn_once(format!("job {id}: its JSON doesn't read ({e}), so Cascade drops it")),
+            }
         } else if let Some(rest) = line.strip_prefix("card ") {
             let Some((w, json)) = rest.split_once('\t') else {
                 self.warn_once("a card line needs a tab between the widget id and the JSON".into());
@@ -433,6 +474,54 @@ impl Host {
         }
         println!("└─");
     }
+}
+
+/// A job's row, as text.
+fn job_text(job: &Value) -> String {
+    let s = |k: &str| job.get(k).and_then(Value::as_str).unwrap_or("");
+    let percent = job.get("progress").and_then(Value::as_f64).map(|p| format!("{:.0}%", (p.clamp(0.0, 1.0) * 100.0).floor()));
+    let note = if s("note").is_empty() { percent.unwrap_or_default() } else { s("note").to_string() };
+    let stop = if job.get("stop").and_then(Value::as_bool) == Some(true) { "  [×]" } else { "" };
+    format!("{}  {note}{stop}", s("title")).trim_end().to_string()
+}
+
+/// What Cascade would ignore or change in a job.
+pub fn job_problems(id: &str, job: &Value) -> Vec<String> {
+    const FIELDS: &[&str] = &["title", "note", "progress", "icon", "stop", "url", "open"];
+    let mut out = Vec::new();
+    let Some(obj) = job.as_object() else {
+        return vec![format!("job {id}: a job is a JSON object")];
+    };
+    if id.is_empty() || id.len() > 64 {
+        out.push("a job's id is 1 to 64 characters, or Cascade drops it".into());
+    }
+    for k in obj.keys().filter(|k| !FIELDS.contains(&k.as_str())) {
+        out.push(format!("job {id}: Cascade doesn't know \"{k}\" and ignores it"));
+    }
+    let text = |k: &str| obj.get(k).and_then(Value::as_str).unwrap_or("");
+    if text("title").trim().is_empty() {
+        out.push(format!("job {id}: it needs a title, or Cascade drops it"));
+    }
+    if text("note").chars().count() > 40 {
+        out.push(format!("job {id}: the note is cut to 40 characters"));
+    }
+    for k in ["stop", "open"] {
+        if obj.get(k).is_some_and(|v| !v.is_boolean()) {
+            out.push(format!("job {id}: \"{k}\" is true or false, or Cascade drops the job"));
+        }
+    }
+    match obj.get("progress") {
+        None | Some(Value::Null) => {}
+        Some(p) => match p.as_f64() {
+            Some(p) if (0.0..=1.0).contains(&p) => {}
+            Some(_) => out.push(format!("job {id}: progress goes from 0 to 1 (0.42, not 42)")),
+            None => out.push(format!("job {id}: progress is a number, or Cascade drops the job")),
+        },
+    }
+    if !text("url").is_empty() && !text("url").starts_with("https://") {
+        out.push(format!("job {id}: url isn't https://, so it doesn't open"));
+    }
+    out
 }
 
 /// What Cascade would quietly drop or show differently in a card.
@@ -568,6 +657,19 @@ mod tests {
         .unwrap();
         let all = card_problems(&p, "other", &bad).join("\n");
         for bit in ["no widget \"other\"", "\"titel\"", "tone is", "spark", "file:///", "\"colour\"", "icon"] {
+            assert!(all.contains(bit), "missing {bit} in {all}");
+        }
+    }
+
+    #[test]
+    fn finds_job_problems() {
+        let good: Value = serde_json::from_str(r#"{"title":"Backing up","progress":0.427,"stop":true}"#).unwrap();
+        assert!(job_problems("a", &good).is_empty());
+        assert_eq!(job_text(&good), "Backing up  42%  [×]");
+        let bad: Value =
+            serde_json::from_str(r#"{"titel":"T","progress":42,"stop":"yes","url":"http://x.y"}"#).unwrap();
+        let all = job_problems("a", &bad).join("\n");
+        for bit in ["\"titel\"", "needs a title", "0.42, not 42", "\"stop\"", "https://"] {
             assert!(all.contains(bit), "missing {bit} in {all}");
         }
     }

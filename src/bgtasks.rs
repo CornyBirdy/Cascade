@@ -7,6 +7,10 @@
 //! (WM_COPYDATA), whose answer says if its Stop was pressed. The main
 //! window's side is `Tasks`. A job that ends says so; one whose process went
 //! away is noticed by its silence.
+//!
+//! A package's jobs (`packages::jobs`) are rows too. Cascade reads its
+//! package's lines itself and knows when it ends, so those stay until the
+//! package takes them away or stops running, however quiet it is.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -27,6 +31,8 @@ const GRACE: Duration = Duration::from_millis(700);
 const EVERY: Duration = Duration::from_millis(500);
 /// A job not heard from for this long is gone.
 const SILENT: Duration = Duration::from_secs(5);
+/// The most jobs one package shows at a time.
+const PER_PACKAGE: usize = 8;
 
 /// How a job is going.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -78,6 +84,12 @@ pub fn follow(
         }
     });
     Guard { _end: end }
+}
+
+/// Whether there's a notch to show jobs in: a job that must be seen
+/// somewhere (it has a stop, say) shows it its own way when there isn't.
+pub fn can_show() -> bool {
+    crate::helper::main_window().is_some() && crate::config::Config::load().notch
 }
 
 /// Sends `line` to Cascade's main window: its answer, or 0 if it isn't there
@@ -132,7 +144,14 @@ pub struct Task {
     /// Its Stop was pressed.
     pub stopping: bool,
     pub state: State,
-    heard: Instant,
+    /// The package it's from (its id) and what the package calls it.
+    pub package: Option<(String, String)>,
+    /// What a click does, for a package's job: opens a link (or ""), or
+    /// goes to the package.
+    pub link: String,
+    pub open: bool,
+    /// None: it doesn't go by silence (a package's).
+    heard: Option<Instant>,
 }
 
 /// The jobs running now, oldest first.
@@ -169,32 +188,84 @@ impl Tasks {
         let frac = it.next()?.parse().ok();
         let note = it.next()?.to_string();
         let state = State { title: it.next()?.to_string(), note, frac };
-        let heard = Instant::now();
+        let heard = Some(Instant::now());
         if let Some(t) = self.list.iter_mut().find(|t| t.key == key) {
             t.state = state;
             t.heard = heard;
             return Some(if t.stopping { STOP } else { HEARD });
         }
-        self.list.push(Task { key: key.to_string(), glyph, window, can_stop, stopping: false, state, heard });
+        self.list.push(Task {
+            key: key.to_string(),
+            glyph,
+            window,
+            can_stop,
+            stopping: false,
+            state,
+            package: None,
+            link: String::new(),
+            open: false,
+            heard,
+        });
         Some(HEARD)
     }
 
-    /// Asks the `i`th job to stop (it hears of it with its next news).
-    pub fn stop(&mut self, i: usize) {
-        if let Some(t) = self.list.get_mut(i).filter(|t| t.can_stop) {
-            t.stopping = true;
+    /// A package's job, new or as it is now.
+    pub fn package_job(&mut self, package: &str, id: &str, job: crate::packages::jobs::Job, glyph: u32) {
+        let state = State { title: job.title, note: job.note, frac: job.progress };
+        let theirs = |t: &&mut Task| t.package.as_ref().is_some_and(|(p, i)| p == package && i == id);
+        if let Some(t) = self.list.iter_mut().find(theirs) {
+            (t.state, t.glyph, t.can_stop, t.link, t.open) = (state, glyph, job.stop, job.url, job.open);
+            return;
         }
+        if self.list.iter().filter(|t| t.package.as_ref().is_some_and(|(p, _)| p == package)).count() >= PER_PACKAGE {
+            return;
+        }
+        self.list.push(Task {
+            key: String::new(),
+            glyph,
+            window: 0,
+            can_stop: job.stop,
+            stopping: false,
+            state,
+            package: Some((package.to_string(), id.to_string())),
+            link: job.url,
+            open: job.open,
+            heard: None,
+        });
+    }
+
+    /// A package's job is over (or, with no `id`, all of its jobs: it isn't running).
+    pub fn package_done(&mut self, package: &str, id: Option<&str>) {
+        self.list.retain(|t| !t.package.as_ref().is_some_and(|(p, i)| p == package && id.is_none_or(|id| id == i)));
+    }
+
+    /// Lets go of the jobs of packages that aren't running (`running` says).
+    pub fn keep_packages(&mut self, running: impl Fn(&str) -> bool) {
+        self.list.retain(|t| t.package.as_ref().is_none_or(|(p, _)| running(p)));
+    }
+
+    /// Asks the `i`th job to stop: it hears of it with its next news, unless
+    /// it's a package's, which is returned to be told (its id and the job's).
+    pub fn stop(&mut self, i: usize) -> Option<(String, String)> {
+        let t = self.list.get_mut(i).filter(|t| t.can_stop && !t.stopping)?;
+        t.stopping = true;
+        t.package.clone()
     }
 
     /// Lets go of jobs whose process went away. True if there were any.
     pub fn sweep(&mut self) -> bool {
         let before = self.list.len();
-        self.list.retain(|t| t.heard.elapsed() < SILENT);
+        self.list.retain(|t| t.heard.is_none_or(|h| h.elapsed() < SILENT));
         self.list.len() != before
     }
 }
 
 impl Task {
+    /// Whether a click on it does something.
+    pub fn opens(&self) -> bool {
+        self.window != 0 || self.open || !self.link.is_empty()
+    }
+
     /// What it says at the right of its row.
     pub fn note(&self) -> String {
         if self.stopping {
@@ -250,12 +321,39 @@ mod tests {
     }
 
     #[test]
+    fn package_jobs_stay_until_told() {
+        use crate::packages::jobs::Job;
+        let job = |title: &str, p| Job { title: title.into(), progress: p, stop: true, ..Default::default() };
+        let mut t = Tasks::default();
+        t.package_job("steam", "620", job("Downloading Portal 2", Some(0.1)), 1);
+        t.package_job("steam", "440", job("Downloading Team Fortress 2", None), 1);
+        t.package_job("backup", "620", job("Backing up", Some(0.5)), 2);
+        t.package_job("steam", "620", job("Downloading Portal 2", Some(0.2)), 1);
+        assert_eq!(t.list().len(), 3);
+        assert_eq!(t.list()[0].state.frac, Some(0.2));
+        assert!(!t.sweep());
+        // Its stop is for the package to hear, once.
+        assert_eq!(t.stop(0), Some(("steam".into(), "620".into())));
+        assert_eq!(t.stop(0), None);
+        t.package_done("steam", Some("620"));
+        assert_eq!(t.list().len(), 2);
+        t.package_done("steam", None);
+        assert_eq!(t.list().len(), 1);
+        t.keep_packages(|p| p != "backup");
+        assert!(t.list().is_empty());
+        for i in 0..20 {
+            t.package_job("steam", &i.to_string(), job("x", None), 1);
+        }
+        assert_eq!(t.list().len(), PER_PACKAGE);
+    }
+
+    #[test]
     fn a_silent_job_is_let_go() {
         let mut t = Tasks::default();
         t.hear(&say_line("a", 0, 0, false, &state("A", "", None)));
         assert!(!t.sweep());
         if let Some(old) = Instant::now().checked_sub(SILENT * 2) {
-            t.list[0].heard = old;
+            t.list[0].heard = Some(old);
             assert!(t.sweep());
             assert!(t.list().is_empty());
         }

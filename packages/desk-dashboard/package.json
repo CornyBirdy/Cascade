@@ -1,7 +1,7 @@
 {
   "id": "desk-dashboard",
   "name": "Desk dashboard",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "publisher": "Cascade",
   "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, a Bambu Lab printer with its camera, a button deck, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB or Wi-Fi with adb: no app on the phone, no root.",
   "icon": "E8EA",
@@ -88,6 +88,13 @@
       "label": "3D printer's access code",
       "description": "The LAN access code, under Settings > Network (WLAN) on the printer's screen. For the camera, also turn on LAN Only Liveview there. Newer firmware may also need LAN Only Mode with Developer Mode on before other programs can read the printer.",
       "kind": "secret"
+    },
+    {
+      "key": "prints",
+      "label": "Prints in the notch",
+      "description": "While something prints, open Cascade's notch to see how far it is and the time left. With the printer set up above, this keeps one quiet connection to it on your own network (never the internet), even with the dashboard closed. Off: it's only connected while the 3D printer widget is on show.",
+      "kind": "toggle",
+      "default": "true"
     },
     {
       "key": "ffmpeg",

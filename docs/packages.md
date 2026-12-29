@@ -80,6 +80,7 @@ are ignored.
 | Direction | Line | Meaning |
 | --- | --- | --- |
 | You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages page. `info` and `recording` wait for Quiet hours to end |
+| You to Cascade | `job <id>\t<json>` / `job-end <id>` | A long job of yours as a row in the open notch, and that it's over (see "Jobs in the notch") |
 | You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
 | Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
 | You to Cascade | `card <widget>\t<json>` | What one of your widgets shows now (see "Widgets") |
@@ -88,9 +89,42 @@ are ignored.
 | Cascade to you | `panel open` / `panel closed` | The widgets panel opened or closed |
 | Cascade to you | `refresh [<widget>]` | Read again now (the refresh button, or new options) |
 | Cascade to you | `click <widget>\t<action>` | A row with an `action` was clicked |
+| Cascade to you | `job-stop <id>` / `job-open <id>` | The × on one of your jobs was pressed, or its row was clicked |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
 
 When you're off, you're not running: no process, thread, timer or hotkey.
+
+### Jobs in the notch
+
+Something that takes a while (a download, a backup, a print) can be a row in
+the open notch, beside Cascade's own background jobs: there when you look,
+never popping up by itself. Any host package can do it; there's nothing to
+ask for in the manifest.
+
+```
+job 620\t{"title":"Downloading Portal 2","progress":0.42,"note":"42% · 35 MB/s","stop":true}
+job-end 620
+```
+
+Send `job` again whenever it moves on (once a second is plenty), with the
+same id: any text up to 64 characters. Its row stays until `job-end` or
+until your package stops running, so end it however it ends, failed or
+stopped too. Say how it went with a `popup`, if it's worth one.
+
+| Field | Meaning |
+| --- | --- |
+| `title` | What it's doing: "Downloading Portal 2". The only one it needs |
+| `progress` | 0 to 1, for the bar. Leave it out when you can't tell |
+| `note` | Short, at the right (40 characters at most). Left out: the percentage |
+| `icon` | A Segoe Fluent Icons glyph, as hex. Left out: your package's |
+| `stop` | `true` gives the row a ×. Pressed, you hear `job-stop <id>`: stop, then send `job-end <id>` (the row says "Stopping…" until you do) |
+| `url` | An https page a click opens |
+| `open` | `true`: a click sends you `job-open <id>` instead |
+
+The notch shows three jobs at a time and counts the rest; one package can
+have eight. In Rust it's `kit::job(id, &Job::new("…").progress(0.42))` and
+`kit::job_end(id)`, or `kit::Jobs` to hand over the whole list each time and
+send only what changed.
 
 ### Sharing: Cascade somewhere else
 
@@ -262,7 +296,7 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Claude Code usage | Today by model, the 5-hour window | Nothing (reads Claude Code's own logs on the PC, offline) |
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
-| Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
+| Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
 | Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
 
 Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
@@ -292,8 +326,10 @@ and Wi-Fi doesn't open the page again.
 The **3D printer** tile reads a Bambu Lab printer (a P2S, say) on the same
 network, the way Bambu Studio does in LAN mode: MQTT over TLS on port 8883,
 user `bblp` and the printer's access code, `device/<serial>/report` merged
-report by report after a `pushall`. It's connected only while a printer
-tile can be seen. Its camera is RTSP over TLS on port 322 (LAN Only
+report by report after a `pushall`. While something prints it's a row in
+the open notch too (see "Jobs in the notch"), so one quiet connection to
+the printer stays up while it's set up. With **Prints in the notch** off
+it's connected only while a printer tile can be seen. Its camera is RTSP over TLS on port 322 (LAN Only
 Liveview on); FFmpeg turns it into pictures served at `/printer/cam`
 (`multipart/x-mixed-replace`), and runs only while a page watches it.
 
