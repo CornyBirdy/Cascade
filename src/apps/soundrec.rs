@@ -1,7 +1,9 @@
 //! Sound Recorder (`cascade.exe --soundrec`), as Windows' own: one big
 //! button records the microphone (Windows' default) to a WAV file in
 //! Documents\Sound Recordings, a meter shows the level as it goes, and the
-//! recordings are listed to play (in Media Player), show or delete.
+//! recordings are listed to play (in Media Player), show or delete. One cut
+//! off (the app or the PC went down while it recorded) is put right the next
+//! time the app opens, and a strip along the foot says so.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -12,7 +14,9 @@ use windows::core::w;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::*;
 
+use super::recover::{strip, STRIP_ROOM};
 use super::{style, App, Ctx, Kit, Look};
+use crate::drafts::{self, Body, Keeper, Meta};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
 
@@ -54,6 +58,53 @@ fn wav_header(rate: u32, channels: u16, data_len: u32) -> Vec<u8> {
     h.extend_from_slice(b"data");
     h.extend_from_slice(&data_len.to_le_bytes());
     h
+}
+
+/// Puts right a recording that was cut off: its header still says it's empty
+/// (the sizes are written last), so players take it for a file with no
+/// sound. Answers how many seconds it has, None if there's nothing in it.
+fn mend(path: &std::path::Path) -> Option<u32> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let mut h = [0u8; 44];
+    f.read_exact(&mut h).ok()?;
+    if &h[..4] != b"RIFF" || &h[36..40] != b"data" {
+        return None;
+    }
+    let u32_at = |o: usize| u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]]);
+    let (rate, channels) = (u32_at(24), u16::from_le_bytes([h[22], h[23]]));
+    let block = channels as u32 * 2;
+    if rate == 0 || block == 0 {
+        return None;
+    }
+    // Whole samples only: the last write may have been cut short.
+    let len = f.metadata().ok()?.len().saturating_sub(44).min(u32::MAX as u64 - 64) as u32;
+    let len = len - len % block;
+    if len == 0 {
+        return None;
+    }
+    if u32_at(40) != len {
+        f.seek(SeekFrom::Start(0)).ok()?;
+        f.write_all(&wav_header(rate, channels, len)).ok()?;
+    }
+    Some(len / (rate * block))
+}
+
+/// The recordings that were cut off, put right (ones with no sound in them
+/// are left out).
+fn mended() -> Vec<Meta> {
+    let mut out = drafts::left(drafts::SOUND);
+    out.retain_mut(|m| match mend(std::path::Path::new(&m.path)) {
+        Some(s) => {
+            m.preview = format!("{:02}:{:02}", s / 60, s % 60);
+            true
+        }
+        None => {
+            drafts::forget(drafts::SOUND, &m.id);
+            false
+        }
+    });
+    out
 }
 
 /// Records the default microphone into `path` until `stop`; `level` gets
@@ -135,12 +186,31 @@ struct Recorder {
     list: Vec<(PathBuf, u64)>,
     error: Option<String>,
     worker: Option<std::thread::JoinHandle<Result<(), String>>>,
+    /// Says a recording is under way, so it's put right if it's cut off.
+    draft: Keeper,
+    /// Ones that were, for the strip to tell of until it's dismissed.
+    cut: Vec<Meta>,
 }
 
 const REC: u32 = 1;
 const PLAY: u32 = 100;
 const DEL: u32 = 300;
 const SHOW: u32 = 500;
+const CUT_PLAY: u32 = 700;
+const CUT_DONE: u32 = 701;
+
+impl Recorder {
+    /// Ends the recording, if there is one, and waits for its file to be whole.
+    fn closing_down(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Release);
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+            self.draft.saved();
+        }
+    }
+}
 
 impl App for Recorder {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
@@ -199,7 +269,7 @@ impl App for Recorder {
         }
         for (i, (path, size)) in self.list.iter().enumerate() {
             let y = top + 34.0 + i as f32 * 50.0;
-            if y > h - 50.0 {
+            if y > h - 50.0 - if self.cut.is_empty() { 0.0 } else { STRIP_ROOM } {
                 break;
             }
             st.surface(p, 24.0, y, w - 48.0, 44.0, st.r(44.0, 8.0), Depth::Raised);
@@ -212,6 +282,13 @@ impl App for Recorder {
             kit.round(p, f, w - 90.0, y + 22.0, 15.0, 0xE8B7, Look::Plain, SHOW + id);
             kit.round(p, f, w - 54.0, y + 22.0, 15.0, 0xE74D, Look::Plain, DEL + id);
         }
+        if let Some(m) = self.cut.first() {
+            let text = match self.cut.len() {
+                1 => format!("Recovered a recording that was cut off  \u{b7}  {}", m.preview),
+                n => format!("Recovered {n} recordings that were cut off: they're in the list"),
+            };
+            strip(p, f, 24.0, w - 48.0, h - 12.0, &text, "Play", (CUT_PLAY, CUT_DONE), kit);
+        }
     }
 
     fn press(&mut self, id: u32, ctx: &Ctx) {
@@ -222,6 +299,7 @@ impl App for Recorder {
                     if let Some(Err(e)) = self.worker.take().and_then(|w| w.join().ok()) {
                         self.error = Some(e);
                     }
+                    self.draft.saved();
                     self.list = recordings();
                 }
                 None => {
@@ -229,6 +307,7 @@ impl App for Recorder {
                     let path = folder().join(super::stamped("Recording", "wav"));
                     let stop = Arc::new(AtomicBool::new(false));
                     let (s, l) = (stop.clone(), self.level.clone());
+                    self.draft.keep(Some(&path), 0, String::new(), Body::InPlace);
                     self.worker = Some(std::thread::spawn(move || record(path, s, l)));
                     self.stop = Some(stop);
                     self.began = Instant::now();
@@ -247,7 +326,18 @@ impl App for Recorder {
                 if let Some((p, _)) = self.list.get((x - DEL) as usize) {
                     crate::deskicons::delete(ctx.hwnd, &[p.to_string_lossy().into_owned()], false);
                 }
+                self.cut.retain(|m| std::path::Path::new(&m.path).is_file());
                 self.list = recordings();
+            }
+            CUT_PLAY => {
+                if let Some(m) = self.cut.first() {
+                    crate::appwin::launch(&["--player", &m.path]);
+                }
+            }
+            CUT_DONE => {
+                for m in self.cut.drain(..) {
+                    drafts::forget(drafts::SOUND, &m.id);
+                }
             }
             _ => {}
         }
@@ -269,6 +359,7 @@ impl App for Recorder {
                 self.error = Some(e);
             }
             self.stop = None;
+            self.draft.saved();
             self.list = recordings();
         }
         let v = self.level.load(Ordering::Acquire) as f32 / 1000.0;
@@ -278,19 +369,22 @@ impl App for Recorder {
     }
 
     fn closing(&mut self, _: &Ctx) -> bool {
-        if let Some(stop) = self.stop.take() {
-            stop.store(true, Ordering::Release);
-            if let Some(w) = self.worker.take() {
-                let _ = w.join();
-            }
-        }
+        self.closing_down();
         true
+    }
+
+    /// Windows is shutting down: the recording ends here, whole.
+    fn ending(&mut self) {
+        self.closing_down();
+        self.list = recordings();
     }
 }
 
 /// `cascade.exe --soundrec`.
 pub fn run() {
     super::run(w!("CascadeSoundRecorder"), "Sound Recorder", "Cascade.SoundRecorder", 640, 720, |_| {
+        // Before the list is read: it shows their sizes.
+        let cut = mended();
         Box::new(Recorder {
             stop: None,
             level: Arc::new(AtomicU32::new(0)),
@@ -299,6 +393,33 @@ pub fn run() {
             list: recordings(),
             error: None,
             worker: None,
+            draft: Keeper::new(drafts::SOUND),
+            cut,
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recording_cut_off_is_put_right() {
+        let path = std::env::temp_dir().join(format!("cascade-mend-{}.wav", std::process::id()));
+        // As it's left when the app goes down: a header that says it's empty,
+        // two seconds of sound, and half a sample.
+        let mut bytes = wav_header(8000, 2, 0);
+        bytes.extend(std::iter::repeat_n(7u8, 2 * 8000 * 4 + 3));
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(mend(&path), Some(2));
+        let now = std::fs::read(&path).unwrap();
+        assert_eq!(now[..44], wav_header(8000, 2, 64_000)[..]);
+        assert_eq!(now[44..], bytes[44..]);
+        // Again changes nothing, and one with no sound in it isn't one.
+        assert_eq!(mend(&path), Some(2));
+        assert_eq!(std::fs::read(&path).unwrap(), now);
+        std::fs::write(&path, wav_header(8000, 2, 0)).unwrap();
+        assert_eq!(mend(&path), None);
+        let _ = std::fs::remove_file(&path);
+    }
 }
