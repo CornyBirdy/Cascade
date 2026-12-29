@@ -23,12 +23,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -40,6 +39,7 @@ mod mixer;
 mod pick;
 mod share;
 mod shots;
+mod thumbs;
 
 use super::playback::{self, Said, Video};
 use super::{App, Ctx, Kit, Look, Mouse, FRAME};
@@ -388,16 +388,6 @@ struct Card {
     shot: bool,
 }
 
-/// A clip's thumbnail (premultiplied BGRA, `THUMB_PX` square) and length.
-struct Thumb {
-    px: Option<Vec<u8>>,
-    secs: Option<f64>,
-    /// The eye it shows, of a VR screenshot with both.
-    eye: Option<eyes::Eye>,
-}
-
-type Loaded = Arc<Mutex<HashMap<PathBuf, Thumb>>>;
-
 /// What a cut came to: the new clip, or what went wrong.
 type Done = Result<(PathBuf, f64, bool), String>;
 
@@ -529,9 +519,8 @@ struct Clips {
     reads: u32,
     scroll: f32,
     max_scroll: f32,
-    loaded: Loaded,
-    asked: std::collections::HashSet<PathBuf>,
-    bitmaps: HashMap<PathBuf, (u32, ID2D1Bitmap)>,
+    /// The cards' thumbnails and the clips' lengths, for those near what's in view.
+    thumbs: thumbs::Thumbs,
     /// The clip open in the viewer.
     open: Option<Clip>,
     /// Its editing tools are in (Edit), rather than just watching it.
@@ -840,43 +829,6 @@ impl Clips {
         if !self.clips.iter().any(|c| c.side.favorite) {
             self.favs_only = false;
         }
-        // VR screenshots' thumbnails with the other eye's view (it was
-        // switched) are made again.
-        let eye = self.eye;
-        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).retain(|p, t| {
-            let right = t.eye.is_none_or(|e| e == eye);
-            if !right {
-                self.asked.remove(p);
-                self.bitmaps.remove(p);
-            }
-            right
-        });
-        // Thumbnails and lengths for the ones not asked for yet, on a thread.
-        let want: Vec<(PathBuf, bool)> = self
-            .items(View::Both)
-            .into_iter()
-            .map(|i| (self.path_of(i).clone(), matches!(i, Item::Shot(_))))
-            .filter(|(p, _)| !self.asked.contains(p))
-            .collect();
-        if want.is_empty() {
-            return;
-        }
-        self.asked.extend(want.iter().map(|w| w.0.clone()));
-        let (loaded, hwnd) = (self.loaded.clone(), self.hwnd.0 as isize);
-        crate::named("clips thumbs", move || unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            );
-            for (p, shot) in want {
-                let one = if shot { eyes::thumbnail(&p, eye) } else { None };
-                let eye = one.is_some().then_some(eye);
-                let px = one.or_else(|| crate::filesio::thumbnail(&p.to_string_lossy(), THUMB_PX));
-                let secs = crate::clips::duration(&p);
-                loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(p, Thumb { px, secs, eye });
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
-            }
-        });
     }
 
     /// Opens game clips' settings over the gallery (at setting `key`, if any).
@@ -1019,7 +971,7 @@ impl Clips {
     }
 
     fn secs_of(&self, path: &Path) -> Option<f64> {
-        self.loaded.lock().ok()?.get(path)?.secs
+        self.thumbs.secs(path)
     }
 
     fn place(&self) {
@@ -1225,6 +1177,9 @@ impl Clips {
     fn edit(&mut self, clip: Clip) {
         self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
+        if self.len <= 0.0 {
+            self.thumbs.ask(&clip.path, self.eye);
+        }
         self.vols = clip.side.volumes.clone();
         self.piece_apps.clear();
         self.zoom = None;
@@ -1930,8 +1885,7 @@ impl Clips {
         self.trimming = false;
         match done {
             Ok((path, len, in_place)) => {
-                self.asked.remove(&path);
-                self.loaded.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                self.thumbs.forget(&path);
                 if in_place {
                     // The cut clip, opened again from its start (with the
                     // tracks it kept, all of them in the Mix it now has).
@@ -2435,8 +2389,13 @@ impl Clips {
         self.scroll = (self.anim.scroll.value.clamp(0.0, self.max_scroll) * k).round() / k;
         p.clip(sx, sy + 1.0, sw, sh - 2.0);
         let gen = p.generation();
-        let loaded = self.loaded.clone();
-        let loaded = loaded.lock().unwrap_or_else(|e| e.into_inner());
+        // The thumbnails wanted now: these cards', and those a scroll away.
+        let tops = spots.iter().map(|s| s.2);
+        let (read, keep) = thumbs::nearby(tops, ch, (self.scroll, self.scroll + sy + sh - y0));
+        let read: Vec<(PathBuf, bool)> =
+            read.into_iter().map(|n| (self.path_of(spots[n].0).clone(), matches!(spots[n].0, Item::Shot(_)))).collect();
+        let keep: Vec<PathBuf> = keep.into_iter().map(|n| self.path_of(spots[n].0).clone()).collect();
+        self.thumbs.near(&read, &keep, self.eye);
         let now = Instant::now();
         // Cards seen for the first time come in one after another.
         let mut fresh = 0u32;
@@ -2466,13 +2425,7 @@ impl Clips {
                 at
             });
             let came = self.anim.entered(born, now);
-            let thumb = loaded.get(&card.thumb);
-            let bmp = match self.bitmaps.get(&card.thumb) {
-                Some((g, b)) if *g == gen => Some(b.clone()),
-                _ => thumb.and_then(|t| t.px.as_ref()).and_then(|px| p.bitmap(THUMB_PX, THUMB_PX, px)).inspect(|b| {
-                    self.bitmaps.insert(card.thumb.clone(), (gen, b.clone()));
-                }),
-            };
+            let thumbs::Shown { bmp, secs: length, read } = self.thumbs.shown(p, &card.thumb);
             // The picture fades in the first time it's there.
             let shown = if bmp.is_some() {
                 let at = *self.anim.thumbs.entry(card.thumb.clone()).or_insert(now);
@@ -2485,7 +2438,7 @@ impl Clips {
                 0.0
             };
             let r = st.r(ch, 10.0);
-            let secs = card.secs.or_else(|| thumb.and_then(|t| t.secs));
+            let secs = card.secs.or(length);
             let paint = |p: &Painter| {
                 // It lifts a little under the pointer and presses in when clicked.
                 p.scaled(1.0 + 0.012 * hv - 0.016 * pv, cx + cw / 2.0, cy + ch / 2.0, || {
@@ -2538,7 +2491,7 @@ impl Clips {
                         bw
                     };
                     let mut bx = tx + tw - 6.0;
-                    if let Some(s) = card.secs.or_else(|| thumb.and_then(|t| t.secs)) {
+                    if let Some(s) = secs {
                         bx -= badge(bx, &hms(s), None) + 6.0;
                     }
                     if card.recording {
@@ -2579,7 +2532,7 @@ impl Clips {
                 let mut key = std::collections::hash_map::DefaultHasher::new();
                 (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav)
                     .hash(&mut key);
-                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), thumb.and_then(|t| t.eye), gen, cw.to_bits(), ch.to_bits())
+                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), read, gen, cw.to_bits(), ch.to_bits())
                     .hash(&mut key);
                 (st.dark, st.glass, st.layers, st.radius.to_bits(), st.accent.0.to_bits(), st.accent.1.to_bits())
                     .hash(&mut key);
@@ -2598,7 +2551,6 @@ impl Clips {
                 kit.hit(cx, top, cw, ((cy + ch).min(sy + sh) - top).max(0.0), card.id);
             }
         }
-        drop(loaded);
         p.unclip();
         self.drawn = spots.iter().map(|s| self.path_of(s.0).clone()).collect();
     }
@@ -3771,9 +3723,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
             reads: 0,
             scroll: 0.0,
             max_scroll: 0.0,
-            loaded: Arc::new(Mutex::new(HashMap::new())),
-            asked: Default::default(),
-            bitmaps: HashMap::new(),
+            thumbs: thumbs::Thumbs::new(ctx.hwnd),
             open: None,
             editing: false,
             sel_was: (0.0, None),
