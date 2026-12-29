@@ -557,6 +557,8 @@ clips_popups = all
 clips_cursor = false
 # Clips' Share > Export keeps its size limit here (clips_export_mb, in MB, 0
 # for none) and whether the export goes on the clipboard (clips_export_copy).
+# What its gallery shows is kept in clips_show (both,
+# clips or screenshots), and what they're grouped by in clips_group (none, game or time).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).

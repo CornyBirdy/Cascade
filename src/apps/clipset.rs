@@ -237,7 +237,12 @@ pub const ROWS: &[Row] = &[
         Kind::Toggle,
     ),
     row("clips_open", "Clips folder", "", Kind::Button("Open")),
-    row("clips_import", "Import clips", "From Steam, Medal or any folder.", Kind::Button("Import\u{2026}")),
+    row(
+        "clips_import",
+        "Import clips and screenshots",
+        "From Steam, Medal, Game Bar or any folder.",
+        Kind::Button("Import\u{2026}"),
+    ),
     row(
         "clips_popups",
         "Notch pop-ups",

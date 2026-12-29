@@ -310,7 +310,7 @@ impl Watch {
         // Only the game lists changed (a game added with the key or from Settings):
         // read them again, but leave what's recording now as it is.
         // The sound cues are Cascade's, not the helper's: changing them leaves it alone too,
-        // as do the screenshot key and what Clips' Share remembers.
+        // as do the screenshot key and what Clips (its gallery, its Share) remembers.
         let lists_only = Settings {
             games: s.games.clone(),
             blocked: s.blocked.clone(),
@@ -319,6 +319,8 @@ impl Watch {
             shot_key: s.shot_key.clone(),
             shot_copy: s.shot_copy,
             export_mb: s.export_mb,
+            show: s.show.clone(),
+            group: s.group.clone(),
             export_copy: s.export_copy,
             two_games: s.two_games.clone(),
             ..old.clone()

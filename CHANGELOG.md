@@ -98,6 +98,24 @@ Settings > Cascade > What's new shows the latest.
 **Added**
 - **Choose which game Clips records with two open** (untested on Windows): **Clips > settings > With two games open** can **Follow the one in front** (as before, the default) or **Stay on the first**. When Clips moves to a second game the notch's pop-up has **Switch back**, which keeps recording the first one until it closes; when it stays on the first, the pop-up has **Switch**. The **Record this window** key also switches to the game in front.
 
+## 2026-12-29
+
+**Added**
+- **Import screenshots into Clips** (untested on Windows): Clips' settings > **Import clips and screenshots** now finds Steam's screenshots (games added to Steam by hand too), Game Bar's (Videos\Captures) and pictures in any folder you add, beside the clips it already found. Each row has a small picture, and **Both / Clips / Screenshots** at the right picks what's listed. Screenshots aren't ticked to start with, as there can be hundreds: pick Screenshots, then **Select new**. They're copied to their game's folder with the date they were taken, and show up in the Gallery straight away.
+- **Group Clips' gallery by game or by time** (untested on Windows): the **Group** button puts the cards under headings, a game each, or Today, Yesterday, Earlier this week, Last week, Earlier this month and then each month. Click a heading to fold it away. It's remembered for next time.
+- **Cancel in Clips' editing tools** (untested on Windows): on the Timeline tab after **Clip**, and in a clip after **Edit**, there's now a **Cancel** beside Save as new clip. It leaves without saving anything and puts the start and end back where they were. Sound volumes stay as you set them, since they belong to the clip or the timeline.
+
+**Changed**
+- **Clips' games are in a drop-down with a search box** (untested on Windows): the row of game buttons was cut off at the window's edge, so with more than seven or eight games the rest couldn't be picked. Open the drop-down (or press **Ctrl+F**) and type any part of a name; each game shows how many clips and screenshots it has. **Favourites** now works together with the game picked.
+- **Clips and screenshots share one tab** (untested on Windows): Clips now has two tabs, **Gallery** and **Timeline**. At the right of the Gallery's top row, pick **Both** (the newest first), **Clips** or **Screenshots**; it's remembered for next time. Screenshots have a small camera on their card, and are named after their game like the clips.
+- **Clips' tabs switch at once** (untested on Windows): each switch read every clip's details from the drive twice before anything changed on the screen, then brought the cards in one after another. The tab now opens with what's already known and the folder is read behind it, the cards are there straight away, and the video on the Timeline tab starts once the tab is showing. Later videos also open quicker, as they share one connection to the graphics card.
+- **Clips' Sound list scrolls** (untested on Windows): at the usual window size only the first five or six apps fitted and the rest were cut off, so an app like Opera could seem to be missing. The mouse wheel now scrolls it, and a bar at its side shows there's more. On the Timeline tab, the apps making sound within 10 seconds of the playhead are at the top under **Playing here**, and the rest of the timeline's apps are below. The order holds still while the pointer is over the list.
+
+**Fixed**
+- Clips' cards faded in again after the gallery had been open for a minute.
+- **Dragging quickly along Clips' timeline flashed the clips page** (untested on Windows): each minute of the timeline is its own file, and the window it opened in showed what was there before until its first picture came. The last picture now stays up until the next one is ready, and a fast drag lets each one finish opening instead of starting over.
+- **Clips put app names on the wrong sound** (untested on Windows): Windows lists a video's sound tracks last first, so with several apps each name belonged to another app's track, and muting or turning one down in a saved, cut or exported clip could change a different app (and the Mix could be taken from the wrong track). Tracks are now matched the way they were recorded, including in clips you already have. A part saved from the timeline across the minute where a new app started could also come out broken; each minute's tracks are now found on their own.
+
 ## 2026-12-26
 
 **Added**
