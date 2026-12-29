@@ -1151,6 +1151,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| a.on_shortcut(wp.0 as u8));
             return LRESULT(0);
         }
+        msg::MINIMISING => {
+            let h = wp.0;
+            with_app(move |a| a.fly_in(HWND(h as *mut _)));
+            return LRESULT(0);
+        }
         msg::GESTURE => {
             with_app(|a| a.on_gesture(wp.0, lp.0 != 0));
             return LRESULT(0);
@@ -2309,6 +2314,7 @@ impl App {
     /// A fullscreen app came to the front (true) or went.
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
+        crate::minanim::look_again();
         self.fullscreen_misses = 0;
         unsafe {
             if on {
@@ -2371,6 +2377,7 @@ impl App {
             return;
         }
         let screen = shell::fullscreen_screen();
+        crate::minanim::look_again();
         // The taskbars' space, put back if something reset it.
         shellmode::enforce_work_areas(screen);
         // The desktop's icons under every app, whatever lifted them.
@@ -5237,6 +5244,26 @@ impl App {
         }
     }
 
+    /// `window` is being minimised: plays it into its taskbar button, where
+    /// Windows won't show it going. Heard of up to twice each time it goes
+    /// (`msg::MINIMISING`, then the event once the app's done with it);
+    /// played once.
+    fn fly_in(&mut self, window: HWND) {
+        // (Back out already, maybe.)
+        let gone = unsafe { IsIconic(window) }.as_bool();
+        if gone && !crate::minanim::begin(window) {
+            return;
+        }
+        if gone && !crate::minanim::windows_animates() {
+            if let (Some(button), Some(place)) = (self.button_of(window), crate::minanim::normal_rect(window)) {
+                crate::minanim::play(window, place, button, true);
+                return;
+            }
+        }
+        // Its picture, held up as it went (see `minanim::hold`), goes.
+        crate::minanim::let_go(window);
+    }
+
     fn on_win_event(&mut self, event: u32, hwnd: HWND) {
         if self.taskbar_hidden && event == EVENT_OBJECT_SHOW && shell::is_taskbar(hwnd) {
             shell::reassert_taskbar_hidden();
@@ -5283,20 +5310,11 @@ impl App {
             // always (Windows doesn't animate a restore for its shell).
             // Started before the taskbars hear of it, so it isn't kept
             // waiting while they redraw.
-            let mut played = false;
-            if !into || !crate::minanim::windows_animates() {
-                let button = self.button_of(hwnd);
-                // Where it sits when it's out (as the restore begins it may
-                // not be there yet).
-                let place = crate::minanim::normal_rect(hwnd);
-                if let (Some(button), Some(place)) = (button, place) {
-                    crate::minanim::play(hwnd, place, button, into);
-                    played = true;
-                }
-            }
-            if into && !played {
-                // Its picture, held up as it went (see `minanim::hold`), goes.
-                crate::minanim::let_go(hwnd);
+            if into {
+                self.fly_in(hwnd);
+            } else if let (Some(button), Some(place)) = (self.button_of(hwnd), crate::minanim::normal_rect(hwnd)) {
+                // From where it sits when it's out (it may not be there yet).
+                crate::minanim::play(hwnd, place, button, false);
             }
             self.dock.on_minimize(hwnd, into);
             for d in &mut self.screens {

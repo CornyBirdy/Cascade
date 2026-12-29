@@ -59,6 +59,8 @@ Settings > Cascade > What's new shows the latest.
 - **Clips' Sound list scrolls** (untested on Windows): at the usual window size only the first five or six apps fitted and the rest were cut off, so an app like Opera could seem to be missing. The mouse wheel now scrolls it, and a bar at its side shows there's more. On the Timeline tab, the apps making sound within 10 seconds of the playhead are at the top under **Playing here**, and the rest of the timeline's apps are below. The order holds still while the pointer is over the list.
 
 **Fixed**
+- **Windows no longer blink when they're minimised** (untested on a real PC): the window vanished for a moment, came back where it was, and only then went into its button. Windows only said it was minimised once the app was done with it (a tenth of a second for Unreal Editor). Cascade now hears of it as it goes, and has the picture of the window in front ready beforehand. A window that reaches behind the taskbar also stays behind it on the way in and out, where it used to jump over it.
+- **A maximised window comes back exactly where it was** (untested on a real PC): its picture landed 8 pixels down and to the right, so it doubled up and shifted as the window itself took over.
 - Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
 - Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
 - **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.

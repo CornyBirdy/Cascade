@@ -254,6 +254,9 @@ pub mod msg {
     pub const CLOCK: u32 = WM_APP + 70;
     /// Scenes (see `scenes`): wParam says what (`scenes::FACTS`...), lParam a boxed value or a scene's id.
     pub const SCENES: u32 = WM_APP + 76;
+    /// A window (wParam) is going into its button, heard before the app
+    /// itself is done with it (see `minanim::watch`).
+    pub const MINIMISING: u32 = WM_APP + 80;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
