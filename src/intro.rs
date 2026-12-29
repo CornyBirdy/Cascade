@@ -14,7 +14,9 @@
 //!
 //! **Locking** (`lock_animation`): Lock in Start, Win+X or the power menu
 //! first brings up Cascade's lock (the blurred wallpaper with the clock in
-//! the `lock_clock` style), and then Windows locks. It's only a picture: the
+//! the `lock_clock` style rising into place), and then Windows locks. Once
+//! you're back it lifts away. Win+L belongs to Windows and skips it, and
+//! Windows' own lock screen always has Windows' own clock. It's only a picture: the
 //! PC is locked by Windows, at once, as before. Windows' own lock and
 //! sign-in screens run outside the shell (in Winlogon), and Cascade never
 //! draws on them or stands in for them.
@@ -27,7 +29,7 @@
 //! - Kept out of sight while locked, the parts come back once the desktop is
 //!   the one taking input again, whether or not Windows' unlock message is
 //!   heard (a thread checks every half second, and so does every redraw).
-//! - The lock comes up in a third of a second and then Windows locks; if
+//! - The lock comes up and stays for about a second, then Windows locks; if
 //!   Windows doesn't lock (a policy forbids it), the cover goes again.
 //! - Windows' *Animation effects* off (reduce motion) or `animations = false`
 //!   turns all of it off.
@@ -359,6 +361,9 @@ struct Sheet {
     layer: Layer,
     screen: RECT,
     k: f32,
+    /// The blurred wallpaper, made once (it's redrawn on every frame while
+    /// the lock's clock comes up).
+    soft: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Sheet {
@@ -471,7 +476,8 @@ unsafe fn make_sheets(gfx: &mut Gfx, look: Look, topmost: bool) -> Vec<Sheet> {
         ) else {
             continue;
         };
-        let mut sheet = Sheet { hwnd, layer: Layer::default(), screen, k };
+        let soft = if look == Look::Black { None } else { soft_wallpaper(pw, ph) };
+        let mut sheet = Sheet { hwnd, layer: Layer::default(), screen, k, soft };
         if paint(gfx, &mut sheet, look).is_err() {
             continue;
         }
@@ -494,15 +500,26 @@ fn soft_wallpaper(pw: i32, ph: i32) -> Option<(u32, u32, Vec<u8>)> {
 
 /// Draws `look` on a sheet.
 fn paint(gfx: &mut Gfx, sheet: &mut Sheet, look: Look) -> windows::core::Result<()> {
+    paint_clock(gfx, sheet, look, 1.0, 0.0)
+}
+
+/// Draws `look` on a sheet with its clock (if it has one) `clock_alpha`
+/// opaque and `clock_drop` of the height below its place.
+fn paint_clock(
+    gfx: &mut Gfx,
+    sheet: &mut Sheet,
+    look: Look,
+    clock_alpha: f32,
+    clock_drop: f32,
+) -> windows::core::Result<()> {
     let k = sheet.k;
     let size = sheet.size();
     let (w, h) = (size.cx as f32 / k, size.cy as f32 / k);
-    let soft = if look == Look::Black { None } else { soft_wallpaper(size.cx, size.cy) };
     gfx.begin(&mut sheet.layer, size.cx, size.cy, k)?;
     {
         let p = gfx.painter();
         p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 1.0));
-        if let Some((bw, bh, px)) = &soft {
+        if let Some((bw, bh, px)) = &sheet.soft {
             if let Some(bmp) = p.bitmap(*bw, *bh, px) {
                 p.image(&bmp, 0.0, 0.0, w, h, 1.0);
             }
@@ -513,7 +530,7 @@ fn paint(gfx: &mut Gfx, sheet: &mut Sheet, look: Look) -> windows::core::Result<
             Look::Lock(c) => {
                 p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 0.3));
                 let (time, date) = crate::ui::clock_now();
-                draw_clock(&p, c, &time, &date, 0.0, 0.0, w, h);
+                draw_clock_faded(&p, c, &time, &date, 0.0, clock_drop * h, w, h, clock_alpha);
             }
         }
     }
@@ -523,8 +540,18 @@ fn paint(gfx: &mut Gfx, sheet: &mut Sheet, look: Look) -> windows::core::Result<
 /// The clock in style `c` on a `w`×`h` lock (the Settings pictures too).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_clock(p: &Painter, c: Clock, time: &str, date: &str, x: f32, y: f32, w: f32, h: f32) {
-    let shadow = Color(0.0, 0.0, 0.0, 0.28);
-    let ink = Color::white(0.97);
+    draw_clock_faded(p, c, time, date, x, y, w, h, 1.0);
+}
+
+/// `draw_clock`, `a` opaque.
+#[allow(clippy::too_many_arguments)]
+fn draw_clock_faded(p: &Painter, c: Clock, time: &str, date: &str, x: f32, y: f32, w: f32, h: f32, a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let a = a.min(1.0);
+    let shadow = Color(0.0, 0.0, 0.0, 0.28 * a);
+    let ink = Color::white(0.97 * a);
     let line = |text: &str, size: f32, bold: bool, tx: f32, ty: f32, tw: f32, th: f32, align: Align| {
         if let Some(f) = p.font(size.max(4.0), bold) {
             let d = (size * 0.03).max(1.0);
@@ -628,6 +655,7 @@ unsafe fn wait_for_unlock(gen: u32, gfx: &mut Gfx, sheets: &mut [Sheet], look: O
             return false;
         }
         if UNLOCKED.load(Ordering::Acquire) {
+            refresh_clock(gfx, sheets, look, &mut minute);
             return true;
         }
         tick += 1;
@@ -637,23 +665,48 @@ unsafe fn wait_for_unlock(gen: u32, gfx: &mut Gfx, sheets: &mut [Sheet], look: O
             free = if locked() { 0 } else { free + 1 };
             if free >= 2 {
                 config::log("unlock animation: unlocked without word from Windows; going on");
+                refresh_clock(gfx, sheets, look, &mut minute);
                 return true;
             }
-            if let Some(look @ Look::Lock(_)) = look {
-                let now = crate::ui::clock_now().0;
-                if now != minute {
-                    minute = now;
-                    for s in sheets.iter_mut() {
-                        if paint(gfx, s, look).is_ok() {
-                            s.show(1.0, 0.0, true);
-                        }
-                    }
-                }
-            }
+            refresh_clock(gfx, sheets, look, &mut minute);
         }
         std::thread::sleep(Duration::from_millis(100));
         pump();
     }
+}
+
+/// Redraws the lock's clock if the minute has turned since `minute`.
+unsafe fn refresh_clock(gfx: &mut Gfx, sheets: &mut [Sheet], look: Option<Look>, minute: &mut String) {
+    let Some(look @ Look::Lock(_)) = look else { return };
+    let now = crate::ui::clock_now().0;
+    if now == *minute {
+        return;
+    }
+    *minute = now;
+    for s in sheets.iter_mut() {
+        if paint(gfx, s, look).is_ok() {
+            s.show(1.0, 0.0, true);
+        }
+    }
+}
+
+/// Windows says the session is unlocked a moment before the desktop is back
+/// on screen (its sign-in screen is still going): waits until the desktop
+/// is the one taking input again (at most 3 seconds), and a little more for
+/// it to be shown, so what comes in is seen. False if called off.
+unsafe fn desktop_back(gen: u32) -> bool {
+    let began = Instant::now();
+    while locked() && began.elapsed() < Duration::from_secs(3) {
+        if called_off(gen) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        pump();
+    }
+    let _ = DwmFlush();
+    std::thread::sleep(Duration::from_millis(120));
+    pump();
+    !called_off(gen)
 }
 
 fn cover_thread(gen: u32, kind: Kind) {
@@ -689,7 +742,7 @@ fn cover_thread(gen: u32, kind: Kind) {
                 let look = Look::of(style);
                 let mut sheets = look.map(|l| make_sheets(&mut gfx, l, true)).unwrap_or_default();
                 put_up(&sheets, true);
-                if !wait_for_unlock(gen, &mut gfx, &mut sheets, look) {
+                if !wait_for_unlock(gen, &mut gfx, &mut sheets, look) || !desktop_back(gen) {
                     return;
                 }
                 if matches!(*phase(), Phase::Armed { .. }) {
@@ -701,7 +754,11 @@ fn cover_thread(gen: u32, kind: Kind) {
                 let look = Look::Lock(clock());
                 let mut sheets = make_sheets(&mut gfx, look, true);
                 UNLOCKED.store(false, Ordering::Release);
-                for s in &sheets {
+                let moving_clock = look != Look::Lock(Clock::Off);
+                for s in sheets.iter_mut() {
+                    if moving_clock {
+                        let _ = paint_clock(&mut gfx, s, look, 0.0, intromath::lock_clock_in(0.0).1);
+                    }
                     s.show(0.0, 0.0, true);
                     let _ = SetWindowPos(
                         s.hwnd,
@@ -713,17 +770,26 @@ fn cover_thread(gen: u32, kind: Kind) {
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
+                // The picture fades in and the clock rises into place...
                 let began = Instant::now();
                 loop {
                     let t = began.elapsed().as_secs_f32();
                     let a = intromath::lock_in(t);
-                    for s in &sheets {
-                        s.show(a, 0.0, false);
+                    let (ca, cd) = intromath::lock_clock_in(t);
+                    for s in sheets.iter_mut() {
+                        let fresh = moving_clock && paint_clock(&mut gfx, s, look, ca, cd).is_ok();
+                        s.show(a, 0.0, fresh);
                     }
                     if t >= intromath::LOCK_IN || called_off(gen) {
                         break;
                     }
                     next_frame();
+                }
+                // ...and it stays a moment, so it's seen, before Windows locks.
+                let held = Instant::now();
+                while held.elapsed().as_secs_f32() < intromath::LOCK_HOLD && !called_off(gen) {
+                    std::thread::sleep(Duration::from_millis(15));
+                    pump();
                 }
                 let asked = windows::Win32::System::Shutdown::LockWorkStation().is_ok();
                 // Wait for Windows to actually lock (up to 3 seconds).
@@ -763,14 +829,14 @@ fn cover_thread(gen: u32, kind: Kind) {
                 if !unlock_too {
                     return;
                 }
-                if !wait_for_unlock(gen, &mut gfx, &mut sheets, Some(look)) {
+                if !wait_for_unlock(gen, &mut gfx, &mut sheets, Some(look)) || !desktop_back(gen) {
                     return;
                 }
                 if matches!(*phase(), Phase::Armed { .. }) {
                     begin(style);
                 }
-                // Rise has no cover of its own: Cascade's lock just fades.
-                let going = if style == Style::Rise { Style::Focus } else { style };
+                // Rise has no cover of its own: Cascade's lock lifts away.
+                let going = if style == Style::Rise { Style::Lift } else { style };
                 reveal(gen, &sheets, going);
             }
         }

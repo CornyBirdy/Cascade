@@ -172,6 +172,8 @@ impl DockApp {
 #[derive(Default)]
 struct Icon {
     pixels: Option<Vec<u8>>,
+    /// The pixels are a plain stand-in (see `IconResult::stand_in`).
+    stand_in: bool,
     generation: u32,
     /// Bitmaps already shrunk to the pixel sizes in use: (px, bitmap).
     bitmaps: Vec<(u32, ID2D1Bitmap)>,
@@ -378,6 +380,9 @@ pub struct Dock {
     pub apps: Vec<DockApp>,
     icons: HashMap<String, Icon>,
     names: HashMap<String, String>,
+    /// What each Start menu entry or shortcut (by lowercased id) stands for,
+    /// to put its program's windows under its pin.
+    links: HashMap<String, PinLink>,
     icon_tx: Sender<String>,
     pid_paths: HashMap<u32, String>,
 
@@ -446,6 +451,10 @@ pub struct Dock {
     /// Where the pointer is along the bar.
     hover_at: Option<f32>,
     pub hovered: Option<Hot>,
+    /// What was last pressed, while the pointer stays on it: its name and its
+    /// previews stay away until the pointer moves to something else (as on
+    /// Windows' taskbar), so they don't pop back up over a window coming out.
+    pub quiet: Option<Hot>,
     /// What was pressed, and where along the bar (window pixels).
     pressed: Option<(Hot, i32)>,
     /// The app being dragged to a new place.
@@ -476,6 +485,19 @@ pub struct Dock {
     pub secondary: bool,
     /// Shows only the windows on its own screen (and the pinned apps).
     own_screen: bool,
+    /// Floating style that turns into a full-width bar while a window is
+    /// maximised on this screen (`taskbar_auto_full`).
+    auto_full: bool,
+    /// A window is maximised on this screen right now.
+    maxed: bool,
+    /// What the config says before the auto switch: style, gap, corners.
+    base_full: bool,
+    base_margin: f32,
+    base_radius: f32,
+    base_acrylic: bool,
+    /// Other screens' bars show only what's running there, not the pins
+    /// (`taskbar_screen_pins`).
+    hide_pins: bool,
     /// A fullscreen app is in front on this taskbar's screen (only tracked
     /// for the other screens' taskbars; the main one follows the notch).
     pub fullscreen: bool,
@@ -502,7 +524,23 @@ fn pinned_path() -> std::path::PathBuf {
 
 fn load_pinned() -> Vec<String> {
     match std::fs::read_to_string(pinned_path()) {
-        Ok(t) => t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect(),
+        Ok(t) => {
+            let mut list: Vec<String> = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+            // A program pinned by its path in a version folder that has since
+            // updated (Discord's app-1.0.x): the pin follows the newest one.
+            let mut moved = false;
+            for id in &mut list {
+                if let Some(newer) = newest_install(id) {
+                    config::log(&format!("dock: pin {id} now points at its newer install {newer}"));
+                    *id = newer;
+                    moved = true;
+                }
+            }
+            if moved {
+                let _ = std::fs::write(pinned_path(), list.join("\r\n") + "\r\n");
+            }
+            list
+        }
         Err(_) => {
             let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
             vec![format!("{windir}\\explorer.exe")]
@@ -629,6 +667,128 @@ pub fn window_app_id(h: HWND) -> Option<String> {
     } else {
         Some(own_app_of(h, &path).unwrap_or(path))
     }
+}
+
+/// What a pinned Start menu entry or shortcut stands for (lowercased): the
+/// app id it gives its program, and the program it starts.
+#[derive(Default, Clone, PartialEq, Debug)]
+pub struct PinLink {
+    pub app_id: Option<String>,
+    pub target: Option<String>,
+}
+
+/// Whether program `path` is the app that launcher `target` starts: it's in
+/// the launcher's folder or below, and named after that folder or the folder
+/// after it (`opera.exe` under `Opera\launcher.exe`, `Discord.exe` under
+/// `Discord\Update.exe`, `opera.exe` under `Opera GX\launcher.exe`, Steam's
+/// window `steamwebhelper.exe` under `Steam\steam.exe`). Never for programs
+/// in Windows' own folder, where everything shares one, nor for the games in
+/// a Steam library. Both lowercased.
+fn same_install(target: &str, path: &str) -> bool {
+    let (Some((dir, _)), Some((pdir, file))) = (target.rsplit_once('\\'), path.rsplit_once('\\')) else {
+        return false;
+    };
+    if pdir != dir && !pdir.strip_prefix(dir).is_some_and(|rest| rest.starts_with('\\')) {
+        return false;
+    }
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
+    if dir == windir || dir.strip_prefix(&windir).is_some_and(|rest| rest.starts_with('\\')) {
+        return false;
+    }
+    if format!("{}\\", &pdir[dir.len()..]).contains("\\steamapps\\") {
+        return false;
+    }
+    let Some(stem) = file.strip_suffix(".exe").filter(|s| s.len() >= 3) else { return false };
+    let folder: String = dir.rsplit('\\').next().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+    folder.starts_with(stem) || (folder.len() >= 4 && stem.starts_with(&folder))
+}
+
+/// Whether `seg`, one folder of a path, is named after a version of the
+/// program in it: Discord's `app-1.0.9218` (and every Squirrel/Electron
+/// app's), Opera's `124.0.5705.42`, `v2.3`, `1.2.3-beta.1`. Lowercased.
+fn is_version_dir(seg: &str) -> bool {
+    let s = seg.strip_prefix("app-").or_else(|| seg.strip_prefix('v')).unwrap_or(seg);
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    core.contains('.')
+        && core.starts_with(|c: char| c.is_ascii_digit())
+        && core.ends_with(|c: char| c.is_ascii_digit())
+        && core.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// `path` with each folder named after a version (`is_version_dir`) as `*`,
+/// so every version of a program reads the same: Discord's
+/// `discord\app-1.0.9218\discord.exe` and, after it updates,
+/// `discord\app-1.0.9219\discord.exe` are both `discord\*\discord.exe`.
+/// The file's own name is kept. Lowercased.
+fn versionless(path: &str) -> String {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len().saturating_sub(1);
+    let parts: Vec<&str> =
+        parts.iter().enumerate().map(|(i, p)| if i > 0 && i < last && is_version_dir(p) { "*" } else { p }).collect();
+    parts.join("\\")
+}
+
+/// Whether `a` and `b` are the same program, maybe different versions of it
+/// (see `versionless`). Both lowercased.
+fn same_program(a: &str, b: &str) -> bool {
+    a == b || versionless(a) == versionless(b)
+}
+
+/// The numbers of `path`'s version folders, to tell which of two installs
+/// of a program is newer (`app-1.0.9219` beats `app-1.0.9218`, and
+/// `1.10` beats `1.9`). Lowercased.
+fn version_key(path: &str) -> Vec<Vec<u64>> {
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len().saturating_sub(1);
+    parts[..last]
+        .iter()
+        .filter(|p| is_version_dir(p))
+        .map(|p| {
+            let s = p.strip_prefix("app-").or_else(|| p.strip_prefix('v')).unwrap_or(p);
+            s.split(['-', '+']).next().unwrap_or("").split('.').map(|n| n.parse().unwrap_or(0)).collect()
+        })
+        .collect()
+}
+
+/// Whether an app id is a program's path (what pinning a running app pins),
+/// not a Start entry, a shortcut or one of Cascade's own apps.
+fn is_program_path(id: &str) -> bool {
+    (id.get(1..3) == Some(":\\") || id.starts_with("\\\\")) && id.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// The newest installed version of the program at `path`, when that's not
+/// `path` itself: a program pinned from its running window is pinned by its
+/// path, and an app that updates into a new version folder (Discord's
+/// `app-1.0.9219` beside `app-1.0.9218`, which Squirrel keeps for a while,
+/// then deletes) leaves that pin starting the old version, or nothing.
+/// Looks beside the last version folder in `path` for others holding the
+/// same program.
+fn newest_install(path: &str) -> Option<String> {
+    if !is_program_path(path) {
+        return None;
+    }
+    let parts: Vec<&str> = path.split('\\').collect();
+    let last = parts.len() - 1;
+    let k = (1..last).rev().find(|&i| is_version_dir(&parts[i].to_ascii_lowercase()))?;
+    let parent = parts[..k].join("\\");
+    let rest = parts[k + 1..].join("\\");
+    let mut best: Option<(Vec<Vec<u64>>, String)> =
+        std::path::Path::new(path).is_file().then(|| (version_key(&path.to_ascii_lowercase()), path.to_string()));
+    for e in std::fs::read_dir(&parent).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !is_version_dir(&name.to_ascii_lowercase()) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let candidate = format!("{parent}\\{name}\\{rest}");
+        if !std::path::Path::new(&candidate).is_file() {
+            continue;
+        }
+        let key = version_key(&candidate.to_ascii_lowercase());
+        if best.as_ref().is_none_or(|(b, _)| key > *b) {
+            best = Some((key, candidate));
+        }
+    }
+    best.map(|(_, p)| p).filter(|p| !p.eq_ignore_ascii_case(path))
 }
 
 /// The class of Windows' copy, move and delete progress window (the one
@@ -845,6 +1005,7 @@ impl Dock {
             apps: Vec::new(),
             icons: HashMap::new(),
             names: HashMap::new(),
+            links: HashMap::new(),
             icon_tx,
             pid_paths: HashMap::new(),
             enabled: false,
@@ -891,6 +1052,7 @@ impl Dock {
             geo: Geo::default(),
             hover_at: None,
             hovered: None,
+            quiet: None,
             pressed: None,
             dragging: None,
             drag_chip: None,
@@ -906,6 +1068,13 @@ impl Dock {
             screen: RECT::default(),
             secondary: false,
             own_screen: false,
+            auto_full: false,
+            maxed: false,
+            base_full: true,
+            base_margin: 0.0,
+            base_radius: 0.0,
+            base_acrylic: false,
+            hide_pins: false,
             fullscreen: false,
             pins_changed: false,
             top_bar: false,
@@ -1066,6 +1235,15 @@ impl Dock {
         self.apps.iter().any(|a| a.pinned && a.id.eq_ignore_ascii_case(id))
     }
 
+    /// The pin that app `id` with `windows` (the top bar's app in front) is
+    /// on this taskbar: its own, or the Start menu entry its windows are under.
+    pub fn pin_of(&self, id: &str, windows: &[HWND]) -> Option<String> {
+        self.apps
+            .iter()
+            .find(|a| a.pinned && (a.id.eq_ignore_ascii_case(id) || a.windows.iter().any(|w| windows.contains(w))))
+            .map(|a| a.id.clone())
+    }
+
     /// Pins or unpins an app by id (used by the launcher).
     pub fn set_pinned(&mut self, id: &str, pin: bool) {
         match self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(id)) {
@@ -1078,7 +1256,10 @@ impl Dock {
                 let mut app = DockApp::new(id.to_string(), true);
                 app.presence.set(1.0);
                 self.request_icon(id);
-                self.apps.push(app);
+                // With the other pins, before the open apps that aren't
+                // pinned (where it'll be after a restart too).
+                let at = self.apps.iter().rposition(|a| a.pinned).map_or(0, |i| i + 1);
+                self.apps.insert(at, app);
                 self.save_pinned();
                 self.dirty = true;
             }
@@ -1101,13 +1282,35 @@ impl Dock {
         }
     }
 
-    pub fn on_icon(&mut self, r: IconResult) {
+    /// Takes on a loaded icon and name. True when it says which windows a pin
+    /// stands for, so they should be regrouped under it (`scan`).
+    pub fn on_icon(&mut self, r: IconResult) -> bool {
         let key = r.id.to_ascii_lowercase();
+        if r.stand_in {
+            // A plain icon while the real one is stuck: only where there's none yet.
+            let icon = self.icons.entry(key).or_default();
+            if icon.pixels.is_none() && !r.pixels.is_empty() {
+                icon.pixels = Some(r.pixels);
+                icon.stand_in = true;
+                icon.bitmaps.clear();
+                self.dirty = true;
+            }
+            return false;
+        }
         self.names.insert(key.clone(), r.name);
+        let regroup = (r.link.app_id.is_some() || r.link.target.is_some())
+            && self.links.get(&key) != Some(&r.link)
+            && self.apps.iter().any(|a| a.pinned && a.id.eq_ignore_ascii_case(&key));
+        self.links.insert(key.clone(), r.link);
         let icon = self.icons.entry(key).or_default();
-        icon.pixels = (!r.pixels.is_empty()).then_some(r.pixels);
+        // A real icon that failed after all keeps the stand-in rather than nothing.
+        if !r.pixels.is_empty() || !icon.stand_in {
+            icon.pixels = (!r.pixels.is_empty()).then_some(r.pixels);
+            icon.stand_in = false;
+        }
         icon.bitmaps.clear();
         self.dirty = true;
+        regroup
     }
 
     pub fn name(&self, i: usize) -> String {
@@ -1148,6 +1351,10 @@ impl Dock {
         self.autohide = cfg.dock_autohide;
         self.hide_taskbar = cfg.hide_taskbar;
         self.full = cfg.taskbar_style != "floating";
+        self.base_full = self.full;
+        self.base_acrylic = cfg.acrylic;
+        self.base_radius = cfg.corner_radius();
+        self.auto_full = cfg.taskbar_auto_full && !self.full;
         self.left = cfg.taskbar_align == "left";
         self.start_left = cfg.taskbar_start == "left";
         self.margin = cfg.taskbar_gap;
@@ -1178,12 +1385,14 @@ impl Dock {
         self.desk_numbers = cfg.desktops_style == "numbers";
         self.right_cfg = parse_chips(&cfg.taskbar_right);
         self.own_screen = cfg.taskbar_screens == "all" && cfg.taskbar_screen_apps == "screen";
+        self.hide_pins = self.secondary && cfg.taskbar_screen_running;
         if self.secondary {
             // The widgets, tray and status icons stay on the main screen.
             self.show_status = false;
             self.show_tray = false;
             self.show_weather = false;
             self.show_clock = cfg.taskbar_screen_clock;
+            self.show_search = cfg.show_search && cfg.taskbar_screen_search;
             self.left_cfg.clear();
             self.right_cfg.clear();
         }
@@ -1208,6 +1417,13 @@ impl Dock {
                 self.show_tray = false;
                 self.show_clock = false;
             }
+        }
+        self.base_margin = cfg.taskbar_gap;
+        if !self.top_bar {
+            if !self.auto_full {
+                self.maxed = false;
+            }
+            self.apply_auto_full();
         }
         let edge = match cfg.taskbar_screen_edge.as_str() {
             _ if self.top_bar => Edge::Top,
@@ -1237,6 +1453,65 @@ impl Dock {
         }
         self.refresh_place();
         self.apply_visible(true);
+    }
+
+    /// How much of app `a` shows (0 to 1): its presence, and none for a pin
+    /// with nothing running on a screen set to show only what's running.
+    fn seen(&self, a: &DockApp) -> f32 {
+        if self.hide_pins && a.pinned && a.windows.is_empty() {
+            0.0
+        } else {
+            a.presence.value.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Whether this bar switches by itself (floating, with the option on).
+    pub fn auto_full_on(&self) -> bool {
+        self.auto_full && !self.top_bar
+    }
+
+    /// Sets the style from the config and, with the auto switch, from whether
+    /// a window is maximised here: a flush full-width bar then, the
+    /// configured floating islands otherwise.
+    fn apply_auto_full(&mut self) {
+        let flat = self.auto_full && self.maxed;
+        self.full = flat || self.base_full;
+        self.margin = if flat { 0.0 } else { self.base_margin };
+        self.radius = if self.full && self.margin < 1.0 { 0.0 } else { self.base_radius };
+    }
+
+    /// Looks for a maximised window on this screen and, when that changed,
+    /// swaps the bar's style (called now and then while the option is on).
+    pub fn poll_maxed(&mut self) {
+        if !self.auto_full_on() || !self.enabled {
+            return;
+        }
+        let own = unsafe { GetCurrentProcessId() };
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(collect_windows), LPARAM(&mut all as *mut _ as isize));
+        }
+        let me = self.hmonitor();
+        let maxed = all.into_iter().any(|h| unsafe {
+            IsZoomed(h).as_bool()
+                && !IsIconic(h).as_bool()
+                && is_app_window(h, own)
+                && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == me
+        });
+        if maxed == self.maxed {
+            return;
+        }
+        self.maxed = maxed;
+        self.apply_auto_full();
+        for b in &self.backdrops {
+            theme::style_backdrop(b, self.base_acrylic, self.opacity, self.radius);
+        }
+        if !self.autohide {
+            let px = self.reserve_px(self.k);
+            self.reserve_slot =
+                Some(edges::reserve(self.hwnd, self.monitor, self.edge, px, &mut self.reserved, self.reserve_slot));
+        }
+        self.refresh_place();
     }
 
     /// Standing upright, on the left or right edge.
@@ -1481,7 +1756,20 @@ impl Dock {
             } else {
                 own_app_of(h, &path).unwrap_or(path)
             };
-            match self.apps.iter_mut().find(|a| a.id.eq_ignore_ascii_case(&id)) {
+            // Its own pin first, then a pin it belongs under, and only then
+            // an unpinned button of its own: a window that went there once
+            // (it was scanned before its program set its app id, before the
+            // pin's program was known, or before the app was pinned from
+            // Start) moves under the pin rather than staying doubled.
+            let exact = self.apps.iter().position(|a| a.id.eq_ignore_ascii_case(&id));
+            let found = match exact {
+                Some(i) if self.apps[i].pinned => Some(i),
+                _ => self.pin_for(h, &id).or(exact),
+            };
+            if let Some(i) = found {
+                self.follow_update(i, &id);
+            }
+            match found.map(|i| &mut self.apps[i]) {
                 Some(a) => a.windows.push(h),
                 None => {
                     let mut a = DockApp::new(id.clone(), false);
@@ -1499,6 +1787,66 @@ impl Dock {
             a.presence.set(if a.pinned || !a.windows.is_empty() { 1.0 } else { 0.0 });
         }
         self.foreground = unsafe { GetForegroundWindow() };
+        self.dirty = true;
+    }
+
+    /// The pin window `h` (of the app `id`) belongs under when that's not
+    /// `id` itself: a Start menu entry or shortcut pins the app as
+    /// `shell:AppsFolder\...` or a .lnk, while its windows are its program's.
+    /// They go together, as on Windows' own taskbar, when the window carries
+    /// the entry's app id (most do), or its program is the one the entry
+    /// starts, or is that program's own app in the folder it's started from
+    /// (Opera's launcher.exe starts 124.0\opera.exe, Discord's Update.exe
+    /// starts app-1.0\Discord.exe).
+    fn pin_for(&self, h: HWND, id: &str) -> Option<usize> {
+        if id.starts_with("cascade-app:") {
+            return None;
+        }
+        let path = id.to_lowercase();
+        // A program pinned by its own path (pinned from its running window)
+        // stands for that program, whichever version of it is running now.
+        let pins: Vec<(usize, PinLink)> = (0..self.apps.len())
+            .filter(|&i| self.apps[i].pinned)
+            .filter_map(|i| {
+                let pin = &self.apps[i].id;
+                let mut l = self.links.get(&pin.to_ascii_lowercase()).cloned().unwrap_or_default();
+                if l.target.is_none() && is_program_path(pin) {
+                    l.target = Some(pin.to_lowercase());
+                }
+                (l.app_id.is_some() || l.target.is_some()).then_some((i, l))
+            })
+            .collect();
+        if pins.is_empty() {
+            return None;
+        }
+        let app_id = app_user_model_id(h).map(|a| a.to_lowercase());
+        let same_app = |i: usize, l: &PinLink| {
+            app_id.as_ref().is_some_and(|w| {
+                l.app_id.as_ref() == Some(w) || self.apps[i].id.eq_ignore_ascii_case(&format!("shell:AppsFolder\\{w}"))
+            }) || l.target.as_deref().is_some_and(|t| same_program(t, &path))
+        };
+        pins.iter()
+            .find(|(i, l)| same_app(*i, l))
+            .or_else(|| pins.iter().find(|(_, l)| l.target.as_deref().is_some_and(|t| same_install(t, &path))))
+            .map(|(i, _)| *i)
+    }
+
+    /// Pin `i` was pinned by its program's path and a newer version of that
+    /// program (`id`) is running: the pin moves to it, so it starts the
+    /// version in use, and keeps its icon after the old folder is deleted.
+    fn follow_update(&mut self, i: usize, id: &str) {
+        let pin = &self.apps[i].id;
+        if !self.apps[i].pinned || !is_program_path(pin) || pin.eq_ignore_ascii_case(id) {
+            return;
+        }
+        let (old, new) = (pin.to_lowercase(), id.to_lowercase());
+        if versionless(&old) != versionless(&new) || version_key(&new) <= version_key(&old) {
+            return;
+        }
+        config::log(&format!("dock: pin {pin} follows its update to {id}"));
+        self.apps[i].id = id.to_string();
+        self.request_icon(id);
+        self.save_pinned();
         self.dirty = true;
     }
 
@@ -1593,7 +1941,7 @@ impl Dock {
         // front: its icon and name.)
         let name_w = self.active_text.as_ref().map_or(0.0, |t| t.1 + ACTIVE_NAME_PAD);
         let slot = if self.top_bar { b + name_w + GAP } else { b + GAP };
-        let slots: Vec<f32> = self.apps.iter().map(|a| slot * a.presence.value.clamp(0.0, 1.0)).collect();
+        let slots: Vec<f32> = self.apps.iter().map(|a| slot * self.seen(a)).collect();
         let search_w = if self.show_search { search_len + GAP } else { 0.0 };
         let lead = if self.start_left || self.top_bar { 0.0 } else { b + GAP };
         let group_w = (lead + search_w + slots.iter().sum::<f32>() - GAP).max(0.0);
@@ -1866,9 +2214,15 @@ impl Dock {
         let changed = hovered != self.hovered;
         self.hovered = hovered;
         if changed {
+            self.quiet = None;
             self.dirty = true;
         }
         changed
+    }
+
+    /// Whether the hovered thing was just pressed (see `quiet`).
+    pub fn hushed(&self) -> bool {
+        self.quiet.is_some() && self.quiet == self.hovered
     }
 
     /// Moves widget `c`, being dragged, to where the pointer is (`lx`): onto
@@ -1999,6 +2353,7 @@ impl Dock {
 
     pub fn on_leave(&mut self) {
         self.tracking = false;
+        self.quiet = None;
         if self.pressed.is_none() {
             self.hover_at = None;
             self.hovered = None;
@@ -2021,6 +2376,7 @@ impl Dock {
         self.tracking = false;
         self.hover_at = None;
         self.hovered = None;
+        self.quiet = None;
         self.dirty = true;
     }
 
@@ -2045,6 +2401,7 @@ impl Dock {
         }
         if let Some(h) = self.hovered {
             self.pressed = Some((h, along));
+            self.quiet = Some(h);
             unsafe {
                 SetCapture(self.hwnd);
             }
@@ -2085,6 +2442,16 @@ impl Dock {
 
     /// Click on an app: launch it, focus it, minimise it or cycle its windows.
     pub fn activate(&mut self, i: usize) {
+        // A pin of a program's path in a version folder starts the newest
+        // version installed, which may have come since it was pinned.
+        if let Some(newer) =
+            self.apps.get(i).filter(|a| a.pinned && a.windows.is_empty()).and_then(|a| newest_install(&a.id))
+        {
+            config::log(&format!("dock: pin {} now points at its newer install {newer}", self.apps[i].id));
+            self.apps[i].id = newer.clone();
+            self.request_icon(&newer);
+            self.save_pinned();
+        }
         let Some(app) = self.apps.get_mut(i) else { return };
         if app.windows.is_empty() {
             shell::open(&app.id);
@@ -2285,7 +2652,7 @@ impl Dock {
         let app_icons: Vec<Option<ID2D1Bitmap>> = (0..self.apps.len())
             .map(|i| {
                 let a = &self.apps[i];
-                let scale = (1.0 + self.magnify * a.mag.value) * a.presence.value.clamp(0.0, 1.0) * pops[i].scale;
+                let scale = (1.0 + self.magnify * a.mag.value) * self.seen(a) * pops[i].scale;
                 let px = if (scale - 1.0).abs() < 0.01 {
                     icon_px
                 } else {
@@ -2471,7 +2838,7 @@ impl Dock {
                 let Some(a) = self.apps.get(i) else { continue };
                 let Some(s) = g.apps.get(i).copied() else { continue };
                 let pop = pops.get(i).copied().unwrap_or(Pose::REST);
-                let presence = a.presence.value.clamp(0.0, 1.0) * pop.alpha;
+                let presence = self.seen(a) * pop.alpha;
                 if s.w < 2.0 {
                     continue;
                 }
@@ -2549,7 +2916,7 @@ impl Dock {
                         dash(x + long + gap, short, c.alpha(presence * 0.75));
                     }
                 }
-                if self.hovered == Some(Hot::App(i)) && self.dragging.is_none() && presence > 0.9 {
+                if self.hovered == Some(Hot::App(i)) && self.dragging.is_none() && presence > 0.9 && !self.hushed() {
                     tip = Some((cx, self.name(i)));
                 }
             }
@@ -2583,7 +2950,7 @@ impl Dock {
                     None => p.rrect(tx - 7.0, ty - 7.0, 14.0, 14.0, 3.0, Color::white(0.15)),
                 }
                 if self.hovered == Some(Hot::TrayIcon(i)) {
-                    if let Some(icon) = tray.icons.get(i) {
+                    if let Some(icon) = tray.icons.get(i).filter(|_| !self.hushed()) {
                         let first = icon.tip.lines().next().unwrap_or("").trim().to_string();
                         if !first.is_empty() {
                             tip = Some((t.centre(), first));
@@ -3186,6 +3553,77 @@ mod tests {
         d.k = 1.0;
         d.edge = Edge::Top;
         d
+    }
+
+    #[test]
+    fn launcher_pins_take_their_apps_windows() {
+        let opera = r"c:\users\a\appdata\local\programs\opera\launcher.exe";
+        assert!(same_install(opera, r"c:\users\a\appdata\local\programs\opera\124.0.5705.42\opera.exe"));
+        let discord = r"c:\users\a\appdata\local\discord\update.exe";
+        assert!(same_install(discord, r"c:\users\a\appdata\local\discord\app-1.0.9213\discord.exe"));
+        let gx = r"c:\users\a\appdata\local\programs\opera gx\launcher.exe";
+        assert!(same_install(gx, r"c:\users\a\appdata\local\programs\opera gx\124.0\opera.exe"));
+        // Not another app that happens to live beside or below it.
+        assert!(!same_install(discord, r"c:\users\a\appdata\local\discord\app-1.0.9213\crashpad.exe"));
+        assert!(!same_install(opera, r"c:\users\a\appdata\local\programs\steam\steam.exe"));
+        assert!(!same_install(opera, r"c:\users\a\appdata\local\programs\operabackup\opera.exe"));
+        // Steam's window is its web helper, in a folder below steam.exe.
+        let steam = r"c:\program files (x86)\steam\steam.exe";
+        assert!(same_install(steam, r"c:\program files (x86)\steam\bin\cef\cef.win7x64\steamwebhelper.exe"));
+        // But not a game in its library, whatever it's called.
+        let game = r"c:\program files (x86)\steam\steamapps\common\steamvr\bin\win64\steamtours.exe";
+        assert!(!same_install(steam, game));
+        // Nor anything of Windows' own, which all shares one folder.
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
+        assert!(!same_install(&format!(r"{windir}\explorer.exe"), &format!(r"{windir}\windows\windows.exe")));
+    }
+
+    #[test]
+    fn versioned_pins_follow_updates() {
+        let old = r"c:\users\a\appdata\local\discord\app-1.0.9218\discord.exe";
+        let new = r"c:\users\a\appdata\local\discord\app-1.0.9219\discord.exe";
+        assert!(same_program(old, new));
+        assert!(version_key(new) > version_key(old));
+        assert!(version_key(r"c:\x\1.10\x.exe") > version_key(r"c:\x\1.9\x.exe"));
+        // Not another program in the same version folder.
+        assert!(!same_program(old, r"c:\users\a\appdata\local\discord\app-1.0.9219\crashpad.exe"));
+        // Nor Discord's other channels.
+        assert!(!same_program(old, r"c:\users\a\appdata\local\discordptb\app-1.0.1100\discordptb.exe"));
+        // Opera's and other version folders, with or without a prefix.
+        assert!(same_program(r"c:\p\opera\124.0.5705.42\opera.exe", r"c:\p\opera\125.0.1\opera.exe"));
+        assert!(same_program(r"c:\p\app\v2.3\app.exe", r"c:\p\app\v2.4-beta.1\app.exe"));
+        // Folders that only look a bit like versions stay as they are.
+        for seg in ["app", "x64", "2024", "win7x64", "app-", "1.", "cef.win7x64"] {
+            assert!(!is_version_dir(seg), "{seg}");
+        }
+        assert!(is_program_path(r"C:\Users\a\Discord\app-1.0\Discord.exe"));
+        assert!(!is_program_path(r"shell:AppsFolder\com.squirrel.Discord.Discord"));
+        assert!(!is_program_path("cascade-app:Cascade.Files"));
+    }
+
+    #[test]
+    fn newest_install_finds_the_updated_folder() {
+        let root = std::env::temp_dir().join(format!("cascade-dock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for v in ["app-1.0.9218", "app-1.0.9219", "app-1.0.900"] {
+            std::fs::create_dir_all(root.join(v)).unwrap();
+            std::fs::write(root.join(v).join("Discord.exe"), b"").unwrap();
+        }
+        std::fs::create_dir_all(root.join("app-1.0.9999")).unwrap(); // no Discord.exe in it
+        let base = root.to_string_lossy().replace('/', "\\");
+        // Only run where paths look like Windows' (a drive letter).
+        if is_program_path(&format!("{base}\\app-1.0.9218\\Discord.exe")) {
+            let got = newest_install(&format!("{base}\\app-1.0.9218\\Discord.exe"));
+            assert_eq!(
+                got.map(|p| p.to_lowercase()),
+                Some(format!("{base}\\app-1.0.9219\\Discord.exe").to_lowercase())
+            );
+            assert_eq!(newest_install(&format!("{base}\\app-1.0.9219\\Discord.exe")), None);
+            // The pinned folder is gone: still the newest one left.
+            let got = newest_install(&format!("{base}\\app-1.0.5\\Discord.exe"));
+            assert!(got.is_some_and(|p| p.to_lowercase().contains("app-1.0.9219")));
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

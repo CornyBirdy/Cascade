@@ -12,7 +12,7 @@
 //!
 //! As in Explorer: click, Ctrl+click, Shift+click and drag a box to select;
 //! double-click or Enter to open; F2 renames; Delete recycles (Shift for
-//! good); Ctrl+C, X, V, A; Ctrl+T, W, Tab for tabs; Alt+Left, Right, Up,
+//! good); Ctrl+C, X, V, A; Ctrl+T, W, Tab for tabs (Ctrl+Shift+T brings one back); Alt+P for a preview pane; Alt+Left, Right, Up,
 //! Backspace; Ctrl+L, F4 for the address; Ctrl+F, F3 to search; F5;
 //! Ctrl+Shift+N for a new folder; typing jumps to a name. Right-click an item
 //! for the shell's own menu (Open with, Send to, 7-Zip...) and the
@@ -51,6 +51,8 @@ const TAB_TOP: f32 = 8.0;
 const BAR_H: f32 = 48.0;
 const CMD_H: f32 = 48.0;
 const SIDE_W: f32 = 230.0;
+/// The pop-up navigation pane hangs this far in from the window's left edge.
+const POP_X: f32 = 8.0;
 /// The navigation pane's rows.
 const SIDE_ROW: f32 = 32.0;
 /// The details pane on the right.
@@ -309,7 +311,11 @@ struct ViewStore {
     /// closer (compact view), and file name extensions (0 as Windows has
     /// them, 1 shown, 2 hidden).
     hide_nav: bool,
+    /// The navigation pane drops down as a notch-style pop-up instead of docking.
+    nav_pop: bool,
     details: bool,
+    /// The right-hand pane previews the file's contents (Alt+P) rather than listing facts (Alt+Shift+P).
+    preview: bool,
     compact: bool,
     exts: u8,
 }
@@ -385,8 +391,12 @@ impl ViewStore {
                     v.trim().parse::<f32>().ok().map(|n| n.clamp(ICON_STEPS[0], ICON_STEPS[ICON_STEPS.len() - 1]));
             } else if let Some(v) = line.strip_prefix("nav=") {
                 s.hide_nav = v.trim() == "0";
+            } else if let Some(v) = line.strip_prefix("navpop=") {
+                s.nav_pop = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("details=") {
                 s.details = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("preview=") {
+                s.preview = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("compact=") {
                 s.compact = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("exts=") {
@@ -419,7 +429,9 @@ impl ViewStore {
             out.push_str(&format!("colfrac={},{},{},{}\n", c[0], c[1], c[2], c[3]));
         }
         out.push_str(&format!("nav={}\n", !self.hide_nav as u8));
+        out.push_str(&format!("navpop={}\n", self.nav_pop as u8));
         out.push_str(&format!("details={}\n", self.details as u8));
+        out.push_str(&format!("preview={}\n", self.preview as u8));
         out.push_str(&format!("compact={}\n", self.compact as u8));
         out.push_str(&format!("exts={}\n", self.exts));
         if let Some(k) = self.scale {
@@ -475,6 +487,8 @@ const ICON_STEPS: [f32; 5] = [0.65, 0.85, 1.0, 1.4, 1.9];
 /// How long a refresh shows as busy at least, so it can be seen.
 const BUSY_MIN: std::time::Duration = std::time::Duration::from_millis(600);
 const TIMER_BUSY: usize = 7;
+/// A picked file's preview loads once the pick has settled.
+const TIMER_PREVIEW: usize = 21;
 /// Pages the list again while a press on the scrollbar's track is held.
 const TIMER_PAGE: usize = 8;
 /// How far in from the list's right edge the scrollbar can be grabbed.
@@ -813,6 +827,8 @@ struct State {
     /// Taken out while painting (the drawing reads the rest of the state).
     gfx: Option<Gfx>,
     tabs: Vec<Tab>,
+    /// Where the tabs closed lately were, newest last (Ctrl+Shift+T).
+    closed_tabs: Vec<Loc>,
     cur: usize,
     view: View,
     sort: (usize, bool),
@@ -863,7 +879,17 @@ struct State {
     pin_n: usize,
     /// The navigation pane (the sidebar), the details pane, compact rows.
     nav: bool,
+    /// The navigation pane is a pop-up (see `POP_X`): whether it's open, and how far it has dropped (0 to 1, a little over as it settles).
+    nav_pop: bool,
+    pop_open: bool,
+    pop: crate::spring::Spring,
     details: bool,
+    /// The preview pane (Alt+P): what's in the file picked, hosted from its preview handler.
+    preview: bool,
+    pv: crate::prevpane::Pane,
+    /// The file the preview pane is to show, and the one it has loaded.
+    pv_want: Option<String>,
+    pv_have: Option<String>,
     compact: bool,
     /// File name extensions: 0 as Windows has them, 1 shown, 2 hidden.
     exts: u8,
@@ -999,7 +1025,8 @@ fn sidebar(pins: &[String]) -> Vec<(char, String, Loc)> {
             let root = format!("{l}:\\");
             let kind = unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(&HSTRING::from(root.as_str())) };
             if matches!(kind, 2..=4) {
-                out.push(('\u{EDA2}', format!("{l}:"), Loc::Path(root)));
+                // Named as Explorer's pane has them: "Windows (C:)".
+                out.push(('\u{EDA2}', filesio::drive_name(&root), Loc::Path(root)));
             }
         }
     }
@@ -1067,18 +1094,141 @@ impl State {
         (side, y0, (w - side - pane).max(120.0), h - y0 - STATUS_H)
     }
 
+    /// The navigation pane is a pop-up that can open.
+    fn pop_on(&self) -> bool {
+        self.nav && self.nav_pop
+    }
+
+    /// Opens or closes the pop-up navigation pane: it drops from the top
+    /// of the list with a spring, as the notch's pop-ups do.
+    fn set_pop(&mut self, open: bool) {
+        let open = open && self.pop_on();
+        self.pop_open = open;
+        self.pop.set(if open { 1.0 } else { 0.0 });
+        if !self.motion.on {
+            self.pop.snap(open as u8 as f32);
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    /// How tall the pop-up is when fully dropped: its rows and a little
+    /// padding, but never past the window.
+    fn pop_full_h(&self) -> f32 {
+        let (_, wh) = appwin::client(self.hwnd);
+        let y0 = TABS_H + BAR_H + CMD_H;
+        let rows = self.side_layout().last().map_or(0.0, |&(_, y)| y + SIDE_ROW - y0);
+        (rows + 12.0).min((wh - STATUS_H - y0 - 8.0).max(60.0))
+    }
+
+    /// Where the pop-up is now (window units): x, y, width, height so far.
+    fn pop_rect(&self) -> (f32, f32, f32, f32) {
+        let y0 = TABS_H + BAR_H + CMD_H;
+        (POP_X, y0, SIDE_W, self.pop_full_h() * self.pop.value.clamp(0.0, 1.0))
+    }
+
+    /// What to repaint as the pop-up moves: its column, ears and bounce included.
+    fn pop_zone(&self, _w: f32, wh: f32) -> (f32, f32, f32, f32) {
+        let y0 = TABS_H + BAR_H + CMD_H;
+        (0.0, y0, POP_X + SIDE_W + 24.0, wh - STATUS_H - y0)
+    }
+
+    /// Whether the pop-up is showing at all (dropped even a little).
+    fn pop_shown(&self) -> bool {
+        self.pop_on() && (self.pop_open || self.pop.value > 0.01)
+    }
+
     /// The navigation pane's width (none when it's hidden).
     fn side_w(&self) -> f32 {
-        if self.nav {
+        if self.nav && !self.nav_pop {
             SIDE_W
         } else {
             0.0
         }
     }
 
+    /// The right-hand pane (details or preview) is showing.
+    fn pane_on(&self) -> bool {
+        self.details || self.preview
+    }
+
+    /// Shows the details pane or the preview pane (one at a time, as in Explorer), or neither.
+    fn set_pane(&mut self, details: bool, preview: bool) {
+        self.details = details;
+        self.preview = preview;
+        if !preview {
+            self.pv_release();
+        }
+    }
+
+    /// Lets go of the file being previewed (a preview can hold its file open, which would stop a rename or delete).
+    fn pv_release(&mut self) {
+        self.pv.unload();
+        self.pv_have = None;
+        self.pv_want = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW);
+        }
+    }
+
+    /// Keeps the preview pane on the file picked: a moment after the pick
+    /// settles it's loaded, and the handler's window follows the pane.
+    fn sync_preview(&mut self, w: f32, h: f32) {
+        let want = match self.t().selected()[..] {
+            [i] if self.preview => {
+                let item = &self.t().items[i];
+                (!item.folder && !item.path.starts_with("::") && std::path::Path::new(&item.path).is_file())
+                    .then(|| item.path.clone())
+            }
+            _ => None,
+        };
+        if want != self.pv_want {
+            self.pv.unload();
+            self.pv_have = None;
+            unsafe {
+                if want.is_some() {
+                    SetTimer(Some(self.hwnd), TIMER_PREVIEW, 150, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW);
+                }
+            }
+            self.pv_want = want;
+        }
+        let k = appwin::scale(self.hwnd);
+        let y0 = TABS_H + BAR_H + CMD_H;
+        self.pv.place(RECT {
+            left: ((w - PANE_W + 1.0) * k) as i32,
+            top: (y0 * k) as i32,
+            right: (w * k) as i32,
+            bottom: ((h - STATUS_H) * k) as i32,
+        });
+    }
+
+    /// The pick has settled: loads its preview.
+    fn preview_tick(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_PREVIEW);
+        }
+        let Some(path) = self.pv_want.clone() else { return };
+        if self.pv_have.as_ref() == Some(&path) {
+            return;
+        }
+        let (w, h) = appwin::client(self.hwnd);
+        let k = appwin::scale(self.hwnd);
+        let y0 = TABS_H + BAR_H + CMD_H;
+        let rect = RECT {
+            left: ((w - PANE_W + 1.0) * k) as i32,
+            top: (y0 * k) as i32,
+            right: (w * k) as i32,
+            bottom: ((h - STATUS_H) * k) as i32,
+        };
+        self.pv.load(&path, rect);
+        self.pv_have = Some(path);
+        appwin::redraw(self.hwnd);
+    }
+
     /// The details pane's width (none when it's hidden).
     fn pane_w(&self) -> f32 {
-        if self.details {
+        if self.pane_on() {
             PANE_W
         } else {
             0.0
@@ -1381,7 +1531,9 @@ impl State {
         self.store.cols = Some(self.col_share);
         self.store.scale = Some(self.icon_scale);
         self.store.hide_nav = !self.nav;
+        self.store.nav_pop = self.nav_pop;
         self.store.details = self.details;
+        self.store.preview = self.preview;
         self.store.compact = self.compact;
         self.store.exts = self.exts;
         self.store.save();
@@ -1526,7 +1678,7 @@ impl State {
         if !m.on {
             return false;
         }
-        if m.glide.is_some() {
+        if m.glide.is_some() || !self.pop.settled() {
             return true;
         }
         let lit = self.hovered.and_then(glow_key);
@@ -1543,6 +1695,7 @@ impl State {
                 let top = self.rows_top();
                 (x0, top, cw, cy0 + ch - top)
             }
+            Hit::Side(_) if self.pop_on() => self.pop_zone(w, wh),
             Hit::Side(_) => (0.0, y0, SIDE_W, wh - STATUS_H - y0),
             Hit::Tab(_) | Hit::NewTab => (0.0, 0.0, w, TABS_H),
             Hit::Back | Hit::Forward | Hit::Up | Hit::Refresh => (0.0, TABS_H, w, BAR_H),
@@ -1649,6 +1802,9 @@ impl State {
                     self.rehover();
                 }
             }
+        }
+        if self.pop.step(dt) {
+            dirty.push(self.pop_zone(w, wh));
         }
         let lit = self.hovered.and_then(glow_key);
         if let Some(k) = lit {
@@ -2290,6 +2446,7 @@ impl State {
     }
 
     fn delete(&mut self, for_good: bool) {
+        self.pv_release();
         // Real files only (a drive, or This PC's entries, can't be recycled).
         let paths: Vec<String> =
             self.t().selected_paths().into_iter().filter(|p| std::path::Path::new(p).exists() && p.len() > 3).collect();
@@ -2345,6 +2502,7 @@ impl State {
 
     /// Shift+F2: Bulk rename on what's selected (all that's shown if nothing is).
     fn bulk_rename(&mut self) {
+        self.pv_release();
         if self.t().loc.dir().is_none() && !matches!(self.t().loc, Loc::Search(..)) {
             return;
         }
@@ -2366,6 +2524,7 @@ impl State {
 
     /// F2: a text box over the item's name; Enter renames it, Esc leaves it.
     fn start_rename(&mut self) {
+        self.pv_release();
         let Some(&i) = self.t().selected().first() else { return };
         let item = self.t().items[i].clone();
         if self.t().loc.dir().is_none() && !matches!(self.t().loc, Loc::Search(..)) {
@@ -2403,6 +2562,7 @@ impl State {
                 return;
             };
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+            crate::editbox::adopt(edit);
             let _ = SetWindowSubclass(edit, Some(edit_proc), ID_RENAME, 0);
             let _ = SetFocus(Some(edit));
             // Select the name, not the extension, as Explorer does.
@@ -2504,7 +2664,9 @@ impl State {
                 "Show",
                 vec![
                     check(21, "Navigation pane", self.nav),
+                    check(24, "Navigation pane as pop-up", self.nav_pop),
                     check(22, "Details pane", self.details),
+                    check(25, "Preview pane", self.preview),
                     Entry::Separator,
                     check(23, "File name extensions", self.shows_extensions()),
                     check(3, "Hidden items", self.show_hidden),
@@ -2530,8 +2692,17 @@ impl State {
                 self.load();
             }
             20 => self.compact = !self.compact,
-            21 => self.nav = !self.nav,
-            22 => self.details = !self.details,
+            21 => {
+                self.nav = !self.nav;
+                self.set_pop(false);
+            }
+            24 => {
+                self.nav_pop = !self.nav_pop;
+                self.nav = true;
+                self.set_pop(self.nav_pop);
+            }
+            22 => self.set_pane(!self.details, false),
+            25 => self.set_pane(false, !self.preview),
             23 => {
                 self.exts = if self.shows_extensions() { 2 } else { 1 };
                 filesio::set_ext_mode(self.exts);
@@ -2784,7 +2955,8 @@ impl State {
             8 => self.view_menu(),
             9 => self.more_menu(),
             10 => {
-                self.details = !self.details;
+                let off = self.pane_on();
+                self.set_pane(!off, false);
                 self.remember();
                 appwin::redraw(self.hwnd);
             }
@@ -2817,7 +2989,11 @@ impl State {
             }
             return;
         }
-        self.tabs.remove(i);
+        let gone = self.tabs.remove(i);
+        // Ctrl+Shift+T brings the last few back.
+        self.closed_tabs.push(gone.loc);
+        let extra = self.closed_tabs.len().saturating_sub(10);
+        self.closed_tabs.drain(..extra);
         if self.cur >= self.tabs.len() || self.cur > i {
             self.cur = self.cur.saturating_sub(1).min(self.tabs.len() - 1);
         }
@@ -2846,6 +3022,19 @@ impl State {
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let (w, h) = appwin::client(self.hwnd);
+        if self.pop_open && self.pop_on() {
+            let (px, py, pw, ph) = self.pop_rect();
+            if x >= px && x < px + pw && y >= py && y < py + ph {
+                let hit = self.side_layout().into_iter().find(|&(_, ry)| y >= ry && y < ry + SIDE_ROW);
+                return hit.map(|(i, _)| {
+                    if self.side[i].2 == filesio::this_pc() && x - px < 28.0 {
+                        Hit::SideFold
+                    } else {
+                        Hit::Side(i)
+                    }
+                });
+            }
+        }
         if y < TABS_H {
             if let Some(b) = appwin::caption_at(x, y, w, CAP_H) {
                 return Some(Hit::Caption(b));
@@ -2908,10 +3097,10 @@ impl State {
                 .find(|&k| (status_view_x(w, k)..status_view_x(w, k) + 24.0).contains(&x))
                 .map(Hit::ViewButton);
         }
-        if self.details && x >= w - PANE_W {
+        if self.pane_on() && x >= w - PANE_W {
             return Some(Hit::Pane);
         }
-        if self.nav && x < SIDE_W {
+        if self.nav && !self.nav_pop && x < SIDE_W {
             for (i, ry) in self.side_layout() {
                 if y >= ry && y < ry + SIDE_ROW {
                     if self.side[i].2 == filesio::this_pc() && x < 28.0 {
@@ -3055,7 +3244,7 @@ impl State {
         }
         self.want.insert(key.clone());
         if self.asked.insert(key.clone()) {
-            self.icon_tx.request(key, target, false, px);
+            self.icon_tx.request(key, target, false, true, px);
         }
         None
     }
@@ -3138,6 +3327,7 @@ impl State {
         let px = self.px(dip);
         let item = &self.tabs[self.cur].items[i];
         let thumb = big && !item.folder && filesio::has_thumbnail(&item.path);
+        let folder = item.folder;
         // A folder in the big view is drawn the way Explorer does: with a
         // peek at the pictures inside. Until that arrives (or if the shell
         // has none) it shows its plain folder icon.
@@ -3155,32 +3345,48 @@ impl State {
             plain.clone()
         };
         let path = item.path.clone();
+        let pictured = thumb || folder_thumb;
         let got = self.icons.get(&key).cloned();
         if let Some(b) = got {
-            if b.is_some() || !folder_thumb {
+            if b.is_some() || !pictured {
                 return b;
             }
-            // The shell had no preview for this folder: its plain icon.
-            return self.icons.get(&plain).cloned().flatten();
+            // The shell had no picture for it (or it's still stuck): its plain icon.
+            return self.plain_icon(plain, path, folder, px);
         }
         self.want.insert(key.clone());
         if self.asked.insert(key.clone()) {
-            self.icon_tx.request(key, path.clone(), thumb || folder_thumb, px);
+            self.icon_tx.request(key, path.clone(), pictured, folder, px);
         }
-        if folder_thumb {
-            self.want.insert(plain.clone());
-            if self.asked.insert(plain.clone()) {
-                self.icon_tx.request(plain.clone(), path, false, px);
-            }
-            return self.icons.get(&plain).cloned().flatten();
+        // Until its thumbnail comes, a file (or folder) shows its plain icon,
+        // as Explorer does: usually there already, shared by its kind.
+        if pictured {
+            return self.plain_icon(plain, path, folder, px);
+        }
+        None
+    }
+
+    /// The plain icon under `key`, asked for if it isn't here yet.
+    fn plain_icon(&mut self, key: String, path: String, folder: bool, px: u32) -> Option<ID2D1Bitmap> {
+        if let Some(b) = self.icons.get(&key) {
+            return b.clone();
+        }
+        self.want.insert(key.clone());
+        if self.asked.insert(key.clone()) {
+            self.icon_tx.request(key, path, false, folder, px);
         }
         None
     }
 
     fn icons_arrived(&mut self) {
-        let done: Vec<(String, Vec<u8>, u32)> =
+        let done: Vec<(String, Vec<u8>, u32, bool)> =
             self.icon_done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-        for (key, pixels, s) in done {
+        for (key, pixels, s, stand_in) in done {
+            // A stand-in (or a stuck one that failed after all) never
+            // replaces a picture already shown.
+            if (stand_in || pixels.is_empty()) && matches!(self.icons.get(&key), Some(Some(_))) {
+                continue;
+            }
             let b =
                 (!pixels.is_empty()).then(|| self.gfx.as_ref().and_then(|g| g.bitmap(s, s, &pixels).ok())).flatten();
             self.icons.insert(key, b);
@@ -3200,6 +3406,13 @@ impl State {
             self.icons.clear();
             self.asked.clear();
             self.gfx_generation = generation;
+        }
+        // What went off screen before its turn was never fetched: asked for
+        // again if it shows.
+        for key in self.icon_tx.dropped() {
+            if !self.icons.contains_key(&key) {
+                self.asked.remove(&key);
+            }
         }
         let vis = self.visible();
         let big = self.view == View::Icons;
@@ -3236,10 +3449,12 @@ impl State {
         };
         // The details pane's big picture of the one thing selected.
         let one = match self.t().selected()[..] {
-            [i] if self.details => Some(i),
+            [i] if self.pane_on() => Some(i),
             _ => None,
         };
         let pane = one.and_then(|i| self.icon_for(i, pane_pic(&self.t().items[i]), true));
+        let (cw, ch) = appwin::client(self.hwnd);
+        self.sync_preview(cw, ch);
         let pics = Pics { items, side, tabs, root, pane };
         // What's still missing here goes first in the icon queue.
         self.icon_tx.want(std::mem::take(&mut self.want));
@@ -3418,7 +3633,7 @@ impl State {
                 p.line(x - 6.5, cy + 12.0, x - 6.5, cy + 36.0, pal.sep, 1.0);
             }
             let enabled = self.cmd_enabled(i);
-            let on = i == 10 && self.details;
+            let on = i == 10 && self.pane_on();
             if on {
                 p.rrect(x, cy + 8.0, bw, BTN_H, 4.0, pal.hover);
             }
@@ -3452,12 +3667,10 @@ impl State {
         // The navigation pane.
         let y0 = TABS_H + BAR_H + CMD_H;
         let foot = h - STATUS_H;
-        if self.nav {
-            p.rrect(0.0, y0, SIDE_W, foot - y0, 0.0, pal.nav);
-            if pal.layers {
-                p.line(SIDE_W - 0.5, y0, SIDE_W - 0.5, foot, pal.sep, 1.0);
-            }
-            p.clip(0.0, y0, SIDE_W, foot - y0);
+        // The pane's rows, in a column SIDE_W wide: docked in the window, or
+        // dropped from the top of the list as a pop-up (drawn last, on top).
+        let side_rows = |clip_h: f32| {
+            p.clip(0.0, y0, SIDE_W, clip_h);
             let hl_w = SIDE_W - 11.0;
             for (i, ry) in self.side_layout() {
                 let (g, name, loc) = &self.side[i];
@@ -3485,6 +3698,13 @@ impl State {
                 }
             }
             p.unclip();
+        };
+        if self.nav && !self.nav_pop {
+            p.rrect(0.0, y0, SIDE_W, foot - y0, 0.0, pal.nav);
+            if pal.layers {
+                p.line(SIDE_W - 0.5, y0, SIDE_W - 0.5, foot, pal.sep, 1.0);
+            }
+            side_rows(foot - y0);
         }
 
         // The list: the columns' titles, then the rows (or tiles).
@@ -3721,8 +3941,23 @@ impl State {
                 p.rrect(l, bar_y, r - l, 3.0, 1.5, accent);
             }
         }
-        if self.details {
+        if self.pane_on() {
             self.draw_pane(p, w, h, &pics.pane);
+        }
+        if self.pop_shown() {
+            let (px, py, _, ph) = self.pop_rect();
+            if ph > 1.0 {
+                // A soft shadow, then the notch's silhouette (flat on the
+                // list's top edge, rounded below, ears flaring into it).
+                for k in 1..=6 {
+                    let k = k as f32;
+                    p.rrect(px - k, py, SIDE_W + 2.0 * k, ph + k * 1.5, 12.0 + k, rgb(0x000000).alpha(0.05));
+                }
+                p.notch(crate::gfx::Edge::Top, py, px, SIDE_W, ph, 12.0, 8.0, pal.nav);
+                p.translate(px, 0.0);
+                side_rows(ph);
+                p.translate(0.0, 0.0);
+            }
         }
     }
 
@@ -3737,6 +3972,24 @@ impl State {
         let foot = h - STATUS_H;
         p.rrect(x, y0, PANE_W, foot - y0, 0.0, pal.pane);
         p.line(x + 0.5, y0, x + 0.5, foot, pal.sep, 1.0);
+        if self.preview {
+            match &self.pv.shown {
+                // The handler's own window covers the pane.
+                crate::prevpane::Shown::Handler => return,
+                crate::prevpane::Shown::Text(lines) => {
+                    let mut ty_ = y0 + 12.0;
+                    for l in lines {
+                        if ty_ + 16.0 > foot {
+                            break;
+                        }
+                        p.text(l, &ty.t12, x + 14.0, ty_, PANE_W - 24.0, 16.0, Align::Left, pal.text);
+                        ty_ += 16.0;
+                    }
+                    return;
+                }
+                crate::prevpane::Shown::None => {}
+            }
+        }
         let sel = t.selected();
         let line = |label: &str, value: &str, y: &mut f32| {
             if value.is_empty() {
@@ -3882,6 +4135,17 @@ impl State {
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
         }
+        if self.pop_open && self.pop_on() {
+            // The pop-up takes the click; one outside it just closes it.
+            let (px, py, pw, ph) = self.pop_rect();
+            let inside = x >= px && x < px + pw && y >= py && y < py + ph;
+            if !matches!(self.hit(x, y), Some(Hit::Side(_) | Hit::SideFold | Hit::CrumbRoot)) {
+                if !inside {
+                    self.set_pop(false);
+                }
+                return;
+            }
+        }
         match self.hit(x, y) {
             Some(Hit::Tab(i)) => self.switch(i),
             Some(Hit::TabClose(i)) => self.close_tab(i),
@@ -3900,11 +4164,13 @@ impl State {
                 }
             }
             Some(Hit::SideFold) => self.side_open = !self.side_open,
+            Some(Hit::CrumbRoot) if self.pop_on() => self.set_pop(!self.pop_open),
             Some(Hit::CrumbRoot) => self.root_menu(),
             Some(Hit::CrumbMore) => self.hidden_crumbs_menu(),
             Some(Hit::Caption(b)) => appwin::caption_press(self.hwnd, b),
             Some(Hit::Side(i)) => {
                 let loc = self.side[i].2.clone();
+                self.set_pop(false);
                 self.go(loc);
             }
             Some(Hit::Header(i)) => {
@@ -4242,6 +4508,7 @@ impl State {
                 crate::deskicons::cancel_cut();
                 appwin::redraw(self.hwnd);
             }
+            VK_ESCAPE if self.pop_open => self.set_pop(false),
             VK_ESCAPE => self.tab().sel.iter_mut().for_each(|s| *s = false),
             VK_LEFT if alt => self.back(),
             VK_RIGHT if alt => self.forward(),
@@ -4249,7 +4516,11 @@ impl State {
             VK_F2 if shift => self.bulk_rename(),
             VK_F2 => self.start_rename(),
             VK_P if alt && shift => {
-                self.details = !self.details;
+                self.set_pane(!self.details, false);
+                self.remember();
+            }
+            VK_P if alt => {
+                self.set_pane(false, !self.preview);
                 self.remember();
             }
             VK_F5 => self.refresh(),
@@ -4316,6 +4587,11 @@ impl State {
                 b'C' => self.copy(false),
                 b'X' => self.copy(true),
                 b'V' => self.paste(),
+                b'T' if shift => {
+                    if let Some(loc) = self.closed_tabs.pop() {
+                        self.new_tab(loc);
+                    }
+                }
                 b'T' => self.new_tab(Loc::Home),
                 b'W' => self.close_tab(self.cur),
                 b'L' => self.focus_addr(),
@@ -4513,6 +4789,9 @@ fn shortcut_folder(path: &str) -> Option<String> {
 }
 
 static PENDING_RENAME: Mutex<Option<String>> = Mutex::new(None);
+
+/// A file to pick out once its folder has loaded (Start's "Open file location").
+static PENDING_SELECT: Mutex<Option<String>> = Mutex::new(None);
 
 // ------------------------------------------------------- drag and drop --
 //
@@ -4895,10 +5174,41 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let _ = ScreenToClient(hwnd, &mut pt);
             let k = appwin::scale(hwnd);
             let (x, y) = (pt.x as f32 / k, pt.y as f32 / k);
+            // The maximise button says what it is, so the snap layouts show
+            // on it (Windows' own, or Cascade's as the shell). Its mouse
+            // messages then come as non-client ones, below.
+            if appwin::caption_at(x, y, appwin::client(hwnd).0, CAP_H) == Some(1) {
+                return LRESULT(HTMAXBUTTON as isize);
+            }
             if (0.0..TABS_H).contains(&y) && with(|s| s.hit(x, y)).flatten().is_none() {
                 return LRESULT(HTCAPTION as isize);
             }
         }
+        WM_NCMOUSEMOVE if wp.0 as u32 == HTMAXBUTTON => {
+            with(|s| s.set_hover(Some(Hit::Caption(1))));
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut t);
+            return LRESULT(0);
+        }
+        0x02A2 => {
+            // WM_NCMOUSELEAVE: off the maximise button.
+            with(|s| {
+                if s.hovered == Some(Hit::Caption(1)) {
+                    s.set_hover(None);
+                }
+            });
+        }
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTMAXBUTTON => {
+            // Pressed as it goes down, as the other caption buttons are.
+            appwin::caption_press(hwnd, 1);
+            return LRESULT(0);
+        }
+        WM_NCLBUTTONUP if wp.0 as u32 == HTMAXBUTTON => return LRESULT(0),
         WM_SIZE | WM_DPICHANGED => {
             with(|s| {
                 s.place_boxes();
@@ -4971,6 +5281,14 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             with(|s| {
                 s.loaded();
                 // A folder just made: selected, with its name ready to type.
+                let picked = PENDING_SELECT.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(p) = picked {
+                    let pos = s.t().order.iter().position(|&i| s.t().items[i].path.eq_ignore_ascii_case(&p));
+                    if let Some(pos) = pos {
+                        s.select_only(Some(pos));
+                        s.reveal(Some(pos));
+                    }
+                }
                 let pending = PENDING_RENAME.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(p) = pending {
                     let pos = s.t().order.iter().position(|&i| s.t().items[i].path.eq_ignore_ascii_case(&p));
@@ -5102,6 +5420,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER if wp.0 == TIMER_BUSY => {
             with(|s| s.tick());
         }
+        WM_TIMER if wp.0 == TIMER_PREVIEW => {
+            with(|s| s.preview_tick());
+            return LRESULT(0);
+        }
         WM_TIMER if wp.0 == TIMER_PAGE => {
             with(|s| s.page_tick());
             return LRESULT(0);
@@ -5121,6 +5443,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_DESTROY => {
+            with(|s| s.pv_release());
             let _ = RevokeDragDrop(hwnd);
             PostQuitMessage(0);
             return LRESULT(0);
@@ -5147,6 +5470,16 @@ pub fn run(start: Option<String>) {
     appwin::identity(hwnd, "Cascade.Files");
     // Shell menus and their commands report back to this window (see `deskicons::item_menu`).
     msg::set_target(hwnd);
+    // A file as the start: its folder opens, with the file picked out.
+    let start = start.map(|s| s.trim().trim_matches('"').to_string());
+    let start = match start {
+        Some(f) if std::path::Path::new(&f).is_file() => {
+            let dir = std::path::Path::new(&f).parent().map(|d| d.to_string_lossy().into_owned());
+            *PENDING_SELECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+            dir
+        }
+        other => other,
+    };
     let loc = start.as_deref().and_then(Loc::parse).unwrap_or(Loc::Home);
     unsafe {
         let inst = appwin::instance();
@@ -5169,24 +5502,10 @@ pub fn run(start: Option<String>) {
         };
         let (addr, search) = (mk(ID_ADDR), mk(ID_SEARCH));
         let k = appwin::scale(hwnd);
-        let font = CreateFontW(
-            (-14.0 * k) as i32,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
+        let font = crate::gfx::edit_font((14.0 * k) as i32, 400);
         for e in [addr, search] {
             SendMessageW(e, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            crate::editbox::adopt(e);
         }
         let _ = SetWindowSubclass(addr, Some(edit_proc), ID_ADDR, 0);
         let _ = SetWindowSubclass(search, Some(edit_proc), ID_SEARCH, 0);
@@ -5204,6 +5523,7 @@ pub fn run(start: Option<String>) {
                 gfx_generation: gfx.generation,
                 gfx: Some(gfx),
                 tabs: vec![Tab::new(loc)],
+                closed_tabs: Vec::new(),
                 cur: 0,
                 view: View::Details,
                 sort: (0, true),
@@ -5235,7 +5555,14 @@ pub fn run(start: Option<String>) {
                 refresh_at: None,
                 pin_n: pins.len(),
                 nav: !store.hide_nav,
-                details: store.details,
+                nav_pop: store.nav_pop,
+                pop_open: false,
+                pop: crate::spring::Spring::new(0.0, 380.0, 26.0),
+                details: store.details && !store.preview,
+                preview: store.preview,
+                pv: crate::prevpane::Pane::new(hwnd),
+                pv_want: None,
+                pv_have: None,
                 compact: store.compact,
                 exts: store.exts,
                 undo: Vec::new(),

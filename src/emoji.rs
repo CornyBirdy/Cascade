@@ -108,7 +108,7 @@ impl EmojiPanel {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             category: 0,
             list: Vec::new(),
             sel: 0,

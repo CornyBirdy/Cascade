@@ -8,6 +8,7 @@ mod appicons;
 mod apps;
 mod appwin;
 mod audio;
+mod autoplay;
 mod avatar;
 mod backdrop;
 mod banner;
@@ -26,6 +27,7 @@ mod dictate;
 mod diskmap;
 mod disktree;
 mod dock;
+mod editbox;
 mod eject;
 mod drop;
 mod ducker;
@@ -46,6 +48,7 @@ mod intromath;
 mod keyhook;
 mod lang;
 mod launcher;
+mod legacy;
 mod lens;
 mod lensmath;
 mod library;
@@ -60,10 +63,13 @@ mod minpaint;
 mod mixer;
 mod mouseedge;
 mod mousehook;
+mod notchpop;
 mod notifications;
 mod nvml;
 mod openwith;
+mod openwithhost;
 mod pomodoro;
+mod prevpane;
 mod preview;
 mod priority;
 mod quickmenu;
@@ -72,17 +78,21 @@ mod radios;
 mod recorder;
 mod recui;
 mod renamer;
-mod rgb;
+mod run;
 mod rx;
 mod settings;
 mod shell;
 mod shellmode;
+mod shellpool;
 mod smart;
 mod snapanim;
+mod snapassist;
 mod snapdrag;
+mod snapflyout;
 mod snip;
 mod snipedit;
 mod spring;
+mod startlinks;
 mod superdrag;
 mod switcher;
 mod sysmon;
@@ -95,6 +105,7 @@ mod update;
 mod usage;
 mod vdesk;
 mod viewer;
+mod viewzoom;
 mod wallpaper;
 mod weather;
 mod widgets;
@@ -146,7 +157,7 @@ pub mod msg {
     pub const DESKTOPS: u32 = WM_APP + 28;
     /// Wi-Fi networks in range (a boxed `wifi::Report`).
     pub const WIFI: u32 = WM_APP + 29;
-    /// Paired Bluetooth devices (a boxed `bt::Report`).
+    /// Bluetooth changed (no payload; read it with `bt::report`).
     pub const BLUETOOTH: u32 = WM_APP + 30;
     /// Cascade started late with Windows (see `shell::hint_late_autostart`).
     pub const AUTOSTART: u32 = WM_APP + 31;
@@ -226,6 +237,18 @@ pub mod msg {
     }
 }
 
+/// Starts a thread with a name, so a performance check (Process Explorer,
+/// `GetThreadDescription`) can tell which feature a busy thread belongs to.
+pub(crate) fn named<F, T>(name: &str, f: F)
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(f) {
+        config::log(&format!("couldn't start the {name} thread: {e}"));
+    }
+}
+
 fn main() {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -239,6 +262,11 @@ fn main() {
     }
     // Cascade's own apps, each in a process of its own (see `appwin`).
     let args: Vec<String> = std::env::args().collect();
+    // Other apps' Open with, started by Windows in shell mode (see `openwithhost`).
+    if args.iter().any(|a| a == openwithhost::FLAG) {
+        openwithhost::serve();
+        return;
+    }
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned());
     // Snip runs in the Cascade that's running: tell it to start one.
     // Sending with Quick Share: the files after the flag.
@@ -268,18 +296,6 @@ fn main() {
         bulkrename::run(list);
         return;
     }
-    if args.iter().any(|a| a == "--rgb-engine") {
-        rgb::engine::run();
-        return;
-    }
-    if args.iter().any(|a| a == "--openrgb") {
-        rgb::hw::run_elevated();
-        return;
-    }
-    if args.iter().any(|a| a == "--rgb") {
-        rgb::app::run();
-        return;
-    }
     // Windows' everyday apps, Cascade's way (see `apps`).
     if args.iter().any(|a| a == "--calc") {
         apps::calc::run();
@@ -291,6 +307,15 @@ fn main() {
     }
     if args.iter().any(|a| a == "--clock") {
         apps::clock::run();
+        return;
+    }
+    // Cascade's Run box (Win+R) and its Add to Start box (see `run`, `startlinks`).
+    if args.iter().any(|a| a == "--run") {
+        run::run_window();
+        return;
+    }
+    if args.iter().any(|a| a == "--add-to-start") {
+        startlinks::run_window();
         return;
     }
     if args.iter().any(|a| a == "--soundrec") {
@@ -369,6 +394,8 @@ fn main() {
             // and the sign-in task's both start): only one asked for by name
             // opens the settings.
             shellmode::detect();
+    // Older builds had a Lighting page (OpenRGB): clear out what it left behind.
+    legacy::spawn_cleanup();
             let quiet = shellmode::active() && !std::env::args().any(|a| a == "--settings");
             // Already running (e.g. "Cascade Settings" from the Start menu):
             // ask that copy to show its settings.
@@ -381,17 +408,8 @@ fn main() {
     }
     update::cleanup();
     shellmode::detect();
-    // The lighting engine, once Lighting has been set up and is on (see `rgb::engine`).
-    // After an update the old engine still runs the old copy: start it afresh.
-    std::thread::spawn(move || {
-        if rgb::model::Lighting::path().exists() && rgb::model::Lighting::load().settings.on {
-            if updated {
-                rgb::engine::ensure(false);
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-            rgb::engine::ensure(true);
-        }
-    });
+    // Other apps' Open with is Cascade's while it's the shell, Windows' otherwise.
+    openwithhost::stand_in(shellmode::active());
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // For dropping files on the taskbar (see `drop`).

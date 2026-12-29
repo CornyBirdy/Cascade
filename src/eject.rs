@@ -102,7 +102,7 @@ unsafe fn device_number(h: HANDLE) -> Option<(u32, u32)> {
 }
 
 /// Whether the disk under `letter` sits on the USB bus.
-fn on_usb(letter: char) -> bool {
+pub fn on_usb(letter: char) -> bool {
     unsafe {
         let Ok(h) = open_volume(letter, 0) else { return false };
         let q = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };

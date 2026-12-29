@@ -142,6 +142,15 @@ snap_drag = true
 # Snapped windows glide into place, and the snap preview and layouts ease in
 # and out. Off (or Windows' Animation effects off), they jump.
 snap_animation = true
+# Pop-ups that look like the notch's (the snap layouts under a maximise
+# button, notifications, the desktop switch) grow out of their edge as the
+# notch does, and shrink back into it. Off (or Windows' Animation effects
+# off), they're simply there.
+popup_animation = true
+# Task View (Win+Tab): the windows fly out of their places into their cards
+# as it opens, and back as it closes, over a dim behind it. Off (or
+# Windows' Animation effects off), it just fades in.
+task_view_animation = true
 # Auto ducker: while one app is making sound (Discord, with friends talking),
 # turn the others down, and bring them back a moment after it stops.
 ducker = false
@@ -187,6 +196,10 @@ controls_mixer = true
 usb_popups = known
 # ...and when one is unplugged.
 usb_unplug = true
+# Without Explorer as the shell, Cascade's own AutoPlay box when a USB drive,
+# memory card or disc is plugged in (open it, import photos, play, eject).
+# Windows' AutoPlay settings are followed.
+autoplay = true
 expand_delay_ms = 120
 collapse_delay_ms = 300
 # Resting size of the classic notch in pixels at 100% scaling, and an overall
@@ -194,6 +207,8 @@ collapse_delay_ms = 300
 idle_width = 180
 idle_height = 28
 scale = 1.0
+# Controls tab: the second row of quick toggles (VPN, Project, Access).
+quick_more = false
 
 # ---- Dock ----
 dock = true
@@ -211,6 +226,9 @@ top_bar_autohide = false
 hide_taskbar = true
 # floating = rounded islands, full = one bar across the screen.
 taskbar_style = full
+# With the floating style: turn into a full-width bar while a window is
+# maximised on that screen, and back to floating islands when none is.
+taskbar_auto_full = false
 # center or left
 taskbar_align = center
 # with_apps = Start sits with the apps (centre or left, as above), left = Start alone on its own island at the far left.
@@ -255,6 +273,10 @@ taskbar_screens = all
 taskbar_screen_apps = all
 # The clock on the other screens' taskbars.
 taskbar_screen_clock = true
+# The search box on the other screens' taskbars.
+taskbar_screen_search = true
+# Other screens' taskbars show only what's running there, not the pinned apps.
+taskbar_screen_running = false
 # The edge the other screens' taskbars sit on: same (as the main one's,
 # taskbar_edge), bottom, top, left or right.
 taskbar_screen_edge = same
@@ -324,7 +346,9 @@ shortcut_win_a = false
 shortcut_win_v = true
 # Win+Tab: Task View, the windows of this desktop and your virtual desktops.
 shortcut_win_tab = true
-# Show your desktops in the middle of the screen for a moment as you switch
+# Win+R: Cascade's own Run box in place of Windows' (folders open in Files).
+run_box = true
+# Your desktops pop out of the notch for a moment as you switch
 # between them (Ctrl+Win+Left/Right), the one you're on lit.
 desktop_osd = true
 # Where the Start menu opens: auto (follows the taskbar), center or left.
@@ -373,6 +397,9 @@ start_show_all_apps = true
 # developer, PDF, audio, video and PC tools. And tools in Start's search.
 start_show_tools = true
 start_search_tools = true
+# Start's search also finds files and folders (and the files you opened lately).
+start_search_files = true
+start_search_recent = true
 # Where Start's tools sit: button (the Tools button at the top, the full page
 # behind it) or column (a Tools section in the left column, with Pinned and
 # Recent; Tab still opens the full page).
@@ -418,7 +445,7 @@ weather_url =
 # Check GitHub for a newer build every few hours (right-click > Update to install).
 update_check = true
 # Which builds to update to: empty for the default branch's releases, or a
-# branch's name for its newest build (Settings > Updates > Update from).
+# branch's name for its newest build (Settings > Cascade > Updates > Update from).
 update_branch =
 # Only needed while the GitHub repo is private: a fine-grained token with
 # read-only \"Contents\" access to CornyBirdy/Cascade.
@@ -507,6 +534,8 @@ pub struct Config {
     pub tablet_keys: Vec<String>,
     pub snap_drag: bool,
     pub snap_animation: bool,
+    pub popup_animation: bool,
+    pub task_view_animation: bool,
     pub ducker: bool,
     pub ducker_trigger: String,
     pub ducker_targets: String,
@@ -525,10 +554,12 @@ pub struct Config {
     pub controls_mixer: bool,
     pub usb_popups: String,
     pub usb_unplug: bool,
+    pub autoplay: bool,
     pub expand_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub idle_width: f32,
     pub idle_height: f32,
+    pub quick_more: bool,
     pub scale: f32,
     pub dock: bool,
     pub dock_autohide: bool,
@@ -541,6 +572,9 @@ pub struct Config {
     pub taskbar_screens: String,
     pub taskbar_screen_apps: String,
     pub taskbar_screen_clock: bool,
+    pub taskbar_screen_search: bool,
+    pub taskbar_screen_running: bool,
+    pub taskbar_auto_full: bool,
     pub taskbar_edge: String,
     pub taskbar_screen_edge: String,
     pub taskbar_style: String,
@@ -584,6 +618,7 @@ pub struct Config {
     pub shortcut_win_a: bool,
     pub shortcut_win_v: bool,
     pub shortcut_win_tab: bool,
+    pub run_box: bool,
     pub desktop_osd: bool,
     pub desktops_style: String,
     pub admin_helper: bool,
@@ -608,6 +643,8 @@ pub struct Config {
     pub start_show_all_apps: bool,
     pub start_show_tools: bool,
     pub start_search_tools: bool,
+    pub start_search_files: bool,
+    pub start_search_recent: bool,
     /// "button" or "column" (see the comment in DEFAULT).
     pub start_tools_place: String,
     /// The left column's sections, top to bottom ("pinned,recent,tools").
@@ -685,6 +722,8 @@ impl Default for Config {
             tablet_keys: TABLET_KEYS.iter().map(|k| k.to_string()).collect(),
             snap_drag: true,
             snap_animation: true,
+            popup_animation: true,
+            task_view_animation: true,
             ducker: false,
             ducker_trigger: "Discord".into(),
             ducker_targets: String::new(),
@@ -703,10 +742,12 @@ impl Default for Config {
             controls_mixer: true,
             usb_popups: "known".into(),
             usb_unplug: true,
+            autoplay: true,
             expand_delay_ms: 120,
             collapse_delay_ms: 300,
             idle_width: 180.0,
             idle_height: 28.0,
+            quick_more: false,
             scale: 1.0,
             dock: true,
             dock_autohide: false,
@@ -719,6 +760,9 @@ impl Default for Config {
             taskbar_screens: "all".into(),
             taskbar_screen_apps: "all".into(),
             taskbar_screen_clock: true,
+            taskbar_screen_search: true,
+            taskbar_screen_running: false,
+            taskbar_auto_full: false,
             taskbar_edge: "bottom".into(),
             taskbar_screen_edge: "same".into(),
             taskbar_style: "full".into(),
@@ -759,6 +803,8 @@ impl Default for Config {
             start_show_all_apps: true,
             start_show_tools: true,
             start_search_tools: true,
+            start_search_files: true,
+            start_search_recent: true,
             start_tools_place: "button".into(),
             start_order: "pinned,recent,tools".into(),
             start_web_search: "google".into(),
@@ -786,6 +832,7 @@ impl Default for Config {
             shortcut_win_a: false,
             shortcut_win_v: true,
             shortcut_win_tab: true,
+            run_box: true,
             desktop_osd: true,
             desktops_style: "dots".into(),
             focus_minutes: 25,
@@ -1051,6 +1098,8 @@ impl Config {
                 }
                 "snap_drag" => set_b(&mut c.snap_drag),
                 "snap_animation" => set_b(&mut c.snap_animation),
+                "popup_animation" => set_b(&mut c.popup_animation),
+                "task_view_animation" => set_b(&mut c.task_view_animation),
                 "ducker" => set_b(&mut c.ducker),
                 "ducker_trigger" => c.ducker_trigger = v.trim_matches('"').to_string(),
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
@@ -1069,10 +1118,12 @@ impl Config {
                 "controls_mixer" => set_b(&mut c.controls_mixer),
                 "usb_popups" if matches!(v, "known" | "all" | "off") => c.usb_popups = v.into(),
                 "usb_unplug" => set_b(&mut c.usb_unplug),
+                "autoplay" => set_b(&mut c.autoplay),
                 "expand_delay_ms" => set_u(&mut c.expand_delay_ms, 0.0, 5000.0),
                 "collapse_delay_ms" => set_u(&mut c.collapse_delay_ms, 0.0, 5000.0),
                 "idle_width" => set_f(&mut c.idle_width, 60.0, 400.0),
                 "idle_height" => set_f(&mut c.idle_height, 12.0, 60.0),
+                "quick_more" => set_b(&mut c.quick_more),
                 "scale" => set_f(&mut c.scale, 0.5, 3.0),
                 "dock" => set_b(&mut c.dock),
                 "dock_autohide" => set_b(&mut c.dock_autohide),
@@ -1085,6 +1136,9 @@ impl Config {
                 "taskbar_screens" if matches!(v, "all" | "main") => c.taskbar_screens = v.into(),
                 "taskbar_screen_apps" if matches!(v, "all" | "screen") => c.taskbar_screen_apps = v.into(),
                 "taskbar_screen_clock" => set_b(&mut c.taskbar_screen_clock),
+                "taskbar_screen_search" => set_b(&mut c.taskbar_screen_search),
+                "taskbar_screen_running" => set_b(&mut c.taskbar_screen_running),
+                "taskbar_auto_full" => set_b(&mut c.taskbar_auto_full),
                 "taskbar_edge" if matches!(v, "bottom" | "top" | "left" | "right") => c.taskbar_edge = v.into(),
                 "taskbar_screen_edge" if matches!(v, "same" | "bottom" | "top" | "left" | "right") => {
                     c.taskbar_screen_edge = v.into()
@@ -1123,6 +1177,8 @@ impl Config {
                 "start_show_all_apps" => set_b(&mut c.start_show_all_apps),
                 "start_show_tools" => set_b(&mut c.start_show_tools),
                 "start_search_tools" => set_b(&mut c.start_search_tools),
+                "start_search_files" => set_b(&mut c.start_search_files),
+                "start_search_recent" => set_b(&mut c.start_search_recent),
                 "start_tools_place" if matches!(v, "button" | "column") => c.start_tools_place = v.into(),
                 "start_order" => c.start_order = start_order(v),
                 "start_web_search" if matches!(v, "google" | "bing" | "duckduckgo" | "none") => {
@@ -1162,6 +1218,7 @@ impl Config {
                 "shortcut_win_a" => set_b(&mut c.shortcut_win_a),
                 "shortcut_win_v" => set_b(&mut c.shortcut_win_v),
                 "shortcut_win_tab" => set_b(&mut c.shortcut_win_tab),
+                "run_box" => set_b(&mut c.run_box),
                 "desktop_osd" => set_b(&mut c.desktop_osd),
                 "desktops_style" if matches!(v, "dots" | "numbers") => c.desktops_style = v.into(),
                 "focus_minutes" => set_u(&mut c.focus_minutes, 1.0, 240.0),
@@ -1269,6 +1326,8 @@ impl Config {
             }
             "snap_drag" => b(self.snap_drag),
             "snap_animation" => b(self.snap_animation),
+            "popup_animation" => b(self.popup_animation),
+            "task_view_animation" => b(self.task_view_animation),
             "ducker" => b(self.ducker),
             "ducker_trigger" => self.ducker_trigger.clone(),
             "ducker_targets" => self.ducker_targets.clone(),
@@ -1287,10 +1346,12 @@ impl Config {
             "controls_mixer" => b(self.controls_mixer),
             "usb_popups" => self.usb_popups.clone(),
             "usb_unplug" => b(self.usb_unplug),
+            "autoplay" => b(self.autoplay),
             "expand_delay_ms" => self.expand_delay_ms.to_string(),
             "collapse_delay_ms" => self.collapse_delay_ms.to_string(),
             "idle_width" => self.idle_width.to_string(),
             "idle_height" => self.idle_height.to_string(),
+            "quick_more" => b(self.quick_more),
             "scale" => self.scale.to_string(),
             "dock" => b(self.dock),
             "dock_autohide" => b(self.dock_autohide),
@@ -1303,6 +1364,9 @@ impl Config {
             "taskbar_screens" => self.taskbar_screens.clone(),
             "taskbar_screen_apps" => self.taskbar_screen_apps.clone(),
             "taskbar_screen_clock" => b(self.taskbar_screen_clock),
+            "taskbar_screen_search" => b(self.taskbar_screen_search),
+            "taskbar_screen_running" => b(self.taskbar_screen_running),
+            "taskbar_auto_full" => b(self.taskbar_auto_full),
             "taskbar_edge" => self.taskbar_edge.clone(),
             "taskbar_screen_edge" => self.taskbar_screen_edge.clone(),
             "taskbar_style" => self.taskbar_style.clone(),
@@ -1333,6 +1397,8 @@ impl Config {
             "start_show_all_apps" => b(self.start_show_all_apps),
             "start_show_tools" => b(self.start_show_tools),
             "start_search_tools" => b(self.start_search_tools),
+            "start_search_files" => b(self.start_search_files),
+            "start_search_recent" => b(self.start_search_recent),
             "start_tools_place" => self.start_tools_place.clone(),
             "start_order" => self.start_order.clone(),
             "start_web_search" => self.start_web_search.clone(),
@@ -1371,6 +1437,7 @@ impl Config {
             "shortcut_win_a" => b(self.shortcut_win_a),
             "shortcut_win_v" => b(self.shortcut_win_v),
             "shortcut_win_tab" => b(self.shortcut_win_tab),
+            "run_box" => b(self.run_box),
             "desktop_osd" => b(self.desktop_osd),
             "desktops_style" => self.desktops_style.clone(),
             "focus_minutes" => self.focus_minutes.to_string(),

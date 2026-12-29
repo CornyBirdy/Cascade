@@ -126,7 +126,7 @@ fn frame_colours(hwnd: HWND) {
 //
 // Apps that draw with `theme::app()` (Calculator, Clock, Notepad, Paint and
 // the rest, and the photo viewer) say so with `follow_style` before their
-// window is made; the Disk viewer, the tools and the lighting pane keep the
+// window is made; the Disk viewer and the tools keep the
 // dark look they were drawn for.
 
 static STYLED: AtomicBool = AtomicBool::new(false);
@@ -515,7 +515,7 @@ pub fn caption_press(hwnd: HWND, b: u8) {
 /// Cascade's apps as the taskbar knows them: (AppUserModelID, name, how
 /// it's started, Windows' stock icon for it, and a file whose icon is
 /// better where there is one: Windows' own app of the same kind).
-pub const OWN_APPS: [(&str, &str, &str, i32, &str); 13] = [
+pub const OWN_APPS: [(&str, &str, &str, i32, &str); 15] = [
     ("Cascade.Files", "Files", "--files", 3, ""),
     ("Cascade.Photos", "Photos", "--view", 72, ""),
     ("Cascade.DiskUsage", "Disk Viewer", "--disk", 8, ""),
@@ -529,6 +529,8 @@ pub const OWN_APPS: [(&str, &str, &str, i32, &str); 13] = [
     ("Cascade.Snip", "Snip", "--snip", 72, ""),
     ("Cascade.QuickShare", "Quick Share", "--quickshare-send", 72, ""),
     ("Cascade.Tools", "Tools", "--tool", 72, ""),
+    ("Cascade.Run", "Run", "--run", 2, ""),
+    ("Cascade.AddToStart", "Add to Start", "--add-to-start", 29, ""),
 ];
 
 /// The taskbar's id for one of Cascade's apps (`cascade-app:<AppUserModelID>`).

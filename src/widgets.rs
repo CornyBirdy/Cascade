@@ -2,6 +2,8 @@
 //! system stats with graphs, the weather and a calendar, in the order set in Settings. It opens above
 //! the taskbar's right side and closes when you click away.
 
+mod focus;
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,7 @@ use crate::gfx::{Align, Color, Fonts, Gfx, Layer, Painter};
 use crate::ics::{self, Event, DAY};
 use crate::media::MediaInfo;
 use crate::notifications::{Access, Snapshot};
+use crate::pomodoro::Pomodoro;
 use crate::spring::Spring;
 use crate::sysmon::{self, Readings, HISTORY};
 use crate::theme;
@@ -49,6 +52,8 @@ enum Card {
     /// Your Android phone through Phone Link: what it's notified you of, and
     /// a way into Phone Link.
     Phone,
+    /// The focus timer (Pomodoro).
+    Focus,
 }
 
 /// The name a card has in the `widgets_panel` setting.
@@ -66,6 +71,7 @@ fn card_name(card: Card) -> &'static str {
         Card::Calendar => "calendar",
         Card::Clipboard => "clipboard",
         Card::Phone => "phone",
+        Card::Focus => "focus",
     }
 }
 
@@ -154,6 +160,7 @@ fn parse_cards(list: &str) -> Vec<Card> {
             "calendar" => Card::Calendar,
             "clipboard" => Card::Clipboard,
             "phone" => Card::Phone,
+            "focus" | "pomodoro" => Card::Focus,
             _ => continue,
         };
         if !out.contains(&card) {
@@ -190,6 +197,10 @@ enum Target {
     CalMonth(i32),
     CalToday,
     CalDay(i64),
+    /// The Focus card's buttons.
+    PomoToggle,
+    PomoReset,
+    PomoSkip,
 }
 
 pub enum Action {
@@ -209,6 +220,10 @@ pub enum Action {
     /// A clipboard item was clicked: copy it again (by its place in the list).
     CopyClip(usize),
     ClearClips,
+    /// The focus timer's buttons.
+    PomoToggle,
+    PomoReset,
+    PomoSkip,
 }
 
 /// What the cards show.
@@ -224,6 +239,8 @@ pub struct Ctx<'a> {
     pub events: &'a [Event],
     /// The clipboard history (see `clipboard`).
     pub clips: &'a Clips,
+    /// The focus timer (the notch's own).
+    pub pomo: &'a Pomodoro,
 }
 
 pub struct Widgets {
@@ -392,6 +409,7 @@ fn card_height(card: Card, ctx: &Ctx, cal_rows: usize) -> f32 {
             let rows = phone_items(ctx).count().clamp(1, PHONE_MAX);
             34.0 + rows as f32 * NOTIF_ROW + 40.0
         }
+        Card::Focus => focus::FOCUS_H,
     }
 }
 
@@ -417,7 +435,7 @@ impl Widgets {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             cards: Vec::new(),
             columns: 1,
             max_h: f32::MAX,
@@ -742,6 +760,9 @@ impl Widgets {
             Target::ClipItem(i) => Action::CopyClip(i),
             Target::ClipClear => Action::ClearClips,
             Target::System => Action::TaskManager,
+            Target::PomoToggle => Action::PomoToggle,
+            Target::PomoReset => Action::PomoReset,
+            Target::PomoSkip => Action::PomoSkip,
             Target::CalMonth(_)
             | Target::CalToday
             | Target::CalDay(_)
@@ -935,7 +956,7 @@ impl Widgets {
             self.hits.push((Target::Gear, gx - 15.0, gy - 15.0, 30.0, 30.0));
 
             if cards.is_empty() {
-                let hint = "No cards. Add some in Settings > Widgets.";
+                let hint = "No cards. Add some in Settings > Desktop > Widgets.";
                 p.text(hint, &f.small, PAD + 4.0, HEADER, w - 2.0 * PAD, 40.0, Align::Left, Color::white(0.5));
             }
             self.rects = cards.clone();
@@ -1083,6 +1104,7 @@ impl Widgets {
             Card::Calendar => self.calendar_card(p, f, ctx, cx, cy),
             Card::Clipboard => self.clipboard_card(p, f, ctx, cx, cy),
             Card::Phone => self.phone_card(p, f, ctx, cx, cy, ch),
+            Card::Focus => self.focus_card(p, f, ctx, cx, cy),
         }
     }
 

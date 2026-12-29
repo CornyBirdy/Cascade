@@ -25,6 +25,8 @@ pub mod net;
 pub mod netcfg;
 pub mod night;
 pub mod power;
+pub mod quick;
+pub mod quiet;
 pub mod system;
 
 /// The pages' own modules, each answering for its own keys (`None`: not
@@ -347,6 +349,8 @@ pub fn get(key: &str) -> String {
         "win_timezone" => system::timezone_label(),
         "win_camera" | "win_mic_access" | "win_location" | "win_toasts" => b(system::flag(key)),
         "win_dnd" => b(dnd()),
+        "win_dnd_fullscreen" => b(quiet::settings().fullscreen),
+        "win_dnd_schedule" => quiet::schedule_label(),
         "win_speech" => b(crate::dictate::online_allowed()),
         _ => String::new(),
     }
@@ -372,6 +376,7 @@ pub fn desc(key: &str) -> Option<String> {
         "win_layouts" => Some(system::layouts()),
         "win_battery" => system::battery(),
         "win_night" => Some(night::desc()),
+        "win_dnd" => Some(quiet::desc()),
         _ => None,
     }
 }
@@ -427,6 +432,7 @@ pub fn set(key: &str, v: &str) {
         "win_dark_apps" | "win_dark_windows" | "win_transparency" | "win_accent_bars" => look::set_flag(key, on),
         "win_camera" | "win_mic_access" | "win_location" | "win_toasts" => system::set_flag(key, on),
         "win_dnd" => set_dnd(on),
+        "win_dnd_fullscreen" => quiet::update(|q| q.fullscreen = on),
         "win_speech" => crate::dictate::set_online_allowed(on),
         _ => {}
     }
@@ -446,6 +452,7 @@ pub fn action(key: &str, owner: HWND) {
         "win_primary" => display::make_primary(),
         "win_identify" => display::identify(),
         "win_night_schedule" => night::pick_schedule(owner),
+        "win_dnd_schedule" => quiet::pick_schedule(owner),
         "win_output" | "win_input" => audio::pick(key, owner),
         "win_sound_cpl" => open("mmsys.cpl"),
         "win_mixer" => open("sndvol.exe"),
@@ -453,7 +460,6 @@ pub fn action(key: &str, owner: HWND) {
         "win_known" => net::pick_forget(owner),
         "win_hotspot_band" | "win_hotspot_security" | "win_hotspot_from" => net::pick_hotspot(key, owner),
         "win_join" => net::join(),
-        "win_bt_add" => open("DevicePairingWizard.exe"),
         "win_printers" => {
             crate::shell::launch("control.exe", "printers", false);
         }
@@ -502,22 +508,19 @@ pub fn action(key: &str, owner: HWND) {
 
 // ------------------------------------------------------- do not disturb --
 
-static DND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Cascade's Do Not Disturb: notification pop-ups stay quiet (they still go in the list).
+/// Cascade's Do Not Disturb (see `quiet`): alerts are held; notifications still go in the list.
+/// On when switched on or while its schedule says so.
 pub fn dnd() -> bool {
-    DND.load(std::sync::atomic::Ordering::Relaxed)
+    quiet::on()
 }
 
 pub fn set_dnd(on: bool) {
-    DND.store(on, std::sync::atomic::Ordering::Relaxed);
-    let _ = std::fs::write(crate::config::dir().join("dnd"), if on { "1" } else { "0" });
+    quiet::set(on);
 }
 
 /// Starts what runs in the background (night light), and reads Do Not Disturb back.
 pub fn start() {
-    let on = std::fs::read_to_string(crate::config::dir().join("dnd")).is_ok_and(|t| t.trim() == "1");
-    DND.store(on, std::sync::atomic::Ordering::Relaxed);
+    quiet::start();
     night::start();
 }
 
@@ -526,59 +529,64 @@ pub fn stop() {
     night::stop();
 }
 
-/// The Cascade settings page for a `ms-settings:` link (see `settings::SECTIONS`), if there's one.
+/// The Cascade settings page for a `ms-settings:` link (see `settings::tree`), if there's one.
 pub fn page_for(uri: &str) -> Option<usize> {
     let page = uri.to_ascii_lowercase();
     let page = page.trim_start_matches("ms-settings:");
     let has = |words: &[&str]| words.iter().any(|w| page.starts_with(w));
-    use crate::settings::page;
-    Some(if has(&["display", "nightlight", "screenrotation"]) {
-        page::DISPLAY
+    use crate::settings::tree;
+    Some(if has(&["nightlight"]) {
+        tree::NIGHT
+    } else if has(&["display", "screenrotation"]) {
+        tree::DISPLAY
     } else if has(&["sound", "apps-volume"]) {
-        page::SOUND
-    } else if has(&["network", "proxy", "datausage"]) {
-        page::NETWORK
-    } else if has(&[
-        "bluetooth",
-        "connecteddevices",
-        "devices",
-        "printers",
-        "mousetouchpad",
-        "mobile-devices",
-        "typing",
-    ]) {
-        page::DEVICES
+        tree::SOUND
+    } else if has(&["network-proxy", "proxy"]) {
+        tree::PROXY
+    } else if has(&["network", "datausage"]) {
+        tree::NETWORK
+    } else if has(&["mousetouchpad", "devices-touchpad"]) {
+        tree::MOUSE
+    } else if has(&["bluetooth", "connecteddevices", "printers"]) {
+        tree::BLUETOOTH
+    } else if has(&["devices", "mobile-devices", "typing"]) {
+        tree::DEVICES
     } else if has(&["lockscreen"]) {
-        page::LOCK
+        tree::LOCK
+    } else if has(&["personalization-background"]) {
+        tree::BACKGROUND
     } else if has(&["personalization", "colors", "themes"]) {
-        page::LOOK
-    } else if has(&["appsfeatures", "installed-apps", "startupapps", "defaultapps", "optionalfeatures"]) {
-        page::APPS
+        tree::THEME
+    } else if has(&["defaultapps"]) {
+        tree::DEFAULTS
+    } else if has(&["appsfeatures", "installed-apps", "startupapps", "optionalfeatures"]) {
+        tree::INSTALLED
     } else if has(&["gaming", "quietmomentsgame"]) {
-        page::GAMING
-    } else if has(&["powersleep", "batterysaver", "energy"]) {
-        page::POWER
+        tree::GAMING
+    } else if has(&["batterysaver", "energy"]) {
+        tree::POWER_SAVER
+    } else if has(&["powersleep"]) {
+        tree::POWER
     } else if has(&["dateandtime", "regionformatting", "regionlanguage", "keyboard"]) {
-        page::TIME
+        tree::TIME
     } else if has(&["easeofaccess", "accessibility"]) {
-        page::ACCESS
-    } else if has(&["privacy", "notifications", "quiethours", "focus"]) {
-        page::PRIVACY
-    } else if page.is_empty()
-        || has(&[
-            "about",
-            "storagesense",
-            "windowsupdate",
-            "recovery",
-            "system",
-            "clipboard",
-            "remotedesktop",
-            "otherusers",
-            "yourinfo",
-            "signinoptions",
-        ])
-    {
-        page::SYSTEM
+        tree::ACCESS
+    } else if has(&["notifications", "quiethours", "focus"]) {
+        tree::NOTIFICATIONS
+    } else if has(&["privacy"]) {
+        tree::PRIVACY
+    } else if has(&["storagesense"]) {
+        tree::STORAGE
+    } else if has(&["multitasking", "clipboard"]) {
+        tree::MULTITASK
+    } else if has(&["windowsupdate"]) {
+        tree::UPDATES
+    } else if has(&["recovery", "remotedesktop"]) {
+        tree::ADVANCED
+    } else if has(&["about", "otherusers", "yourinfo", "signinoptions"]) {
+        tree::ABOUT_PC
+    } else if page.is_empty() || has(&["system"]) {
+        tree::SYSTEM
     } else {
         return None;
     })

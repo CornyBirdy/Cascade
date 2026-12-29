@@ -1,7 +1,8 @@
 //! The settings window ("Cascade Settings" in the Start menu). Laid out as
-//! Windows 11's Settings: a sidebar with an icon for each page in two groups
-//! (Cascade's own, and Windows'), a page title, and settings as cards in
-//! groups, in a window that sizes to the screen and can be resized. It moves
+//! Windows 11's Settings: a sidebar with a short list of categories, each
+//! opening a page of pages to go into (see `tree`), breadcrumbs and a back
+//! arrow over each page, and settings as cards in groups, in a window that
+//! sizes to the screen and can be resized. It moves
 //! as Windows' does: pages slide in, the sidebar's marker glides to the page,
 //! scrolling eases, toggles slide and hovers fade. Drawn with Direct2D like
 //! the rest of Cascade; only the text boxes are native EDIT controls. Every
@@ -28,6 +29,9 @@ use crate::gfx::{Align, Color, Fonts, Gfx, Measure, Painter};
 use crate::library::{self, Picker};
 use crate::theme;
 use crate::weather::Lookup;
+
+pub mod tree;
+mod changelog;
 
 /// The window's size when it opens (less on a small screen), and the least it goes to.
 const DEF_W: f32 = 1120.0;
@@ -97,38 +101,34 @@ fn hash_of(v: impl std::hash::Hash) -> u64 {
     h.finish()
 }
 
-/// Each page's icon in Windows' icon font (none: drawn instead).
-fn nav_icon(i: usize) -> Option<char> {
-    let code = match i {
-        0 => 0xE713,  // Settings
-        1 => 0xE790,  // Colour
-        5 => 0xE765,  // Keyboard
-        6 => 0xE8A9,  // View all
-        7 => 0xE7C4,  // Task view
-        8 => 0xE708,  // Quiet hours
-        9 => 0xE895,  // Sync
-        10 => 0xE946, // Info
-        11 => 0xE7F4, // Monitor
-        12 => 0xE767, // Volume
-        13 => 0xE701, // Wi-Fi
-        14 => 0xE772, // Devices
-        15 => 0xE771, // Personalise
-        16 => 0xE71D, // All apps
-        17 => 0xE7FC, // Game
-        18 => 0xE7E8, // Power
-        19 => 0xE774, // Globe
-        20 => 0xE776, // Ease of access
-        21 => 0xE72E, // Lock
-        24 => 0xE80F, // Home
-        25 => 0xE768, // Play
-        26 => 0xE734, // Star
-        27 => 0xE785, // Unlock
-        22 => 0xEA18, // Shield
-        23 => 0xE770, // System
-        _ => return None,
-    };
-    char::from_u32(code)
+/// Draws page `page`'s icon (see `tree::Page::icon`) centred on (cx, cy):
+/// a glyph of Windows' icon font, or for the notch, the taskbar and Start,
+/// drawn.
+fn page_icon(p: &Painter, f: &Fonts, page: usize, cx: f32, cy: f32, c: Color) {
+    let Some(g) = tree::get(page) else { return };
+    match (char::from_u32(g.icon).filter(|_| g.icon != 0), &f.icons) {
+        (Some(ch), Some(font)) => p.text(&ch.to_string(), font, cx - 12.0, cy - 18.0, 24.0, 36.0, Align::Center, c),
+        _ => match g.key {
+            "pg_notch" => p.stroke_rrect(cx - 8.0, cy - 3.5, 16.0, 7.0, 3.5, c, 1.3),
+            "pg_desktop" | "pg_taskbar" => {
+                p.stroke_rrect(cx - 8.0, cy - 6.0, 16.0, 12.0, 2.0, c, 1.2);
+                p.rrect(cx - 8.0, cy + 3.0, 16.0, 3.0, 1.0, c);
+            }
+            // Start: four panes.
+            "pg_start" => {
+                for (ox, oy) in [(-7.0, -7.0), (0.5, -7.0), (-7.0, 0.5), (0.5, 0.5)] {
+                    p.stroke_rrect(cx + ox, cy + oy, 6.5, 6.5, 1.0, c, 1.2);
+                }
+            }
+            _ => p.circle(cx, cy, 2.5, c),
+        },
+    }
 }
+/// Where a row that opens a page starts its title (after the page's icon).
+const OPEN_PAD: f32 = 58.0;
+/// How long a setting shown from search stays lit, then fades.
+const FLASH_HOLD: f32 = 1.1;
+const FLASH_FADE: f32 = 0.7;
 /// Narrowest a segmented button gets (they widen to fit their labels).
 const CHOICE_W: f32 = 84.0;
 /// Each extra line of a wrapped description.
@@ -136,7 +136,7 @@ const LINE_H: f32 = 15.0;
 /// Most lines a description wraps to.
 const MAX_LINES: usize = 3;
 
-pub const SECTIONS: [&str; 28] = [
+pub const SECTIONS: [&str; 29] = [
     "General",
     "Appearance",
     "Notch",
@@ -167,6 +167,7 @@ pub const SECTIONS: [&str; 28] = [
     "Motion",
     "Features",
     "Lock screen",
+    "What's new",
 ];
 
 /// The pages for Windows' own settings, by number (see `winset::page_for`).
@@ -190,6 +191,7 @@ pub mod page {
     pub const MOTION: usize = 25;
     pub const FEATURES: usize = 26;
     pub const LOCK: usize = 27;
+    pub const CHANGELOG: usize = 28;
 }
 
 /// A line of the sidebar: a page, or a group's name over the pages after it.
@@ -199,57 +201,25 @@ enum Nav {
     Group(&'static str),
 }
 
-/// The sidebar, in order: Home, then Cascade's parts to customise, the
-/// library of extras and General, then Windows' own settings as Windows 11's
-/// Settings has them. Appearance, Screens, About, Focus & weather and
-/// Updates have no entry of their own: they're parts of other pages (see `merged`).
-const NAV: [Nav; 27] = [
-    Nav::Page(page::HOME),
-    Nav::Group("Customise"),
-    Nav::Page(page::LOOK),
-    Nav::Page(3),
-    Nav::Page(4),
-    Nav::Page(2),
-    Nav::Page(6),
-    Nav::Page(page::MOTION),
-    Nav::Page(page::LOCK),
-    Nav::Page(page::KEYS),
-    Nav::Group("Library"),
-    Nav::Page(page::FEATURES),
-    Nav::Page(0),
-    Nav::Group("Windows"),
-    Nav::Page(page::DISPLAY),
-    Nav::Page(page::SOUND),
-    Nav::Page(page::NETWORK),
-    Nav::Page(page::DEVICES),
-    Nav::Page(page::APPS),
-    Nav::Page(page::GAMING),
-    Nav::Page(page::POWER),
-    Nav::Page(page::TIME),
-    Nav::Page(page::ACCESS),
-    Nav::Page(page::PRIVACY),
-    Nav::Page(page::DEBLOAT),
-    Nav::Page(page::SYSTEM),
+/// The sidebar, in order: as Windows 11's Settings, a short list of
+/// categories, each opening a page of the pages under it (see `tree`).
+const NAV: [Nav; 9] = [
+    Nav::Page(tree::HOME),
+    Nav::Page(tree::PERSONALISE),
+    Nav::Page(tree::DESKTOP),
+    Nav::Page(tree::SYSTEM),
+    Nav::Page(tree::DEVICES),
+    Nav::Page(tree::APPS),
+    Nav::Page(tree::PRIVACY),
+    Nav::Page(tree::CASCADE),
     // Room under the last page.
     Nav::Group(""),
 ];
 
-/// The page an old page number means now (Appearance, Screens and About
-/// were merged into others).
-fn merged(section: usize) -> usize {
-    match section {
-        1 => page::LOOK,
-        7 => page::DISPLAY,
-        10 => page::SYSTEM,
-        8 => 6,
-        9 => 0,
-        s => s,
-    }
-}
-
-/// Where page `section` is in the sidebar.
+/// Where page `section` is in the sidebar: where the category it's under is.
 fn nav_pos(section: usize) -> Option<usize> {
-    NAV.iter().position(|&s| s == Nav::Page(merged(section)))
+    let top = if tree::get(section).is_some() { tree::top(section) } else { section };
+    NAV.iter().position(|&s| s == Nav::Page(top))
 }
 
 /// Where sidebar entry `pos` starts (before scrolling).
@@ -328,26 +298,6 @@ fn card(p: &Painter, x: f32, y: f32, w: f32, h: f32, r: f32, fill: Color) {
     }
 }
 
-/// The settings window's backdrop, for a window inside it (the Lighting
-/// pane), so it sits on the same Mica: `w`×`h` layout units at scale `k`.
-pub(crate) fn paint_backdrop(p: &Painter, hwnd: HWND, k: f32, w: f32, h: f32) {
-    let Some((screen, bw, bh, px)) = MICA_DONE.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
-    let Some(bmp) = p.bitmap(bw, bh, &px) else { return };
-    let mut origin = POINT::default();
-    unsafe {
-        let _ = ClientToScreen(hwnd, &mut origin);
-    }
-    p.image(
-        &bmp,
-        (screen.left - origin.x) as f32 / k,
-        (screen.top - origin.y) as f32 / k,
-        (screen.right - screen.left) as f32 / k,
-        (screen.bottom - screen.top) as f32 / k,
-        1.0,
-    );
-    p.rrect(0.0, 0.0, w, h, 0.0, mica_tint());
-}
-
 /// A box blur of `radius` over BGRA pixels, across then down.
 fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
     let mut line = Vec::new();
@@ -379,11 +329,8 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
 /// The page that lists what the search box found: one past the real sections,
 /// so it has no sidebar entry. Its rows are the matching rows of the others.
 const SEARCH: usize = SECTIONS.len();
-/// Lighting (RGB), a page under Personalisation: its content is the Lighting
-/// pane (see `rgb::app`), a child window placed over the page.
-pub const LIGHTING: usize = SECTIONS.len() + 1;
-/// First-run setup: its steps are pages after Lighting, with no sidebar (see `setup_rows`).
-pub const SETUP: usize = SECTIONS.len() + 2;
+/// First-run setup: its steps are pages after the search page, with no sidebar (see `setup_rows`).
+pub const SETUP: usize = SECTIONS.len() + 1;
 const SETUP_STEPS: usize = 5;
 /// The bar along the bottom of setup (Back, Skip, Next).
 const SETUP_BAR: f32 = 68.0;
@@ -406,13 +353,63 @@ thread_local! {
     static FOUND: RefCell<Found> = const { RefCell::new(Found { rows: Vec::new(), from: Vec::new() }) };
 }
 
+/// Other words people look a setting up by (what it's called elsewhere, or
+/// what it's for), so a search for "mouse acceleration" finds "Enhance
+/// pointer precision" however the setting itself is named.
+fn aliases(key: &str) -> &'static str {
+    match key {
+        "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
+        "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
+        "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
+        "taskbar_screen_running" => "multi monitor multiple screens displays pinned apps per screen contents running only",
+        "taskbar_screen_search" => "multi monitor multiple screens displays search box per screen contents",
+        "taskbar_screen_clock" => "multi monitor multiple screens displays clock per screen contents",
+        "win_mouse_precision" => "mouse acceleration accel pointer precision enhance raw input sensitivity",
+        "win_mouse_speed" => "mouse sensitivity dpi cursor speed pointer",
+        "win_mouse_wheel" => "mouse scroll wheel speed scrolling lines",
+        "win_mouse_sideways" => "mouse horizontal scroll tilt wheel",
+        "win_mouse_primary" => "mouse left handed right handed swap buttons",
+        "win_mouse_dblclick" => "mouse double click speed",
+        "win_mouse_trails" => "mouse cursor trail",
+        "win_mouse_sonar" => "mouse locate find cursor pointer ctrl",
+        "win_mouse_vanish" => "mouse hide cursor typing",
+        "win_mouse_snap" => "mouse snap default button dialog",
+        "win_mouse_shadow" => "mouse cursor shadow",
+        "win_kb_delay" | "win_kb_rate" => "keyboard key repeat typing speed",
+        "win_kb_blink" => "keyboard caret text cursor blink",
+        "win_kb_cues" => "keyboard accelerator underline alt",
+        "win_night" | "win_night_strength" | "win_night_schedule" => "blue light warm colours eye strain",
+        "win_scale" => "dpi zoom text size bigger",
+        "win_resolution" => "monitor screen size pixels",
+        "win_refresh" => "monitor hz fps 144 165 240 smooth",
+        "win_hdr" => "hdr10 high dynamic range",
+        "win_time_24h" => "military time clock format 12 hour",
+        "win_dnd" | "win_dnd_schedule" | "win_dnd_fullscreen" | "win_toasts" => {
+            "focus assist quiet hours do not disturb dnd schedule sleep notifications"
+        }
+        "win_airplane" => "flight mode radios",
+        "win_camera" => "webcam privacy",
+        "win_mic_access" | "win_mic" | "win_input" => "microphone mic privacy recording",
+        "win_game_mode" | "win_gpu_hags" | "win_gpu_vrr" | "win_gpu_windowed" => "games fps latency performance",
+        "win_snap" | "win_snap_layouts" | "win_snap_suggest" => "multitasking windows tile arrange",
+        "win_signin_wake" => "password lock sleep wake require sign in",
+        "win_notif_lock" | "win_notif_sounds" => "notifications toast lock screen sound",
+        "win_file_ext" | "win_hidden" | "win_full_path" | "win_compact_view" | "win_recent_items" => {
+            "file explorer folder options"
+        }
+        _ => "",
+    }
+}
+
 /// Finds the settings that match every word of `query` in their name,
-/// description, key or section.
+/// description, key or where they are. Each page's are listed under a
+/// heading naming where it is ("System › Display"), which opens it.
 fn search(query: &str) {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     let (mut out, mut from) = (Vec::new(), Vec::new());
     if !words.is_empty() {
-        for (s, name) in SECTIONS.iter().enumerate() {
+        for s in tree::TREE..tree::TREE + tree::PAGES.len() {
+            let name = tree::trail(s);
             let hits: Vec<Row> = searchable(s)
                 .into_iter()
                 .filter(|r| {
@@ -421,15 +418,23 @@ fn search(query: &str) {
                         Ctl::Tiles(p) => p.options().iter().map(|(l, _)| *l).collect::<Vec<_>>().join(" "),
                         _ => String::new(),
                     };
-                    let text =
-                        format!("{} {} {} {} {}", r.title, r.desc, r.key.replace('_', " "), name, extra).to_lowercase();
+                    let text = format!(
+                        "{} {} {} {} {} {}",
+                        r.title,
+                        r.desc,
+                        r.key.replace('_', " "),
+                        name,
+                        extra,
+                        aliases(r.key)
+                    )
+                    .to_lowercase();
                     words.iter().all(|w| text.contains(w))
                 })
                 .collect();
             if hits.is_empty() {
                 continue;
             }
-            out.push(heading(name, name));
+            out.push(heading(tree::PAGES[s - tree::TREE].key, name));
             for r in hits {
                 from.push((r.key, s));
                 out.push(r);
@@ -454,6 +459,13 @@ fn searchable(s: usize) -> Vec<Row> {
     for r in rows(s) {
         match r.ctl {
             Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Looks(_) | Ctl::Links(_) => {}
+            // The Bluetooth list is found as a link to its page.
+            Ctl::Devices => out.push(row(
+                r.key,
+                "Add or remove Bluetooth devices",
+                "Pair, connect, disconnect or remove headphones, mice, controllers and phones.",
+                Ctl::Open(tree::BLUETOOTH),
+            )),
             Ctl::Cards(Shelf::Motion) => {
                 out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
             }
@@ -465,25 +477,32 @@ fn searchable(s: usize) -> Vec<Row> {
 }
 
 /// Settings whose name holds every word of `query`, for the Start menu's
-/// search: (the setting's name, its page's name, its page), the best few.
-pub fn find(query: &str) -> Vec<(String, &'static str, usize)> {
+/// search: (the setting's name, where it is, its page, its key), the best few.
+pub fn find(query: &str) -> Vec<(String, &'static str, usize, &'static str)> {
     let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
     if words.is_empty() || query.trim().len() < 3 {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (s, name) in SECTIONS.iter().enumerate() {
+    for s in tree::TREE..tree::TREE + tree::PAGES.len() {
+        let name = tree::trail(s);
+        let last = tree::PAGES[s - tree::TREE].title;
         for r in searchable(s) {
-            let text = format!("{} {}", r.title, name).to_lowercase();
+            // A row that opens a page is found by that page's name alone.
+            if matches!(r.ctl, Ctl::Open(_)) {
+                continue;
+            }
+            let text = format!("{} {} {}", r.title, name, aliases(r.key)).to_lowercase();
             if words.iter().all(|w| text.contains(w.as_str())) {
-                out.push((r.title.to_string(), *name, s));
+                out.push((r.title.to_string(), name, s, r.key, last));
             }
         }
     }
     // Page names that match come first ("display" finds the Display page).
-    out.sort_by_key(|(t, page, _)| {
+    out.sort_by_key(|(t, _, _, _, page)| {
         (!page.to_lowercase().starts_with(&words[0]), !t.to_lowercase().starts_with(&words[0]))
     });
+    let mut out: Vec<_> = out.into_iter().map(|(t, n, s, k, _)| (t, n, s, k)).collect();
     out.truncate(3);
     out
 }
@@ -551,6 +570,12 @@ enum Ctl {
     Preview(bool),
     /// The fold: the rows under it show only once it's clicked open.
     More,
+    /// Opens another page (see `tree`): the whole card is the button, with
+    /// the page's icon before its name and a chevron after.
+    Open(usize),
+    /// Bluetooth: Add device (looking nearby, pairing with Cascade's own
+    /// prompts) and the paired devices, to connect, disconnect or remove.
+    Devices,
 }
 
 /// Which cards a `Ctl::Cards` row shows.
@@ -595,7 +620,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) => 200.0,
+        Ctl::Preview(_) | Ctl::Devices => 200.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -765,6 +790,7 @@ impl Board {
                 ("calendar", "Calendar"),
                 ("clipboard", "Clipboard"),
                 ("phone", "Phone"),
+                ("focus", "Focus"),
             ],
             Board::Start => &[("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
         }
@@ -978,14 +1004,50 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             p.line(cx - 3.0, cy - 7.0, cx - 3.0, cy - 4.0, c, 1.3);
             p.line(cx + 3.0, cy - 7.0, cx + 3.0, cy - 4.0, c, 1.3);
         }
+        "focus" => {
+            // A stopwatch: its button and face.
+            p.stroke_circle(cx, cy + 1.0, 6.5, c, 1.3);
+            p.line(cx, cy - 8.0, cx, cy - 5.5, c, 1.4);
+            p.line(cx, cy + 1.0, cx + 2.5, cy - 2.0, c, 1.3);
+        }
         _ => {}
     }
+}
+
+/// A board tile's picture in Windows' icon font, where it has one (the
+/// rest, like the weather's, are drawn: see `tile_icon`).
+fn tile_glyph(item: &str) -> Option<char> {
+    let code = match item {
+        "lang" => 0xE765,
+        "desktops" => 0xE7C4,
+        "music" | "media" => 0xE8D6,
+        "net" => 0xE968,
+        "widgets" => 0xE8A9,
+        "pinned" => 0xE718,
+        "recent" => 0xE823,
+        "tools" => 0xE90F,
+        "phone" => 0xE8EA,
+        "calendar" => 0xE787,
+        "focus" => 0xE916,
+        "timer" => 0xE121,
+        "clocks" => 0xE774,
+        "storage" => 0xEDA2,
+        "recycle" => 0xE74D,
+        "files" => 0xE8A5,
+        "notes" => 0xE70B,
+        _ => return None,
+    };
+    char::from_u32(code)
 }
 
 /// A board tile: its picture over its name.
 fn draw_tile(p: &Painter, f: &Fonts, item: &str, label: &str, x: f32, y: f32, bg: f32, a: f32) {
     p.rrect(x, y, TILE_W, TILE_H, 9.0, Color::white(bg));
-    tile_icon(p, item, x + TILE_W / 2.0, y + 15.0, Color::white(0.92 * a));
+    let (cx, cy, c) = (x + TILE_W / 2.0, y + 15.0, Color::white(0.92 * a));
+    match (tile_glyph(item), &f.icons) {
+        (Some(ch), Some(font)) => p.text(&ch.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, Align::Center, c),
+        _ => tile_icon(p, item, cx, cy, c),
+    }
     p.text(label, &f.small, x, y + 24.0, TILE_W, 16.0, Align::Center, Color::white(0.8 * a));
 }
 
@@ -1014,6 +1076,9 @@ fn rows(section: usize) -> Vec<Row> {
     if section == SEARCH {
         return FOUND.with(|f| f.borrow().rows.clone());
     }
+    if tree::get(section).is_some() {
+        return tree::page_rows(section);
+    }
     match section {
         0 => vec![
             row("autostart", "Start with Windows", "Launch Cascade when you sign in.", Toggle),
@@ -1029,7 +1094,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("update_check_now", "Updates", "Look for a newer build of Cascade.", Button("Check for updates")),
             row("update_now", "Update Cascade", "Download and install the newest build.", Button("Update now")),
             row("update_check", "Check automatically", "Look for a new build every few hours.", Toggle),
-            row("changelog", "What's new", "What changed in each build.", Button("Open changelog")),
             row("more_general", "More options", "Priority, where updates come from, the GitHub token and Windows Update.", More),
             heading("h_perf", "Performance"),
             row(
@@ -1130,6 +1194,12 @@ fn rows(section: usize) -> Vec<Row> {
                 "Each app playing sound on Controls, with its own volume, and the output device to pick.",
                 Toggle,
             ),
+            row(
+                "quick_more",
+                "More quick toggles",
+                "A second row on Controls: VPN, Project (screens) and Accessibility.",
+                Toggle,
+            ),
             row("usb_unplug", "Unplugging too", "Also say when one is unplugged.", Toggle),
             row(
                 "edit_devices",
@@ -1148,7 +1218,7 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("bottom", "Bottom"), ("top", "Top"), ("left", "Left"), ("right", "Right")]),
             ),
             row("taskbar_layout", "Layout", "Its style, alignment and where the Start button sits, in one choice.", Tiles(Picker::TaskbarLayout)),
-            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are arranged on the Widgets page.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
+            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are arranged in Desktop > Widgets.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
             row("dock_icon_size", "Icon size", "Size of the app icons.", slider(16.0, 48.0, 1.0, Unit::Px)),
             row(
                 "dock_magnify",
@@ -1182,6 +1252,12 @@ fn rows(section: usize) -> Vec<Row> {
                 "Style",
                 "One bar, or separate floating islands.",
                 Choice(&[("full", "Full width"), ("floating", "Floating")]),
+            ),
+            row(
+                "taskbar_auto_full",
+                "Full width when a window is maximised",
+                "A floating taskbar becomes one bar across the screen while a window is maximised on that screen, and floats again after.",
+                Toggle,
             ),
             row(
                 "taskbar_align",
@@ -1236,6 +1312,13 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("all", "All windows"), ("screen", "That screen's")]),
             ),
             row("taskbar_screen_clock", "Clock on other screens", "The widgets and tray stay on the main screen.", Toggle),
+            row("taskbar_screen_search", "Search box on other screens", "The Search button next to Start on the other screens' taskbars.", Toggle),
+            row(
+                "taskbar_screen_running",
+                "Only running apps on other screens",
+                "Leave the pinned apps to the main screen: the other taskbars show just what's open (on that screen, with the setting above).",
+                Toggle,
+            ),
             row(
                 "taskbar_screen_edge",
                 "Position on other screens",
@@ -1265,6 +1348,15 @@ fn rows(section: usize) -> Vec<Row> {
                 "Drag Pinned, Recent and Tools to put them in order, or into Left out. Click one to show or hide it.",
                 Board(self::Board::Start),
             ),
+            heading("h_shortcuts", "Your shortcuts"),
+            row(
+                "start_add_shortcut",
+                "Add a shortcut",
+                "An app, file, folder or website, with the name you want. It joins All apps and search, and can be pinned.",
+                Button("Add\u{2026}"),
+            ),
+            row("start_remove_shortcut", "Shortcuts you've added", "", Button("Remove\u{2026}")),
+            heading("h_start_parts", "What Start shows"),
             row("start_show_all_apps", "All apps list", "Every app A to Z on the right.", Toggle),
             row("start_show_sidebar", "Sidebar", "Account, folders, settings and power.", Toggle),
             row(
@@ -1308,6 +1400,13 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("more_start", "More options", "Tools in search, the sidebar's buttons and shortcuts, your picture, and working over admin apps.", More),
             row("start_search_tools", "Tools in search", "Typing a tool's name or job (resize, qr, json) offers it.", Toggle),
+            row(
+                "start_search_files",
+                "Files in search",
+                "Typing 3 letters or more also looks for files and folders by name. Off, search only offers apps, settings and answers. A typed path (C:\\Users, ~\\Downloads) always opens.",
+                Toggle,
+            ),
+            row("start_search_recent", "Recent files in search", "Files you opened lately are offered when their name matches.", Toggle),
             heading("h_side", "Sidebar buttons"),
             row("start_show_profile", "Account button", "Your name at the top of the sidebar.", Toggle),
             row(
@@ -1383,10 +1482,30 @@ fn rows(section: usize) -> Vec<Row> {
                 Toggle,
             ),
             row(
+                "run_box",
+                "Win+R",
+                "Cascade's Run box: type a program, folder, file or website. Folders open in Files, not File Explorer. Run in the Win+X menu opens it too.",
+                Toggle,
+            ),
+            row("run_open", "Try the Run box", "", Button("Open Run")),
+            row(
                 "shortcuts_note",
                 "Turned off",
                 "The key opens Windows' own menu, as usual. Other Win+key shortcuts are never touched.",
                 Note,
+            ),
+            heading("h_autoplay", "Drives"),
+            row(
+                "autoplay",
+                "AutoPlay",
+                "Plugging in a USB drive, memory card or disc asks what to do: open it in Files, import photos, play, eject. Follows Windows' AutoPlay settings. Only when Cascade is the shell, where Windows can't show its own.",
+                Toggle,
+            ),
+            row(
+                "autoplay_forget",
+                "Forget AutoPlay choices",
+                "Takes back every \"Always do this\" made in Cascade's AutoPlay box. Windows' own AutoPlay settings stay.",
+                Button("Forget"),
             ),
         ],
         6 => vec![
@@ -1498,7 +1617,7 @@ fn rows(section: usize) -> Vec<Row> {
         // slim row (on Home, see `compact_looks`), not two rows of big cards.
         page::HOME => vec![
             heading("h_yours", "Make it yours"),
-            row("home_links", "", "", Links(&[("Taskbar", 3), ("Start menu", 4), ("Glass & colour", page::LOOK), ("Notch", 2), ("Motion", page::MOTION), ("Features", page::FEATURES)])),
+            row("home_links", "", "", Links(&[("Taskbar", tree::TASKBAR), ("Start menu", tree::START), ("Theme & colour", tree::THEME), ("Notch", tree::NOTCH), ("Motion", tree::MOTION), ("Features", tree::FEATURES)])),
             row("looks", "Looks", "Whole setups to switch to. Point at one to see what it is; clicking asks which parts to take, and can be undone.", Looks(true)),
             row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
             row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
@@ -1551,7 +1670,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "desktop_osd",
                 "Desktop switch pop-up",
-                "Your desktops in the middle of the screen for a moment as you switch between them.",
+                "Your desktops pop out of the notch for a moment as you switch between them.",
                 Toggle,
             ),
             row(
@@ -1588,7 +1707,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_night", "Night light", "Warmer colours, easier on the eyes at night.", Toggle),
             row("win_night_strength", "Strength", "How warm the colours get.", slider(0.1, 1.0, 0.05, Unit::Percent)),
             row("win_night_schedule", "Schedule", "When it comes on.", Pick),
-            row("win_gpu_note", "Graphics", "Which GPU each app uses, Auto HDR and variable refresh rate are on the Gaming page.", Note),
+            row("win_gpu_note", "Graphics", "Which GPU each app uses, Auto HDR and variable refresh rate are in Apps & gaming > Gaming.", Note),
             heading("h_crossing", "Moving between screens"),
             row(
                 "mouse_match",
@@ -1720,6 +1839,34 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_net_reset", "Network reset", "Sets every adapter back to Windows' defaults (needs a restart).", Button("Reset now")),
         ],
         page::DEVICES => vec![
+            heading("h_bt", "Bluetooth"),
+            row("win_bt", "Bluetooth", "", Toggle),
+            row("win_bt_list", "", "", Devices),
+            row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
+            heading("h_mouse", "Mouse"),
+            row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
+            row("win_mouse_speed", "Pointer speed", "", slider(1.0, 20.0, 1.0, Unit::Count)),
+            row(
+                "win_mouse_precision",
+                "Mouse acceleration",
+                "Windows calls it Enhance pointer precision: the pointer goes further the faster you move the mouse. Turn it off for games and steady aim.",
+                Toggle,
+            ),
+            row("win_mouse_wheel", "Lines to scroll", "How far one notch of the wheel scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
+            row("win_mouse_sideways", "Characters to scroll sideways", "How far one notch of a sideways wheel (or tilt) scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
+            row("win_mouse_inactive", "Scroll inactive windows", "The wheel scrolls what's under the pointer, not only the window in front.", Toggle),
+            row("win_mouse_dblclick", "Double-click speed", "The longest gap between the two clicks.", slider(200.0, 900.0, 10.0, Unit::Ms)),
+            row("win_mouse_trails", "Pointer trails", "Leaves a short trail behind the pointer, easier to follow.", Toggle),
+            row("win_mouse_sonar", "Find the pointer with Ctrl", "Press Ctrl to ring the pointer, if you've lost it on a big screen.", Toggle),
+            row("win_mouse_vanish", "Hide the pointer while typing", "It comes back when you move the mouse.", Toggle),
+            row("win_mouse_snap", "Snap to the default button", "In dialog boxes the pointer jumps to the button you'd most likely press.", Toggle),
+            row("win_mouse_shadow", "Pointer shadow", "A soft shadow under the pointer.", Toggle),
+            row("win_mouse_pointers", "Pointers", "The pointer scheme and its look (Windows' Mouse properties).", Button("Open")),
+            heading("h_keyboard", "Keyboard"),
+            row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
+            row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
+            row("win_kb_blink", "Cursor blink rate", "The gap between blinks of the text cursor.", slider(100.0, 1200.0, 50.0, Unit::Ms)),
+            row("win_kb_cues", "Underline access keys", "Shows the underlined letter for Alt shortcuts in menus.", Toggle),
             heading("h_quickshare", "Quick Share"),
             row(
                 "quickshare",
@@ -1814,24 +1961,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("tablet_key10", "Button 10", "", Text { secret: false }),
             row("tablet_key11", "Button 11", "", Text { secret: false }),
             row("tablet_key12", "Button 12", "", Text { secret: false }),
-            heading("h_bt", "Bluetooth"),
-            row("win_bt", "Bluetooth", "", Toggle),
-            row("win_bt_add", "Add a device", "Pair a Bluetooth device (Windows' Add a device wizard).", Button("Add device")),
-            row("win_bt_devices", "Your devices", "", Button("Remove\u{2026}")),
-            row("win_printers", "Printers & scanners", "Printers, scanners and everything plugged in.", Button("Open")),
-            heading("h_mouse", "Mouse"),
-            row("win_mouse_primary", "Primary mouse button", "Right for left-handed use.", Pick),
-            row("win_mouse_speed", "Pointer speed", "", slider(1.0, 20.0, 1.0, Unit::Count)),
-            row("win_mouse_precision", "Enhance pointer precision", "Pointer acceleration: off for games and steady aim.", Toggle),
-            row("win_mouse_wheel", "Lines to scroll", "How far one notch of the wheel scrolls.", slider(1.0, 100.0, 1.0, Unit::Count)),
-            row("win_mouse_inactive", "Scroll inactive windows", "The wheel scrolls what's under the pointer, not only the window in front.", Toggle),
-            row("win_mouse_dblclick", "Double-click speed", "The longest gap between the two clicks.", slider(200.0, 900.0, 10.0, Unit::Ms)),
-            row("win_mouse_pointers", "Pointers", "The pointer scheme and shadow (Windows' Mouse properties).", Button("Open")),
-            heading("h_keyboard", "Keyboard"),
-            row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
-            row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
-            row("win_kb_blink", "Cursor blink rate", "The gap between blinks of the text cursor.", slider(100.0, 1200.0, 50.0, Unit::Ms)),
-            row("win_kb_cues", "Underline access keys", "Shows the underlined letter for Alt shortcuts in menus.", Toggle),
         ],
         // Everything about the look, Cascade's and Windows', on one page: the
         // theme (the title and description show the one picked), its colours, the glass.
@@ -1871,13 +2000,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
             heading("h_wall", "Background"),
             row("win_wallpaper", "Wallpaper", "A picture for the desktop.", Button("Choose\u{2026}")),
-            heading("h_rgb", "Lighting"),
-            row(
-                "lighting_open",
-                "RGB lighting",
-                "Profiles, effects and layout for Corsair, ASUS Aura, RGB Fusion, Razer, Logitech, HyperX and more, without their apps.",
-                Button("Open"),
-            ),
             row("more_look", "More options", "The Start menu's own tint, accent on title bars, transparency and how the wallpaper fits. The lock screen has a page of its own.", More),
             heading("h_glass_more", "Glass, exactly"),
             row(
@@ -1897,18 +2019,19 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_transparency", "Transparency effects", "Windows' and apps' see-through surfaces.", Toggle),
             row("win_wallpaper_fit", "Fit", "How the picture fills each screen.", Pick),
         ],
+        page::CHANGELOG => changelog::rows(),
         page::LOCK => vec![
             row(
                 "lock_note",
                 "Two lock screens",
-                "Windows' own lock and sign-in screens belong to Windows: only their picture can change. Cascade's lock comes up when you lock from Cascade, just before Windows locks.",
+                "Windows' own lock and sign-in screens belong to Windows: only their picture can change, and they always show Windows' own clock. Cascade's lock, with the clock you pick here, comes up for a moment when you lock from Cascade, just before Windows locks, and lifts away when you're back. Win+L goes straight to Windows'.",
                 Note,
             ),
             heading("h_cascade_lock", "Cascade's lock"),
             row(
                 "lock_animation",
                 "Cascade's lock",
-                "Lock in Start, Win+X and the power menu brings up Cascade's lock first, then Windows locks (straight away, as before). Off: Windows locks with no lead-in.",
+                "Lock in Start, Win+X and the power menu brings up Cascade's lock for about a second, then Windows locks. Off: Windows locks with no lead-in.",
                 Toggle,
             ),
             row("lock_clock_look", "Clock", "The clock on Cascade's lock, over your wallpaper softened.", Tiles(Picker::LockClock)),
@@ -2012,6 +2135,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_sbutton_ac", "Sleep button", "On keyboards that have one.", Pick),
             row("win_lid_ac", "Closing the lid", "Plugged in.", Pick),
             row("win_lid_dc", "Closing the lid on battery", "", Pick),
+            row("win_signin_wake", "Ask for a password after sleep", "When Windows wakes from sleep (or the screen saver) it asks you to sign in again.", Toggle),
             row("win_power_cpl", "More power settings", "Windows' classic Power Options: each plan's advanced settings.", Button("Open")),
         ],
         page::TIME => vec![
@@ -2063,7 +2187,11 @@ fn rows(section: usize) -> Vec<Row> {
         page::PRIVACY => vec![
             heading("h_notify", "Notifications"),
             row("win_dnd", "Do not disturb", "Notification pop-ups stay quiet; they still go in the list.", Toggle),
+            row("win_dnd_schedule", "Quiet hours", "When it comes on by itself.", Pick),
+            row("win_dnd_fullscreen", "Quiet while an app is fullscreen", "Games and films: nothing pops up over them.", Toggle),
             row("win_toasts", "Notifications from apps", "Windows' own switch for every app's notifications.", Toggle),
+            row("win_notif_sounds", "Notification sounds", "Let notifications play a sound.", Toggle),
+            row("win_notif_lock", "Notifications on the lock screen", "Show them on the lock screen, before you sign in.", Toggle),
             heading("h_general", "General"),
             row("win_ad_id", "Advertising ID", "Lets apps show ads based on what you do.", Toggle),
             row("win_track_launches", "Track app launches", "Lets Windows sort Start and search by what you use.", Toggle),
@@ -2088,6 +2216,17 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_cap_files", "File system", "Let apps that ask open any file you can.", Toggle),
             row("win_cap_screenshots", "Screenshots", "Let apps take pictures of the screen.", Toggle),
             row("win_cap_radios", "Radios", "Let apps turn Wi-Fi and Bluetooth on and off.", Toggle),
+            row("win_cap_notifications", "Notification access", "Let apps read your notifications.", Toggle),
+            row("win_cap_diagnostics", "App diagnostics", "Let apps see what other apps are doing.", Toggle),
+            row("win_cap_email", "Email", "Let apps read your email.", Toggle),
+            row("win_cap_messaging", "Messaging", "Let apps read and send text messages.", Toggle),
+            row("win_cap_tasks", "Tasks", "Let apps read your to-do lists.", Toggle),
+            row("win_cap_music", "Music library", "Let apps open your Music folder.", Toggle),
+            row("win_cap_downloads", "Downloads folder", "Let apps open your Downloads folder.", Toggle),
+            row("win_cap_motion", "Motion", "Let apps use movement and activity sensors.", Toggle),
+            row("win_cap_bluetooth", "Bluetooth devices", "Let apps talk to Bluetooth devices that aren't paired.", Toggle),
+            row("win_cap_usb", "USB devices", "Let apps use USB devices that aren't claimed by Windows.", Toggle),
+            row("win_cap_borders", "Screenshot borders", "Let apps take screenshots without Windows' yellow border.", Toggle),
         ],
         page::DEBLOAT => vec![
             row("win_db_status", "Debloat", "", Note),
@@ -2147,6 +2286,14 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_files", "Files"),
             row("win_file_ext", "Show file extensions", "\u{201c}photo.jpg\u{201d} rather than \u{201c}photo\u{201d}, on the desktop and in Open boxes.", Toggle),
             row("win_hidden", "Show hidden files", "On the desktop and in Open boxes.", Toggle),
+            row("win_recent_items", "Recent files", "Keeps the files you open, for Jump Lists and Quick access.", Toggle),
+            row("win_full_path", "Full path in the title bar", "File Explorer's title shows the whole address.", Toggle),
+            row("win_compact_view", "Compact view", "Less space between items in File Explorer.", Toggle),
+            heading("h_multitask", "Multitasking"),
+            row("win_snap", "Snap windows", "Drag a window to an edge or corner to fit it there (Win+arrows).", Toggle),
+            row("win_snap_layouts", "Snap layouts", "Pointing at a window's maximise button shows layouts.", Toggle),
+            row("win_snap_suggest", "Snap suggestions", "After snapping a window, Windows offers what to put beside it.", Toggle),
+            row("win_shake", "Shake a window to minimise the rest", "Grab a window's title bar and shake it.", Toggle),
             heading("h_recovery", "Recovery"),
             row("win_restore", "System Restore", "Puts system files and settings back to an earlier point.", Button("Open")),
             row("win_advanced_startup", "Advanced startup", "Restarts into recovery: safe mode, startup settings, UEFI.", Button("Restart now")),
@@ -2165,6 +2312,14 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
     if section == SEARCH {
         let from = FOUND.with(|f| f.borrow().from.iter().find(|(k, _)| *k == key).map(|&(_, s)| s));
         return from.is_none_or(|s| shown(s, key, get));
+    }
+    // A page of the tree: a row to open a page shows while that page has
+    // something to show; a setting goes by the page it comes from.
+    if tree::get(section).is_some() {
+        if let Some(p) = tree::by_key(key) {
+            return !visible_rows(p, get).is_empty();
+        }
+        return tree::from(key).is_none_or(|s| shown(s, key, get));
     }
     let on = |k: &str| get(k) == "true";
     let lip = get("notch_style") == "lip";
@@ -2207,6 +2362,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (2, "lip_visualizer") => on("live_activity") && (lip || side),
         (2, "hide_windows_flyout") => on("volume_osd") || on("brightness_osd"),
         (2, "usb_unplug" | "edit_devices") => get("usb_popups") != "off",
+        (page::KEYS, "autoplay_forget") => on("autoplay"),
         (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_level" | "ducker_release") => {
             on("ducker")
         }
@@ -2217,8 +2373,12 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // A bar of its own only while the taskbar is on another edge.
         (3, "top_bar_autohide") => on("top_bar") && get("taskbar_edge") != "top",
         // Only a PC with a battery has a level to show.
+        (3, "taskbar_auto_full") => get("taskbar_style") == "floating",
         (3, "battery_percent") => on("show_status") && on("battery"),
-        (3, "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge") => get("taskbar_screens") == "all",
+        (
+            3,
+            "taskbar_screen_apps" | "taskbar_screen_clock" | "taskbar_screen_edge" | "taskbar_screen_search" | "taskbar_screen_running",
+        ) => get("taskbar_screens") == "all",
         // Start menu: the helper also serves Alt+Tab and the shortcuts.
         (4, "launcher" | "admin_helper") => true,
         (4, _) if !on("launcher") => false,
@@ -2229,6 +2389,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (4, "start_tools_place" | "start_search_tools") => on("start_show_tools"),
         (4, k) if k.starts_with("start_place_") => on("start_show_sidebar"),
         (4, "start_sidebar_compact" | "start_show_profile" | "start_show_cascade") => on("start_show_sidebar"),
+        (page::KEYS, "run_open") => on("run_box"),
         (4, "profile_picture_choose") => on("start_show_sidebar") && on("start_show_profile"),
         (4, "profile_picture_clear") => {
             on("start_show_sidebar") && on("start_show_profile") && !get("profile_picture").trim().is_empty()
@@ -2435,6 +2596,12 @@ fn pad_clear(area: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
 enum Hit {
     Nav(usize),
     Row(usize),
+    /// The arrow before the breadcrumbs: up to the page this one is on.
+    Back,
+    /// One of the breadcrumbs over the page: that page.
+    Crumb(usize),
+    /// A search result's card (not its control): shows it where it lives.
+    Jump(usize),
     /// The "reset to default" button of a row.
     Reset(usize),
     /// A board tile: row, lane, slot.
@@ -2464,6 +2631,131 @@ enum Hit {
     SetupBack,
     SetupSkip,
     SetupNext,
+    /// A button in the Bluetooth list: row, which.
+    Dev(usize, DevPart),
+}
+
+/// The buttons of the Bluetooth list (`Ctl::Devices`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DevPart {
+    /// Add device, or Stop looking.
+    Search,
+    /// Pair a device found nearby.
+    Pair(usize),
+    /// The pairing question's Pair and Cancel.
+    Yes,
+    No,
+    /// A paired device's Connect or Disconnect, and Remove.
+    Connect(usize),
+    Remove(usize),
+}
+
+/// A part of the Bluetooth list, top to bottom.
+#[derive(Clone, Copy, PartialEq)]
+enum DevBlock {
+    Add,
+    Label(&'static str),
+    Looking,
+    Found(usize),
+    Prompt,
+    Note,
+    Paired(usize),
+    NonePaired,
+}
+
+impl DevBlock {
+    fn h(self) -> f32 {
+        match self {
+            DevBlock::Add | DevBlock::Paired(_) => 68.0,
+            DevBlock::Label(_) => 36.0,
+            DevBlock::Looking | DevBlock::NonePaired => 52.0,
+            DevBlock::Found(_) => 60.0,
+            DevBlock::Prompt => 112.0,
+            DevBlock::Note => 30.0,
+        }
+    }
+}
+
+/// A button of the Bluetooth list: what it does, where (x, y, w, h), its label.
+type DevButton = (DevPart, (f32, f32, f32, f32), String);
+
+/// The gap between the Bluetooth list's cards.
+const DEV_GAP: f32 = 4.0;
+
+/// What the Bluetooth list shows, in order.
+fn dev_blocks(r: &crate::bt::Report) -> Vec<DevBlock> {
+    let mut out = vec![DevBlock::Add];
+    if r.prompt.is_some() {
+        out.push(DevBlock::Prompt);
+    }
+    if r.note.is_some() {
+        out.push(DevBlock::Note);
+    }
+    if r.searching || !r.found.is_empty() {
+        out.push(DevBlock::Label("Nearby"));
+        out.extend((0..r.found.len()).map(DevBlock::Found));
+        if r.searching {
+            out.push(DevBlock::Looking);
+        }
+    }
+    out.push(DevBlock::Label("Your devices"));
+    if r.devices.is_empty() {
+        out.push(DevBlock::NonePaired);
+    }
+    out.extend((0..r.devices.len()).map(DevBlock::Paired));
+    out
+}
+
+/// The buttons of a block that's at (x, y), `w` wide: what, where, and its label.
+fn dev_buttons(
+    b: DevBlock,
+    r: &crate::bt::Report,
+    remove_armed: Option<&str>,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> Vec<DevButton> {
+    let h = b.h();
+    let bw = 120.0;
+    let right = |k: f32| (x + w - 16.0 - (k + 1.0) * bw - k * 8.0, y + (h - 32.0) / 2.0, bw, 32.0);
+    match b {
+        DevBlock::Add => {
+            let label = if r.searching { "Stop looking" } else { "Add device" };
+            vec![(DevPart::Search, right(0.0), label.into())]
+        }
+        DevBlock::Found(k) => {
+            let label = match &r.pairing {
+                Some(id) if r.found.get(k).is_some_and(|f| &f.id == id) => "Pairing\u{2026}",
+                _ => "Pair",
+            };
+            vec![(DevPart::Pair(k), right(0.0), label.into())]
+        }
+        DevBlock::Prompt => {
+            let y = y + h - 48.0;
+            let at = |k: f32| (x + w - 16.0 - (k + 1.0) * bw - k * 8.0, y, bw, 32.0);
+            let yes = match r.prompt.as_ref().map(|p| &p.ask) {
+                Some(crate::bt::Ask::TypeThere(_)) => None,
+                Some(crate::bt::Ask::Compare(_)) => Some("They match"),
+                _ => Some("Pair"),
+            };
+            let mut out = vec![(DevPart::No, at(0.0), "Cancel".to_string())];
+            if let Some(yes) = yes {
+                out.push((DevPart::Yes, at(1.0), yes.to_string()));
+            }
+            out
+        }
+        DevBlock::Paired(k) => {
+            let Some(d) = r.devices.get(k) else { return Vec::new() };
+            let armed = remove_armed == Some(d.id.as_str());
+            let mut out = vec![(DevPart::Remove(k), right(0.0), if armed { "Remove?" } else { "Remove" }.to_string())];
+            if d.audio {
+                let label = if d.connected { "Disconnect" } else { "Connect" };
+                out.push((DevPart::Connect(k), right(1.0), label.into()));
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
 }
 
 thread_local! {
@@ -2567,9 +2859,6 @@ pub struct Settings {
     /// Whether each look is the one in use, worked out once per values read
     /// (comparing every setting of every look on every frame showed up).
     in_use: RefCell<HashMap<(bool, usize), bool>>,
-    /// The Lighting pane (made the first time its page opens), and where it was put.
-    lighting: std::cell::Cell<Option<HWND>>,
-    lighting_at: std::cell::Cell<(i32, i32, i32, i32)>,
     /// Pages whose "More options" fold is open.
     expanded: HashSet<usize>,
     /// The Features page's filter (0 all, then each category, then those on).
@@ -2607,12 +2896,21 @@ pub struct Settings {
     slides: RefCell<HashMap<&'static str, (f32, f32)>>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
+    /// The PIN being typed for a Bluetooth pairing that asks for one.
+    bt_pin: String,
+    /// The paired device whose Remove was clicked once (a second click removes it).
+    bt_remove: Option<String>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
     /// When the Apply box opened, and the box fading away after it closed.
     apply_since: Instant,
     apply_closing: Option<(ApplyBox, Instant)>,
+    /// A setting just shown where it lives (from search): lit up for a moment.
+    flash: Option<(&'static str, Instant)>,
+    /// How far each page was scrolled when a page under it was opened (Back
+    /// comes out to it there).
+    scrolled: HashMap<usize, f32>,
 }
 
 /// The rows shown (see `shown`), their heights (descriptions wrap onto
@@ -2680,17 +2978,293 @@ fn edit_text(h: HWND) -> String {
 
 impl Settings {
     /// Opens the window (class `CascadeSettings`, registered by the app).
-    /// Shows page `section` (see `SECTIONS`).
+    /// Shows page `section`: one of `tree`'s, or an old page number (see
+    /// `SECTIONS`, `tree::page_for`), or a step of setup.
     pub fn show_section(&mut self, section: usize) {
-        if section < SECTIONS.len() || section == LIGHTING {
+        if (SETUP..SETUP + SETUP_STEPS).contains(&section) {
+            self.start_setup();
+            self.go_to(section);
+        } else if section < SECTIONS.len() || tree::get(section).is_some() {
             if self.in_setup() {
                 self.place_search();
             }
-            self.go_to(merged(section));
-        } else if (SETUP..SETUP + SETUP_STEPS).contains(&section) {
-            self.start_setup();
-            self.go_to(section);
+            self.leave_search();
+            self.go_to(tree::page_for(section));
         }
+    }
+
+    /// Bluetooth's devices changed: the Bluetooth page's list is laid out again.
+    pub fn devices_changed(&mut self) {
+        if self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            if self.typing_pin() {
+                // The PIN is typed straight into the list: keys come here, not to a text box
+                // (unless the pairing was started from the notch, which then has them).
+                unsafe {
+                    if GetForegroundWindow() == self.hwnd {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+                    }
+                }
+            } else {
+                self.bt_pin.clear();
+            }
+            self.fit.borrow_mut().section = None;
+            self.invalidate();
+        }
+    }
+
+    /// A button in the Bluetooth list was pressed.
+    fn dev_press(&mut self, part: DevPart) {
+        use crate::bt::{send, Cmd};
+        let rep = crate::bt::report();
+        if !matches!(part, DevPart::Remove(_)) {
+            self.bt_remove = None;
+        }
+        match part {
+            DevPart::Search => send(Cmd::Search(!rep.searching)),
+            DevPart::Pair(k) => {
+                if let (Some(f), None) = (rep.found.get(k), &rep.pairing) {
+                    self.bt_pin.clear();
+                    send(Cmd::Pair(f.id.clone()));
+                }
+            }
+            DevPart::Yes => {
+                let pin = match rep.prompt.as_ref().map(|p| &p.ask) {
+                    Some(crate::bt::Ask::TypeHere) if self.bt_pin.is_empty() => return,
+                    Some(crate::bt::Ask::TypeHere) => self.bt_pin.clone(),
+                    _ => String::new(),
+                };
+                send(Cmd::Answer(Some(pin)));
+            }
+            DevPart::No => send(Cmd::Answer(None)),
+            DevPart::Connect(k) => {
+                if let Some(d) = rep.devices.get(k) {
+                    send(Cmd::Set(d.name.clone(), !d.connected));
+                }
+            }
+            DevPart::Remove(k) => {
+                if let Some(d) = rep.devices.get(k) {
+                    if self.bt_remove.as_deref() == Some(d.id.as_str()) {
+                        self.bt_remove = None;
+                        send(Cmd::Remove(d.id.clone()));
+                    } else {
+                        self.bt_remove = Some(d.id.clone());
+                    }
+                }
+            }
+        }
+        self.fit.borrow_mut().section = None;
+        self.invalidate();
+    }
+
+    /// A Bluetooth pairing wants a PIN typed here (keys go to it, not Back).
+    pub fn typing_pin(&self) -> bool {
+        self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices))
+            && matches!(crate::bt::report().prompt.map(|p| p.ask), Some(crate::bt::Ask::TypeHere))
+    }
+
+    /// A key for the PIN: a letter or digit, Backspace, Enter (pair) or Escape (cancel).
+    pub fn pin_key(&mut self, ch: Option<char>, vk: u32) {
+        match (ch, vk) {
+            (Some(c), _) if c.is_ascii_alphanumeric() && self.bt_pin.len() < 16 => self.bt_pin.push(c),
+            (None, 0x08) => {
+                self.bt_pin.pop();
+            }
+            (None, 0x0D) => self.dev_press(DevPart::Yes),
+            (None, 0x1B) => self.dev_press(DevPart::No),
+            _ => return,
+        }
+        self.invalidate();
+    }
+
+    /// Draws the Bluetooth list in `area`.
+    fn paint_devices(&self, p: &Painter, f: &Fonts, i: usize, area: (f32, f32, f32, f32)) {
+        use crate::bt::Ask;
+        crate::bt::refresh();
+        let rep = crate::bt::report();
+        let (x, w) = (area.0, area.2);
+        let mut y = area.1;
+        let white = Color::white(0.95);
+        let dim = Color::white(0.6);
+        let accent = theme::accent();
+        for b in dev_blocks(&rep) {
+            let h = b.h();
+            let lit = |part: DevPart| self.glow(Hit::Dev(i, part));
+            match b {
+                DevBlock::Label(t) => {
+                    p.text(t, &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
+                }
+                DevBlock::Note => {
+                    let note = rep.note.as_deref().unwrap_or("");
+                    p.text(note, &f.small, x + 4.0, y, w - 8.0, h, Align::Left, dim);
+                }
+                _ => {
+                    self.card(p, x, y, w, h, 6.0, 0.0);
+                    if !theme::layers() {
+                        p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
+                    }
+                }
+            }
+            let text_w = w - 18.0 - 52.0 - 2.0 * 128.0 - 16.0;
+            let line2 = |p: &Painter, title: &str, sub: &str, c: Color| {
+                p.text(title, &f.body, x + 56.0, y + 14.0, text_w, 20.0, Align::Left, white);
+                p.text(sub, &f.small, x + 56.0, y + 35.0, text_w, 18.0, Align::Left, c);
+            };
+            match b {
+                DevBlock::Add => {
+                    crate::ui::fluent(p, f, 0xE710, x + 30.0, y + h / 2.0, 16.0, white, || {
+                        p.line(x + 22.0, y + h / 2.0, x + 38.0, y + h / 2.0, white, 1.5);
+                        p.line(x + 30.0, y + h / 2.0 - 8.0, x + 30.0, y + h / 2.0 + 8.0, white, 1.5);
+                    });
+                    let sub = if rep.searching {
+                        "Looking nearby. Put the device in pairing mode, then pick it below."
+                    } else {
+                        "Headphones, speakers, mice, keyboards, controllers and phones."
+                    };
+                    line2(p, "Add a device", sub, dim);
+                }
+                DevBlock::Looking => {
+                    let t = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0.0, |d| d.as_secs_f32() % 60.0);
+                    // Three dots, one lit after another: still looking.
+                    for k in 0..3 {
+                        let on = ((t * 2.5) as usize % 3) == k;
+                        p.circle(x + 22.0 + k as f32 * 9.0, y + h / 2.0, 3.0, Color::white(if on { 0.9 } else { 0.3 }));
+                    }
+                    let text = if rep.found.is_empty() {
+                        "Looking for devices\u{2026} Make sure yours is in pairing mode."
+                    } else {
+                        "Still looking\u{2026}"
+                    };
+                    p.text(text, &f.body, x + 56.0, y, w - 72.0, h, Align::Left, dim);
+                }
+                DevBlock::Found(k) => {
+                    if let Some(d) = rep.found.get(k) {
+                        crate::ui::device_glyph(p, f, x + 30.0, y + h / 2.0, d.kind, white);
+                        p.text(&d.name, &f.body, x + 56.0, y + 10.0, text_w, 20.0, Align::Left, white);
+                        p.text(d.kind.label(), &f.small, x + 56.0, y + 31.0, text_w, 18.0, Align::Left, dim);
+                    }
+                }
+                DevBlock::Prompt => {
+                    if let Some(pr) = &rep.prompt {
+                        crate::ui::fluent(p, f, 0xE702, x + 30.0, y + 30.0, 16.0, accent, || {});
+                        let title = format!("Pair with {}", pr.name);
+                        p.text(&title, &f.body, x + 56.0, y + 14.0, w - 72.0, 20.0, Align::Left, white);
+                        let body = match &pr.ask {
+                            Ask::Compare(pin) => format!("Does {} show {pin}? Pair only if it does.", pr.name),
+                            Ask::TypeThere(pin) => format!("Type {pin} on {}, then press Enter on it.", pr.name),
+                            Ask::TypeHere => format!("Type the PIN for {} (often 0000, or shown on it).", pr.name),
+                        };
+                        p.text(&body, &f.small, x + 56.0, y + 36.0, w - 72.0, 18.0, Align::Left, dim);
+                        if matches!(pr.ask, Ask::TypeHere) {
+                            // The PIN as typed, in a box, with a caret.
+                            let (bx, by, bw) = (x + 56.0, y + h - 48.0, 180.0);
+                            p.rrect(bx, by, bw, 32.0, 5.0, Color::white(0.06));
+                            p.rrect(bx + 1.0, by + 30.0, bw - 2.0, 2.0, 1.0, accent);
+                            p.text(&self.bt_pin, &f.body, bx + 10.0, by, bw - 20.0, 32.0, Align::Left, white);
+                            let tw = self.measure.as_ref().map_or(0.0, |m| m.width(&self.bt_pin, &m.body));
+                            p.line(bx + 11.0 + tw, by + 8.0, bx + 11.0 + tw, by + 24.0, white, 1.0);
+                        } else if let Ask::Compare(pin) | Ask::TypeThere(pin) = &pr.ask {
+                            p.text(pin, &f.title, x + 56.0, y + h - 50.0, 200.0, 36.0, Align::Left, white);
+                        }
+                    }
+                }
+                DevBlock::Paired(k) => {
+                    if let Some(d) = rep.devices.get(k) {
+                        let c = if d.connected { accent } else { white };
+                        crate::ui::device_glyph(p, f, x + 30.0, y + h / 2.0, d.kind, c);
+                        let mut sub = if d.connected { "Connected".to_string() } else { "Paired".to_string() };
+                        if let Some(b) = d.battery {
+                            sub.push_str(&format!(" \u{b7} {b}% battery"));
+                        }
+                        line2(p, &d.name, &sub, if d.connected { accent } else { dim });
+                    }
+                }
+                DevBlock::NonePaired => {
+                    let text = if rep.loading { "Reading your devices\u{2026}" } else { "Nothing is paired yet." };
+                    p.text(text, &f.body, x + 20.0, y, w - 40.0, h, Align::Left, dim);
+                }
+                _ => {}
+            }
+            for (part, (bx, by, bw, bh), label) in dev_buttons(b, &rep, self.bt_remove.as_deref(), x, y, w) {
+                let held = self.pressed == Some(Hit::Dev(i, part));
+                let primary = matches!(part, DevPart::Yes)
+                    || (matches!(part, DevPart::Search) && !rep.searching)
+                    || matches!(part, DevPart::Remove(k) if rep.devices.get(k).is_some_and(|d| self.bt_remove.as_deref() == Some(d.id.as_str())));
+                let fill = if primary {
+                    accent.alpha(if held { 0.8 } else { 0.9 + 0.1 * lit(part) })
+                } else {
+                    Color::white(if held { 0.035 } else { 0.06 + 0.035 * lit(part) })
+                };
+                p.rrect(bx, by, bw, bh, 5.0, fill);
+                p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 5.0, Color::white(0.08), 1.0);
+                p.text(&label, &f.body, bx, by, bw, bh, Align::Center, white);
+            }
+            y += h + DEV_GAP;
+        }
+    }
+
+    /// Shows setting `key` where it lives (page `section` if it isn't
+    /// found), scrolled to and lit up for a moment.
+    pub fn show_setting(&mut self, section: usize, key: &str, get: &dyn Fn(&str) -> String) {
+        match tree::home_of(key).filter(|_| !key.is_empty()) {
+            Some(page) => self.jump(page, key, get),
+            None => {
+                self.show_section(section);
+                self.sync_edits(get);
+            }
+        }
+    }
+
+    /// Empties the search box (without going back to the page before it).
+    fn leave_search(&mut self) {
+        if !self.search.is_empty() {
+            self.search.clear();
+            unsafe {
+                let _ = SetWindowTextW(self.search_edit, w!(""));
+            }
+        }
+    }
+
+    /// Opens page `page`, row `key` on it scrolled into view and lit up:
+    /// a search result shown where it lives.
+    fn jump(&mut self, page: usize, key: &str, get: &dyn Fn(&str) -> String) {
+        self.leave_search();
+        self.go_to(page);
+        self.sync_edits(get);
+        self.reveal(key, get);
+        self.flash = self.rows().iter().find(|r| r.key == key).map(|r| (r.key, Instant::now()));
+        self.redraw();
+    }
+
+    /// Goes into page `page` from the one open (it slides in from the
+    /// right); Back comes out again to where this page was scrolled.
+    fn open_page(&mut self, page: usize, get: &dyn Fn(&str) -> String) {
+        self.scrolled.insert(self.section, self.scroll_to);
+        self.go_to(page);
+        self.page_dir = if self.motion.get() { 1.0 } else { 0.0 };
+        self.sync_edits(get);
+    }
+
+    /// Back: up to the page this one is on (it slides in from the left,
+    /// scrolled where it was left). True if there was somewhere to go.
+    pub fn back(&mut self, get: &dyn Fn(&str) -> String) -> bool {
+        if self.in_setup() || self.apply.is_some() {
+            return false;
+        }
+        let up = if self.section == SEARCH { None } else { tree::parent(self.section) };
+        let Some(up) = up else { return false };
+        let came_from = tree::get(self.section).map(|g| g.key);
+        self.go_to(up);
+        self.page_dir = if self.motion.get() { -1.0 } else { 0.0 };
+        self.sync_edits(get);
+        if let Some(y) = self.scrolled.remove(&up) {
+            self.scroll_to = y.clamp(0.0, self.max_scroll());
+            self.scroll = self.scroll_to;
+        } else if let Some(k) = came_from {
+            self.reveal(k, get);
+        }
+        true
     }
 
     /// Opens page `section`: it slides in, and the sidebar shows it.
@@ -2717,9 +3291,6 @@ impl Settings {
         self.scroll_to = 0.0;
         self.hovered = None;
         self.apply = None;
-        if section == LIGHTING {
-            self.room_for_lighting();
-        }
         // The sidebar scrolls to show the page.
         if let Some(pos) = nav_pos(section) {
             let y = nav_y(pos) - self.nav_scroll;
@@ -2769,10 +3340,7 @@ impl Settings {
 
     /// Where the sidebar's marker is going.
     fn nav_target(&self) -> f32 {
-        match self.section {
-            LIGHTING => nav_pos(page::LOOK).map_or(self.nav_mark, nav_y),
-            s => nav_pos(s).map_or(self.nav_mark, nav_y),
-        }
+        nav_pos(self.section).map_or(self.nav_mark, nav_y)
     }
 
     /// How far on/off state `on` of item `k` of row `key` is drawn (0 to 1):
@@ -2846,6 +3414,7 @@ impl Settings {
         let d = match key {
             "screens_info" => Some(crate::mouseedge::info()),
             "resources" => Some(crate::usage::summary()),
+            "start_remove_shortcut" => Some(crate::startlinks::summary()),
             k if k.starts_with("win_") => crate::winset::desc(k),
             _ => None,
         };
@@ -3019,6 +3588,11 @@ impl Settings {
         if before != self.scroll || sliding || growing {
             self.place_edits();
         }
+        // A setting shown from search stops being lit once it has faded.
+        if self.flash.is_some_and(|(_, at)| at.elapsed().as_secs_f32() > FLASH_HOLD + FLASH_FADE) {
+            self.flash = None;
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
         if self.toast.as_ref().is_some_and(|t| t.at.elapsed().as_secs_f32() > TOAST_S) {
             self.toast = None;
             self.hovered = None;
@@ -3045,6 +3619,7 @@ impl Settings {
             || self.fades.borrow().values().any(|(p, t)| p != t)
             || self.slides.borrow().values().any(|(p, t)| p != t)
             || self.pen_drag.is_some()
+            || self.flash.is_some()
             || growing;
         self.moving.set(busy);
         // With the pen's settings showing, the pen is followed (redrawn only as it moves).
@@ -3127,7 +3702,7 @@ impl Settings {
             let mut s = Self {
                 hwnd,
                 k: 1.0,
-                section: page::HOME,
+                section: tree::HOME,
                 scroll: 0.0,
                 hovered: None,
                 tracking: false,
@@ -3147,7 +3722,7 @@ impl Settings {
                 fit: RefCell::default(),
                 search_edit: HWND::default(),
                 search: String::new(),
-                before_search: 0,
+                before_search: tree::HOME,
                 cw: DEF_W,
                 ch: DEF_H,
                 scroll_to: 0.0,
@@ -3160,8 +3735,6 @@ impl Settings {
                 animating: std::cell::Cell::new(false),
                 moving: Cell::new(false),
                 in_use: RefCell::default(),
-                lighting: std::cell::Cell::new(None),
-                lighting_at: std::cell::Cell::new((0, 0, 0, 0)),
                 expanded: HashSet::new(),
                 filter: 0,
                 apply: None,
@@ -3179,9 +3752,13 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 pressed: None,
+                bt_pin: String::new(),
+                bt_remove: None,
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
+                flash: None,
+                scrolled: HashMap::new(),
             };
             s.apply_dpi(None);
             s.search_edit = CreateWindowExW(
@@ -3202,6 +3779,7 @@ impl Settings {
             // EM_SETCUEBANNER: the grey hint while it is empty.
             let hint: Vec<u16> = "Search settings\0".encode_utf16().collect();
             SendMessageW(s.search_edit, 0x1501, Some(WPARAM(1)), Some(LPARAM(hint.as_ptr() as isize)));
+            crate::editbox::adopt(s.search_edit);
             s.place_search();
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -3246,22 +3824,7 @@ impl Settings {
             if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());
             }
-            self.font = CreateFontW(
-                -(14.0 * self.k) as i32,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            );
+            self.font = crate::gfx::edit_font((14.0 * self.k) as i32, FW_NORMAL.0 as i32);
         }
         self.place_search();
         self.on_size();
@@ -3408,7 +3971,6 @@ impl Settings {
     pub fn moved(&self) {
         if self.mica.borrow().is_some() {
             unsafe {
-                // The Lighting pane too: it sits on the same backdrop.
                 let _ = RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
             }
         }
@@ -3416,87 +3978,10 @@ impl Settings {
 
     /// The page's title.
     fn title(&self) -> &'static str {
-        if self.section == LIGHTING {
-            return "Lighting";
-        }
         if self.in_setup() {
             return SETUP_TITLES[self.section - SETUP];
         }
-        SECTIONS.get(self.section).copied().unwrap_or("Search results")
-    }
-
-    /// Lighting wants a wide window: a narrow one grows to the right (moving
-    /// left only as far as it must to stay on its screen). The window's own
-    /// WM_SIZE can't reach this (it comes while the settings are borrowed),
-    /// so the new size is taken here.
-    fn room_for_lighting(&mut self) {
-        const WANT: f32 = 1320.0;
-        if self.cw >= WANT - 1.0 {
-            return;
-        }
-        unsafe {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(self.hwnd, &mut r);
-            let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(mon, &mut mi);
-            let work = mi.rcWork;
-            let extra = ((WANT - self.cw) * self.k).ceil() as i32;
-            let width = (r.right - r.left + extra).min(work.right - work.left);
-            if width <= r.right - r.left {
-                return;
-            }
-            let x = r.left.min(work.right - width).max(work.left);
-            let _ = SetWindowPos(self.hwnd, None, x, r.top, width, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        self.on_size();
-    }
-
-    /// Shows, places or hides the Lighting pane for the page that's open.
-    fn place_lighting(&self) {
-        let open = self.section == LIGHTING;
-        let pane = match self.lighting.get() {
-            Some(h) if unsafe { IsWindow(Some(h)).as_bool() } => Some(h),
-            _ if open => {
-                let h = crate::rgb::app::embed(self.hwnd);
-                self.lighting.set(h);
-                h
-            }
-            _ => None,
-        };
-        let Some(pane) = pane else { return };
-        unsafe {
-            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32;
-            let clip = WS_CLIPCHILDREN.0;
-            if open {
-                // The settings window doesn't paint over the pane.
-                if style & clip == 0 {
-                    SetWindowLongW(self.hwnd, GWL_STYLE, (style | clip) as i32);
-                }
-                let k = self.k;
-                let at = (
-                    ((SIDEBAR + 16.0) * k) as i32,
-                    (86.0 * k) as i32,
-                    ((self.cw - SIDEBAR - 32.0) * k) as i32,
-                    ((self.ch - 86.0 - 16.0) * k) as i32,
-                );
-                if at != self.lighting_at.get() || !IsWindowVisible(pane).as_bool() {
-                    self.lighting_at.set(at);
-                    let _ = SetWindowPos(
-                        pane,
-                        None,
-                        at.0,
-                        at.1,
-                        at.2,
-                        at.3,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                }
-            } else if IsWindowVisible(pane).as_bool() {
-                let _ = ShowWindow(pane, SW_HIDE);
-                SetWindowLongW(self.hwnd, GWL_STYLE, (style & !clip) as i32);
-            }
-        }
+        tree::get(self.section).map_or("Search results", |g| g.title)
     }
 
     /// Something changed (a setting, the page): draws again with values
@@ -3598,8 +4083,9 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => cw,
             Ctl::More => cw - 36.0 - 120.0,
+            Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
                 let (rx, ..) = self.reset_rect(i, &r.ctl);
                 rx - 8.0 - (self.x0() + 18.0)
@@ -3625,7 +4111,7 @@ impl Settings {
             }
         } else if r.key == "about" && build > 0 {
             format!("{} Build {build}.", r.desc)
-        } else if r.key == "screens_info" || r.key == "resources" {
+        } else if r.key == "screens_info" || r.key == "resources" || r.key == "start_remove_shortcut" {
             self.slow_desc(r.key).unwrap_or_default()
         } else if let Some(text) = r.key.starts_with("win_").then(|| self.slow_desc(r.key)).flatten() {
             text
@@ -3726,7 +4212,13 @@ impl Settings {
                 let base = row_h(r);
                 if matches!(
                     r.ctl,
-                    Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_)
+                    Ctl::Tiles(_)
+                        | Ctl::Chips(_)
+                        | Ctl::Looks(_)
+                        | Ctl::Cards(_)
+                        | Ctl::Links(_)
+                        | Ctl::Preview(_)
+                        | Ctl::Devices
                 ) {
                     return self.visual_row_h(r, get);
                 }
@@ -3836,12 +4328,14 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
             // The chevron.
             Ctl::More => (x1 - 24.0, y + (h - 24.0) / 2.0, 24.0, 24.0),
+            // The whole card.
+            Ctl::Open(_) => (self.x0(), y, self.content_w(), h),
         }
     }
 
@@ -3891,6 +4385,7 @@ impl Settings {
                     continue;
                 };
                 SendMessageW(e, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
+                crate::editbox::adopt(e);
                 self.edits.push((e, r.key, loaded));
             }
         }
@@ -3957,6 +4452,9 @@ impl Settings {
                 Nav::Group(_) => None,
             });
         }
+        if let Some(h) = self.title_hit(lx, ly) {
+            return Some(h);
+        }
         for (i, r) in self.rows().iter().enumerate() {
             let (rx, ry, rs) = self.reset_rect(i, &r.ctl);
             if lx >= rx && lx < rx + rs && ly >= ry && ly < ry + rs && changed(r, &get(r.key)).is_some() {
@@ -3964,7 +4462,10 @@ impl Settings {
             }
         }
         for (i, r) in self.rows().iter().enumerate() {
-            if matches!(r.ctl, Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_)) {
+            if matches!(
+                r.ctl,
+                Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Devices
+            ) {
                 if ly < TOP - 8.0 {
                     continue;
                 }
@@ -4029,6 +4530,24 @@ impl Settings {
             let (cx, cw) = if matches!(r.ctl, Ctl::Slider { .. }) { (cx - 8.0, cw + 16.0) } else { (cx, cw) };
             if lx >= cx && lx < cx + cw && ly >= cy && ly < cy + ch && ly >= TOP - 8.0 {
                 return Some(Hit::Row(i));
+            }
+        }
+        // Search results: a heading opens its page, and the rest of a
+        // setting's card shows the setting where it lives.
+        if self.section == SEARCH && ly >= TOP - 8.0 {
+            let x0 = self.x0();
+            if lx >= x0 && lx < x0 + self.content_w() {
+                for (i, r) in self.rows().iter().enumerate() {
+                    let (y, h) = (self.row_y(i), self.row_h(i));
+                    if ly < y || ly >= y + h {
+                        continue;
+                    }
+                    return match r.ctl {
+                        Ctl::Heading if tree::by_key(r.key).is_some() => Some(Hit::Row(i)),
+                        Ctl::Heading => None,
+                        _ => Some(Hit::Jump(i)),
+                    };
+                }
             }
         }
         None
@@ -4124,7 +4643,8 @@ impl Settings {
             | Hit::Undo
             | Hit::SetupBack
             | Hit::SetupSkip
-            | Hit::SetupNext => self.visual_down(hit, get),
+            | Hit::SetupNext
+            | Hit::Dev(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
@@ -4181,6 +4701,28 @@ impl Settings {
                 self.invalidate();
                 None
             }
+            Hit::Back => {
+                self.back(get);
+                None
+            }
+            Hit::Crumb(p) => {
+                // Up to one of the pages over this one, where it was scrolled.
+                let y = self.scrolled.remove(&p);
+                self.go_to(p);
+                self.page_dir = if self.motion.get() { -1.0 } else { 0.0 };
+                self.sync_edits(get);
+                if let Some(y) = y {
+                    self.scroll_to = y.clamp(0.0, self.max_scroll());
+                    self.scroll = self.scroll_to;
+                }
+                None
+            }
+            Hit::Jump(i) => {
+                let r = self.rows().into_iter().nth(i)?;
+                let page = FOUND.with(|f| f.borrow().from.iter().find(|(k, _)| *k == r.key).map(|&(_, s)| s))?;
+                self.jump(page, r.key, get);
+                None
+            }
             Hit::Nav(i) => {
                 if i != self.section || !self.search.is_empty() {
                     // Picking a section leaves the search.
@@ -4223,6 +4765,25 @@ impl Settings {
                     },
                     Ctl::More => {
                         self.fold(get);
+                        None
+                    }
+                    Ctl::Open(page) => {
+                        // A search result that's a page opens it as if from where it is.
+                        if self.section == SEARCH {
+                            self.leave_search();
+                            self.go_to(page);
+                            self.sync_edits(get);
+                        } else {
+                            self.open_page(page, get);
+                        }
+                        None
+                    }
+                    // A search result's heading: the page its settings are on.
+                    Ctl::Heading => {
+                        let page = tree::by_key(r.key)?;
+                        self.leave_search();
+                        self.go_to(page);
+                        self.sync_edits(get);
                         None
                     }
                     Ctl::PenCurve => {
@@ -4374,7 +4935,6 @@ impl Settings {
         {
             self.place_edits();
         }
-        self.place_lighting();
         let (cwin, chin) = (self.cw, self.ch);
         let r = (|| {
             theme::set_layers(get("app_layers") == "true");
@@ -4420,36 +4980,19 @@ impl Settings {
                                 continue;
                             }
                         };
-                        let active = i == self.section || (self.section == LIGHTING && i == page::LOOK);
+                        let active = nav_pos(self.section) == Some(pos);
                         let lit = self.glow(Hit::Nav(i));
                         let a = if active { 0.06 + 0.02 * lit } else { 0.04 * lit };
                         if a > 0.0 {
                             p.rrect(12.0, y + 2.0, SIDEBAR - 24.0, NAV_H - 4.0, 5.0, Color::white(a));
                         }
                         let c = Color::white(if active { 0.96 } else { 0.80 + 0.12 * lit });
-                        let (ix, iy) = (34.0, y + NAV_H / 2.0);
-                        match (nav_icon(i), &f.icons) {
-                            (Some(ch), Some(font)) => {
-                                p.text(&ch.to_string(), font, ix - 12.0, y, 24.0, NAV_H, Align::Center, c);
-                            }
-                            // The notch and the taskbar, drawn.
-                            _ if i == 2 => p.stroke_rrect(ix - 8.0, iy - 3.5, 16.0, 7.0, 3.5, c, 1.3),
-                            _ if i == 3 => {
-                                p.stroke_rrect(ix - 8.0, iy - 6.0, 16.0, 12.0, 2.0, c, 1.2);
-                                p.rrect(ix - 8.0, iy + 3.0, 16.0, 3.0, 1.0, c);
-                            }
-                            // Start: four panes.
-                            _ if i == 4 => {
-                                for (ox, oy) in [(-7.0, -7.0), (0.5, -7.0), (-7.0, 0.5), (0.5, 0.5)] {
-                                    p.stroke_rrect(ix + ox, iy + oy, 6.5, 6.5, 1.0, c, 1.2);
-                                }
-                            }
-                            _ => p.circle(ix, iy, 2.5, c),
-                        }
-                        p.text(SECTIONS[i], &f.body, 56.0, y, SIDEBAR - 68.0, NAV_H, Align::Left, c);
+                        page_icon(&p, f, i, 34.0, y + NAV_H / 2.0, c);
+                        let name = tree::get(i).map_or("", |g| g.title);
+                        p.text(name, &f.body, 56.0, y, SIDEBAR - 68.0, NAV_H, Align::Left, c);
                     }
                     // The marker beside the open page, gliding to it.
-                    if nav_pos(self.section).is_some() || self.section == LIGHTING {
+                    if nav_pos(self.section).is_some() {
                         // It stretches as it travels, as Windows 11's does.
                         let my = self.nav_mark - ns + NAV_H / 2.0;
                         let mh = 16.0 + ((self.nav_target() - self.nav_mark).abs() * 0.4).min(20.0);
@@ -4472,23 +5015,11 @@ impl Settings {
                 }
 
                 // Content: the title, then the cards.
-                let x0 = self.x0();
-                let cw = self.content_w();
                 let side = self.side();
                 let wall = self.wall(&p);
                 let wall = wall.as_ref();
                 p.clip(side, 0.0, cwin - side, self.view_h());
-                let fade = self.page_t(0);
-                p.text(
-                    self.title(),
-                    &f.big,
-                    x0 + self.page_dx(0),
-                    30.0 - self.scroll() + self.page_dy(0),
-                    cw,
-                    48.0,
-                    Align::Left,
-                    Color::white(0.96 * fade.max(0.2)),
-                );
+                self.paint_title(&p, f);
                 for (i, r) in self.rows().iter().enumerate() {
                     let y = self.row_y(i);
                     let h = self.row_h(i);
@@ -4553,10 +5084,22 @@ impl Settings {
             return;
         }
         if matches!(r.ctl, Ctl::Heading) {
+            // In search results each heading says where its settings are, and opens that page.
+            if self.section == SEARCH && tree::by_key(r.key).is_some() {
+                let lit = self.glow(Hit::Row(i));
+                let c = mix(Color::white(0.92), theme::accent(), 0.6 * lit);
+                p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw - 120.0, 24.0, Align::Left, c);
+                let hint = Color::white(0.5 + 0.35 * lit);
+                p.text("Open page", &f.small, x0 + cw - 130.0, y + 16.0, 110.0, 24.0, Align::Right, hint);
+                let (vx, vy) = (x0 + cw - 10.0 + 2.0 * lit, y + 28.0);
+                p.line(vx - 2.0, vy - 4.0, vx + 2.0, vy, hint, 1.3);
+                p.line(vx + 2.0, vy, vx - 2.0, vy + 4.0, hint, 1.3);
+                return;
+            }
             p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw, 24.0, Align::Left, Color::white(0.92));
             return;
         }
-        let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6);
+        let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6).max(self.glow(Hit::Jump(i)) * 0.7);
         // A card, as Windows 11's: a faint layer over the backdrop
         // with a hairline edge, a touch lighter under the pointer.
         if matches!(r.ctl, Ctl::More) {
@@ -4569,17 +5112,29 @@ impl Settings {
                 p.stroke_rrect(x0 + 0.5, y + 0.5, cw - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
             }
         }
+        // Shown from search: lit with the accent colour for a moment.
+        if let Some((key, at)) = self.flash {
+            let t = at.elapsed().as_secs_f32();
+            let a = if t < FLASH_HOLD { 1.0 } else { (1.0 - (t - FLASH_HOLD) / FLASH_FADE).max(0.0) };
+            if key == r.key && a > 0.0 {
+                let c = theme::accent();
+                p.rrect(x0, y, cw, h, 6.0, Color(c.0, c.1, c.2, 0.12 * a));
+                p.stroke_rrect(x0 + 1.0, y + 1.0, cw - 2.0, h - 2.0, 6.0, Color(c.0, c.1, c.2, 0.9 * a), 2.0);
+            }
+        }
         let text_w = self.text_w(i, r);
+        // A row that opens a page has the page's icon before its title.
+        let tx = x0 + if matches!(r.ctl, Ctl::Open(_)) { OPEN_PAD } else { 18.0 };
         // The gallery's title and description are the picked theme's.
         let picked =
             matches!(r.ctl, Ctl::Gallery).then(|| theme::THEMES.iter().find(|t| t.key == get(r.key))).flatten();
         let title = picked.map_or(r.title, |t| t.name);
         let (desc, tone, mark) = self.desc(r, get, build);
         if desc.is_empty() {
-            p.text(title, &f.body, x0 + 18.0, y + (h - 20.0) / 2.0, text_w, 20.0, Align::Left, Color::white(0.95));
+            p.text(title, &f.body, tx, y + (h - 20.0) / 2.0, text_w, 20.0, Align::Left, Color::white(0.95));
         } else {
-            p.text(title, &f.body, x0 + 18.0, y + 13.0, text_w, 20.0, Align::Left, Color::white(0.95));
-            let mut dx = x0 + 18.0;
+            p.text(title, &f.body, tx, y + 13.0, text_w, 20.0, Align::Left, Color::white(0.95));
+            let mut dx = tx;
             if let Some(ok) = mark {
                 let (mx, my) = (dx + 5.0, y + 43.0);
                 if ok {
@@ -4591,7 +5146,7 @@ impl Settings {
                 }
                 dx += 15.0;
             }
-            let dw = text_w - (dx - x0 - 18.0);
+            let dw = text_w - (dx - tx);
             if matches!(
                 r.ctl,
                 Ctl::Board(_)
@@ -5068,7 +5623,23 @@ impl Settings {
                     p.line(vx, vy + 2.5, vx + 5.0, vy - 2.5, c, 1.5);
                 });
             }
-            Ctl::Note | Ctl::Heading | Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) => {}
+            Ctl::Open(page) => {
+                let lit = self.glow(Hit::Row(i));
+                let c = Color::white(0.85 + 0.1 * lit);
+                page_icon(p, f, page, x0 + 30.0, y + h / 2.0, c);
+                // The chevron, nudged right under the pointer.
+                let (vx, vy) = (x0 + cw - 26.0 + 2.0 * lit, y + h / 2.0);
+                let c = Color::white(0.6 + 0.3 * lit);
+                p.line(vx - 2.5, vy - 5.0, vx + 2.5, vy, c, 1.5);
+                p.line(vx + 2.5, vy, vx - 2.5, vy + 5.0, c, 1.5);
+            }
+            Ctl::Note
+            | Ctl::Heading
+            | Ctl::Looks(_)
+            | Ctl::Cards(_)
+            | Ctl::Links(_)
+            | Ctl::Preview(_)
+            | Ctl::Devices => {}
         }
         let value = match self.drag {
             Some((d, v)) if d == i => format!("{v}"),
@@ -5094,7 +5665,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_))
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -5191,7 +5762,7 @@ fn setup_rows(step: usize) -> Vec<Row> {
             row(
                 "setup_shell_note",
                 "Off is the safe choice: Cascade runs alongside Explorer.",
-                "As the shell it replaces Explorer outright. Store apps and Windows' Settings need Explorer. You can switch either way any time in General.",
+                "As the shell it replaces Explorer outright. Store apps and Windows' Settings need Explorer. You can switch either way any time in Cascade > General.",
                 Note,
             ),
             row(
@@ -5273,7 +5844,115 @@ fn draw_switch(p: &Painter, x: f32, y: f32, t: f32, lit: f32, held: f32) {
     p.rrect(kx - kr, y + h / 2.0 - kr, kr * 2.0 + stretch, kr * 2.0, kr, Color::white(0.8 + 0.2 * t));
 }
 
+/// The back arrow before the breadcrumbs: its size, and the room it takes.
+const BACK: f32 = 34.0;
+const BACK_W: f32 = BACK + 12.0;
+/// The room between breadcrumbs, for the chevron.
+const CRUMB_GAP: f32 = 30.0;
+/// A breadcrumb: the page it opens (none for "…"), its text, x and width.
+type Crumb = (Option<usize>, &'static str, f32, f32);
+
 impl Settings {
+    /// Where the page's title is drawn (it scrolls with the page): its top.
+    fn title_y(&self) -> f32 {
+        30.0 - self.scroll() + self.page_dy(0)
+    }
+
+    /// The page's title, as breadcrumbs from its category down to it
+    /// ("System › Display › Night light"): whether there's a back arrow,
+    /// and each crumb's page (none for "…", standing in for those left
+    /// out when they don't fit), text, x and width.
+    fn crumbs(&self) -> (bool, Vec<Crumb>) {
+        let x0 = self.x0() + self.page_dx(0);
+        if tree::get(self.section).is_none() {
+            return (false, vec![(None, self.title(), x0, self.content_w())]);
+        }
+        let path = tree::path(self.section);
+        let back = path.len() > 1;
+        let m = self.measure.as_ref();
+        let width = |t: &str| m.map_or(t.len() as f32 * 16.0, |m| m.width(t, &m.big)).ceil() + 2.0;
+        let names: Vec<(Option<usize>, &'static str)> =
+            path.iter().map(|&p| (Some(p), tree::get(p).map_or("", |g| g.title))).collect();
+        let room = self.content_w() - if back { BACK_W } else { 0.0 };
+        let total = |c: &[(Option<usize>, &'static str)]| -> f32 {
+            c.iter().map(|(_, t)| width(t)).sum::<f32>() + CRUMB_GAP * (c.len().saturating_sub(1)) as f32
+        };
+        // The first crumbs give way to "…" (which opens the last of them) until the rest fit.
+        let mut shown = names.clone();
+        let mut cut = 0;
+        while total(&shown) > room && cut + 1 < names.len() {
+            cut += 1;
+            shown = std::iter::once((Some(path[cut - 1]), "\u{2026}")).chain(names[cut..].iter().copied()).collect();
+        }
+        let mut x = x0 + if back { BACK_W } else { 0.0 };
+        let mut out = Vec::new();
+        for (k, (p, t)) in shown.iter().enumerate() {
+            let w = if k + 1 == shown.len() { (x0 + self.content_w() - x).max(width(t)) } else { width(t) };
+            out.push((*p, *t, x, w));
+            x += w + CRUMB_GAP;
+        }
+        (back, out)
+    }
+
+    /// The back arrow or a breadcrumb under (lx, ly).
+    fn title_hit(&self, lx: f32, ly: f32) -> Option<Hit> {
+        if self.in_setup() {
+            return None;
+        }
+        let ty = self.title_y();
+        if ly < ty || ly >= ty + 48.0 || ly < 0.0 {
+            return None;
+        }
+        let (back, crumbs) = self.crumbs();
+        let x0 = self.x0() + self.page_dx(0);
+        if back && lx >= x0 && lx < x0 + BACK && ly >= ty + 7.0 && ly < ty + 7.0 + BACK {
+            return Some(Hit::Back);
+        }
+        let last = crumbs.len().saturating_sub(1);
+        crumbs
+            .iter()
+            .take(last)
+            .find(|(_, _, x, w)| lx >= *x && lx < x + w)
+            .and_then(|(p, ..)| p.map(Hit::Crumb))
+    }
+
+    /// Draws the page's title: the back arrow and breadcrumbs on a page
+    /// under another, the earlier crumbs dimmer and lighting up under the pointer.
+    fn paint_title(&self, p: &Painter, f: &Fonts) {
+        let fade = self.page_t(0).max(0.2);
+        let ty = self.title_y();
+        let (back, crumbs) = self.crumbs();
+        if back {
+            let x0 = self.x0() + self.page_dx(0);
+            let lit = self.glow(Hit::Back);
+            let held = self.pressed == Some(Hit::Back);
+            let (bx, by) = (x0, ty + 7.0);
+            p.rrect(bx, by, BACK, BACK, 6.0, Color::white((0.05 + 0.06 * lit + if held { 0.03 } else { 0.0 }) * fade));
+            // An arrow pointing left.
+            let (cx, cy) = (bx + BACK / 2.0 - 1.0 * lit, by + BACK / 2.0);
+            let c = Color::white((0.8 + 0.15 * lit) * fade);
+            p.line(cx - 6.0, cy, cx + 6.0, cy, c, 1.5);
+            p.line(cx - 6.0, cy, cx - 1.0, cy - 5.0, c, 1.5);
+            p.line(cx - 6.0, cy, cx - 1.0, cy + 5.0, c, 1.5);
+        }
+        let last = crumbs.len().saturating_sub(1);
+        for (k, (page, text, x, w)) in crumbs.iter().enumerate() {
+            let tone = if k == last {
+                0.96
+            } else {
+                0.55 + 0.35 * page.map_or(0.0, |pg| self.glow(Hit::Crumb(pg)))
+            };
+            p.text(text, &f.big, *x, ty, *w + 4.0, 48.0, Align::Left, Color::white(tone * fade));
+            if k < last {
+                // The chevron between this crumb and the next.
+                let (vx, vy) = (x + w + CRUMB_GAP / 2.0, ty + 25.0);
+                let c = Color::white(0.5 * fade);
+                p.line(vx - 3.0, vy - 6.0, vx + 3.0, vy, c, 1.6);
+                p.line(vx + 3.0, vy, vx - 3.0, vy + 6.0, c, 1.6);
+            }
+        }
+    }
+
     /// Looks are drawn small (picture and name) outside first-run setup,
     /// where picking one is the whole step and they keep their big cards.
     fn compact_looks(&self) -> bool {
@@ -5308,7 +5987,7 @@ impl Settings {
 
     /// Leaves setup for Home.
     fn end_setup(&mut self, get: &dyn Fn(&str) -> String) {
-        self.go_to(page::HOME);
+        self.go_to(tree::HOME);
         self.place_search();
         self.sync_edits(get);
     }
@@ -5442,6 +6121,10 @@ impl Settings {
                 let w = self.ctl_w(&r.ctl);
                 return if start { (w * 0.34).clamp(150.0, 300.0) } else { (w * 0.28).clamp(130.0, 260.0) };
             }
+            Ctl::Devices => {
+                let blocks = dev_blocks(&crate::bt::report());
+                return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
+            }
             _ => return 0.0,
         };
         let (cols, _, h) = self.grid(r, get);
@@ -5467,6 +6150,21 @@ impl Settings {
         let area = self.ctl_rect(i, &r.ctl);
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
+            Ctl::Devices => {
+                let rep = crate::bt::report();
+                let mut y = area.1;
+                for b in dev_blocks(&rep) {
+                    for (part, (bx, by, bw, bh), _) in
+                        dev_buttons(b, &rep, self.bt_remove.as_deref(), area.0, y, area.2)
+                    {
+                        if inside(bx, by, bw, bh) {
+                            return Some(Hit::Dev(i, part));
+                        }
+                    }
+                    y += b.h() + DEV_GAP;
+                }
+                None
+            }
             Ctl::Chips(c) => {
                 let labels: Vec<&str> = self.chips(c, get).iter().map(|(_, l)| *l).collect();
                 let pills = self.pills(&labels, area.0, area.1, area.2);
@@ -5520,7 +6218,10 @@ impl Settings {
 
     /// Whether a card offers Options (a link to the page its settings are on).
     fn card_has_options(&self, s: Shelf, c: &library::Card) -> bool {
-        s != Shelf::Motion && !self.in_setup() && c.page != self.section && !c.on.is_empty()
+        s != Shelf::Motion
+            && !self.in_setup()
+            && tree::home_of(c.key).unwrap_or(tree::page_for(c.page)) != self.section
+            && !c.on.is_empty()
     }
 
     /// A click on a new kind of row: what to change.
@@ -5541,8 +6242,7 @@ impl Settings {
                     }
                     Ctl::Links(l) => {
                         let (_, page) = *l.get(k)?;
-                        self.go_to(page);
-                        self.sync_edits(get);
+                        self.open_page(page, get);
                         None
                     }
                     Ctl::Looks(builtin) => {
@@ -5598,15 +6298,20 @@ impl Settings {
                 let c = *self.shelf(s, get).get(k)?;
                 self.invalidate();
                 if options {
-                    self.go_to(c.page);
-                    self.sync_edits(get);
-                    self.reveal(c.key, get);
+                    // The page the card's settings are on, the card's own setting lit up.
+                    let page = tree::home_of(c.key).unwrap_or(tree::page_for(c.page));
+                    self.scrolled.insert(self.section, self.scroll_to);
+                    self.jump(page, c.key, get);
                     return None;
                 }
                 match c.flipped(get) {
                     Some(v) => Some(Change::Set(c.key, v)),
                     None => Some(Change::Action(c.key)),
                 }
+            }
+            Hit::Dev(_, part) => {
+                self.dev_press(part);
+                None
             }
             Hit::ApplyPart(p) => {
                 if let Some(b) = &mut self.apply {
@@ -5833,6 +6538,10 @@ impl Settings {
 
     /// Whether a card's picture is playing (the window keeps drawing then).
     fn playing(&self, get: &dyn Fn(&str) -> String) -> bool {
+        // The Bluetooth list's dots while it looks for devices.
+        if crate::bt::report().searching && self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
+            return true;
+        }
         if let Some(Hit::Pick(i, _)) = self.hovered {
             return matches!(self.rows().get(i).map(|r| r.ctl.clone()), Some(Ctl::Tiles(p)) if p.moves());
         }
@@ -5902,7 +6611,7 @@ impl Settings {
                     self.thumb(p, hash_of((r.key, k, wall.is_some())), px, py, pw, ph, |q, pw, ph| {
                         let (px, py) = (0.0, 0.0);
                         match page {
-                            3 => library::desk(
+                            tree::TASKBAR => library::desk(
                                 q,
                                 px,
                                 py,
@@ -5911,7 +6620,7 @@ impl Settings {
                                 get,
                                 &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
                             ),
-                            4 => library::desk(
+                            tree::START => library::desk(
                                 q,
                                 px,
                                 py,
@@ -5920,12 +6629,12 @@ impl Settings {
                                 get,
                                 &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
                             ),
-                            2 => {
+                            tree::NOTCH => {
                                 library::wallpaper(q, px, py, pw, ph, wall, tone);
                                 library::notch(q, px, py, pw, ph, get, 2.2);
                             }
-                            page::MOTION => library::art(q, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
-                            page::FEATURES => library::art(q, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
+                            tree::MOTION => library::art(q, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
+                            tree::FEATURES => library::art(q, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
                             _ => {
                                 library::wallpaper(q, px, py, pw, ph, wall, tone);
                                 library::glass_panel(q, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
@@ -6156,6 +6865,7 @@ impl Settings {
                     }
                 }
             }
+            Ctl::Devices => self.paint_devices(p, f, i, area),
             _ => {}
         }
     }
@@ -6441,7 +7151,7 @@ mod tests {
             vec![vec!["weather", "ram"], vec!["cpu", "gpu"], vec!["music", "net", "desktops", "lang", "widgets"]]
         );
         let lanes = Board::Panel.read(&|_: &str| "stats,calendar,notifications".to_string());
-        assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone"]]);
+        assert_eq!(lanes, vec![vec!["system", "calendar"], vec!["media", "weather", "clipboard", "phone", "focus"]]);
     }
 
     #[test]
@@ -6546,9 +7256,12 @@ mod tests {
         let found = rows(SEARCH);
         let keys: Vec<_> = found.iter().map(|r| r.key).collect();
         assert!(keys.contains(&"battery_saver") && keys.contains(&"battery_percent"));
-        // Each group starts with a heading naming its section.
+        // Each group starts with a heading saying where it is, which opens that page.
         assert!(matches!(found[0].ctl, Ctl::Heading));
-        assert!(found.iter().filter(|r| matches!(r.ctl, Ctl::Heading)).all(|r| SECTIONS.contains(&r.title)));
+        assert!(found
+            .iter()
+            .filter(|r| matches!(r.ctl, Ctl::Heading))
+            .all(|r| tree::by_key(r.key).is_some_and(|p| tree::trail(p) == r.title)));
         // Every word has to match, in any order and any case.
         search("SAVER battery");
         assert!(rows(SEARCH).iter().any(|r| r.key == "battery_saver"));
@@ -6557,6 +7270,18 @@ mod tests {
         // Nothing typed, nothing listed.
         search("   ");
         assert!(rows(SEARCH).is_empty());
+    }
+
+    #[test]
+    fn search_finds_settings_by_their_other_names() {
+        for q in ["mouse acceleration", "acceleration", "pointer precision", "sensitivity"] {
+            search(q);
+            assert!(rows(SEARCH).iter().any(|r| r.key == "win_mouse_precision"), "{q} should find mouse acceleration");
+        }
+        let found = find("mouse acceleration");
+        assert!(found.iter().any(|(t, ..)| t == "Mouse acceleration"));
+        // The Start menu's answer opens the Mouse page, at the setting.
+        assert!(found.iter().any(|&(_, _, p, k)| p == tree::MOUSE && k == "win_mouse_precision"));
     }
 
     #[test]
@@ -6594,6 +7319,90 @@ mod tests {
         assert!(rows(SEARCH).iter().any(|r| r.key == "start_height"));
         search("more options");
         assert!(!rows(SEARCH).iter().any(|r| matches!(r.ctl, Ctl::More)));
+    }
+
+    #[test]
+    fn every_setting_is_on_one_page_of_the_tree() {
+        // Every row of the old pages (but their headings and folds) is on
+        // exactly one page of the tree, so nothing was lost in moving them.
+        let mut on: HashMap<&str, Vec<usize>> = HashMap::new();
+        for p in tree::TREE..tree::TREE + tree::PAGES.len() {
+            for r in rows(p) {
+                if !matches!(r.ctl, Ctl::Heading | Ctl::Open(_)) {
+                    on.entry(r.key).or_default().push(p);
+                }
+            }
+        }
+        for (s, name) in SECTIONS.iter().enumerate() {
+            for r in rows(s) {
+                if matches!(r.ctl, Ctl::Heading | Ctl::More) {
+                    continue;
+                }
+                let pages = on.get(r.key).cloned().unwrap_or_default();
+                assert_eq!(pages.len(), 1, "{} ({name}) is on {} pages of the tree", r.key, pages.len());
+                assert_eq!(tree::home_of(r.key), Some(pages[0]));
+            }
+        }
+        // ...and every row a page names is a real one.
+        for (i, g) in tree::PAGES.iter().enumerate() {
+            if let tree::Body::Rows(keys) = g.body {
+                let named = keys.iter().filter(|k| **k != "@").count();
+                let found = rows(tree::TREE + i).iter().filter(|r| !matches!(r.ctl, Ctl::Open(_))).count();
+                assert_eq!(named, found, "{} names a row that isn't there", g.key);
+            }
+        }
+    }
+
+    #[test]
+    fn every_page_is_reached_from_the_sidebar() {
+        let side: Vec<usize> = NAV.iter().filter_map(|n| if let Nav::Page(p) = n { Some(*p) } else { None }).collect();
+        assert_eq!(side, tree::sidebar().collect::<Vec<_>>());
+        assert!(side.len() <= 9, "the sidebar should stay short");
+        for p in tree::TREE..tree::TREE + tree::PAGES.len() {
+            let g = tree::get(p).unwrap();
+            // Its parent is a page, and lists it.
+            if !g.parent.is_empty() {
+                let up = tree::parent(p).unwrap_or_else(|| panic!("{}: no page {}", g.key, g.parent));
+                assert!(rows(up).iter().any(|r| matches!(r.ctl, Ctl::Open(q) if q == p)), "{} isn't listed", g.key);
+            }
+            assert!(side.contains(&tree::top(p)));
+            assert!(!rows(p).is_empty(), "{} is empty", g.key);
+            assert!(!rows(p).iter().any(|r| matches!(r.ctl, Ctl::More)), "{} has a fold", g.key);
+            assert_eq!(tree::by_key(g.key), Some(p));
+        }
+        // Breadcrumbs, and old page numbers (from other code) land on the right pages.
+        assert_eq!(tree::trail(tree::NIGHT), "System \u{203a} Display \u{203a} Night light");
+        assert_eq!(tree::path(tree::NIGHT), vec![tree::SYSTEM, tree::DISPLAY, tree::NIGHT]);
+        assert_eq!(tree::page_for(page::DISPLAY), tree::DISPLAY);
+        assert_eq!(tree::page_for(3), tree::TASKBAR);
+        assert_eq!(tree::page_for(tree::MOUSE), tree::MOUSE);
+        assert_eq!(crate::winset::page_for("ms-settings:mousetouchpad"), Some(tree::MOUSE));
+    }
+
+    #[test]
+    fn pages_of_the_tree_follow_other_settings() {
+        // The taskbar off: only its switch, and no page under it to open.
+        assert_eq!(keys(tree::TASKBAR, &[("dock", "false")]), vec!["dock"]);
+        assert!(keys(tree::TASKBAR, &[("dock", "true")]).contains(&"pg_taskbar_screens"));
+        // Start's sidebar off: nothing to set on the Sidebar page, so no row opens it.
+        assert!(!keys(tree::START, &[("start_show_sidebar", "false")]).contains(&"pg_start_sidebar"));
+        assert!(keys(tree::START, &[("start_show_sidebar", "true")]).contains(&"pg_start_sidebar"));
+        // A switch in a row of pills goes by its own page's conditions.
+        let get = |k: &str| if k == "dock" { "false".to_string() } else { Config::default().get(k) };
+        assert!(!shown(tree::TASKBAR, "show_clock", &get));
+    }
+
+    #[test]
+    fn search_results_say_where_they_are() {
+        search("lip thickness");
+        let found = rows(SEARCH);
+        // Listed under where it lives, and that's where clicking it goes.
+        assert!(found.iter().any(|r| r.key == "pg_notch_shape" && matches!(r.ctl, Ctl::Heading)));
+        let from = FOUND.with(|f| f.borrow().from.iter().find(|(k, _)| *k == "lip_height").map(|&(_, s)| s));
+        assert_eq!(from, tree::by_key("pg_notch_shape"));
+        // A page's name finds the row that opens it.
+        search("other screens");
+        assert!(rows(SEARCH).iter().any(|r| matches!(r.ctl, Ctl::Open(p) if Some(p) == tree::by_key("pg_taskbar_screens"))));
     }
 
     #[test]

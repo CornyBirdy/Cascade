@@ -31,6 +31,13 @@ impl Spring {
         Self { value, target: value, velocity: 0.0, stiffness, damping, tolerance: EPSILON }
     }
 
+    /// How a panel comes out and goes away (Start, the tray's hidden icons,
+    /// the widgets, the quick menu, emoji, clipboard history, the switcher):
+    /// all of them on the same spring, so they open and close alike.
+    pub const fn reveal(value: f32) -> Self {
+        Self::new(value, 600.0, 44.0)
+    }
+
     /// For a value in pixels: it settles once it's within a tenth of a pixel,
     /// instead of drawing frames nobody can tell apart.
     pub const fn pixels(mut self) -> Self {

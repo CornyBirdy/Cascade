@@ -7,6 +7,7 @@
 //! in both Start Menu\Programs folders read directly (AppsFolder lags).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime};
 
@@ -62,10 +63,9 @@ const AVATAR_PX: u32 = 64;
 /// Opens Cascade's settings window (listed with the apps).
 pub const SETTINGS_TARGET: &str = "cascade:settings";
 /// Cascade's own apps in Start: (name, target, the flag that starts them).
-pub const OWN_APPS: [(&str, &str, &str); 12] = [
+pub const OWN_APPS: [(&str, &str, &str); 11] = [
     ("Files", "cascade:files", "--files"),
     ("Disk Viewer", "cascade:disk", "--disk"),
-    ("Lighting", "cascade:lighting", "--rgb"),
     ("Calculator", "cascade:calc", "--calc"),
     ("Camera", "cascade:camera", "--camera"),
     ("Notepad", "cascade:notepad", "--notepad"),
@@ -95,6 +95,7 @@ pub struct AppEntry {
     pub target: String,
 }
 
+#[derive(Clone)]
 pub struct RecentFile {
     name: String,
     path: String,
@@ -194,6 +195,42 @@ unsafe fn scan() -> Result<Vec<AppEntry>> {
     Ok(out)
 }
 
+/// The file behind a Start entry (`target` as `AppEntry` has it): a shortcut's
+/// program, a program's own path, or, for an AppsFolder entry, the Start Menu
+/// shortcut of that name. Only a path that exists comes back.
+pub fn file_location(target: &str, name: &str) -> Option<String> {
+    use std::path::Path;
+    if target.starts_with("cascade") {
+        return None;
+    }
+    let exists = |p: &str| Path::new(p).exists().then(|| p.to_string());
+    let from_link = |lnk: &str| -> Option<String> {
+        unsafe { crate::shellmode::link_target(Path::new(lnk)) }.and_then(|t| exists(&t)).or_else(|| exists(lnk))
+    };
+    if !target.to_ascii_lowercase().starts_with("shell:appsfolder\\") {
+        return if target.to_ascii_lowercase().ends_with(".lnk") { from_link(target) } else { exists(target) };
+    }
+    let id = &target[17..];
+    // `{known folder GUID}\rest`: a program in Program Files and the like.
+    if let Some((guid, rest)) = id.strip_prefix('{').and_then(|r| r.split_once("}\\")) {
+        if let Ok(g) = windows::core::GUID::try_from(format!("{{{guid}}}").as_str()) {
+            unsafe {
+                if let Ok(dir) = SHGetKnownFolderPath(&g, KF_FLAG_DEFAULT, None) {
+                    let dir = take(dir);
+                    if let Some(p) = exists(&format!("{}\\{rest}", dir.trim_end_matches('\\'))) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(p) = exists(id) {
+        return Some(p);
+    }
+    // The entry's shortcut in the Start Menu folders.
+    start_folder_shortcuts().into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).and_then(|(_, lnk)| from_link(&lnk))
+}
+
 /// Every shortcut under the per-user and all-users Start Menu\Programs
 /// folders: (display name, path of the .lnk).
 fn start_folder_shortcuts() -> Vec<(String, String)> {
@@ -227,37 +264,152 @@ fn start_folder_shortcuts() -> Vec<(String, String)> {
 /// What a Start-menu answer opens to show a page of Cascade's settings: this, then the page's number.
 pub const SETTINGS_PAGE: &str = "cascade-settings:";
 
-/// Asks Windows' search index for files and folders matching `query` in
-/// your user folder, on a thread of its own; posts `msg::FILES` with the
-/// first few. Windows' search (the indexer) runs without Explorer.
+/// The newest file search asked for. A worker whose search is no longer the
+/// newest (you typed on) stops and posts nothing.
+static LATEST_SEARCH: AtomicU32 = AtomicU32::new(0);
+
+fn stale(generation: u32) -> bool {
+    LATEST_SEARCH.load(Ordering::Relaxed) != generation
+}
+
+/// How long typing must pause before a search starts, so a run of keys
+/// asks once, not once a key.
+const SEARCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(90);
+/// Most rows a typed path or a file search offers.
+const FILE_ROWS: usize = 6;
+const PATH_ROWS: usize = 8;
+
+/// Whether `q` reads as a path rather than a name: `C:\x`, `C:/x`, `\\server\share`,
+/// `~`, `~\x` or `%VAR%\x`.
+fn path_like(q: &str) -> bool {
+    let q = q.trim().trim_matches('"');
+    let b = q.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || (b.len() >= 3 && q.starts_with("\\\\") && !q.starts_with("\\\\?"))
+        || q == "~"
+        || q.starts_with("~\\")
+        || q.starts_with("~/")
+        || (q.starts_with('%') && q[1..].contains('%'))
+}
+
+/// A typed path with `~` and `%VAR%` filled in.
+fn expand_path(q: &str) -> String {
+    let q = q.trim().trim_matches('"');
+    let mut s = match q.strip_prefix('~') {
+        Some(rest) => format!("{}{rest}", std::env::var("USERPROFILE").unwrap_or_default()),
+        None => q.to_string(),
+    };
+    // %VAR% by hand (the shell's own expansion needs a buffer dance for nothing).
+    let mut from = 0;
+    while let Some(i) = s[from..].find('%').map(|i| from + i) {
+        let Some(j) = s[i + 1..].find('%').map(|j| i + 1 + j) else { break };
+        match std::env::var_os(&s[i + 1..j]) {
+            Some(v) => {
+                let v = v.to_string_lossy().into_owned();
+                s = format!("{}{}{}", &s[..i], v, &s[j + 1..]);
+                from = i + v.len();
+            }
+            None => from = j + 1,
+        }
+    }
+    s.replace('/', "\\")
+}
+
+/// What a typed path offers: the path itself if it exists, then (for a
+/// folder written with a closing slash) what's inside it, or (for a path
+/// still being typed) its neighbours that start the same way. Folders first.
+fn path_hits(q: &str, generation: u32) -> Vec<(String, String)> {
+    use std::path::Path;
+    let full = expand_path(q);
+    let name_of = |p: &Path| {
+        p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string_lossy().into_owned())
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    let p = Path::new(&full);
+    let dir_form = full.ends_with('\\');
+    let list = |dir: &Path, prefix: &str, out: &mut Vec<(String, String)>| {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let prefix = prefix.to_lowercase();
+        let mut found: Vec<(bool, String, String)> = Vec::new();
+        // Capped, so a folder of a million files can't hold the search up.
+        for e in rd.flatten().take(3000) {
+            if stale(generation) {
+                return;
+            }
+            let n = e.file_name().to_string_lossy().into_owned();
+            if !prefix.is_empty() && !n.to_lowercase().starts_with(&prefix) {
+                continue;
+            }
+            let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            found.push((!is_dir, n.to_lowercase(), e.path().to_string_lossy().into_owned()));
+            if found.len() >= 400 {
+                break;
+            }
+        }
+        found.sort();
+        for (_, _, path) in found.into_iter().take(PATH_ROWS) {
+            out.push((name_of(Path::new(&path)), path));
+        }
+    };
+    if p.exists() {
+        out.push((name_of(p), full.clone()));
+        if dir_form && p.is_dir() {
+            list(p, "", &mut out);
+        }
+    } else if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(leaf) = p.file_name() {
+            list(parent, &leaf.to_string_lossy(), &mut out);
+        }
+    }
+    out
+}
+
+/// Looks for what the Start menu's search box holds, on a thread of its
+/// own: a typed path is checked on disk, anything else is a file search
+/// (instant index when it's on, Windows' search index otherwise). Posts
+/// `msg::FILES` with the first few. A newer call cancels this one.
 pub fn spawn_files(query: String, generation: u32) {
+    LATEST_SEARCH.store(generation, Ordering::Relaxed);
     std::thread::spawn(move || unsafe {
+        let post = |found: Vec<(String, String)>| {
+            if stale(generation) {
+                return;
+            }
+            let ptr = Box::into_raw(Box::new((generation, found)));
+            if !msg::post(msg::FILES, 0, ptr as isize) {
+                drop(Box::from_raw(ptr));
+            }
+        };
+        std::thread::sleep(SEARCH_SETTLE);
+        if stale(generation) {
+            return;
+        }
+        if path_like(&query) {
+            post(path_hits(&query, generation));
+            return;
+        }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // Instant search, when it's on: every drive, in milliseconds.
-        if let Some(hits) = crate::fileindex::search(&query, "", 6) {
+        if let Some(hits) = crate::fileindex::search(&query, "", FILE_ROWS) {
             if !hits.is_empty() || crate::fileindex::ready() {
-                let found = hits
-                    .into_iter()
-                    .map(|h| (h.path.rsplit('\\').next().unwrap_or(&h.path).to_string(), h.path))
-                    .collect::<Vec<_>>();
-                let ptr = Box::into_raw(Box::new((generation, found)));
-                if !msg::post(msg::FILES, 0, ptr as isize) {
-                    drop(Box::from_raw(ptr));
-                }
+                post(
+                    hits.into_iter()
+                        .map(|h| (h.path.rsplit('\\').next().unwrap_or(&h.path).to_string(), h.path))
+                        .collect(),
+                );
                 return;
             }
         }
-        // A moment to let typing settle: a newer search makes this one moot.
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let found = search_files(&query);
-        let ptr = Box::into_raw(Box::new((generation, found)));
-        if !msg::post(msg::FILES, 0, ptr as isize) {
-            drop(Box::from_raw(ptr));
+        // A moment more for Windows' (slower) search: a newer search makes this one moot.
+        std::thread::sleep(std::time::Duration::from_millis(160));
+        if stale(generation) {
+            return;
         }
+        post(search_files(&query, generation));
     });
 }
 
-unsafe fn search_files(query: &str) -> Vec<(String, String)> {
+unsafe fn search_files(query: &str, generation: u32) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Some(home) = std::env::var_os("USERPROFILE") else { return out };
     let target = format!(
@@ -269,7 +421,7 @@ unsafe fn search_files(query: &str) -> Vec<(String, String)> {
     let Ok(folder) = item else { return out };
     let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
     let start = Instant::now();
-    while out.len() < 6 && start.elapsed() < std::time::Duration::from_millis(2500) {
+    while out.len() < FILE_ROWS && !stale(generation) && start.elapsed() < std::time::Duration::from_millis(2500) {
         let mut batch = [None; 1];
         let mut fetched = 0u32;
         if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
@@ -289,7 +441,7 @@ unsafe fn search_files(query: &str) -> Vec<(String, String)> {
 /// shows the last list it got, so opening it never waits on the folder.
 pub fn spawn_recent() {
     std::thread::spawn(|| {
-        let ptr = Box::into_raw(Box::new(load_recent(8)));
+        let ptr = Box::into_raw(Box::new(load_recent(RECENT_KEPT)));
         if !msg::post(msg::RECENT, 0, ptr as isize) {
             drop(unsafe { Box::from_raw(ptr) });
         }
@@ -306,6 +458,10 @@ fn ago(t: SystemTime) -> String {
         _ => format!("{}d ago", secs / 86400),
     }
 }
+
+/// Recent files read: the column shows the first `RECENT_SHOWN`, search looks through all.
+const RECENT_KEPT: usize = 40;
+const RECENT_SHOWN: usize = 8;
 
 /// Recently opened files, newest first (from the shell's Recent folder).
 fn load_recent(max: usize) -> Vec<RecentFile> {
@@ -621,6 +777,8 @@ struct Geo {
     show_all: bool,
     show_tools: bool,
     search_tools: bool,
+    search_files: bool,
+    search_recent: bool,
     /// The tools sit in the left column (a section like Pinned), not behind a button.
     tools_col: bool,
     /// The left column's sections, top to bottom.
@@ -693,6 +851,8 @@ impl Geo {
             show_all,
             show_tools: cfg.start_show_tools,
             search_tools: cfg.start_search_tools,
+            search_files: cfg.start_search_files,
+            search_recent: cfg.start_search_recent,
             tools_col,
             order: parse_order(&cfg.start_order),
         }
@@ -718,6 +878,12 @@ pub struct Launcher {
     /// Pinned dock apps: (target, name), refreshed on open.
     pinned: Vec<(String, String)>,
     recent: Vec<RecentFile>,
+    /// More of them, for search to look through.
+    recent_all: Vec<RecentFile>,
+    /// Recent files whose names match the search.
+    recent_hits: Vec<Answer>,
+    /// The search box holds a path: what was found sits at the top.
+    files_top: bool,
     query: String,
     /// Ctrl+A picked all of `query`: typing replaces it, Backspace clears it.
     all_selected: bool,
@@ -819,12 +985,15 @@ impl Launcher {
             radius: 8.0,
             open: false,
             window_visible: false,
-            reveal: Spring::new(0.0, 520.0, 40.0),
+            reveal: Spring::reveal(0.0),
             apps: Vec::new(),
             rows: Vec::new(),
             scanned: None,
             pinned: Vec::new(),
             recent: Vec::new(),
+            recent_all: Vec::new(),
+            recent_hits: Vec::new(),
+            files_top: false,
             query: String::new(),
             all_selected: false,
             caret: None,
@@ -938,13 +1107,21 @@ impl Launcher {
         }
     }
 
+    /// Where the program behind an Apps entry is: its .exe, or else the
+    /// shortcut itself (None for Cascade's own apps and Store apps, which
+    /// have no file to show).
+    pub fn file_location(&self, t: Target) -> Option<String> {
+        let target = self.app_target(t)?;
+        let name = self.app_name(t).unwrap_or_default();
+        file_location(&target, &name)
+    }
+
     fn icon_id<'a>(&'a self, target: &'a str) -> &'a str {
         // Cascade's own apps each have their own icon (see `appicons`).
-        const ICONS: [(&str, &str); 13] = [
+        const ICONS: [(&str, &str); 12] = [
             (SETTINGS_TARGET, "cascade-app:Cascade.Settings"),
             ("cascade:files", "cascade-app:Cascade.Files"),
             ("cascade:disk", "cascade-app:Cascade.DiskUsage"),
-            ("cascade:lighting", "cascade-app:Cascade.Lighting"),
             ("cascade:calc", "cascade-app:Cascade.Calculator"),
             ("cascade:camera", "cascade-app:Cascade.Camera"),
             ("cascade:notepad", "cascade-app:Cascade.Notepad"),
@@ -965,10 +1142,10 @@ impl Launcher {
     pub fn show(&mut self, k: f32, pinned: Vec<(String, String)>) {
         self.k = k;
         self.pinned = pinned;
-        for r in &mut self.recent {
+        for r in self.recent.iter_mut().chain(&mut self.recent_all) {
             r.ago = ago(r.when);
         }
-        if self.recent.is_empty() && self.geo.show_recent {
+        if self.recent_all.is_empty() && (self.geo.show_recent || self.geo.search_recent) {
             // Not read yet (just turned on): they arrive in a moment.
             spawn_recent();
         }
@@ -1015,7 +1192,8 @@ impl Launcher {
 
     /// The recent files, read in the background (see `spawn_recent`).
     pub fn set_recent(&mut self, recent: Vec<RecentFile>) {
-        self.recent = recent;
+        self.recent = recent.iter().take(RECENT_SHOWN).cloned().collect();
+        self.recent_all = recent;
         self.dirty = true;
     }
 
@@ -1025,7 +1203,7 @@ impl Launcher {
         if self.open {
             self.open = false;
             // Read them again for next time, now the menu is out of the way.
-            if self.geo.show_recent {
+            if self.geo.show_recent || self.geo.search_recent {
                 spawn_recent();
             }
             self.reveal.set(0.0);
@@ -1074,7 +1252,11 @@ impl Launcher {
             self.files_for = q.clone();
             self.files.clear();
             self.files_gen = self.files_gen.wrapping_add(1);
-            if q.chars().count() >= 3 {
+            // A newer search (or none) puts the one still running to rest.
+            LATEST_SEARCH.store(self.files_gen, Ordering::Relaxed);
+            self.files_top = path_like(&q);
+            // A typed path is always looked up; names only when it's on.
+            if self.files_top || (self.geo.search_files && q.chars().count() >= 3) {
                 spawn_files(q, self.files_gen);
             }
         }
@@ -1093,11 +1275,12 @@ impl Launcher {
         let settings: Vec<Answer> = if self.searching() {
             crate::settings::find(&self.query)
                 .into_iter()
-                .map(|(title, page_name, page)| Answer {
+                .map(|(title, trail, page, key)| Answer {
                     kind: smart::Kind::Setting,
                     title,
-                    detail: format!("Settings \u{203a} {page_name}"),
-                    run: smart::Run::Open(format!("{SETTINGS_PAGE}{page}")),
+                    detail: format!("Settings \u{203a} {trail}"),
+                    // The page, and the setting to show on it.
+                    run: smart::Run::Open(format!("{SETTINGS_PAGE}{page}#{key}")),
                 })
                 .collect()
         } else {
@@ -1150,9 +1333,47 @@ impl Launcher {
                 }
             }
         }
-        self.answers_top = top.len();
-        self.answers =
-            top.into_iter().chain(found).chain(settings).chain(self.files.iter().cloned()).chain(bottom).collect();
+        // Files you opened lately whose names hold what's typed (and aren't
+        // already among the files found).
+        self.recent_hits.clear();
+        if self.searching() && self.geo.search_recent && !self.files_top {
+            let q = self.query.trim();
+            let mut hits: Vec<(u32, usize)> = self
+                .recent_all
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| !self.files.iter().any(|f| same(&f.title, &r.name)))
+                .filter_map(|(i, r)| Some((score(&r.name, q)?, i)))
+                .collect();
+            // Closer matches first; among equals the newer (the list is newest first).
+            hits.sort();
+            self.recent_hits = hits
+                .into_iter()
+                .take(3)
+                .map(|(_, i)| {
+                    let r = &self.recent_all[i];
+                    Answer {
+                        kind: smart::Kind::File,
+                        title: r.name.clone(),
+                        detail: format!("Recent \u{b7} {}", r.ago),
+                        run: smart::Run::Open(r.path.clone()),
+                    }
+                })
+                .collect();
+        }
+        // A typed path's answers come first: Enter opens the path.
+        let (path_top, files): (Vec<Answer>, Vec<Answer>) =
+            if self.files_top { (self.files.clone(), Vec::new()) } else { (Vec::new(), self.files.clone()) };
+        self.answers_top = top.len() + path_top.len();
+        self.answers = top
+            .into_iter()
+            .chain(path_top)
+            .chain(found)
+            .chain(settings)
+            .chain(self.recent_hits.iter().cloned())
+            .chain(files)
+            .chain(bottom)
+            .collect();
     }
 
     /// Files found for `generation`'s search (`msg::FILES`).
@@ -1582,10 +1803,30 @@ impl Launcher {
 
     pub fn on_char(&mut self, c: char) {
         match c {
-            // Ctrl+A, Ctrl+C, Ctrl+X: the search box is a plain text box too.
+            // Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V: the search box is a plain text box too.
             '\u{1}' if !self.query.is_empty() => {
                 self.all_selected = true;
                 self.dirty = true;
+            }
+            // Ctrl+V: the clipboard's text, on one line.
+            '\u{16}' => {
+                let text = crate::tools::win::clipboard_text().unwrap_or_default();
+                let line: String =
+                    text.split(['\r', '\n']).filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join(" ");
+                let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                if !line.is_empty() {
+                    self.close_popups();
+                    if self.all_selected {
+                        self.query.clear();
+                        self.caret = None;
+                        self.all_selected = false;
+                    }
+                    let at = self.caret_at();
+                    self.query.insert_str(at, &line);
+                    self.caret = Some(at + line.len());
+                    self.filter();
+                    self.dirty = true;
+                }
             }
             '\u{3}' | '\u{18}' if !self.query.is_empty() => {
                 crate::clipboard::copy(&self.query);
@@ -1660,6 +1901,12 @@ impl Launcher {
                     self.query.clear();
                     self.caret = None;
                     self.all_selected = false;
+                } else if vk == BACK && unsafe { GetKeyState(0x11) } < 0 {
+                    // Ctrl+Backspace: the word before the cursor.
+                    let at = self.caret_at();
+                    let from = word_before(&self.query, at);
+                    self.query.replace_range(from..at, "");
+                    self.caret = Some(from);
                 } else if vk == BACK {
                     let at = self.caret_at();
                     if let Some(c) = self.query[..at].chars().next_back() {
@@ -3092,13 +3339,24 @@ fn draw_glyph(p: &Painter, g: Glyph, cx: f32, cy: f32, c: Color) {
 
 #[cfg(test)]
 mod tests {
-    use super::{letter_of, parse_order, score, Part};
+    use super::{expand_path, letter_of, parse_order, path_like, score, Part};
 
     #[test]
     fn left_column_order_reads_every_part_once() {
         assert_eq!(parse_order("pinned,recent,tools"), [Part::Pinned, Part::Recent, Part::Tools]);
         assert_eq!(parse_order("tools"), [Part::Tools, Part::Pinned, Part::Recent]);
         assert_eq!(parse_order("recent,recent,x"), [Part::Recent, Part::Pinned, Part::Tools]);
+    }
+
+    #[test]
+    fn reads_typed_paths() {
+        for q in ["C:\\Users", "d:/games", "\\\\nas\\share", "~", "~\\Downloads", "%USERPROFILE%\\x", "\"C:\\a b\""] {
+            assert!(path_like(q), "{q}");
+        }
+        for q in ["c:", "chrome", "50%", "2/3", "paint", "a:b"] {
+            assert!(!path_like(q), "{q}");
+        }
+        assert_eq!(expand_path("c:/a/b"), "c:\\a\\b");
     }
 
     #[test]

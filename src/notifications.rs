@@ -112,7 +112,7 @@ pub fn merge_own(snapshot: &mut Snapshot) {
 
 pub fn spawn() -> Sender<NotifCmd> {
     let (tx, rx) = channel();
-    std::thread::spawn(move || unsafe {
+    crate::named("notifications", move || unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         run(rx);
     });

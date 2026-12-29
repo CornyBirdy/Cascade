@@ -79,6 +79,8 @@ pub const PARTS: [(&str, &[&str]); 6] = [
             "min_style",
             "restore_style",
             "snap_animation",
+            "popup_animation",
+            "task_view_animation",
             "menu_animation",
             "files_animation",
             "wobbly",
@@ -413,17 +415,18 @@ pub fn describe(part: usize, values: &[(&'static str, String)]) -> String {
             if !on("animations") {
                 out.push("No animations".into());
             } else {
-                let off: Vec<&str> =
-                    [
-                        ("min_animation", "minimise"),
-                        ("snap_animation", "snap"),
-                        ("menu_animation", "menus"),
-                        ("files_animation", "Files"),
-                    ]
-                        .iter()
-                        .filter(|(k, _)| !on(k))
-                        .map(|(_, n)| *n)
-                        .collect();
+                let off: Vec<&str> = [
+                    ("min_animation", "minimise"),
+                    ("snap_animation", "snap"),
+                    ("popup_animation", "pop-ups"),
+                    ("task_view_animation", "Task View"),
+                    ("menu_animation", "menus"),
+                    ("files_animation", "Files"),
+                ]
+                .iter()
+                .filter(|(k, _)| !on(k))
+                .map(|(_, n)| *n)
+                .collect();
                 out.push(if off.is_empty() {
                     "All animations".to_string()
                 } else {
@@ -698,12 +701,13 @@ pub enum Art {
     Share,
     Pen,
     Screens,
-    Lights,
     Popup,
     /// Signing in: the taskbar, notch and icons coming in.
     Login,
     /// Files: a row lighting up under the pointer, and the list scrolling.
     Files,
+    /// Task View: the windows flying into their cards, and back.
+    TaskView,
 }
 
 /// Which shelf a feature sits on.
@@ -737,7 +741,7 @@ const fn card(
 
 use crate::settings::page;
 
-pub const FEATURES: [Card; 23] = [
+pub const FEATURES: [Card; 22] = [
     card(
         "super_drag",
         "Super drag",
@@ -778,7 +782,7 @@ pub const FEATURES: [Card; 23] = [
     card(
         "desktop_osd",
         "Desktop switch pop-up",
-        "Your desktops in the middle of the screen as you switch between them.",
+        "Your desktops pop out of the notch as you switch between them.",
         0,
         &[],
         page::MOTION,
@@ -914,21 +918,10 @@ pub const FEATURES: [Card; 23] = [
         page::DISPLAY,
         Art::Screens,
     ),
-    Card {
-        key: "lighting_open",
-        on: "",
-        off: "",
-        name: "RGB lighting",
-        desc: "Corsair, ASUS Aura, RGB Fusion, Razer, Logitech and more, without their apps.",
-        cat: 4,
-        badges: &["Lives under Glass & colour"],
-        page: page::LOOK,
-        art: Art::Lights,
-    },
 ];
 
 /// The animations, as cards on the Motion page.
-pub const MOTION: [Card; 6] = [
+pub const MOTION: [Card; 8] = [
     card(
         "min_animation",
         "Minimise",
@@ -946,6 +939,24 @@ pub const MOTION: [Card; 6] = [
         &[],
         page::MOTION,
         Art::Snap,
+    ),
+    card(
+        "popup_animation",
+        "Pop-ups",
+        "Snap layouts, notifications and the desktop switch grow out like the notch's pop-ups.",
+        0,
+        &[],
+        page::MOTION,
+        Art::Notch,
+    ),
+    card(
+        "task_view_animation",
+        "Task View",
+        "Win+Tab: the windows fly out of their places into Task View, and back when you pick one.",
+        0,
+        &[],
+        page::MOTION,
+        Art::TaskView,
     ),
     card(
         "menu_animation",
@@ -1700,6 +1711,38 @@ pub fn art(
             wallpaper(p, x, y, w, h, wall, tone);
             switcher(p, x, y, w, h, get);
         }
+        Art::TaskView => {
+            wallpaper(p, x, y, w, h, wall, tone);
+            // Into the cards, a moment there, and back out to their places
+            // (still, they're in the cards).
+            let k = if t == 0.0 {
+                1.0
+            } else {
+                smooth(((t * 3.0) - 0.4).clamp(0.0, 1.0)) * (1.0 - smooth(((t * 3.0) - 2.2).clamp(0.0, 1.0)))
+            };
+            // The dim behind, and the panel with its two cards.
+            p.rrect(x, y, w, h, 0.0, Color(0.0, 0.0, 0.0, 0.32 * k));
+            let (px, py, pw, ph) = (x + w * 0.14, y + h * 0.24, w * 0.72, h * 0.5);
+            p.rrect(px, py, pw, ph, 5.0, Color(0.16, 0.17, 0.2, 0.88 * k));
+            p.stroke_rrect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, 5.0, Color::white(0.12 * k), 1.0);
+            let cards = [(px + pw * 0.06, py + ph * 0.1), (px + pw * 0.52, py + ph * 0.1)];
+            let (cw, ch) = (pw * 0.42, ph * 0.8);
+            for (i, &(cx, cy)) in cards.iter().enumerate() {
+                p.rrect(cx, cy, cw, ch, 3.0, Color::white(0.07 * k));
+                if i == 0 {
+                    p.stroke_rrect(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 3.0, accent.alpha(k), 1.2);
+                }
+            }
+            // Each window from its place on the screen to its card's picture.
+            let places = [(0.05, 0.07, 0.52, 0.62), (0.4, 0.28, 0.54, 0.6)];
+            let lerp = |a: f32, b: f32| a + (b - a) * k;
+            for i in [1usize, 0] {
+                let (wx, wy, ww, wh) = places[i];
+                let (cx, cy) = cards[i];
+                let (tx, ty, tw, th) = (cx + cw * 0.06, cy + ch * 0.2, cw * 0.88, ch * 0.72);
+                window(p, lerp(x + w * wx, tx), lerp(y + h * wy, ty), lerp(w * ww, tw), lerp(h * wh, th), 1.0);
+            }
+        }
         Art::Login => {
             let style = intromath::Style::parse(&get("login_style"));
             login_scene(p, x, y, w, h, get, wall, tone, style, login_demo_secs(t));
@@ -1880,23 +1923,6 @@ pub fn art(
                 accent,
             );
         }
-        Art::Lights => {
-            p.rrect(x, y, w, h, 0.0, Color(0.05, 0.05, 0.07, 1.0));
-            let hues = [(1.0, 0.25, 0.4), (1.0, 0.6, 0.2), (0.4, 0.9, 0.4), (0.25, 0.6, 1.0), (0.7, 0.4, 1.0)];
-            for (i, (r, g, b)) in hues.iter().enumerate() {
-                let cx = x + w * (0.14 + 0.18 * i as f32);
-                if let Some(br) = p.elliptic(
-                    cx,
-                    y + h * 0.5,
-                    w * 0.16,
-                    h * 0.5,
-                    &[(0.0, Color(*r, *g, *b, 0.7)), (1.0, Color(*r, *g, *b, 0.0))],
-                ) {
-                    p.fill_rrect_with(cx - w * 0.16, y, w * 0.32, h, 0.0, &br);
-                }
-                p.rrect(cx - w * 0.06, y + h * 0.46, w * 0.12, h * 0.08, 2.0, Color(*r, *g, *b, 1.0));
-            }
-        }
     }
     p.unclip();
 }
@@ -1908,7 +1934,10 @@ fn smooth(t: f32) -> f32 {
 
 /// Whether a card's picture moves (and is played while the pointer's on it).
 pub fn moves(a: Art) -> bool {
-    matches!(a, Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login | Art::Files)
+    matches!(
+        a,
+        Art::Drag | Art::Snap | Art::Wobble | Art::Minimise | Art::Menu | Art::Login | Art::Files | Art::TaskView
+    )
 }
 
 /// How far into the sign-in animation a picture `t` through its demo is

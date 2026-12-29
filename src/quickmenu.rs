@@ -251,7 +251,7 @@ impl QuickMenu {
             backdrop,
             open: false,
             visible: false,
-            reveal: Spring::new(0.0, 600.0, 44.0),
+            reveal: Spring::reveal(0.0),
             nav: Nav::default(),
             tracking: false,
             anchor: crate::edges::Anchor::default(),

@@ -31,11 +31,12 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
@@ -62,14 +63,14 @@ enum Zone {
     /// The top or bottom half of a portrait screen.
     TopHalf,
     BottomHalf,
-    /// A part of one of the snap layouts.
-    Layout,
+    /// Part `.1` of snap layout `.0`.
+    Layout(usize, usize),
 }
 
 /// The snap layouts: each a set of parts (x, y, w, h as shares of the screen),
 /// as they are on a wide screen. A portrait screen has them turned on their
 /// side (`part`).
-const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
+pub(crate) const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
     &[(0.0, 0.0, 2.0 / 3.0, 1.0), (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0)],
     &[(0.0, 0.0, 1.0 / 3.0, 1.0), (1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0), (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0)],
@@ -77,15 +78,14 @@ const LAYOUTS: [&[(f32, f32, f32, f32)]; 6] = [
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
     &[(0.0, 0.0, 0.5, 0.5), (0.5, 0.0, 0.5, 0.5), (0.0, 0.5, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
 ];
-/// One layout's picture in the strip (wide, as on a wide screen), the gap
-/// round them, and the strip's distance from the top (layout units).
+/// One layout's picture in the strip (wide, as on a wide screen) and the gap
+/// round them (layout units).
 const THUMB: (f32, f32) = (76.0, 48.0);
 const PAD: f32 = 12.0;
-const STRIP_TOP: f32 = 10.0;
 
 /// Part `cell` of layout `l` on a screen that's `tall` or not: on a portrait
 /// screen the layout is turned on its side, so side-by-side parts stack.
-fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
+pub(crate) fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = LAYOUTS[l][cell];
     if tall {
         (y, x, h, w)
@@ -95,7 +95,7 @@ fn part(l: usize, cell: usize, tall: bool) -> (f32, f32, f32, f32) {
 }
 
 /// A layout's picture: wide, or tall on a portrait screen.
-fn thumb(tall: bool) -> (f32, f32) {
+pub(crate) fn thumb(tall: bool) -> (f32, f32) {
     if tall {
         (THUMB.1, THUMB.0)
     } else {
@@ -103,13 +103,15 @@ fn thumb(tall: bool) -> (f32, f32) {
     }
 }
 
-/// The strip of layouts on a screen `m` at scale `k`: (x, y, w, h) in pixels.
+/// Where the strip of layouts would be on a screen `m` at scale `k` (screen
+/// pixels), hanging from the middle of its top, until the main window says
+/// where it put it (out of the notch, see `strip_at`).
 fn strip_rect(m: RECT, k: f32) -> RECT {
     let (tw, th) = thumb(portrait(m));
     let w = ((PAD + LAYOUTS.len() as f32 * (tw + PAD)) * k) as i32;
     let h = ((th + 2.0 * PAD) * k) as i32;
     let x = m.left + (m.right - m.left - w) / 2;
-    let y = m.top + (STRIP_TOP * k) as i32;
+    let y = m.top;
     RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
@@ -134,7 +136,7 @@ fn cell_at(p: POINT, strip: RECT, k: f32, tall: bool) -> Option<(usize, usize)> 
 }
 
 /// Where part `cell` of layout `l` is on a screen whose free area is `work`.
-fn cell_target(l: usize, cell: usize, work: RECT, tall: bool) -> RECT {
+pub(crate) fn cell_target(l: usize, cell: usize, work: RECT, tall: bool) -> RECT {
     let (x, y, w, h) = part(l, cell, tall);
     let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
     let r = |v: f32| v.round() as i32;
@@ -146,179 +148,177 @@ fn cell_target(l: usize, cell: usize, work: RECT, tall: bool) -> RECT {
     }
 }
 
-/// The strip of layouts, while a window is dragged near the top: a
-/// click-through layered window on the dragging thread.
-struct Strip {
-    hwnd: HWND,
-    gfx: crate::gfx::Gfx,
-    layer: crate::gfx::Layer,
-    /// The screen it's on (all of it) and its scaling.
-    on: Option<(RECT, f32)>,
-    lit: Option<(usize, usize)>,
-    shown: bool,
-    /// How far it has dropped in (0 gone, 1 there), and how lit each part is.
-    vis: f32,
-    glow: Vec<f32>,
-    /// What the last frame showed, so an unchanged one isn't drawn again.
-    drawn: Option<Drawn>,
+/// What the dragging thread wants the strip of layouts to show: the screen
+/// it's on (all of it), that screen's free area and scaling, and the part
+/// under the pointer.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Want {
+    pub m: RECT,
+    pub work: RECT,
+    pub k: f32,
+    pub lit: Option<(usize, usize)>,
 }
 
-/// What a frame of the strip showed: where, how far dropped in, what lit.
-type Drawn = (RECT, f32, Option<(usize, usize)>);
+/// The strip wanted now (None: put away), set on the dragging thread.
+static WANT: Mutex<Option<Want>> = Mutex::new(None);
+/// Where the strip's layouts are once it's fully out (screen pixels), and the
+/// screen they're on, as the main window placed them: the dragging thread
+/// finds the part under the pointer there.
+static AT: Mutex<Option<(RECT, RECT)>> = Mutex::new(None);
+/// Cascade's main window, which draws the strip (where the glass lives).
+static MAIN: AtomicIsize = AtomicIsize::new(0);
+
+/// Told to the main window when the strip should change (see `wanted`).
+pub fn strip_msg() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("Cascade.SnapStrip")) })
+}
+
+/// What the strip should show now (the main window, on `strip_msg`).
+pub(crate) fn wanted() -> Option<Want> {
+    WANT.lock().ok().and_then(|g| *g)
+}
+
+/// Asks the main window for the strip `w` (or for it to go), if that's a change.
+fn want(w: Option<Want>) {
+    let changed = match WANT.lock() {
+        Ok(mut g) if *g != w => {
+            *g = w;
+            true
+        }
+        _ => false,
+    };
+    let main = MAIN.load(Ordering::Acquire);
+    if changed && main != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(main as *mut _)), strip_msg(), WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Where the strip's layouts are on screen `m` (screen pixels): where the
+/// main window put them, or where they will be.
+fn strip_at(m: RECT, k: f32) -> RECT {
+    match AT.lock().ok().and_then(|g| *g) {
+        Some((on, at)) if on == m => at,
+        _ => strip_rect(m, k),
+    }
+}
+
+/// The strip's content size (layout units).
+fn strip_size(tall: bool) -> (f32, f32) {
+    let (tw, th) = thumb(tall);
+    (PAD + LAYOUTS.len() as f32 * (tw + PAD), th + 2.0 * PAD)
+}
+
+/// The strip of layouts, while a window is dragged near the top, drawn as
+/// the notch's pop-ups are (see `notchpop`): out of the notch (or the top
+/// of the screen), in its black or the lip's glass, on its springs. On the
+/// main window's thread; the dragging thread only says what it wants.
+pub struct Strip {
+    pub pop: crate::notchpop::Pop,
+    on: Option<RECT>,
+    tall: bool,
+    lit: Option<(usize, usize)>,
+    glow: Vec<f32>,
+}
 
 /// Each layout part's place in `Strip::glow`.
-fn cells() -> impl Iterator<Item = (usize, usize)> {
+pub(crate) fn cells() -> impl Iterator<Item = (usize, usize)> {
     LAYOUTS.iter().enumerate().flat_map(|(l, c)| (0..c.len()).map(move |c| (l, c)))
 }
 
-unsafe extern "system" fn strip_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if m == WM_NCHITTEST {
-        return LRESULT(-1); // HTTRANSPARENT
-    }
-    DefWindowProcW(hwnd, m, wp, lp)
-}
-
 impl Strip {
-    fn new() -> Option<Strip> {
-        unsafe {
-            let instance: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?.into();
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(strip_proc),
-                hInstance: instance,
-                lpszClassName: w!("CascadeSnapLayouts"),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc);
-            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-            let hwnd = CreateWindowExW(
-                ex,
-                w!("CascadeSnapLayouts"),
-                w!(""),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                None,
-                None,
-                Some(instance),
-                None,
-            )
-            .ok()?;
-            let gfx = crate::gfx::Gfx::new().ok()?;
-            let glow = vec![0.0; cells().count()];
-            Some(Strip {
-                hwnd,
-                gfx,
-                layer: Default::default(),
-                on: None,
-                lit: None,
-                shown: false,
-                vis: 0.0,
-                glow,
-                drawn: None,
-            })
+    pub fn new(hwnd: HWND, backdrop: crate::backdrop::Backdrop) -> Self {
+        Self {
+            pop: crate::notchpop::Pop::new(hwnd, backdrop),
+            on: None,
+            tall: false,
+            lit: None,
+            glow: vec![0.0; cells().count()],
         }
     }
 
-    /// Shows it on screen `on` with part `lit` lit, or hides it (`None`):
-    /// `dt` seconds on from the last call, eased in and out if `animate`.
-    fn show(&mut self, on: Option<(RECT, f32)>, lit: Option<(usize, usize)>, dt: f32, animate: bool) {
-        if let Some(o) = on {
-            // Onto another screen: it drops in there afresh.
-            if self.on.is_some_and(|was| was != o) {
-                self.vis = 0.0;
+    /// Brings it out of `anchor` (growing from `from_w` wide) for `want`, or
+    /// puts it away (`None`).
+    pub(crate) fn show(&mut self, want: Option<Want>, anchor: crate::notchpop::Anchor, from_w: f32) {
+        let Some(w) = want else {
+            self.lit = None;
+            self.on = None;
+            self.pop.close();
+            if let Ok(mut g) = AT.lock() {
+                *g = None;
             }
-            (self.on, self.lit) = (Some(o), lit);
-        }
-        // Drops in in about a sixth of a second, goes in a tenth.
-        self.vis = match (on.is_some(), animate) {
-            (true, true) => (self.vis + dt / 0.16).min(1.0),
-            (false, true) => (self.vis - dt / 0.10).max(0.0),
-            (true, false) => 1.0,
-            (false, false) => 0.0,
+            return;
         };
-        let follow = if animate { 1.0 - (-dt * 28.0).exp() } else { 1.0 };
+        if self.lit != w.lit {
+            self.lit = w.lit;
+            self.pop.dirty = true;
+        }
+        if self.on != Some(w.m) || !self.pop.is_open() {
+            // Onto another screen: it comes out there afresh.
+            if self.on.is_some_and(|was| was != w.m) {
+                self.pop.hide_now();
+            }
+            self.on = Some(w.m);
+            self.tall = portrait(w.m);
+            self.pop.open(anchor, w.k, strip_size(self.tall), from_w);
+            if let Ok(mut g) = AT.lock() {
+                *g = Some((w.m, self.pop.content_rect()));
+            }
+        }
+    }
+
+    fn glowing(&self) -> bool {
+        cells().enumerate().any(|(i, cell)| self.glow[i] != if self.lit == Some(cell) { 1.0 } else { 0.0 })
+    }
+
+    pub fn wants_frame(&self) -> bool {
+        self.pop.wants_frame() || (self.pop.visible() && self.glowing())
+    }
+
+    /// A step on (`dt` seconds): the pop-up, and the lit part's glow.
+    pub fn step(&mut self, dt: f32) -> bool {
+        let moving = self.pop.step(dt);
+        let follow = if crate::notchpop::animates() { 1.0 - (-dt * 28.0).exp() } else { 1.0 };
         for (i, cell) in cells().enumerate() {
-            let want = if on.is_some() && lit == Some(cell) { 1.0 } else { 0.0 };
+            let want = if self.lit == Some(cell) { 1.0 } else { 0.0 };
             let g = &mut self.glow[i];
             *g += (want - *g) * follow;
             if (want - *g).abs() < 0.01 {
                 *g = want;
             }
         }
-        let Some((m, k)) = self.on.filter(|_| self.vis > 0.0) else {
-            if self.shown {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
-                (self.shown, self.drawn, self.on) = (false, None, None);
+        moving || self.glowing()
+    }
+
+    pub fn render(&mut self, gfx: &mut crate::gfx::Gfx) -> windows::core::Result<()> {
+        let tall = self.tall;
+        let glow = &self.glow;
+        self.pop.render(gfx, |p, _, alpha| {
+            for (i, (l, c)) in cells().enumerate() {
+                let (x, y, cw, ch) = cell_rect(l, c, tall);
+                p.rrect(x, y, cw, ch, 4.0, layout_cell_colour(glow[i]).alpha(alpha));
             }
-            return;
-        };
-        let rect = strip_rect(m, k);
-        let tall = portrait(m);
-        let settled = self.glow.iter().all(|g| *g == 0.0 || *g == 1.0);
-        if self.shown && settled && self.drawn == Some((rect, self.vis, self.lit)) {
-            return;
-        }
-        self.drawn = Some((rect, self.vis, self.lit));
-        let e = crate::snapanim::ease(self.vis);
-        // It slides down from a little above as it fades in.
-        let drop = (-(1.0 - e) * 14.0 * k).round() as i32;
-        let (pw, ph) = (rect.right - rect.left, rect.bottom - rect.top);
-        let (w, h) = (pw as f32 / k, ph as f32 / k);
-        let accent = crate::theme::accent();
-        let idle = crate::gfx::Color::white(0.16);
-        let mix = |g: f32| {
-            crate::gfx::Color(
-                idle.0 + (accent.0 - idle.0) * g,
-                idle.1 + (accent.1 - idle.1) * g,
-                idle.2 + (accent.2 - idle.2) * g,
-                idle.3 + (accent.3 - idle.3) * g,
-            )
-        };
-        if self.gfx.begin(&mut self.layer, pw, ph, k).is_ok() {
-            {
-                let p = self.gfx.painter();
-                p.rrect(0.0, 0.0, w, h, 12.0, crate::gfx::Color(0.13, 0.13, 0.14, 0.94));
-                p.stroke_rrect(0.5, 0.5, w - 1.0, h - 1.0, 12.0, crate::gfx::Color::white(0.10), 1.0);
-                for (i, (l, c)) in cells().enumerate() {
-                    let (x, y, cw, ch) = cell_rect(l, c, tall);
-                    p.rrect(x, y, cw, ch, 4.0, mix(self.glow[i]));
-                }
-            }
-            let at = POINT { x: rect.left, y: rect.top + drop };
-            let _ = self.gfx.present(&self.layer, self.hwnd, at, pw, ph, (255.0 * e) as u8);
-        }
-        if !self.shown {
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            self.shown = true;
-        }
+        })
     }
 }
 
-impl Drop for Strip {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
-    }
+/// A layout part's colour, `g` of the way from resting to lit (the accent):
+/// the same in the strip and the flyout under a maximise button.
+pub(crate) fn layout_cell_colour(g: f32) -> crate::gfx::Color {
+    let accent = crate::theme::accent();
+    let idle = crate::gfx::Color::white(0.16);
+    crate::gfx::Color(
+        idle.0 + (accent.0 - idle.0) * g,
+        idle.1 + (accent.1 - idle.1) * g,
+        idle.2 + (accent.2 - idle.2) * g,
+        idle.3 + (accent.3 - idle.3) * g,
+    )
 }
 
 /// A screen's scaling.
-fn scale_of(m: RECT) -> f32 {
+pub(crate) fn scale_of(m: RECT) -> f32 {
     let mut dpi = (96u32, 96u32);
     unsafe {
         let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(
@@ -408,7 +408,25 @@ fn target(zone: Zone, work: RECT) -> RECT {
         Zone::BottomRight => RECT { left: mx, top: my, ..work },
         Zone::TopHalf => side(work, true, true),
         Zone::BottomHalf => side(work, false, true),
-        Zone::Layout => work,
+        Zone::Layout(..) => work,
+    }
+}
+
+/// The rest of the screen once a window has gone to `zone` there (whose free
+/// area is `work`): the places Snap Assist offers to fill with other windows.
+/// Nothing for a maximised window.
+fn rest(zone: Zone, work: RECT, tall: bool) -> Vec<RECT> {
+    let corners = [Zone::TopLeft, Zone::TopRight, Zone::BottomLeft, Zone::BottomRight];
+    match zone {
+        Zone::Top => Vec::new(),
+        Zone::Left => vec![target(Zone::Right, work)],
+        Zone::Right => vec![target(Zone::Left, work)],
+        Zone::TopHalf => vec![target(Zone::BottomHalf, work)],
+        Zone::BottomHalf => vec![target(Zone::TopHalf, work)],
+        Zone::Layout(l, c) => {
+            (0..LAYOUTS[l].len()).filter(|&i| i != c).map(|i| cell_target(l, i, work, tall)).collect()
+        }
+        corner => corners.into_iter().filter(|&z| z != corner).map(|z| target(z, work)).collect(),
     }
 }
 
@@ -426,7 +444,8 @@ unsafe extern "system" fn preview_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARA
 }
 
 /// Makes the preview (a translucent, click-through pane in the accent colour). On the UI thread.
-pub fn create(instance: HINSTANCE) {
+pub fn create(instance: HINSTANCE, main: HWND) {
+    MAIN.store(main.0 as isize, Ordering::Release);
     if PREVIEW.load(Ordering::Acquire) != 0 {
         return;
     }
@@ -557,31 +576,124 @@ impl Preview {
     }
 }
 
+/// Windows' "Snap windows" switch (Settings > System > Multitasking): off,
+/// nothing snaps, by dragging or otherwise.
+pub(crate) fn snapping_on() -> bool {
+    crate::winset::system::get("win_snap").is_none_or(|v| v == "true")
+}
+
+/// Windows' "Show snap layouts when I drag a window to the top of my screen".
+fn snap_bar_on() -> bool {
+    advanced_dword("EnableSnapBar").is_none_or(|v| v != 0)
+}
+
+/// A number from Explorer's Advanced settings (where Windows keeps its snap switches).
+pub(crate) fn advanced_dword(value: &str) -> Option<u32> {
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    crate::winset::reg_dword(windows::Win32::System::Registry::HKEY_CURRENT_USER, key, value)
+}
+
+/// The mouse button that drags windows: the left one, unless the buttons
+/// are swapped for the left hand.
+pub(crate) fn drag_button() -> i32 {
+    if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        VK_RBUTTON.0 as i32
+    } else {
+        VK_LBUTTON.0 as i32
+    }
+}
+
+/// `p` as WM_NCHITTEST's LPARAM (screen coordinates, signed 16 bits each).
+pub(crate) fn point_param(p: POINT) -> LPARAM {
+    LPARAM(((p.x as u16 as u32) | ((p.y as u16 as u32) << 16)) as i32 as isize)
+}
+
+/// What window `w` says is under the pointer at `p` (WM_NCHITTEST), if it
+/// answers within a moment.
+pub(crate) fn hit_test(w: HWND, p: POINT) -> Option<i32> {
+    let mut r = 0usize;
+    let ok =
+        unsafe { SendMessageTimeoutW(w, WM_NCHITTEST, WPARAM(0), point_param(p), SMTO_ABORTIFHUNG, 150, Some(&mut r)) };
+    (ok.0 != 0).then_some(r as i16 as i32)
+}
+
+/// Whether the drag of `w` under way took hold of one of its edges (it's
+/// being resized) rather than its title bar: the edge stays under the pointer
+/// as it's dragged, so the window still says so. None if it doesn't answer.
+fn grabbed_edge(w: HWND) -> Option<bool> {
+    let mut p = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut p);
+    }
+    // HTSIZE (4) and HTLEFT (10) to HTBOTTOMRIGHT (17).
+    hit_test(w, p).map(|ht| matches!(ht, 4 | 10..=17))
+}
+
 /// A window began to move or be resized (EVENT_SYSTEM_MOVESIZESTART).
+///
+/// A maximised window dragged by its title bar comes out of maximised as it
+/// moves: it's followed from then on, once the pointer has left the top of
+/// the screen (where it started), so it can be snapped too. Whether it's being
+/// moved or resized is asked of the window (what's under the pointer); a
+/// window coming out of maximised or out of a snapped place changes size as
+/// it's moved, so its size alone can't tell.
 pub fn on_start(window: HWND) {
+    // Any window on the move puts away suggestions for the last snap.
+    crate::snapassist::dismiss();
     if !ON.load(Ordering::Relaxed) || !crate::shellmode::active() || FOLLOWING.swap(true, Ordering::AcqRel) {
         return;
     }
     let resizable = unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 };
-    if !resizable || unsafe { IsZoomed(window).as_bool() } {
+    if !resizable || !snapping_on() {
         FOLLOWING.store(false, Ordering::Release);
         return;
     }
-    let start = window_rect(window);
+    let began_zoomed = unsafe { IsZoomed(window).as_bool() };
     let window = window.0 as isize;
     std::thread::spawn(move || {
         let w = HWND(window as *mut c_void);
+        // Asked here, not on the UI thread: a slow window holds up only this.
+        let edge = grabbed_edge(w);
+        if edge == Some(true) {
+            FOLLOWING.store(false, Ordering::Release);
+            return;
+        }
+        let bar = snap_bar_on();
+        let button = drag_button();
         let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+        // Where it was as it began to move (out of maximised: as it came out).
+        let mut start: Option<RECT> = None;
+        let mut last = window_rect(w);
+        let mut resized = 0;
+        // Zones count once the pointer has been clear of them all (at once
+        // for a window that wasn't maximised).
+        let mut armed = !began_zoomed;
         let mut zone: Option<(Zone, RECT)> = None;
-        let mut strip: Option<Strip> = None;
         let mut strip_on = false;
         let mut preview = Preview::default();
         let animate = crate::snapanim::enabled();
         let mut tick = std::time::Instant::now();
         // Until the button is let go (moving or resizing ends with it).
-        while unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0 {
-            // Its size changing means it's being resized, not moved: nothing to snap.
-            if size(window_rect(w)) != size(start) {
+        while unsafe { GetAsyncKeyState(button) } as u16 & 0x8000 != 0 {
+            let pause = std::time::Duration::from_millis(if animate { 8 } else { 16 });
+            // Still maximised: it hasn't been pulled out yet.
+            if unsafe { IsZoomed(w).as_bool() } {
+                std::thread::sleep(pause);
+                tick = std::time::Instant::now();
+                continue;
+            }
+            let from = *start.get_or_insert_with(|| window_rect(w));
+            let was = last;
+            last = window_rect(w);
+            if size(last) != size(was) {
+                resized += 1;
+            }
+            // Its size changing means it's being resized, not moved, and
+            // there's nothing to snap: at once if the window didn't say what
+            // was grabbed, else if it keeps changing (a window that sizes
+            // itself from edges of its own). Coming out of a snapped place,
+            // or onto a screen of another scaling, it changes once.
+            if (edge.is_none() && size(last) != size(from)) || resized >= 3 {
                 break;
             }
             let dt = tick.elapsed().as_secs_f32().min(0.05);
@@ -594,40 +706,40 @@ pub fn on_start(window: HWND) {
                 .and_then(|(m, work)| zone_at(p, m, bands(p, m, scale_of(m))).map(|z| (z, target(z, work))));
             // Near the top, away from the corners: the layouts drop down, and
             // stay while the pointer's over them.
+            let mut near_top = false;
             if let Some((m, work)) = screen_at(p) {
                 let k = scale_of(m);
-                let sr = strip_rect(m, k);
+                let sr = strip_at(m, k);
                 let fx = (p.x - m.left) as f32 / (m.right - m.left).max(1) as f32;
-                let near_top = p.y <= m.top + (24.0 * k) as i32 && (0.2..0.8).contains(&fx);
+                near_top = p.y <= m.top + (24.0 * k) as i32 && (0.2..0.8).contains(&fx);
                 let over = p.x >= sr.left - 20 && p.x < sr.right + 20 && p.y < sr.bottom + (24.0 * k) as i32;
-                strip_on = near_top || (strip_on && over);
+                strip_on = bar && armed && (near_top || (strip_on && over));
                 if strip_on {
                     let tall = portrait(m);
                     let lit = cell_at(p, sr, k, tall);
                     if let Some((l, c)) = lit {
-                        now = Some((Zone::Layout, cell_target(l, c, work, tall)));
+                        now = Some((Zone::Layout(l, c), cell_target(l, c, work, tall)));
                     }
-                    if strip.is_none() {
-                        strip = Strip::new();
-                    }
-                    if let Some(s) = strip.as_mut() {
-                        s.show(Some((m, k)), lit, dt, animate);
-                    }
-                } else if let Some(s) = strip.as_mut() {
-                    s.show(None, None, dt, animate);
+                    want(Some(Want { m, work, k, lit }));
+                } else {
+                    want(None);
                 }
+            }
+            if !armed {
+                armed = now.is_none() && !near_top;
+                now = None;
             }
             zone = now;
             preview.tick(zone.map(|z| z.1), crate::shellmode::visible_rect(w), dt, animate);
-            std::thread::sleep(std::time::Duration::from_millis(if animate { 8 } else { 16 }));
+            std::thread::sleep(pause);
         }
-        drop(strip);
+        want(None);
         preview.hide();
-        if let Some((z, to)) = zone {
+        if let (Some((z, to)), Some(from)) = (zone, start) {
             // Give Windows a moment: if it snapped the window itself, leave it so.
             std::thread::sleep(std::time::Duration::from_millis(60));
             let now = window_rect(w);
-            let windows_did = unsafe { IsZoomed(w).as_bool() } || size(now) != size(start);
+            let windows_did = unsafe { IsZoomed(w).as_bool() } || size(now) != size(last);
             if !windows_did {
                 if z == Zone::Top {
                     unsafe {
@@ -636,15 +748,26 @@ pub fn on_start(window: HWND) {
                 } else {
                     let mut list = snapped();
                     list.retain(|e| e.0 != window);
-                    list.push((window, start, to));
+                    list.push((window, from, to));
                     drop(list);
                     crate::snapanim::glide(w, to);
+                    // Snap Assist: other windows for the rest of the screen.
+                    if let Some((m, work)) =
+                        screen_at(POINT { x: (to.left + to.right) / 2, y: (to.top + to.bottom) / 2 })
+                    {
+                        crate::snapassist::offer(w, to, rest(z, work, portrait(m)));
+                    }
                 }
                 config::log(&format!("snap: dragged to {z:?}"));
             }
         }
         FOLLOWING.store(false, Ordering::Release);
     });
+}
+
+/// Whether a window is being dragged right now (by its title bar).
+pub(crate) fn dragging() -> bool {
+    FOLLOWING.load(Ordering::Acquire)
 }
 
 #[cfg(test)]
@@ -672,6 +795,19 @@ mod tests {
         let p = POINT { x: strip.left + (x + cw / 2.0) as i32, y: strip.top + (y + ch / 2.0) as i32 };
         assert_eq!(cell_at(p, strip, 1.0, false), Some((5, 3)));
         assert_eq!(cell_at(POINT { x: strip.left + 2, y: strip.top + 2 }, strip, 1.0, false), None);
+    }
+
+    #[test]
+    fn the_rest_of_the_screen() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1032 };
+        assert_eq!(rest(Zone::Left, work, false), vec![RECT { left: 960, top: 0, right: 1920, bottom: 1032 }]);
+        assert!(rest(Zone::Top, work, false).is_empty());
+        let q = rest(Zone::TopLeft, work, false);
+        assert_eq!(q.len(), 3);
+        assert!(!q.contains(&target(Zone::TopLeft, work)));
+        // Thirds: the middle one taken, the outer two left.
+        let t = rest(Zone::Layout(2, 1), work, false);
+        assert_eq!(t, vec![cell_target(2, 0, work, false), cell_target(2, 2, work, false)]);
     }
 
     #[test]

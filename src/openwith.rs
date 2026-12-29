@@ -13,6 +13,9 @@
 //! for another app on this PC". The app list and opening the file come from
 //! Windows (`SHAssocEnumHandlers`), as its own box gets them; setting the
 //! type's app is Settings > Default apps' own way (`winset::defaults`).
+//!
+//! Other apps' requests for Windows' box come here too, in shell mode, through
+//! Windows' Open with launcher class, which Cascade answers for (see `openwithhost`).
 
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -139,7 +142,7 @@ pub fn pick(owner: Option<HWND>, path: &str) {
     std::thread::spawn(move || unsafe {
         let _ = windows::Win32::System::Ole::OleInitialize(None);
         let owner = owner.map(|h| HWND(h as *mut _));
-        run(owner, &path);
+        let _ = run(owner, &path);
         windows::Win32::System::Ole::OleUninitialize();
     });
 }
@@ -147,7 +150,9 @@ pub fn pick(owner: Option<HWND>, path: &str) {
 const ALWAYS: usize = 1000;
 const BROWSE: usize = 9001;
 
-fn run(owner: Option<HWND>, path: &str) {
+/// Shows the picker for `path` here and now (an OLE thread) and opens the
+/// file with what's picked. False when nothing was picked.
+pub(crate) fn run(owner: Option<HWND>, path: &str) -> bool {
     use crate::menu::{self, Entry, Place};
     let ext = ext_of(path);
     let file = std::path::Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -179,7 +184,7 @@ fn run(owner: Option<HWND>, path: &str) {
 
     let picked = menu::show(owner.unwrap_or_default(), entries, Place::Centre(middle_of(owner)));
     match picked {
-        0 => {}
+        0 => return false,
         BROWSE => browse(path, &ext),
         n if n > ALWAYS => {
             if let Some(a) = all.get(n - ALWAYS - 1) {
@@ -192,6 +197,34 @@ fn run(owner: Option<HWND>, path: &str) {
                 open(path, a);
             }
         }
+    }
+    true
+}
+
+/// "Pick the app for .ext files", with no file to open (what an app asks
+/// for when it wants to be made a type's app): the apps Windows lists for
+/// the type, the one picked set as its app. False when nothing was picked.
+pub(crate) fn run_for_type(owner: Option<HWND>, ext: &str) -> bool {
+    use crate::menu::{self, Entry, Place};
+    let ext = ext.trim().to_lowercase();
+    let mut all = apps(&ext, ASSOC_FILTER_RECOMMENDED);
+    for a in apps(&ext, ASSOC_FILTER_NONE) {
+        if !all.iter().any(|b| b.name.eq_ignore_ascii_case(&a.name)) {
+            all.push(a);
+        }
+    }
+    if all.is_empty() {
+        return false;
+    }
+    let mut entries = vec![Entry::Header(format!("Always open {ext} files with"))];
+    entries.extend(all.iter().enumerate().map(|(i, a)| menu::item(i + 1, a.name.as_str())));
+    let picked = menu::show(owner.unwrap_or_default(), entries, Place::Centre(middle_of(owner)));
+    match all.get(picked.wrapping_sub(1)) {
+        Some(a) => {
+            always(&ext, a);
+            true
+        }
+        None => false,
     }
 }
 

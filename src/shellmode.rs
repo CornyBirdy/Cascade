@@ -549,7 +549,7 @@ fn trial() {
         let Some(f) = GetProcAddress(user32, PCSTR(c"MessageBoxTimeoutW".as_ptr() as *const u8)) else { return };
         let f = std::mem::transmute::<unsafe extern "system" fn() -> isize, MessageBoxTimeout>(f);
         let text = w!(
-            "Cascade is running as the Windows shell, in Explorer's place.\n\nKeep it this way?\n\nYes: Cascade stays the shell.\nNo, or no answer within 2 minutes: shell mode is turned off and Explorer comes back.\n\n(You can change this any time in Cascade's Settings > General.)"
+            "Cascade is running as the Windows shell, in Explorer's place.\n\nKeep it this way?\n\nYes: Cascade stays the shell.\nNo, or no answer within 2 minutes: shell mode is turned off and Explorer comes back.\n\n(You can change this any time in Cascade's Settings > Cascade > General.)"
         );
         let style = MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND;
         let answer = f(HWND::default(), text, w!("Cascade shell mode"), style.0, 0, 120_000);
@@ -1349,7 +1349,9 @@ pub fn init(instance: HINSTANCE, main: HWND) {
         DESKTOP.store(h.0 as isize, Ordering::Release);
     }
     register_hotkeys(main);
-    crate::snapdrag::create(instance);
+    crate::snapdrag::create(instance, main);
+    // Explorer's snap layouts on the maximise button: Cascade's own, as the shell.
+    crate::snapflyout::start(main);
     signal_ready();
     ensure_guard();
     trial();
@@ -1383,6 +1385,8 @@ pub fn shutdown(main: HWND) {
     }
     crate::wallpaper::release();
     hide_minimized(false);
+    // Explorer's box for other apps' Open with again (the next copy, if any, takes it back).
+    crate::openwithhost::stand_in(false);
     // Every screen gets its whole area back. Here and now (Cascade is about
     // to exit), and quietly: whoever is the shell next sets its own.
     reserved().clear();
@@ -1894,6 +1898,14 @@ pub fn open_files() {
 /// picture whose app needs Explorer), and if so opens it there.
 pub fn open_in_cascade(target: &str) -> bool {
     let t = target.trim().trim_matches('"');
+    // A shortcut to a folder (one added to Start, say) opens the folder.
+    let linked = t
+        .to_ascii_lowercase()
+        .ends_with(".lnk")
+        .then(|| unsafe { link_target(Path::new(t)) })
+        .flatten()
+        .filter(|d| Path::new(d).is_dir());
+    let t = linked.as_deref().unwrap_or(t);
     let folder = std::path::Path::new(t).is_dir()
         || t.starts_with("::{")
         || t.to_ascii_lowercase().starts_with("shell:") && !t.to_ascii_lowercase().starts_with("shell:appsfolder");
@@ -1953,9 +1965,14 @@ fn store_default(ext: &str) -> bool {
         || exe.ends_with("launchwinapp.exe")
 }
 
-/// The Run box (Win+R). Explorer's own shows it; this is the same dialog,
-/// asked of Windows directly.
+/// The Run box (Win+R): Cascade's own (see `run`), unless that's turned
+/// off; then Windows' dialog, asked of Windows directly (Explorer's shows it
+/// otherwise), which opens folders in File Explorer.
 pub fn run_dialog() {
+    if crate::config::Config::load().run_box {
+        crate::run::open();
+        return;
+    }
     static OPEN: AtomicBool = AtomicBool::new(false);
     if OPEN.swap(true, Ordering::AcqRel) {
         return;
@@ -2244,7 +2261,7 @@ fn quarter(work: RECT, left: bool, top: bool) -> RECT {
 
 /// Notes where `h` was before its first snap (kept while it moves between
 /// snapped places), and where it's going now.
-fn remember(h: HWND, target: RECT) {
+pub(crate) fn remember(h: HWND, target: RECT) {
     let key = h.0 as isize;
     let mut list = snapped();
     let resnap = list.iter().any(|e| e.0 == key && near(visible_rect(h), e.2));
@@ -2388,8 +2405,19 @@ fn snap_basic(dir: Snap) {
             } else {
                 crate::snapanim::glide(h, target);
             }
+            // Snap Assist: other windows for the other half (as Windows offers after Win+Left or Right).
+            if let Some(on) = screens().into_iter().find(|s| within(target, s.work)) {
+                let tall = portrait(on.all);
+                let other = [true, false].into_iter().map(|f| side(on.work, f, tall)).find(|&r| r != target);
+                crate::snapassist::offer(h, target, other.into_iter().collect());
+            }
         }
     }
+}
+
+/// Whether `r` lies within `work`.
+fn within(r: RECT, work: RECT) -> bool {
+    r.left >= work.left && r.top >= work.top && r.right <= work.right && r.bottom <= work.bottom
 }
 
 /// Win+Shift+Left / Right: the window in front to the next screen that way,

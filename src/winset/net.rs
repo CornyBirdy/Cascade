@@ -653,9 +653,11 @@ fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
-/// A Wi-Fi profile for joining `ssid`, as Windows writes one.
-fn profile_xml(ssid: &str, auth: DOT11_AUTH_ALGORITHM, password: &str) -> String {
+/// A Wi-Fi profile for joining `ssid`, as Windows writes one (`hidden`: it
+/// doesn't say its name, so Windows looks for it by name).
+pub(crate) fn profile_xml(ssid: &str, auth: DOT11_AUTH_ALGORITHM, password: &str, hidden: bool) -> String {
     let ssid = xml_escape(ssid);
+    let hidden = if hidden { "<nonBroadcast>true</nonBroadcast>" } else { "" };
     let security = if auth == DOT11_AUTH_ALGO_80211_OPEN {
         "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
     } else {
@@ -672,7 +674,7 @@ fn profile_xml(ssid: &str, auth: DOT11_AUTH_ALGORITHM, password: &str) -> String
     };
     format!(
         "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\
-         <name>{ssid}</name><SSIDConfig><SSID><name>{ssid}</name></SSID></SSIDConfig>\
+         <name>{ssid}</name><SSIDConfig><SSID><name>{ssid}</name></SSID>{hidden}</SSIDConfig>\
          <connectionType>ESS</connectionType><connectionMode>auto</connectionMode>\
          <MSM><security>{security}</security></MSM></WLANProfile>"
     )
@@ -691,7 +693,7 @@ pub fn join() {
     }
     std::thread::spawn(move || unsafe {
         let Some((h, guid)) = wlan() else { return };
-        let xml = HSTRING::from(profile_xml(&ssid, auth, &password));
+        let xml = HSTRING::from(profile_xml(&ssid, auth, &password, false));
         let mut reason = 0u32;
         let set = WlanSetProfile(h, &guid, 0, &xml, PCWSTR::null(), true, None, &mut reason);
         let name = HSTRING::from(ssid.as_str());
@@ -727,12 +729,14 @@ mod tests {
 
     #[test]
     fn writes_a_wifi_profile() {
-        let x = profile_xml("Home <5G>", DOT11_AUTH_ALGO_RSNA_PSK, "p&ss\"word");
+        let x = profile_xml("Home <5G>", DOT11_AUTH_ALGO_RSNA_PSK, "p&ss\"word", false);
         assert!(x.contains("<name>Home &lt;5G&gt;</name>"));
         assert!(x.contains("<authentication>WPA2PSK</authentication>"));
         assert!(x.contains("<keyMaterial>p&amp;ss&quot;word</keyMaterial>"));
-        let open = profile_xml("Cafe", DOT11_AUTH_ALGO_80211_OPEN, "");
+        let open = profile_xml("Cafe", DOT11_AUTH_ALGO_80211_OPEN, "", false);
         assert!(open.contains("<authentication>open</authentication>") && !open.contains("sharedKey"));
-        assert!(profile_xml("x", DOT11_AUTH_ALGO_WPA3_SAE, "12345678").contains("WPA3SAE"));
+        assert!(profile_xml("x", DOT11_AUTH_ALGO_WPA3_SAE, "12345678", false).contains("WPA3SAE"));
+        assert!(profile_xml("Attic", DOT11_AUTH_ALGO_RSNA_PSK, "12345678", true)
+            .contains("</SSID><nonBroadcast>true</nonBroadcast></SSIDConfig>"));
     }
 }

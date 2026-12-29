@@ -156,7 +156,7 @@ fn read() -> Link {
 
 /// Starts the watcher: it reports now and on every change.
 pub fn spawn() {
-    std::thread::spawn(|| unsafe {
+    crate::named("network state", || unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         let (tx, rx) = channel::<()>();
         let _ = NetworkInformation::NetworkStatusChanged(&NetworkStatusChangedEventHandler::new(move |_| {

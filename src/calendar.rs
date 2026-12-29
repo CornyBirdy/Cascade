@@ -9,7 +9,7 @@ use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
-use crate::ics::{self, Event, DAY};
+use crate::ics::{self, DAY};
 use crate::msg;
 
 /// How often the feed is read again.
@@ -99,9 +99,4 @@ pub fn spawn() -> Sender<String> {
         }
     });
     tx
-}
-
-/// The events still to come (or under way) after local time `now`, in order.
-pub fn upcoming(events: &[Event], now: i64) -> impl Iterator<Item = &Event> {
-    events.iter().filter(move |e| e.end > now || (e.start >= now && e.end == e.start))
 }

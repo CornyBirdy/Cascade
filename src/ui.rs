@@ -14,6 +14,7 @@ use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+    TIME_NOTIMEMARKER,
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
@@ -42,7 +43,7 @@ use crate::deskosd::{self, DeskOsd};
 use crate::desktops::{self, Desktops};
 use crate::devices::{self, Device};
 use crate::dock::{self, Dock, Hot as DockHot};
-use crate::gfx::{Align, Color, Edge, Gfx, Layer, Painter};
+use crate::gfx::{Align, Color, Edge, Fonts, Gfx, Layer, Painter};
 use crate::helper;
 use crate::icons::{self, IconResult};
 use crate::ics::{self, DAY};
@@ -70,8 +71,11 @@ use crate::weather::{self, Weather};
 use crate::widgets::{self, Widgets};
 use crate::wifi;
 
+mod netlists;
+use netlists::{BtPage, Field, WifiPage};
+
 /// Width of the concave flares joining the notch to the screen edge.
-const EAR: f32 = 9.0;
+const EAR: f32 = crate::notchpop::EAR;
 const PEEK_MS: u32 = 1600;
 /// How long the notch stays open from the status icons if the pointer never
 /// moves onto it.
@@ -124,6 +128,11 @@ const TIMER_SHELLPOLL: usize = 27;
 const TIMER_PARK: usize = 28;
 /// Types the emoji picked, once the app it's for is back in front.
 const TIMER_EMOJI: usize = 29;
+/// Looks for a maximised window on each screen, for the taskbar that turns
+/// full width then (`taskbar_auto_full`). Only runs with that on.
+const TIMER_MAXED: usize = 32;
+/// Every few seconds: looks whether Quiet hours have ended (see `check_quiet`).
+const TIMER_QUIET: usize = 33;
 
 /// Not exported by the `windows` crate features we enable.
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -150,7 +159,7 @@ const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
-const BLACK: Color = Color(0.0, 0.0, 0.0, 1.0);
+const BLACK: Color = crate::notchpop::BLACK;
 const GREEN: Color = Color(0.40, 0.85, 0.50, 1.0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -165,10 +174,9 @@ enum View {
 enum Mode {
     Media,
     Controls,
-    Calendar,
 }
 
-const MODES: [Mode; 3] = [Mode::Media, Mode::Controls, Mode::Calendar];
+const MODES: [Mode; 2] = [Mode::Media, Mode::Controls];
 
 #[derive(Clone, Copy, PartialEq)]
 enum PeekKind {
@@ -279,40 +287,50 @@ enum Hot {
     OutputItem(usize),
     AppMute(usize),
     AppBar(usize),
-    PomoToggle,
-    PomoReset,
-    PomoSkip,
     /// The Wi-Fi list (Controls): the chevron on the Wi-Fi tile that opens
-    /// it, its back button, a network, and the ways on to Windows' own.
+    /// it, its back button, a network and its details chevron, Hidden
+    /// network, and Cascade's Wi-Fi settings.
     WifiMore,
     WifiBack,
     WifiNet(usize),
+    WifiInfo(usize),
+    WifiHidden,
     WifiSettings,
     /// Opens Windows' own network list, where Phone Link's Instant Hotspot (your
     /// phone's hotspot, with its Connect button) shows; Windows has no way for
     /// another program to start that connection.
     WifiHotspot,
-    WifiQuick,
     /// The Bluetooth list (Controls): the chevron on the Bluetooth tile, its
-    /// back button, a device, and Windows' Bluetooth settings.
+    /// back button, a device and its details chevron, Add device (and a
+    /// device found nearby), and Cascade's Bluetooth settings.
     BtMore,
     BtBack,
     BtDev(usize),
+    BtInfo(usize),
+    BtAdd,
+    BtFound(usize),
     BtSettings,
+    /// A page of either list (see `netlists`): a text box, the eye that shows
+    /// a password, and the page's main and other buttons.
+    Field(usize),
+    Reveal,
+    Go,
+    Alt,
     /// Media: switch to the next app (or phone) with media.
     MediaSource,
     /// The battery's level (Home and Media): click to swap it for the time left.
     Battery,
     /// Controls' quick toggles (see `QUICK`).
     Quick(usize),
+    /// The second row (see `winset::quick::ROW`): each opens a small menu.
+    Quick2(usize),
 }
 
 /// Controls' row of quick toggles: (label, the Windows setting it flips; see `winset`).
 /// "ducker" isn't a Windows setting: it's Cascade's own auto ducker.
-const QUICK: [(&str, &str); 5] = [
+const QUICK: [(&str, &str); 4] = [
     ("Airplane", "win_airplane"),
     ("Night light", "win_night"),
-    ("Hotspot", "win_hotspot"),
     ("DND", "win_dnd"),
     ("Auto duck", "ducker"),
 ];
@@ -322,10 +340,14 @@ const TILE_Y: f32 = 12.0;
 const TILE_H: f32 = 50.0;
 const QUICK_Y: f32 = 68.0;
 const QUICK_BTN_H: f32 = 44.0;
+const QUICK2_Y: f32 = QUICK_Y + QUICK_BTN_H + 8.0;
+/// Where the sliders sit, and the height of Controls without the mixer (and
+/// tab bar), with the second row of quick toggles hidden; it adds `QUICK2_H`
+/// when `quick_more` shows it.
 const VOL_CY: f32 = 130.0;
 const BRI_CY: f32 = 160.0;
-/// Height of Controls without the mixer (and tab bar).
 const CONTROLS_H: f32 = 182.0;
+const QUICK2_H: f32 = QUICK_BTN_H + 8.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -364,8 +386,6 @@ struct App {
     h: Spring,
     r: Spring,
     fade: Spring,
-    /// 0 to 1 as the Calendar tab's contents come in, one after another.
-    cal_in: Spring,
     /// The open notch's tab bar: where its highlight sits (the tab's index)
     /// and its fade, which unlike `fade` doesn't restart on a tab switch.
     tab: Spring,
@@ -418,6 +438,10 @@ struct App {
     /// Shell mode: the notifications in the list at the last reading (None
     /// before the first), to tell which are new (see `announce_notifs`).
     notif_ids: Option<Vec<u32>>,
+    /// Quiet hours: pop-ups held back until they end (`hold_toast`), the notch's alerts as
+    /// lines (`hold_line`), (`check_quiet` lets them out).
+    held_toasts: Vec<notifications::Notif>,
+    held_lines: Vec<String>,
     /// Shell mode: counts `TIMER_SHELLPOLL`'s ticks.
     shell_ticks: u32,
     volume: Option<Volume>,
@@ -434,8 +458,13 @@ struct App {
     wifi: wifi::Report,
     wifi_open: bool,
     /// The paired Bluetooth devices, shown in Controls' Bluetooth list while it's open.
-    bt_tx: Sender<bt::Cmd>,
     bt: bt::Report,
+    /// The page of the Wi-Fi and Bluetooth lists showing, their text boxes,
+    /// and a Remove or Forget clicked once (see `netlists`).
+    wifi_page: WifiPage,
+    bt_page: BtPage,
+    field: Option<Field>,
+    armed: bool,
     bt_open: bool,
     pomo: Pomodoro,
     weather: Option<Weather>,
@@ -481,6 +510,13 @@ struct App {
     deskosd: DeskOsd,
     /// Shell mode: notification pop-ups (made the first time one's needed).
     banner: Option<crate::banner::Banner>,
+    /// Cascade's AutoPlay box (see `autoplay`), made when a drive first needs asking about.
+    autoplay: Option<crate::autoplay::Prompt>,
+    /// Snap layouts under a maximise button (see `snapflyout`), made when first wanted.
+    snapfly: Option<crate::snapflyout::Flyout>,
+    /// Snap layouts at the top of the screen while a window is dragged there
+    /// (see `snapdrag`), made when first wanted.
+    snapstrip: Option<crate::snapdrag::Strip>,
     /// Shell mode: the emoji panel (made the first time it's opened), the
     /// window it types into, and what it's about to type.
     emoji: Option<crate::emoji::EmojiPanel>,
@@ -744,7 +780,12 @@ unsafe extern "system" fn own_move_event(
 enum RightClick {
     General,
     App { id: String, name: String, pinned: bool, windows: usize },
-    LauncherApp { target: String, pinned: bool, uninstall: Option<crate::winset::apps::Installed> },
+    LauncherApp {
+        target: String,
+        pinned: bool,
+        uninstall: Option<crate::winset::apps::Installed>,
+        location: Option<String>,
+    },
     Nothing,
 }
 
@@ -775,9 +816,11 @@ fn right_click(hwnd: HWND) {
             let cmd = shell::show_app_menu(hwnd, &name, pinned, windows);
             with_app(|a| a.on_app_cmd(&id, cmd));
         }
-        RightClick::LauncherApp { target, pinned, uninstall } => {
+        RightClick::LauncherApp { target, pinned, uninstall, location } => {
             with_app(|a| a.launcher_menu = true);
-            let cmd = shell::show_pin_menu(hwnd, pinned, uninstall.is_some());
+            let admin = !target.starts_with("cascade");
+            let menu = shell::PinMenu { pinned, admin, uninstall: uninstall.is_some(), file: location.is_some() };
+            let cmd = shell::show_pin_menu(hwnd, &menu);
             // Uninstalling is asked about first (the box needs the app free: not inside `with_app`).
             // The menu stays up behind the question, then goes so the uninstaller is seen.
             let go = match (&cmd, &uninstall) {
@@ -787,6 +830,30 @@ fn right_click(hwnd: HWND) {
             with_app(|a| {
                 a.launcher_menu = false;
                 match cmd {
+                    PinCmd::Open => a.launcher_action(launcher::Action::Launch(target.clone())),
+                    PinCmd::OpenLocation | PinCmd::Properties | PinCmd::CopyPath => {
+                        if let Some(path) = &location {
+                            match cmd {
+                                PinCmd::OpenLocation => {
+                                    a.launcher.hide();
+                                    crate::appwin::launch(&["--files", path]);
+                                }
+                                PinCmd::CopyPath => {
+                                    clipboard::copy(&format!("\"{path}\""));
+                                    a.launcher.hide();
+                                }
+                                _ => unsafe {
+                                    use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
+                                    let _ = SHObjectProperties(
+                                        Some(hwnd),
+                                        SHOP_FILEPATH,
+                                        &windows::core::HSTRING::from(path.as_str()),
+                                        windows::core::PCWSTR::null(),
+                                    );
+                                },
+                            }
+                        }
+                    }
                     PinCmd::TogglePin => a.dock.set_pinned(&target, !pinned),
                     PinCmd::RunAsAdmin => {
                         shell::open_as_admin(&target);
@@ -850,6 +917,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE.0 != 0 {
                 return LRESULT(MA_NOACTIVATE as isize);
             }
+        }
+        // Cascade's Run box hands over what to run, and the Add to Start box
+        // what to pin (see `run`, `startlinks`).
+        WM_COPYDATA if crate::helper::main_window() == Some(hwnd) => {
+            let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+            if let Some(r) = crate::run::on_copydata(cds) {
+                return r;
+            }
+            if cds.dwData == crate::run::COPY_PIN {
+                let path = crate::run::copied_text(cds);
+                let done = with_app(|a| a.dock.set_pinned(&path, true)).is_some();
+                return LRESULT(done as isize);
+            }
+        }
+        m if m == crate::run::run_now() => {
+            crate::run::on_run_now(wp, lp);
+            return LRESULT(0);
         }
         msg::SWITCH => {
             with_app(|a| a.on_switch(wp.0));
@@ -919,7 +1003,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::WIN_ACTION => {
             if let Some(key) = crate::winset::take_queued() {
                 let owner = with_app(|a| a.settings.as_ref().map(|s| s.hwnd)).flatten().unwrap_or(hwnd);
-                crate::winset::action(key, owner);
+                if key == "start_remove_shortcut" {
+                    // Taken out of Start: off Pinned too.
+                    if let Some(path) = crate::startlinks::pick_remove(owner) {
+                        with_app(|a| a.dock.set_pinned(&path, false));
+                    }
+                } else {
+                    crate::winset::action(key, owner);
+                }
                 with_app(|a| {
                     if let Some(s) = &a.settings {
                         s.invalidate();
@@ -1030,11 +1121,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::ICON => {
             let icon = Box::from_raw(lp.0 as *mut IconResult);
             with_app(move |a| {
+                let mut regroup = false;
                 for d in &mut a.screens {
-                    d.on_icon((*icon).clone());
+                    regroup |= d.on_icon((*icon).clone());
                 }
-                a.dock.on_icon(*icon);
+                regroup |= a.dock.on_icon(*icon);
                 a.launcher.dirty = true;
+                // A pin now knows its program: its windows go under it.
+                if regroup {
+                    a.scan_docks();
+                }
             });
             return LRESULT(0);
         }
@@ -1125,6 +1221,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             let report = Box::from_raw(lp.0 as *mut wifi::Report);
             with_app(move |a| {
                 a.wifi = *report;
+                a.on_wifi_report();
                 if a.wifi_open {
                     a.retarget();
                     a.dirty = true;
@@ -1133,12 +1230,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::BLUETOOTH => {
-            let report = Box::from_raw(lp.0 as *mut bt::Report);
-            with_app(move |a| {
-                a.bt = *report;
+            with_app(|a| {
+                a.bt = bt::report();
+                a.on_bt_report();
                 a.dirty = true;
                 if a.bt_open {
                     a.retarget();
+                }
+                if let Some(s) = &mut a.settings {
+                    s.devices_changed();
                 }
             });
             return LRESULT(0);
@@ -1242,23 +1342,6 @@ fn date_text(format: PCWSTR) -> String {
     }
 }
 
-/// Local-seconds time `t` (see `ics`) in a date `format` ("ddd", "d MMM").
-fn date_at(t: i64, format: PCWSTR) -> String {
-    let st = calendar::system_time(t);
-    let mut d = [0u16; 64];
-    unsafe {
-        let n = GetDateFormatEx(
-            PCWSTR::null(),
-            ENUM_DATE_FORMATS_FLAGS(0),
-            Some(&st as *const SYSTEMTIME),
-            format,
-            Some(&mut d),
-            PCWSTR::null(),
-        );
-        String::from_utf16_lossy(&d[..(n.max(1) - 1) as usize])
-    }
-}
-
 /// The time of day of `t`, as the clock shows it ("10:30", "10:30 am").
 pub(crate) fn time_at(t: i64) -> String {
     let st = calendar::system_time(t);
@@ -1275,28 +1358,21 @@ pub(crate) fn time_at(t: i64) -> String {
     }
 }
 
-/// When an event is, for the agenda: "Now", "Today 10:30", "Tomorrow",
-/// "Fri 9:00".
-fn when(e: &ics::Event, now: i64) -> String {
-    if e.start <= now && e.end > now && !e.all_day {
-        return "Now".into();
-    }
-    let days = e.start.div_euclid(DAY) - now.div_euclid(DAY);
-    let day = match days {
-        ..=0 => "Today".to_string(),
-        1 => "Tomorrow".to_string(),
-        _ => date_at(e.start, w!("ddd")),
-    };
-    if e.all_day {
-        day
-    } else {
-        format!("{day} {}", time_at(e.start))
-    }
-}
-
-/// The time and the long date now, as the taskbar's clock has them (for Cascade's lock).
+/// The time and the long date now, for Cascade's lock: the time as Windows'
+/// own lock screen has it, without seconds or AM/PM ("10:17").
 pub(crate) fn clock_now() -> (String, String) {
-    clock(false)
+    let mut t = [0u16; 64];
+    unsafe {
+        let n = GetTimeFormatEx(
+            PCWSTR::null(),
+            TIME_NOSECONDS | TIME_NOTIMEMARKER,
+            None,
+            PCWSTR::null(),
+            Some(&mut t),
+        );
+        let time = String::from_utf16_lossy(&t[..(n.max(1) - 1) as usize]).trim().to_string();
+        (time, date_text(w!("dddd d MMMM")))
+    }
 }
 
 fn clock(seconds: bool) -> (String, String) {
@@ -1371,15 +1447,6 @@ fn other_screens() -> Vec<(RECT, f32)> {
     out
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 31,
-    }
-}
-
 impl App {
     fn new(
         hwnd: HWND,
@@ -1428,8 +1495,9 @@ impl App {
         }
         shell::register_appbar(hwnd);
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        // Sizes and the corner are in pixels (see `Spring::pixels`).
-        let size = Spring::new(0.0, 420.0, 32.0).pixels();
+        // Sizes and the corner are in pixels (see `Spring::pixels`). Every
+        // notch-style pop-up moves on the same springs (see `notchpop`).
+        let size = crate::notchpop::size_spring(0.0);
         let mut start_w = size;
         start_w.value = cfg.idle_width * 0.4;
         Ok(Self {
@@ -1448,9 +1516,8 @@ impl App {
             // Start small and flat so the notch grows in on launch.
             w: start_w,
             h: size,
-            r: Spring::new(0.0, 420.0, 34.0).pixels(),
-            fade: Spring::new(0.0, 260.0, 30.0),
-            cal_in: Spring::new(1.0, 110.0, 21.0),
+            r: crate::notchpop::radius_spring(0.0),
+            fade: crate::notchpop::fade_spring(0.0),
             tab: Spring::new(0.0, 520.0, 42.0),
             tabs_fade: Spring::new(0.0, 260.0, 30.0),
             // Stiff and close to critically damped, so the bar keeps up with
@@ -1485,6 +1552,8 @@ impl App {
             notif_tx: notifications::spawn(),
             notifs: notifications::Snapshot::default(),
             notif_ids: None,
+            held_toasts: Vec::new(),
+            held_lines: Vec::new(),
             shell_ticks: 0,
             volume,
             vol,
@@ -1497,9 +1566,15 @@ impl App {
             wifi_tx: wifi::spawn(),
             wifi: wifi::Report::default(),
             wifi_open: false,
-            bt_tx: bt::spawn(),
-            bt: bt::Report::default(),
+            bt: {
+                bt::start();
+                bt::Report::default()
+            },
             bt_open: false,
+            wifi_page: WifiPage::List,
+            bt_page: BtPage::List,
+            field: None,
+            armed: false,
             pomo: Pomodoro::new(cfg.focus_minutes, cfg.break_minutes),
             weather: None,
             visualizer: Visualizer::default(),
@@ -1527,6 +1602,9 @@ impl App {
             quick: QuickMenu::new(quick_hwnd, quick_backdrop),
             deskosd: DeskOsd::new(osd_hwnd, osd_backdrop),
             banner: None,
+            autoplay: None,
+            snapfly: None,
+            snapstrip: None,
             emoji: None,
             deskicons: None,
             emoji_target: HWND::default(),
@@ -1621,6 +1699,7 @@ impl App {
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
         crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
+        self.switcher.set_zoom(self.cfg.task_view_animation && self.cfg.animations);
         crate::intro::configure(&self.cfg);
         // Before the taskbar and notch first draw, so they come in rather than pop up.
         crate::intro::play_login();
@@ -1845,9 +1924,26 @@ impl App {
         self.launcher.configure(&self.cfg);
         self.flyout.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         self.quick.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-        self.deskosd.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+        // Pop-ups that look like the notch's take up its look first.
+        crate::notchpop::set_style(crate::notchpop::Style {
+            lip: self.cfg.lip(),
+            acrylic: self.cfg.acrylic,
+            opacity: self.cfg.taskbar_opacity,
+            radius: self.cfg.corner_radius(),
+            animate: self.cfg.popup_animation && self.cfg.animations,
+        });
+        if let Some(f) = &mut self.snapfly {
+            f.pop.configure();
+        }
+        if let Some(s) = &mut self.snapstrip {
+            s.pop.configure();
+        }
+        self.deskosd.configure();
         if let Some(b) = &mut self.banner {
-            b.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
+            b.configure();
+        }
+        if let Some(p) = &mut self.autoplay {
+            p.configure();
         }
         if let Some(e) = &mut self.emoji {
             e.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
@@ -2001,10 +2097,64 @@ impl App {
         let ids: Vec<u32> = n.items.iter().map(|i| i.id).collect();
         if let Some(known) = self.notif_ids.replace(ids) {
             if let Some(new) = n.items.iter().find(|i| !known.contains(&i.id)) {
-                if !crate::winset::dnd() {
+                if self.quiet() {
+                    self.held_toasts.push(new.clone());
+                    self.held_toasts.truncate(50);
+                    self.arm_quiet();
+                } else {
                     self.show_banner(new.clone());
                 }
             }
+        }
+    }
+
+    /// Quiet hours or Do not disturb is on: alerts are held (see `winset::quiet`).
+    fn quiet(&self) -> bool {
+        crate::winset::quiet::active(self.fullscreen)
+    }
+
+    /// Holds an alert the notch would have shown, to say once Quiet hours end.
+    fn hold_line(&mut self, text: String) {
+        if self.held_lines.len() < 20 {
+            self.held_lines.push(text);
+            self.arm_quiet();
+        }
+    }
+
+    /// Watches for Quiet hours ending, only while something is held for then.
+    fn arm_quiet(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_QUIET, 5000, None);
+        }
+    }
+
+    /// Lets out what Quiet hours held when they end: the newest pop-up, and one line
+    /// in the notch saying how much came.
+    fn check_quiet(&mut self) {
+        if self.quiet() {
+            return;
+        }
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_QUIET);
+        }
+        let toasts = std::mem::take(&mut self.held_toasts);
+        let lines = std::mem::take(&mut self.held_lines);
+        let (n, m) = (toasts.len(), lines.len());
+        if n + m == 0 {
+            return;
+        }
+        if let Some(last) = toasts.last() {
+            self.show_banner(last.clone());
+        }
+        let mut parts = Vec::new();
+        if n > 0 {
+            parts.push(format!("{n} notification{}", if n == 1 { "" } else { "s" }));
+        }
+        if let Some(first) = lines.first() {
+            parts.push(if m == 1 { first.clone() } else { format!("{m} alerts, the latest: {}", lines[m - 1]) });
+        }
+        if n + m > 1 || m > 0 {
+            self.notify(format!("Held while quiet: {}", parts.join(", ")), theme::accent(), false);
         }
     }
 
@@ -2186,6 +2336,144 @@ impl App {
         Some(LRESULT(0))
     }
 
+    /// Drives came or went (`WM_DEVICECHANGE`): the ones that came are looked
+    /// at (see `autoplay`), and a box about one that went is put away.
+    fn on_volumes(&mut self, v: crate::autoplay::Volumes) {
+        for letter in v.letters {
+            if v.arrived {
+                if self.cfg.autoplay {
+                    crate::autoplay::arrived(self.hwnd, letter);
+                }
+            } else if let Some(p) = &mut self.autoplay {
+                p.drive_gone(letter);
+            }
+        }
+    }
+
+    /// Drives were looked at (see `autoplay::arrived`): do what's set for
+    /// each, or ask.
+    fn on_autoplay(&mut self) {
+        use crate::autoplay::Decision;
+        for (info, decision) in crate::autoplay::take() {
+            match decision {
+                Decision::Do(action) => crate::autoplay::perform(self.hwnd, &info, action),
+                Decision::Ask => self.show_autoplay(info),
+            }
+        }
+    }
+
+    /// Asks what to do about a drive (see `autoplay::Prompt`).
+    fn show_autoplay(&mut self, info: crate::autoplay::Info) {
+        if self.autoplay.is_none() {
+            let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            self.autoplay = Some(crate::autoplay::Prompt::new(hwnd, backdrop));
+        }
+        let work = shell::work_area_of(self.dock.monitor());
+        let k = self.dock.k();
+        let (anchor, from) = self.pop_anchor(work);
+        if let Some(p) = &mut self.autoplay {
+            p.show(info, anchor, k, from / k.max(0.1));
+        }
+    }
+
+    fn handle_autoplay(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let p = self.autoplay.as_mut()?;
+        match m {
+            WM_TIMER if wp.0 == crate::autoplay::TIMER_HIDE => p.on_timer(),
+            WM_MOUSEMOVE => {
+                let (x, y) = lparam_xy(lp);
+                p.on_move(x, y);
+            }
+            WM_MOUSELEAVE => p.on_leave(),
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(pick) = p.on_click(x, y) {
+                    crate::autoplay::perform(self.hwnd, &pick.info, pick.action);
+                }
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    /// Snap layouts under window `w`'s maximise button `button` (see `snapflyout`).
+    fn show_snap_flyout(&mut self, w: HWND, button: RECT) {
+        if self.snapfly.is_none() {
+            let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            self.snapfly = Some(crate::snapflyout::Flyout::new(hwnd, backdrop));
+        }
+        if let Some(f) = &mut self.snapfly {
+            f.show(w, button);
+        }
+    }
+
+    /// The snap layouts a window dragged to the top of a screen asks for (see
+    /// `snapdrag`): out of the notch when it's on that screen, else out of
+    /// the middle of the screen's top.
+    fn sync_snap_strip(&mut self) {
+        let want = crate::snapdrag::wanted();
+        if want.is_none() && self.snapstrip.is_none() {
+            return;
+        }
+        if self.snapstrip.is_none() {
+            // Click-through: the window being dragged keeps the mouse.
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let (Ok(hwnd), Ok(backdrop)) =
+                (create_window(w!("CascadeWindow"), self.instance, ex), Backdrop::create(self.instance))
+            else {
+                return;
+            };
+            self.snapstrip = Some(crate::snapdrag::Strip::new(hwnd, backdrop));
+        }
+        let (anchor, from_w) = match want {
+            Some(w) => {
+                let (a, from) = self.pop_anchor(w.work);
+                if a.edge == Edge::Top {
+                    (a, from)
+                } else {
+                    // A notch at the bottom: the layouts still drop from the top.
+                    let centre = (w.work.left + w.work.right) / 2;
+                    let flush =
+                        unsafe { MonitorFromPoint(POINT { x: centre, y: w.work.top - 1 }, MONITOR_DEFAULTTONULL) }
+                            .is_invalid();
+                    let span = (w.work.left, w.work.right);
+                    (crate::notchpop::Anchor { edge: Edge::Top, centre, line: w.work.top, span, flush }, 0.0)
+                }
+            }
+            None => (crate::notchpop::Anchor { edge: Edge::Top, centre: 0, line: 0, span: (0, 0), flush: false }, 0.0),
+        };
+        if let Some(s) = &mut self.snapstrip {
+            s.show(want, anchor, from_w / want.map_or(1.0, |w| w.k).max(0.1));
+        }
+    }
+
+    fn handle_snap_flyout(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let f = self.snapfly.as_mut()?;
+        match m {
+            WM_TIMER if wp.0 == crate::snapflyout::TIMER_POLL => f.on_poll(),
+            WM_LBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                f.on_down(x, y);
+            }
+            WM_LBUTTONUP => {
+                let (x, y) = lparam_xy(lp);
+                f.on_up(x, y);
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
     /// Shows a notification pop-up (see `banner`).
     fn show_banner(&mut self, n: notifications::Notif) {
         if self.banner.is_none() {
@@ -2195,15 +2483,39 @@ impl App {
             else {
                 return;
             };
-            let mut b = crate::banner::Banner::new(hwnd, backdrop);
-            b.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-            self.banner = Some(b);
+            self.banner = Some(crate::banner::Banner::new(hwnd, backdrop));
         }
         let work = shell::work_area_of(self.dock.monitor());
         let k = self.dock.k();
+        let (anchor, from) = self.pop_anchor(work);
         if let Some(b) = &mut self.banner {
-            b.show(n, work, k);
+            b.show(n, anchor, k, from / k.max(0.1));
         }
+    }
+
+    /// Where a pop-up about something that happened comes out (see
+    /// `notchpop`): the notch itself, when it's along the top or bottom of
+    /// the screen whose free area is `work`, so it looks as though the notch
+    /// grew into it; otherwise the top middle of that screen. With it, the
+    /// width (screen pixels) it grows from: the notch's, or nothing.
+    fn pop_anchor(&self, work: RECT) -> (crate::notchpop::Anchor, f32) {
+        use crate::notchpop::Anchor;
+        let edge = self.notch_edge();
+        let area = self.area;
+        let overlaps =
+            work.left < area.right && work.right > area.left && work.top < area.bottom && work.bottom > area.top;
+        if self.shown && !edge.side() && overlaps {
+            let centre = (area.left as f32 + self.cfg.notch_position * (area.right - area.left) as f32).round() as i32;
+            // The same line the notch hangs from (see `render`).
+            let line = if edge == Edge::Top { self.notch_row.map_or(area.top, |(l, _)| l) } else { area.bottom };
+            let anchor = Anchor { edge, centre, line, span: (area.left, area.right), flush: true };
+            return (anchor, self.w.value * self.k);
+        }
+        let centre = (work.left + work.right) / 2;
+        // Against the screen's edge, the classic notch's ears flare into it.
+        let flush =
+            unsafe { MonitorFromPoint(POINT { x: centre, y: work.top - 1 }, MONITOR_DEFAULTTONULL) }.is_invalid();
+        (Anchor { edge: Edge::Top, centre, line: work.top, span: (work.left, work.right), flush }, 0.0)
     }
 
     fn handle_banner(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -2444,10 +2756,8 @@ impl App {
             View::Expanded => match self.mode {
                 Mode::Media if self.media.is_some() => (420.0, 148.0 + TAB_BAR, 30.0),
                 Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
-                Mode::Controls if self.wifi_open => (420.0, self.wifi_layout().total + TAB_BAR, 30.0),
-                Mode::Controls if self.bt_open => (420.0, self.bt_layout().total + TAB_BAR, 30.0),
-                Mode::Controls => (420.0, CONTROLS_H + TAB_BAR + self.mixer_h(), 30.0),
-                Mode::Calendar => (420.0, 194.0 + TAB_BAR + self.agenda_h(), 30.0),
+                Mode::Controls if self.wifi_open || self.bt_open => (420.0, self.list_h() + TAB_BAR, 30.0),
+                Mode::Controls => (420.0, CONTROLS_H + self.quick2_h() + TAB_BAR + self.mixer_h(), 30.0),
             },
         };
         // A pop-up in the row is never shallower than the notch resting there.
@@ -2462,6 +2772,9 @@ impl App {
     fn retarget(&mut self) {
         // The Wi-Fi and Bluetooth lists close with the notch.
         if !self.expanded {
+            if self.wifi_open || self.bt_open {
+                self.close_pages();
+            }
             self.wifi_open = false;
             self.bt_open = false;
         }
@@ -2492,9 +2805,6 @@ impl App {
             self.fade.set(1.0);
             self.tabs_fade.snap(0.0);
             self.tabs_fade.set(1.0);
-            if view == View::Expanded && self.mode == Mode::Calendar {
-                self.replay_calendar();
-            }
             unsafe {
                 if view == View::Expanded {
                     SetTimer(Some(self.hwnd), TIMER_TICK, 1000, None);
@@ -2563,18 +2873,8 @@ impl App {
             self.hovered = None;
             self.fade.snap(0.0);
             self.fade.set(1.0);
-            if mode == Mode::Calendar {
-                self.replay_calendar();
-            }
             self.retarget();
         }
-    }
-
-    /// Starts the Calendar tab's entrance again: its days, events and timer
-    /// come in one after another (see `draw_calendar`).
-    fn replay_calendar(&mut self) {
-        self.cal_in.snap(0.0);
-        self.cal_in.set(1.0);
     }
 
     fn show_peek(&mut self, kind: PeekKind) {
@@ -2640,6 +2940,12 @@ impl App {
         }
         if self.banner.as_ref().is_some_and(|b| b.hwnd == hwnd) {
             return self.handle_banner(m, wp, lp);
+        }
+        if self.autoplay.as_ref().is_some_and(|p| p.hwnd == hwnd) {
+            return self.handle_autoplay(m, wp, lp);
+        }
+        if self.snapfly.as_ref().is_some_and(|f| f.hwnd() == hwnd) {
+            return self.handle_snap_flyout(m, wp, lp);
         }
         if hwnd == self.deskosd.hwnd {
             if m == WM_TIMER && wp.0 == deskosd::TIMER_HIDE {
@@ -2795,6 +3101,21 @@ impl App {
 
     fn handle_notch(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match m {
+            // A text box on a Wi-Fi or Bluetooth page has the keys (see `netlists`).
+            WM_CHAR if self.field.is_some() => {
+                if let Some(c) = char::from_u32(wp.0 as u32) {
+                    self.net_char(c);
+                }
+            }
+            WM_KEYDOWN if self.field.is_some() => {
+                if !self.net_key(wp.0 as u16) {
+                    return None;
+                }
+            }
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 && self.field.is_some() => {
+                self.on_keys_lost();
+                return None;
+            }
             WM_MOUSEMOVE => {
                 let (x, y) = lparam_xy(lp);
                 self.on_mouse_move(x, y);
@@ -2922,8 +3243,18 @@ impl App {
                 if let Some(c) = unsafe { devices::parse(wp, lp) } {
                     self.on_device(c);
                 }
+                if let Some(v) = unsafe { crate::autoplay::parse(wp, lp) } {
+                    self.on_volumes(v);
+                }
                 return Some(LRESULT(1));
             }
+            m if m == crate::autoplay::ready_msg() => self.on_autoplay(),
+            m if m == crate::snapflyout::show_msg() => {
+                if let Some((w, button)) = crate::snapflyout::take() {
+                    self.show_snap_flyout(w, button);
+                }
+            }
+            m if m == crate::snapdrag::strip_msg() => self.sync_snap_strip(),
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -2935,7 +3266,7 @@ impl App {
                 self.radios = Radios::unpack(wp.0);
                 // Bluetooth came on with its list open: the devices can connect now.
                 if self.bt_open && self.radios.bluetooth == Some(true) && bt_was != Some(true) {
-                    let _ = self.bt_tx.send(bt::Cmd::List);
+                    bt::send(bt::Cmd::List);
                 }
                 // Wi-Fi just came on with the list open: see what's there.
                 if self.wifi_open && self.radios.wifi == Some(true) && was != Some(true) {
@@ -2981,7 +3312,7 @@ impl App {
         self.dirty = true;
         self.dock.dirty = true;
         if let (Some((_, was)), Some((_, plugged))) = (before, now) {
-            if was != plugged && self.cfg.charge_osd {
+            if was != plugged && self.cfg.charge_osd && !self.quiet() {
                 self.show_peek(PeekKind::Power);
             }
             // Battery saver comes on when the charger goes out, and off when it goes in.
@@ -3048,6 +3379,14 @@ impl App {
 
     /// A USB device or serial port came or went (see `devices`).
     fn on_device(&mut self, change: devices::Change) {
+        if self.quiet() {
+            if let devices::Change::Arrived(path) = &change {
+                if let Some(d) = devices::describe(path, self.cfg.usb_popups == "all") {
+                    self.hold_line(format!("{} plugged in", d.name));
+                }
+            }
+            return;
+        }
         let all = match self.cfg.usb_popups.as_str() {
             "off" => return,
             mode => mode == "all",
@@ -3144,7 +3483,11 @@ impl App {
             self.cal_said.push(key);
             // Only today's are worth remembering.
             self.cal_said.retain(|(t, _)| now - t < DAY);
-            self.notify(text, theme::accent(), false);
+            if self.quiet() {
+                    self.hold_line(text);
+            } else {
+                self.notify(text, theme::accent(), false);
+            }
         }
     }
 
@@ -3173,21 +3516,6 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd), TIMER_CAL);
                 }
             }
-        }
-    }
-
-    /// The next few events, for the Calendar tab.
-    fn agenda(&self) -> Vec<&ics::Event> {
-        let now = calendar::now();
-        let until = (now.div_euclid(DAY) + 7) * DAY;
-        calendar::upcoming(&self.events, now).filter(|e| e.start < until).take(3).collect()
-    }
-
-    /// Room for the agenda under the month.
-    fn agenda_h(&self) -> f32 {
-        match self.agenda().len() {
-            0 => 0.0,
-            n => 10.0 + n as f32 * 22.0,
         }
     }
 
@@ -3349,7 +3677,8 @@ impl App {
         self.hovered = None;
         unsafe {
             let _ = KillTimer(Some(self.hwnd), TIMER_EXPAND);
-            if self.expanded {
+            // A page being typed into stays until it's done or clicked away from.
+            if self.expanded && self.field.is_none() {
                 SetTimer(Some(self.hwnd), TIMER_COLLAPSE, self.cfg.collapse_delay_ms.max(1), None);
             }
         }
@@ -3390,7 +3719,7 @@ impl App {
         self.mixer = if self.cfg.controls_mixer { Mixer::read() } else { Mixer::default() };
         // And the Bluetooth tile names what's connected.
         if self.radios.bluetooth == Some(true) {
-            let _ = self.bt_tx.send(bt::Cmd::List);
+            bt::send(bt::Cmd::List);
         }
     }
 
@@ -3407,6 +3736,15 @@ impl App {
             self.cfg.ducker
         } else {
             crate::winset::get(key) == "true"
+        }
+    }
+
+    /// Extra height Controls has while the second row of quick toggles shows.
+    fn quick2_h(&self) -> f32 {
+        if self.cfg.quick_more {
+            QUICK2_H
+        } else {
+            0.0
         }
     }
 
@@ -3475,6 +3813,10 @@ impl App {
             return;
         }
         let Some(hot) = self.hit(x, y) else { return };
+        if self.net_click(hot) {
+            self.retarget();
+            return;
+        }
         match hot {
             Hot::Tab(i) => self.set_mode(MODES[i]),
             Hot::Previous => {
@@ -3514,28 +3856,6 @@ impl App {
                     self.expanded = false;
                 }
             }
-            Hot::PomoToggle => {
-                self.pomo.toggle();
-                unsafe {
-                    if self.pomo.running() {
-                        SetTimer(Some(self.hwnd), TIMER_POMODORO, 1000, None);
-                    } else {
-                        let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
-                    }
-                }
-            }
-            Hot::PomoReset => {
-                self.pomo.reset();
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
-                }
-            }
-            Hot::PomoSkip => {
-                self.pomo.skip();
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
-                }
-            }
             Hot::Output => self.outputs_open = !self.outputs_open && self.mixer.outputs.len() > 1,
             Hot::OutputItem(i) => {
                 if i != self.mixer.current && self.mixer.set_output(i) {
@@ -3552,53 +3872,6 @@ impl App {
                 self.battery_eta = !self.battery_eta;
                 self.dirty = true;
             }
-            Hot::WifiMore => {
-                self.wifi_open = true;
-                self.wifi.note = None;
-                let _ = self.wifi_tx.send(wifi::Cmd::Scan);
-            }
-            Hot::WifiBack => self.wifi_open = false,
-            Hot::BtMore => {
-                self.bt_open = true;
-                self.bt.note = None;
-                let _ = self.bt_tx.send(bt::Cmd::List);
-            }
-            Hot::BtBack => self.bt_open = false,
-            Hot::BtDev(i) => match self.bt.devices.get(i) {
-                Some(d) if d.audio && self.radios.bluetooth != Some(false) => {
-                    let _ = self.bt_tx.send(bt::Cmd::Set(d.name.clone(), !d.connected));
-                }
-                // Mice, keyboards and the like connect by themselves.
-                Some(_) => {
-                    shell::open("ms-settings:bluetooth");
-                    self.expanded = false;
-                }
-                None => {}
-            },
-            Hot::BtSettings => {
-                shell::open("ms-settings:bluetooth");
-                self.expanded = false;
-            }
-            Hot::WifiNet(i) => {
-                if let Some(n) = self.wifi.nets.get(i).filter(|n| !n.connected) {
-                    self.wifi.note = Some(format!("Joining {}\u{2026}", n.ssid));
-                    let _ = self.wifi_tx.send(wifi::Cmd::Connect(n.clone()));
-                }
-            }
-            Hot::WifiSettings => {
-                shell::open("ms-settings:network-wifi");
-                self.expanded = false;
-            }
-            Hot::WifiHotspot => {
-                shell::open("ms-availablenetworks:");
-                self.expanded = false;
-            }
-            Hot::WifiQuick => {
-                // Windows' own quick settings, for anything Controls doesn't do
-                // (Cascade lets an injected Win+A through even when it takes the key).
-                shell::win_combo(b'A' as u16);
-                self.expanded = false;
-            }
             Hot::Quick(i) => {
                 let (_, key) = QUICK[i];
                 if key == "ducker" {
@@ -3612,7 +3885,30 @@ impl App {
                 }
                 self.dirty = true;
             }
+            Hot::Quick2(i) => {
+                let (_, key) = crate::winset::quick::ROW[i];
+                crate::winset::quick::pick(key, self.hwnd);
+            }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
+            // The Wi-Fi and Bluetooth lists' own (taken by `net_click`).
+            Hot::WifiMore
+            | Hot::WifiBack
+            | Hot::WifiNet(_)
+            | Hot::WifiInfo(_)
+            | Hot::WifiHidden
+            | Hot::WifiSettings
+            | Hot::WifiHotspot
+            | Hot::BtMore
+            | Hot::BtBack
+            | Hot::BtDev(_)
+            | Hot::BtInfo(_)
+            | Hot::BtAdd
+            | Hot::BtFound(_)
+            | Hot::BtSettings
+            | Hot::Field(_)
+            | Hot::Reveal
+            | Hot::Go
+            | Hot::Alt => {}
         }
         self.retarget();
     }
@@ -3636,7 +3932,7 @@ impl App {
 
     fn on_timer(&mut self, id: usize) {
         unsafe {
-            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH].contains(&id) {
+            if ![TIMER_TICK, TIMER_POMODORO, TIMER_SWITCH, TIMER_QUIET, TIMER_MAXED].contains(&id) {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
         }
@@ -3663,6 +3959,8 @@ impl App {
             TIMER_TICK => self.dirty = true,
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
             TIMER_FULLSCREEN => self.check_fullscreen(),
+            TIMER_MAXED => self.poll_maxed(),
+            TIMER_QUIET => self.check_quiet(),
             TIMER_EMOJI => {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), TIMER_EMOJI);
@@ -3751,7 +4049,10 @@ impl App {
                     }
                     self.show_peek(PeekKind::Timer);
                 }
-                if self.view == View::Live || (self.view == View::Expanded && self.mode == Mode::Calendar) {
+                if self.widgets.open {
+                    self.widgets.dirty = true;
+                }
+                if self.view == View::Live {
                     self.dirty = true;
                 }
             }
@@ -4009,7 +4310,8 @@ impl App {
                     let uninstall = t
                         .and_then(|t| self.launcher.app_name(t))
                         .and_then(|name| crate::winset::apps::find_for(&name, &target));
-                    RightClick::LauncherApp { pinned: self.dock.is_pinned(&target), target, uninstall }
+                    let location = t.and_then(|t| self.launcher.file_location(t));
+                    RightClick::LauncherApp { pinned: self.dock.is_pinned(&target), target, uninstall, location }
                 }
                 None => RightClick::Nothing,
             };
@@ -4022,7 +4324,7 @@ impl App {
             if let Some(i) = d.hovered_app() {
                 let a = &d.apps[i];
                 // The top bar's app is the one in front: pinned or not on the taskbar.
-                let pinned = if di == TOP_BAR { self.dock.is_pinned(&a.id) } else { a.pinned };
+                let pinned = if di == TOP_BAR { self.dock.pin_of(&a.id, &a.windows).is_some() } else { a.pinned };
                 let target = RightClick::App { id: a.id.clone(), name: d.name(i), pinned, windows: a.windows.len() };
                 self.menu_dock = di;
                 return target;
@@ -4158,6 +4460,7 @@ impl App {
         crate::quickshare::configure(&self.cfg);
         crate::snapdrag::configure(self.cfg.snap_drag);
         crate::snapanim::configure(self.cfg.snap_animation && self.cfg.animations);
+        self.switcher.set_zoom(self.cfg.task_view_animation && self.cfg.animations);
         crate::intro::configure(&self.cfg);
         if self.cfg.lock_picture != old.lock_picture {
             crate::lockscreen::configure(&self.cfg.lock_picture);
@@ -4308,11 +4611,17 @@ impl App {
             launcher::Action::Launch(target) => {
                 self.launcher.hide();
                 // One of Cascade's settings pages (a settings answer in the search).
-                match target.strip_prefix(launcher::SETTINGS_PAGE).and_then(|p| p.parse::<usize>().ok()) {
-                    Some(page) => {
+                // "page#key": the setting's page, and the setting to show on it.
+                let at = target.strip_prefix(launcher::SETTINGS_PAGE).and_then(|p| {
+                    let (page, key) = p.split_once('#').unwrap_or((p, ""));
+                    Some((page.parse::<usize>().ok()?, key.to_string()))
+                });
+                match at {
+                    Some((page, key)) => {
                         self.open_settings();
+                        let cfg = &self.cfg;
                         if let Some(s) = &mut self.settings {
-                            s.show_section(page);
+                            s.show_setting(page, &key, &|k: &str| setting_value(cfg, k));
                         }
                     }
                     None => shell::open(&target),
@@ -4476,7 +4785,7 @@ impl App {
                 let owner = self.settings.as_ref().map_or(0, |s| s.hwnd.0 as isize);
                 let start = theme::parse_accent(&self.cfg.accent).unwrap_or(0x0078D4);
                 std::thread::spawn(move || {
-                    if let Some(c) = crate::rgb::app::pick_colour(HWND(owner as *mut _), start) {
+                    if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
                         Config::set("accent", &format!("#{c:06X}"));
                         crate::winset::set("win_accent", &format!("#{c:06X}"));
                         msg::post(msg::RELOAD, 0, 0);
@@ -4508,11 +4817,6 @@ impl App {
                 update::set_status("Checking\u{2026}");
                 update::spawn_check();
             }
-            Change::Action("lighting_open") => {
-                if let Some(st) = &mut self.settings {
-                    st.show_section(crate::settings::LIGHTING);
-                }
-            }
             Change::Action("open_config") => shell::open_file(&config::path()),
             Change::Action("open_folder") => shell::open_file(&config::dir()),
             Change::Action("changelog") => shell::open("https://github.com/CornyBirdy/Cascade/releases"),
@@ -4523,6 +4827,11 @@ impl App {
                 });
             }
             Change::Action("edit_devices") => devices::edit_list(),
+            Change::Action("start_add_shortcut") => crate::startlinks::open(),
+            // A menu waits for an answer: run outside the settings window's handler.
+            Change::Action("start_remove_shortcut") => crate::winset::queue("start_remove_shortcut"),
+            Change::Action("run_open") => crate::run::open(),
+            Change::Action("autoplay_forget") => crate::autoplay::forget(),
             Change::Action(_) => {}
         }
         if let Some(s) = &self.settings {
@@ -4586,6 +4895,29 @@ impl App {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
             }
+            // Back, as in Windows' Settings: the mouse's back button,
+            // Alt+Left, or Backspace (when no text box has the keys).
+            // A Bluetooth pairing's PIN, typed into the Bluetooth list.
+            WM_CHAR if s.typing_pin() => {
+                s.pin_key(char::from_u32(wp.0 as u32), 0);
+                return Some(LRESULT(0));
+            }
+            WM_KEYDOWN if s.typing_pin() && matches!(wp.0, 0x08 | 0x0D | 0x1B) => {
+                s.pin_key(None, wp.0 as u32);
+                return Some(LRESULT(0));
+            }
+            WM_XBUTTONDOWN if (wp.0 >> 16) & 0xFFFF == 1 => {
+                s.back(&get);
+                return Some(LRESULT(1));
+            }
+            WM_KEYDOWN if wp.0 == 0x08 => {
+                s.back(&get);
+                return Some(LRESULT(0));
+            }
+            WM_SYSKEYDOWN if wp.0 == 0x25 => {
+                s.back(&get);
+                return Some(LRESULT(0));
+            }
             WM_CTLCOLOREDIT => unsafe {
                 let hdc = HDC(wp.0 as *mut _);
                 SetTextColor(hdc, COLORREF(0x00F0F0F0));
@@ -4632,9 +4964,18 @@ impl App {
     fn on_app_cmd(&mut self, id: &str, cmd: AppCmd) {
         let di = self.menu_dock;
         if di == TOP_BAR && cmd == AppCmd::TogglePin {
-            // Pinning the app in front from the top bar pins it on the taskbar.
-            let pinned = self.dock.is_pinned(id);
-            self.dock.set_pinned(id, !pinned);
+            // Pinning the app in front from the top bar pins it on the taskbar
+            // (and unpinning it unpins the pin its windows are under there).
+            let windows = self
+                .top_bar
+                .as_ref()
+                .and_then(|t| t.apps.iter().find(|a| a.id == id))
+                .map(|a| a.windows.clone())
+                .unwrap_or_default();
+            match self.dock.pin_of(id, &windows) {
+                Some(pin) => self.dock.set_pinned(&pin, false),
+                None => self.dock.set_pinned(id, true),
+            }
             return;
         }
         let d = self.dock_mut(di);
@@ -4687,6 +5028,9 @@ impl App {
                 WM_LBUTTONDOWN => {
                     let (x, y) = lparam_xy(lp);
                     self.dock_mut(di).on_down(x, y);
+                    // A press puts the previews away until the pointer moves
+                    // on (see `Dock::quiet`): none still on its way may come.
+                    let _ = KillTimer(Some(dock), TIMER_PREVIEW_SHOW);
                 }
                 WM_LBUTTONUP => {
                     let (x, y) = lparam_xy(lp);
@@ -4907,6 +5251,7 @@ impl App {
         for (d, &(monitor, dpi)) in self.screens.iter_mut().zip(&want) {
             d.configure(&self.cfg, monitor, dpi);
         }
+        self.sync_auto_full();
         if self.screens.len() != before {
             self.pop = 0;
             self.preview_dock = 0;
@@ -4914,6 +5259,26 @@ impl App {
             if self.screens.len() > before {
                 self.scan_docks();
             }
+        }
+    }
+
+    /// Runs the maximised-window look-out while any taskbar switches by itself.
+    fn sync_auto_full(&mut self) {
+        let on = std::iter::once(&self.dock).chain(self.screens.iter()).any(|d| d.auto_full_on());
+        unsafe {
+            if on {
+                SetTimer(Some(self.hwnd), TIMER_MAXED, 400, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_MAXED);
+            }
+        }
+        self.poll_maxed();
+    }
+
+    fn poll_maxed(&mut self) {
+        self.dock.poll_maxed();
+        for d in &mut self.screens {
+            d.poll_maxed();
         }
     }
 
@@ -5301,7 +5666,7 @@ impl App {
     /// Win+Tab: Task View on the screen the pointer is on.
     fn toggle_task_view(&mut self) {
         if self.switcher.view {
-            self.switcher.hide();
+            self.switcher.hide_zoom(None);
             return;
         }
         let d = self.dock_ref(self.dock_under_cursor());
@@ -5336,8 +5701,12 @@ impl App {
     fn run_view(&mut self, action: crate::switcher::ViewAction) {
         use crate::switcher::ViewAction;
         // Making or closing a desktop leaves Task View up, to show it.
-        if !matches!(action, ViewAction::NewDesktop | ViewAction::CloseDesktop(_)) {
-            self.switcher.hide();
+        // Picking a window or leaving flies the windows back (the zoom).
+        match action {
+            ViewAction::Focus(h) => self.switcher.hide_zoom(Some(h)),
+            ViewAction::Close => self.switcher.hide_zoom(None),
+            ViewAction::NewDesktop | ViewAction::CloseDesktop(_) => {}
+            _ => self.switcher.hide(),
         }
         match action {
             ViewAction::MoveWindow(..) => {}
@@ -5365,7 +5734,8 @@ impl App {
                 let d = self.dock_ref(self.dock_under_cursor());
                 let (k, monitor) = (d.k(), d.monitor());
                 let (k, monitor) = if monitor.right > monitor.left { (k, monitor) } else { (self.dpi, self.monitor) };
-                self.deskosd.switched(&self.desks, &desks, monitor, k);
+                let (anchor, from) = self.pop_anchor(shell::work_area_of(monitor));
+                self.deskosd.switched(&self.desks, &desks, anchor, k, from / k.max(0.1));
             }
             self.desks = desks;
             self.dock.dirty = true;
@@ -5384,6 +5754,38 @@ impl App {
                 SetTimer(Some(self.dock.hwnd), TIMER_SCAN2, 700, None);
             }
         }
+    }
+
+    /// The focus timer's play / pause (the Focus card's).
+    fn pomo_toggle(&mut self) {
+        self.pomo.toggle();
+        unsafe {
+            if self.pomo.running() {
+                SetTimer(Some(self.hwnd), TIMER_POMODORO, 1000, None);
+            } else {
+                let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
+            }
+        }
+        self.dirty = true;
+        self.widgets.dirty = true;
+    }
+
+    fn pomo_reset(&mut self) {
+        self.pomo.reset();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
+        }
+        self.dirty = true;
+        self.widgets.dirty = true;
+    }
+
+    fn pomo_skip(&mut self) {
+        self.pomo.skip();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_POMODORO);
+        }
+        self.dirty = true;
+        self.widgets.dirty = true;
     }
 
     fn toggle_play(&mut self) {
@@ -5504,6 +5906,9 @@ impl App {
                         let _ = self.media_tx.send(MediaCmd::Next);
                     }
                     Some(widgets::Action::PlayPause) => self.toggle_play(),
+                    Some(widgets::Action::PomoToggle) => self.pomo_toggle(),
+                    Some(widgets::Action::PomoReset) => self.pomo_reset(),
+                    Some(widgets::Action::PomoSkip) => self.pomo_skip(),
                     Some(widgets::Action::Customise) => {
                         self.widgets.hide();
                         self.open_settings();
@@ -5687,6 +6092,7 @@ impl App {
                 self.open_controls();
             }
             b'\t' => self.toggle_task_view(),
+            b'R' => crate::run::open(),
             b'V' => match &mut self.clips {
                 Some(c) if c.open => c.hide(),
                 _ => self.open_clips(),
@@ -5774,6 +6180,9 @@ impl App {
             Action::Delete(id) => {
                 let _ = self.clip_tx.send(ClipCmd::Delete(id));
             }
+            Action::Pin(id) => {
+                let _ = self.clip_tx.send(ClipCmd::Pin(id));
+            }
             Action::Clear => {
                 let _ = self.clip_tx.send(ClipCmd::Clear);
             }
@@ -5838,9 +6247,10 @@ impl App {
             Action::Search if self.cfg.launcher => self.open_launcher(),
             Action::Search => shell::win_combo(b'S' as u16),
             // As the shell, these two are Cascade's own to do.
-            Action::Run if shellmode::active() => shellmode::run_dialog(),
+            Action::Run if self.cfg.run_box || shellmode::active() => shellmode::run_dialog(),
             Action::Desktop if shellmode::active() => shellmode::show_desktop(),
-            Action::Run => shell::open("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
+            // Straight to Windows: through `shell::open`, a shell: link goes to Files.
+            Action::Run => shell::open_direct("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
             Action::Desktop => shell::win_combo(b'D' as u16),
             Action::Power(p) => shell::power(p),
         }
@@ -5936,7 +6346,7 @@ impl App {
     fn schedule_preview(&mut self, di: usize) {
         let d = self.dock_ref(di);
         let dock = d.hwnd;
-        let has_windows = d.hovered_app().is_some_and(|i| !d.apps[i].windows.is_empty());
+        let has_windows = d.hovered_app().is_some_and(|i| !d.apps[i].windows.is_empty()) && !d.hushed();
         unsafe {
             if has_windows {
                 if self.preview_dock != di {
@@ -5956,7 +6366,7 @@ impl App {
 
     fn show_preview(&mut self) {
         let d = self.dock_ref(self.preview_dock);
-        let Some(i) = d.hovered_app() else { return };
+        let Some(i) = d.hovered_app().filter(|_| !d.hushed()) else { return };
         let app = &d.apps[i];
         if app.windows.is_empty() {
             return;
@@ -6041,7 +6451,6 @@ impl App {
                 || !self.h.settled()
                 || !self.r.settled()
                 || !self.fade.settled()
-                || !self.cal_in.settled()
                 || !self.tab.settled()
                 || !self.tabs_fade.settled()
                 || !self.level.settled()
@@ -6064,6 +6473,9 @@ impl App {
             || self.quick.wants_frame()
             || self.deskosd.wants_frame()
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
+            || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
+            || self.snapfly.as_ref().is_some_and(|f| f.wants_frame())
+            || self.snapstrip.as_ref().is_some_and(|s| s.wants_frame())
             || self.emoji.as_ref().is_some_and(|e| e.wants_frame())
             || self.deskicons.as_ref().is_some_and(|d| d.dirty)
             || self.clips.as_ref().is_some_and(|c| c.wants_frame())
@@ -6125,7 +6537,6 @@ impl App {
             fast |= self.h.step(dt);
             fast |= self.r.step(dt);
             self.fade.step(dt);
-            self.cal_in.step(dt);
             fast |= self.tab.step(dt);
             self.tabs_fade.step(dt);
             fast |= self.level.step(dt);
@@ -6223,6 +6634,18 @@ impl App {
             fast |= b.step(dt);
             let _ = b.render(&mut self.gfx);
         }
+        if let Some(p) = self.autoplay.as_mut().filter(|p| p.wants_frame()) {
+            fast |= p.step(dt);
+            let _ = p.render(&mut self.gfx);
+        }
+        if let Some(f) = self.snapfly.as_mut().filter(|f| f.wants_frame()) {
+            fast |= f.step(dt);
+            let _ = f.render(&mut self.gfx);
+        }
+        if let Some(s) = self.snapstrip.as_mut().filter(|s| s.wants_frame()) {
+            fast |= s.step(dt);
+            let _ = s.render(&mut self.gfx);
+        }
         if let Some(e) = self.emoji.as_mut().filter(|e| e.wants_frame()) {
             fast |= e.step(dt);
             let _ = e.render(&mut self.gfx);
@@ -6256,6 +6679,7 @@ impl App {
                 notifs: &self.notifs,
                 events: &self.events,
                 clips: &self.widget_clips,
+                pomo: &self.pomo,
             };
             let t = self.perf.start();
             let _ = self.widgets.render(&mut self.gfx, &ctx);
@@ -6546,29 +6970,7 @@ impl App {
                     out.push((Hot::Battery, tw - 50.0 - 82.0, 76.0, 114.0, 22.0));
                 }
             }
-            Mode::Controls if self.bt_open => {
-                let l = self.bt_layout();
-                out.push((Hot::BtBack, 14.0, 14.0, 36.0, 34.0));
-                out.push((Hot::Bluetooth, tw - 18.0 - WIFI_SWITCH_W, 17.0, WIFI_SWITCH_W, 28.0));
-                for i in 0..l.rows {
-                    out.push((Hot::BtDev(i), 14.0, l.top + i as f32 * WIFI_ROW, tw - 28.0, WIFI_ROW));
-                }
-                let bw = (tw - 36.0 - 8.0) / 2.0;
-                out.push((Hot::BtSettings, 18.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiQuick, 18.0 + bw + 8.0, l.foot, bw, WIFI_BTN_H));
-            }
-            Mode::Controls if self.wifi_open => {
-                let l = self.wifi_layout();
-                out.push((Hot::WifiBack, 14.0, 14.0, 36.0, 34.0));
-                out.push((Hot::Wifi, tw - 18.0 - WIFI_SWITCH_W, 17.0, WIFI_SWITCH_W, 28.0));
-                for i in 0..l.rows {
-                    out.push((Hot::WifiNet(i), 14.0, l.top + i as f32 * WIFI_ROW, tw - 28.0, WIFI_ROW));
-                }
-                let bw = (tw - 36.0 - 16.0) / 3.0;
-                out.push((Hot::WifiSettings, 18.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiHotspot, 18.0 + bw + 8.0, l.foot, bw, WIFI_BTN_H));
-                out.push((Hot::WifiQuick, 18.0 + 2.0 * (bw + 8.0), l.foot, bw, WIFI_BTN_H));
-            }
+            Mode::Controls if self.bt_open || self.wifi_open => self.net_hotspots(tw, &mut out),
             Mode::Controls => {
                 let tile_w = (tw - 36.0 - 16.0) / 3.0;
                 // The Wi-Fi tile's chevron (opens the list) before the tile itself.
@@ -6586,8 +6988,13 @@ impl App {
                 for i in 0..QUICK.len() {
                     out.push((Hot::Quick(i), 18.0 + i as f32 * (qw + 8.0), QUICK_Y, qw, QUICK_BTN_H));
                 }
-                out.push((Hot::VolumeBar, 44.0, VOL_CY - 12.0, tw - 98.0, 24.0));
-                out.push((Hot::BrightnessBar, 44.0, BRI_CY - 12.0, tw - 98.0, 24.0));
+                let q2w = (tw - 36.0 - (crate::winset::quick::ROW.len() - 1) as f32 * 8.0)
+                    / crate::winset::quick::ROW.len() as f32;
+                for i in 0..crate::winset::quick::ROW.len() * usize::from(self.cfg.quick_more) {
+                    out.push((Hot::Quick2(i), 18.0 + i as f32 * (q2w + 8.0), QUICK2_Y, q2w, QUICK_BTN_H));
+                }
+                out.push((Hot::VolumeBar, 44.0, VOL_CY + self.quick2_h() - 12.0, tw - 98.0, 24.0));
+                out.push((Hot::BrightnessBar, 44.0, BRI_CY + self.quick2_h() - 12.0, tw - 98.0, 24.0));
                 for (hot, y, h) in self.mixer_rows() {
                     let (x, w) = match hot {
                         Hot::AppMute(_) => (18.0, MIX_SLIDER_X - 26.0),
@@ -6595,11 +7002,6 @@ impl App {
                         _ => (18.0, tw - 36.0),
                     };
                     out.push((hot, x, y, w, h));
-                }
-            }
-            Mode::Calendar => {
-                for (h, cx) in [(Hot::PomoReset, 274.0), (Hot::PomoToggle, 314.0), (Hot::PomoSkip, 354.0)] {
-                    out.push((h, cx - 17.0, 150.0 - 17.0, 34.0, 34.0));
                 }
             }
         }
@@ -6821,11 +7223,13 @@ impl App {
         let white = Color::white(0.95 * alpha);
         let (value, dim, shown) = match kind {
             Some(PeekKind::Brightness) => {
-                sun(p, x + 9.0, cy, 18.0, white);
+                fluent(p, &self.gfx.fonts, glyphs::BRIGHTNESS, x + 9.0, cy, 16.0, white, || {
+                    sun(p, x + 9.0, cy, 18.0, white)
+                });
                 (self.brightness as f32 / 100.0, !self.brightness_ok, self.brightness as f32 / 100.0)
             }
             _ => {
-                speaker(p, x + 9.0, cy, 18.0, self.vol.0, self.vol.1, white);
+                volume_glyph(p, &self.gfx.fonts, x + 9.0, cy, 16.0, self.vol.0, self.vol.1, white);
                 (self.vol.0, self.vol.1, self.vol.0)
             }
         };
@@ -6867,7 +7271,6 @@ impl App {
                 Mode::Media if self.media.is_some() => "Media",
                 Mode::Media => "Home",
                 Mode::Controls => "Controls",
-                Mode::Calendar => "Calendar",
             };
             let c = Color::white(
                 if active {
@@ -6881,7 +7284,7 @@ impl App {
             let lw = self.gfx.measure(label, font);
             let start = sx + (seg - (14.0 + 6.0 + lw)) / 2.0;
             let cy = ty + TAB_H / 2.0;
-            tab_icon(p, m, self.media.is_some(), start + 7.0, cy, c);
+            tab_icon(p, &self.gfx.fonts, m, self.media.is_some(), start + 7.0, cy, c);
             p.text(label, font, start + 20.0, ty, lw + 4.0, TAB_H, Align::Left, c);
         }
     }
@@ -6891,7 +7294,6 @@ impl App {
             Mode::Media if self.media.is_some() => self.draw_media(p, alpha),
             Mode::Media => self.draw_home(p, alpha),
             Mode::Controls => self.draw_controls(p, alpha),
-            Mode::Calendar => self.draw_calendar(p, alpha),
         }
         self.draw_tabs(p);
     }
@@ -7038,220 +7440,9 @@ impl App {
         }
     }
 
-    /// Where the Wi-Fi list's parts are (content-relative y).
-    fn wifi_layout(&self) -> WifiLayout {
-        let top = 60.0;
-        let rows = self.wifi.nets.len().min(WIFI_ROWS);
-        let note = top + rows as f32 * WIFI_ROW + 4.0;
-        // A line for what's going on: scanning, nothing found, a pick's result.
-        let note_h = if self.wifi_note().is_some() { 24.0 } else { 0.0 };
-        let foot = note + note_h + 6.0;
-        WifiLayout { top, rows, note, foot, total: foot + WIFI_BTN_H + 14.0 }
-    }
-
-    /// The line under the Wi-Fi list, if there's something to say.
-    fn wifi_note(&self) -> Option<String> {
-        if self.radios.wifi == Some(false) {
-            return Some("Wi-Fi is off.".into());
-        }
-        if self.wifi.missing {
-            return Some("No Wi-Fi adapter found.".into());
-        }
-        if let Some(n) = &self.wifi.note {
-            return Some(n.clone());
-        }
-        if self.wifi.scanning {
-            return Some("Looking for networks\u{2026}".into());
-        }
-        self.wifi.nets.is_empty().then(|| "No networks in range.".into())
-    }
-
-    /// Controls' Wi-Fi list: back, the Wi-Fi switch, the networks in range
-    /// (the one you're on first), then Windows' own Wi-Fi settings and quick
-    /// settings for anything this doesn't do.
-    fn draw_wifi(&self, p: &Painter, alpha: f32) {
-        let ox = self.origin;
-        let tw = self.content_w;
-        let fonts = &self.gfx.fonts;
-        let white = Color::white(0.95 * alpha);
-        let dim = Color::white(0.55 * alpha);
-        let l = self.wifi_layout();
-        // Header: a back chevron, the title, the switch.
-        if self.hovered == Some(Hot::WifiBack) {
-            p.rrect(ox + 14.0, 14.0, 36.0, 34.0, 10.0, Color::white(0.08 * alpha));
-        }
-        let (bx, by) = (ox + 34.0, 31.0);
-        p.line(bx + 3.0, by - 7.0, bx - 4.0, by, white, 1.8);
-        p.line(bx - 4.0, by, bx + 3.0, by + 7.0, white, 1.8);
-        p.text("Wi-Fi", &fonts.title, ox + 58.0, 14.0, tw - 160.0, 34.0, Align::Left, white);
-        let on = self.radios.wifi == Some(true);
-        let (sx, sy) = (ox + tw - 18.0 - WIFI_SWITCH_W, 21.0);
-        p.rrect(
-            sx,
-            sy,
-            WIFI_SWITCH_W,
-            20.0,
-            10.0,
-            if on { theme::accent().alpha(alpha) } else { Color::white(0.18 * alpha) },
-        );
-        let knob = if on { sx + WIFI_SWITCH_W - 10.0 } else { sx + 10.0 };
-        p.circle(knob, sy + 10.0, 7.0, white);
-        // The networks.
-        for (i, n) in self.wifi.nets.iter().take(l.rows).enumerate() {
-            let y = l.top + i as f32 * WIFI_ROW;
-            if self.hovered == Some(Hot::WifiNet(i)) && !n.connected {
-                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, WIFI_ROW - 2.0, 9.0, Color::white(0.07 * alpha));
-            }
-            let cy = y + WIFI_ROW / 2.0;
-            signal_bars(
-                p,
-                ox + 30.0,
-                cy,
-                wifi::bars(n.signal),
-                if n.connected { theme::accent().alpha(alpha) } else { white },
-                alpha,
-            );
-            let name_w = tw - 150.0;
-            p.text(&n.ssid, &fonts.label, ox + 52.0, y, name_w, WIFI_ROW, Align::Left, white);
-            let mut right = ox + tw - 26.0;
-            if n.secure {
-                padlock(p, right - 5.0, cy, dim);
-                right -= 20.0;
-            }
-            let status = if n.connected {
-                "Connected"
-            } else if n.profile.is_some() {
-                "Saved"
-            } else {
-                ""
-            };
-            if !status.is_empty() {
-                let c = if n.connected { theme::accent().alpha(alpha) } else { dim };
-                p.text(status, &fonts.small, right - 80.0, y, 76.0, WIFI_ROW, Align::Right, c);
-            }
-        }
-        if let Some(note) = self.wifi_note() {
-            p.text(&note, &fonts.small, ox + 20.0, l.note, tw - 40.0, 22.0, Align::Left, dim);
-        }
-        // Ways on to Windows' own.
-        let bw = (tw - 36.0 - 16.0) / 3.0;
-        for (i, (hot, label)) in [
-            (Hot::WifiSettings, "Wi-Fi settings"),
-            (Hot::WifiHotspot, "Phone hotspot"),
-            (Hot::WifiQuick, "Quick settings"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = ox + 18.0 + i as f32 * (bw + 8.0);
-            let fill = if self.hovered == Some(hot) { 0.13 } else { 0.08 };
-            p.rrect(x, l.foot, bw, WIFI_BTN_H, 10.0, Color::white(fill * alpha));
-            p.text(label, &fonts.small, x, l.foot, bw, WIFI_BTN_H, Align::Center, white);
-        }
-    }
-
-    /// Where the Bluetooth list's parts are (content-relative y), laid out
-    /// like the Wi-Fi list.
-    fn bt_layout(&self) -> WifiLayout {
-        let top = 60.0;
-        let rows = self.bt.devices.len().min(WIFI_ROWS);
-        let note = top + rows as f32 * WIFI_ROW + 4.0;
-        let note_h = if self.bt_note().is_some() { 24.0 } else { 0.0 };
-        let foot = note + note_h + 6.0;
-        WifiLayout { top, rows, note, foot, total: foot + WIFI_BTN_H + 14.0 }
-    }
-
-    /// The line under the Bluetooth list, if there's something to say.
-    fn bt_note(&self) -> Option<String> {
-        if self.radios.bluetooth == Some(false) {
-            return Some("Bluetooth is off.".into());
-        }
-        if let Some(n) = &self.bt.note {
-            return Some(n.clone());
-        }
-        if self.bt.loading && self.bt.devices.is_empty() {
-            return Some("Looking for your devices\u{2026}".into());
-        }
-        self.bt.devices.is_empty().then(|| "Nothing paired yet: add devices in Bluetooth settings.".into())
-    }
-
-    /// The name of the first connected Bluetooth device, for its tile.
-    fn bt_connected(&self) -> Option<&str> {
-        self.bt.devices.iter().find(|d| d.connected).map(|d| d.name.as_str())
-    }
-
-    /// Controls' Bluetooth list: back, the Bluetooth switch, your paired
-    /// devices (connected first; click one that plays sound to connect or
-    /// disconnect it), then Windows' own settings.
-    fn draw_bt(&self, p: &Painter, alpha: f32) {
-        let ox = self.origin;
-        let tw = self.content_w;
-        let fonts = &self.gfx.fonts;
-        let white = Color::white(0.95 * alpha);
-        let dim = Color::white(0.55 * alpha);
-        let l = self.bt_layout();
-        if self.hovered == Some(Hot::BtBack) {
-            p.rrect(ox + 14.0, 14.0, 36.0, 34.0, 10.0, Color::white(0.08 * alpha));
-        }
-        let (bx, by) = (ox + 34.0, 31.0);
-        p.line(bx + 3.0, by - 7.0, bx - 4.0, by, white, 1.8);
-        p.line(bx - 4.0, by, bx + 3.0, by + 7.0, white, 1.8);
-        p.text("Bluetooth", &fonts.title, ox + 58.0, 14.0, tw - 160.0, 34.0, Align::Left, white);
-        let on = self.radios.bluetooth == Some(true);
-        let (sx, sy) = (ox + tw - 18.0 - WIFI_SWITCH_W, 21.0);
-        p.rrect(
-            sx,
-            sy,
-            WIFI_SWITCH_W,
-            20.0,
-            10.0,
-            if on { theme::accent().alpha(alpha) } else { Color::white(0.18 * alpha) },
-        );
-        let knob = if on { sx + WIFI_SWITCH_W - 10.0 } else { sx + 10.0 };
-        p.circle(knob, sy + 10.0, 7.0, white);
-        for (i, d) in self.bt.devices.iter().take(l.rows).enumerate() {
-            let y = l.top + i as f32 * WIFI_ROW;
-            if self.hovered == Some(Hot::BtDev(i)) {
-                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, WIFI_ROW - 2.0, 9.0, Color::white(0.07 * alpha));
-            }
-            let cy = y + WIFI_ROW / 2.0;
-            let c = if d.connected { theme::accent().alpha(alpha) } else { white };
-            device_glyph(p, ox + 32.0, cy, d.kind, c);
-            p.text(&d.name, &fonts.label, ox + 52.0, y, tw - 170.0, WIFI_ROW, Align::Left, white);
-            let hovered = self.hovered == Some(Hot::BtDev(i));
-            let status = match (d.connected, d.audio && hovered && on) {
-                (true, true) => "Disconnect",
-                (false, true) => "Connect",
-                (true, false) => "Connected",
-                (false, false) => "",
-            };
-            if !status.is_empty() {
-                let c = if d.connected && !hovered { theme::accent().alpha(alpha) } else { dim };
-                p.text(status, &fonts.small, ox + tw - 26.0 - 96.0, y, 96.0, WIFI_ROW, Align::Right, c);
-            }
-        }
-        if let Some(note) = self.bt_note() {
-            p.text(&note, &fonts.small, ox + 20.0, l.note, tw - 40.0, 22.0, Align::Left, dim);
-        }
-        let bw = (tw - 36.0 - 8.0) / 2.0;
-        for (i, (hot, label)) in
-            [(Hot::BtSettings, "More Bluetooth settings"), (Hot::WifiQuick, "Windows quick settings")]
-                .into_iter()
-                .enumerate()
-        {
-            let x = ox + 18.0 + i as f32 * (bw + 8.0);
-            let fill = if self.hovered == Some(hot) { 0.13 } else { 0.08 };
-            p.rrect(x, l.foot, bw, WIFI_BTN_H, 10.0, Color::white(fill * alpha));
-            p.text(label, &fonts.small, x, l.foot, bw, WIFI_BTN_H, Align::Center, white);
-        }
-    }
-
     fn draw_controls(&self, p: &Painter, alpha: f32) {
-        if self.wifi_open {
-            return self.draw_wifi(p, alpha);
-        }
-        if self.bt_open {
-            return self.draw_bt(p, alpha);
+        if self.wifi_open || self.bt_open {
+            return self.draw_net(p, alpha);
         }
         let ox = self.origin;
         let tw = self.content_w;
@@ -7288,9 +7479,11 @@ impl App {
             p.circle(icx, icy, 16.0, if on { tint.alpha(alpha) } else { Color::white(0.14 * alpha) });
             let white = Color::white(0.95 * alpha);
             match hot {
-                Hot::Wifi => net_icon(p, icx, icy, net, white, Color::white(0.32 * alpha)),
-                Hot::Bluetooth => bluetooth(p, icx, icy, white),
-                _ => bell(p, icx, icy, white),
+                Hot::Wifi => net_glyph(p, fonts, icx, icy, net, white, Color::white(0.32 * alpha)),
+                Hot::Bluetooth => {
+                    fluent(p, fonts, glyphs::BLUETOOTH, icx, icy, 16.0, white, || bluetooth(p, icx, icy, white))
+                }
+                _ => fluent(p, fonts, glyphs::RINGER, icx, icy, 16.0, white, || bell(p, icx, icy, white)),
             }
             // The Wi-Fi tile names the network you're on (or says what's
             // wrong), and has a chevron that opens the list of them.
@@ -7323,8 +7516,10 @@ impl App {
                     p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 12.0, Color::white(0.10 * alpha));
                 }
                 let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
-                p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
-                p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
+                fluent(p, fonts, 0xE76C, cx, cy, 16.0, c, || {
+                    p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
+                    p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
+                });
             }
         }
         // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb, auto ducker.
@@ -7340,20 +7535,30 @@ impl App {
             };
             p.rrect(x, QUICK_Y, qw, QUICK_BTN_H, 12.0, fill);
             let white = Color::white(0.95 * alpha);
-            quick_icon(p, key, x + qw / 2.0, QUICK_Y + 15.0, white);
+            quick_icon(p, fonts, key, x + qw / 2.0, QUICK_Y + 15.0, white);
             p.text(label, &fonts.small, x + 2.0, QUICK_Y + 25.0, qw - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
+        }
+        // The second row: VPN, Project, Accessibility (each opens a menu).
+        let q2 = crate::winset::quick::ROW;
+        let q2w = (tw - 36.0 - (q2.len() - 1) as f32 * 8.0) / q2.len() as f32;
+        for (i, (label, key)) in q2.iter().enumerate().take(q2.len() * usize::from(self.cfg.quick_more)) {
+            let x = ox + 18.0 + i as f32 * (q2w + 8.0);
+            let hovered = self.hovered == Some(Hot::Quick2(i));
+            p.rrect(x, QUICK2_Y, q2w, QUICK_BTN_H, 12.0, Color::white(if hovered { 0.13 } else { 0.08 } * alpha));
+            quick2_icon(p, fonts, key, x + q2w / 2.0, QUICK2_Y + 15.0, Color::white(0.95 * alpha));
+            p.text(label, &fonts.small, x + 2.0, QUICK2_Y + 25.0, q2w - 4.0, 16.0, Align::Center, Color::white(0.9 * alpha));
         }
         // Sliders.
         let rows = [
-            (Hot::VolumeBar, VOL_CY, self.vol.0, self.vol.1),
-            (Hot::BrightnessBar, BRI_CY, self.brightness as f32 / 100.0, !self.brightness_ok),
+            (Hot::VolumeBar, VOL_CY + self.quick2_h(), self.vol.0, self.vol.1),
+            (Hot::BrightnessBar, BRI_CY + self.quick2_h(), self.brightness as f32 / 100.0, !self.brightness_ok),
         ];
         for (hot, cy, value, dim) in rows {
             let white = Color::white(if dim { 0.4 } else { 0.95 } * alpha);
             if hot == Hot::VolumeBar {
-                speaker(p, ox + 27.0, cy, 18.0, value, self.vol.1, white);
+                volume_glyph(p, fonts, ox + 27.0, cy, 16.0, value, self.vol.1, white);
             } else {
-                sun(p, ox + 27.0, cy, 18.0, white);
+                fluent(p, fonts, glyphs::BRIGHTNESS, ox + 27.0, cy, 16.0, white, || sun(p, ox + 27.0, cy, 18.0, white));
             }
             let (x0, x1) = (ox + 50.0, ox + tw - 60.0);
             let track_h = if self.hovered == Some(hot) || self.dragging == Some(hot) { 10.0 } else { 8.0 };
@@ -7386,7 +7591,7 @@ impl App {
         if self.mixer.outputs.is_empty() {
             return out;
         }
-        let mut y = MIX_TOP + MIX_GAP;
+        let mut y = MIX_TOP + self.quick2_h() + MIX_GAP;
         out.push((Hot::Output, y, MIX_ROW));
         y += MIX_ROW;
         if self.outputs_open {
@@ -7412,7 +7617,7 @@ impl App {
         let white = Color::white(0.95 * alpha);
         let dim = Color::white(0.55 * alpha);
         if !self.mixer.outputs.is_empty() {
-            p.rrect(ox + 18.0, MIX_TOP + MIX_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
+            p.rrect(ox + 18.0, MIX_TOP + self.quick2_h() + MIX_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
         }
         for (hot, y, h) in self.mixer_rows() {
             let cy = y + h / 2.0;
@@ -7422,7 +7627,9 @@ impl App {
                     if hovered && self.mixer.outputs.len() > 1 {
                         p.rrect(ox + 14.0, y + 1.0, tw - 28.0, h - 2.0, 7.0, Color::white(0.07 * alpha));
                     }
-                    speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim);
+                    fluent(p, fonts, glyphs::VOLUME[3], ox + 27.0, cy, 14.0, dim, || {
+                        speaker(p, ox + 27.0, cy, 15.0, 1.0, false, dim)
+                    });
                     let name = self.mixer.outputs.get(self.mixer.current).map_or("Output", |o| o.name.as_str());
                     p.text(name, &fonts.label, ox + 46.0, y, tw - 46.0 - 44.0, h, Align::Left, white);
                     if self.mixer.outputs.len() > 1 {
@@ -7448,7 +7655,7 @@ impl App {
                         p.rrect(ox + 14.0, y + 2.0, MIX_SLIDER_X - 22.0, h - 4.0, 6.0, Color::white(0.07 * alpha));
                     }
                     let c = if a.muted { dim } else { white };
-                    speaker(p, ox + 27.0, cy, 13.0, a.level, a.muted, c);
+                    volume_glyph(p, fonts, ox + 27.0, cy, 12.0, a.level, a.muted, c);
                     p.text(&a.name, &fonts.small, ox + 42.0, y, MIX_SLIDER_X - 54.0, h, Align::Left, c);
                 }
                 Hot::AppBar(i) => {
@@ -7465,143 +7672,6 @@ impl App {
                     p.text(&pct, &fonts.small, ox + tw - 54.0, y, 36.0, h, Align::Right, dim);
                 }
                 _ => {}
-            }
-        }
-    }
-
-    fn draw_calendar(&self, p: &Painter, alpha: f32) {
-        // Everything comes in one after another as `cal_in` goes from 0 to 1:
-        // `stag` is how far along an item is, given when it starts.
-        let stag = |delay: f32| stagger(self.cal_in.value, delay);
-        let ox = self.origin;
-        let fonts = &self.gfx.fonts;
-        let st = unsafe { GetLocalTime() };
-        let (year, month, today) = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
-        let first_dow = (st.wDayOfWeek as i32 - (today as i32 - 1)).rem_euclid(7);
-        let col0 = (first_dow + 6) % 7; // Monday first
-        let cell = 27.0;
-        let gx = ox + 18.0;
-        // Days this month with something on.
-        let month_start = ics::days_from_civil(year, month, 1);
-        let busy: Vec<u32> = self
-            .events
-            .iter()
-            .flat_map(|e| {
-                let last = if e.end > e.start { (e.end - 1).div_euclid(DAY) } else { e.start.div_euclid(DAY) };
-                e.start.div_euclid(DAY)..=last
-            })
-            .filter_map(|d| (d >= month_start).then_some((d - month_start + 1) as u32))
-            .collect();
-
-        let head = ease_out(stag(0.0));
-        p.text(
-            &date_text(w!("MMMM yyyy")),
-            &fonts.label,
-            gx + 4.0 - (1.0 - head) * 8.0,
-            10.0,
-            7.0 * cell,
-            20.0,
-            Align::Left,
-            Color::white(0.95 * alpha * head),
-        );
-        for (i, d) in ["M", "T", "W", "T", "F", "S", "S"].iter().enumerate() {
-            let a = ease_out(stag(0.05 + i as f32 * 0.03));
-            let c = Color::white(0.4 * alpha * a);
-            p.text(d, &fonts.small, gx + i as f32 * cell, 32.0 - (1.0 - a) * 4.0, cell, 16.0, Align::Center, c);
-        }
-        for day in 1..=days_in_month(year, month) {
-            let idx = col0 as u32 + day - 1;
-            let (col, row) = ((idx % 7) as f32, (idx / 7) as f32);
-            let cx = gx + col * cell;
-            // Each day rises into place a moment after the one before it.
-            let rise = stag(0.15 + idx as f32 * 0.018);
-            let cy = 50.0 + row * 24.0 + (1.0 - ease_out(rise)) * 7.0;
-            let alpha = alpha * ease_out(rise);
-            let is_today = day == today;
-            if is_today {
-                // Today's circle pops in last, with a little overshoot.
-                let pop = pop_out(stag(0.5 + idx as f32 * 0.01));
-                p.circle(cx + cell / 2.0, cy + 11.0, 11.0 * pop, theme::accent().alpha(alpha));
-            }
-            let weekend = col >= 5.0;
-            let a = if is_today {
-                1.0
-            } else if weekend {
-                0.5
-            } else {
-                0.85
-            };
-            let font = if is_today { &fonts.label } else { &fonts.small };
-            p.text(&day.to_string(), font, cx, cy, cell, 22.0, Align::Center, Color::white(a * alpha));
-            if busy.contains(&day) {
-                let c = if is_today { Color::white(alpha) } else { theme::accent().alpha(alpha) };
-                let dot = pop_out(stag(0.7 + idx as f32 * 0.01));
-                p.circle(cx + cell / 2.0, cy + 19.5, 1.6 * dot, c);
-            }
-        }
-
-        // What's coming up: the next few events this week.
-        let agenda = self.agenda();
-        if !agenda.is_empty() {
-            let tw = self.content_w;
-            let now = calendar::now();
-            p.rrect(gx, 198.0, (tw - 36.0) * ease_out(stag(0.6)), 1.0, 0.0, Color::white(0.08 * alpha));
-            for (i, e) in agenda.iter().enumerate() {
-                // Each event slides in from the left.
-                let a = ease_out(stag(0.7 + i as f32 * 0.1));
-                let alpha = alpha * a;
-                let slide = (1.0 - a) * 12.0;
-                let y = 202.0 + i as f32 * 22.0;
-                let on = e.start <= now && e.end > now;
-                let c = if on { theme::accent() } else { Color::white(0.6) };
-                p.text(&when(e, now), &fonts.small, gx + 4.0 - slide, y, 112.0, 22.0, Align::Left, c.alpha(alpha));
-                let what =
-                    if e.location.is_empty() { e.title.clone() } else { format!("{} \u{b7} {}", e.title, e.location) };
-                let x = gx + 120.0;
-                let w = ox + tw - 18.0 - x;
-                p.text(&what, &fonts.small, x - slide, y, w, 22.0, Align::Left, Color::white(0.92 * alpha));
-            }
-        }
-
-        // Focus timer: the ring draws itself round to where the timer is.
-        let timer = ease_out(stag(0.2));
-        let (rx, rw) = (ox + 226.0, 176.0);
-        let c = if self.pomo.focus { theme::accent() } else { GREEN };
-        let phase = if self.pomo.focus { "Focus" } else { "Break" };
-        p.text(phase, &fonts.label, rx, 10.0, rw, 20.0, Align::Center, c.alpha(alpha * timer));
-        let (cx, cy, r) = (ox + 314.0, 82.0, 40.0);
-        p.stroke_circle(cx, cy, r, Color::white(0.12 * alpha * timer), 4.0);
-        let a = self.pomo.progress().clamp(0.0, 0.999) * std::f32::consts::TAU * timer;
-        if a > 0.01 {
-            p.arc(cx, cy, r, -std::f32::consts::FRAC_PI_2, a - std::f32::consts::FRAC_PI_2, c.alpha(alpha), 4.0);
-        }
-        p.text(
-            &self.pomo.label(),
-            &fonts.title,
-            cx - 40.0,
-            cy - 13.0,
-            80.0,
-            26.0,
-            Align::Center,
-            Color::white(0.95 * alpha * timer),
-        );
-
-        for (n, (hot, bx)) in [(Hot::PomoReset, ox + 274.0), (Hot::PomoToggle, ox + 314.0), (Hot::PomoSkip, ox + 354.0)]
-            .into_iter()
-            .enumerate()
-        {
-            // The buttons pop in one after another under the ring.
-            let pop = pop_out(stag(0.45 + n as f32 * 0.08));
-            let alpha = alpha * pop.min(1.0);
-            let white = Color::white(0.95 * alpha);
-            let by = 150.0;
-            let bg = if self.hovered == Some(hot) { 0.18 } else { 0.09 };
-            p.circle(bx, by, 16.0, Color::white(bg * alpha));
-            match hot {
-                Hot::PomoReset => p.rrect(bx - 5.0, by - 5.0, 10.0, 10.0, 2.0, white),
-                Hot::PomoSkip => skip(p, bx, by, 12.0, 1.0, white),
-                _ if self.pomo.running() => pause(p, bx, by, white),
-                _ => play(p, bx, by, white),
             }
         }
     }
@@ -7638,15 +7708,6 @@ const WIFI_BTN_H: f32 = 32.0;
 const WIFI_SWITCH_W: f32 = 40.0;
 const WIFI_MORE_W: f32 = 26.0;
 
-/// Where the parts of Controls' Wi-Fi list are (see `App::wifi_layout`).
-struct WifiLayout {
-    top: f32,
-    rows: usize,
-    note: f32,
-    foot: f32,
-    total: f32,
-}
-
 const MIX_TOP: f32 = 176.0;
 const MIX_GAP: f32 = 10.0;
 const MIX_ROW: f32 = 28.0;
@@ -7666,7 +7727,17 @@ fn tab_bar(tw: f32, th: f32) -> (f32, f32, f32) {
 }
 
 /// The little picture on a tab.
-fn tab_icon(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+fn tab_icon(p: &Painter, f: &Fonts, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
+    let code = match mode {
+        Mode::Media if media => glyphs::MUSIC,
+        Mode::Media => glyphs::RECENT,
+        Mode::Controls => glyphs::SLIDERS,
+    };
+    fluent(p, f, code, cx, cy, 14.0, c, || tab_drawn(p, mode, media, cx, cy, c));
+}
+
+/// `tab_icon` without the icon font.
+fn tab_drawn(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
     match mode {
         Mode::Media if media => {
             // A quaver.
@@ -7686,12 +7757,6 @@ fn tab_icon(p: &Painter, mode: Mode, media: bool, cx: f32, cy: f32, c: Color) {
             p.circle(cx - 2.0, cy - 2.8, 2.0, c);
             p.line(cx - 6.0, cy + 2.8, cx + 6.0, cy + 2.8, c, 1.3);
             p.circle(cx + 2.6, cy + 2.8, 2.0, c);
-        }
-        Mode::Calendar => {
-            p.stroke_rrect(cx - 5.6, cy - 4.4, 11.2, 10.4, 2.2, c, 1.2);
-            p.line(cx - 5.6, cy - 1.2, cx + 5.6, cy - 1.2, c, 1.2);
-            p.line(cx - 2.6, cy - 6.4, cx - 2.6, cy - 3.4, c, 1.2);
-            p.line(cx + 2.6, cy - 6.4, cx + 2.6, cy - 3.4, c, 1.2);
         }
     }
 }
@@ -7886,8 +7951,140 @@ fn airplane(p: &Painter, cx: f32, cy: f32, c: Color) {
     p.line(cx, cy + 6.5, cx + 4.0, cy + 9.0, c, 1.6);
 }
 
+/// Glyphs of Windows' icon font (Segoe Fluent Icons), as Windows' own quick
+/// settings draw them.
+mod glyphs {
+    pub const WIFI: u32 = 0xE701;
+    pub const WIFI1: u32 = 0xE872;
+    pub const WIFI2: u32 = 0xE873;
+    pub const ETHERNET: u32 = 0xE839;
+    pub const GLOBE: u32 = 0xE774;
+    pub const AIRPLANE: u32 = 0xE709;
+    pub const BLUETOOTH: u32 = 0xE702;
+    pub const RINGER: u32 = 0xEA8F;
+    pub const RINGER_SILENT: u32 = 0xE7ED;
+    pub const MOON: u32 = 0xE708;
+    pub const HOTSPOT: u32 = 0xE88A;
+    pub const VPN: u32 = 0xE705;
+    pub const PROJECT: u32 = 0xF117;
+    pub const ACCESS: u32 = 0xE776;
+    pub const VOLUME: [u32; 4] = [0xE74F, 0xE992, 0xE993, 0xE995];
+    pub const BRIGHTNESS: u32 = 0xE706;
+    pub const MUSIC: u32 = 0xE8D6;
+    pub const RECENT: u32 = 0xE823;
+    pub const SLIDERS: u32 = 0xE9E9;
+}
+
+/// Glyph `code` of Windows' icon font centred on (cx, cy), `size` px; where
+/// the font isn't there (an old Windows), `fallback` draws it instead.
+pub(crate) fn fluent(
+    p: &Painter,
+    f: &Fonts,
+    code: u32,
+    cx: f32,
+    cy: f32,
+    size: f32,
+    c: Color,
+    fallback: impl FnOnce(),
+) {
+    match (&f.icons, char::from_u32(code)) {
+        (Some(font), Some(ch)) => {
+            let k = size / 16.0;
+            let (cx, cy) = (p.snap(cx), p.snap(cy));
+            let draw = || p.text(&ch.to_string(), font, cx - 16.0, cy - 16.0, 32.0, 32.0, Align::Center, c);
+            if (k - 1.0).abs() < 0.01 {
+                draw();
+            } else {
+                p.scaled(k, cx, cy, draw);
+            }
+        }
+        _ => fallback(),
+    }
+}
+
+/// The speaker at a volume (see `speaker_tier`), in Windows' icon font.
+fn volume_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, size: f32, level: f32, muted: bool, c: Color) {
+    let code = glyphs::VOLUME[speaker_tier(level, muted) as usize];
+    fluent(p, f, code, cx, cy, size, c, || speaker(p, cx, cy, size * 1.1, level, muted, c));
+}
+
+/// The network's picture on Controls' Wi-Fi tile, in Windows' icon font
+/// where it has one (the states it hasn't are drawn, see `net_icon`).
+fn net_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, icon: crate::netstate::Icon, c: Color, dim: Color) {
+    use crate::netstate::Icon;
+    let fallback = || net_icon(p, cx, cy, icon, c, dim);
+    match icon {
+        Icon::Wifi { lit } => {
+            // The unlit arcs dim, under the lit ones.
+            if lit < 3 {
+                fluent(p, f, glyphs::WIFI, cx, cy, 16.0, dim, || {});
+            }
+            let code = match lit {
+                0 | 1 => glyphs::WIFI1,
+                2 => glyphs::WIFI2,
+                _ => glyphs::WIFI,
+            };
+            fluent(p, f, code, cx, cy, 16.0, c, fallback);
+        }
+        Icon::Ethernet => fluent(p, f, glyphs::ETHERNET, cx, cy, 16.0, c, fallback),
+        Icon::Globe => fluent(p, f, glyphs::GLOBE, cx, cy, 16.0, c, fallback),
+        Icon::Airplane => fluent(p, f, glyphs::AIRPLANE, cx, cy, 16.0, c, fallback),
+        _ => fallback(),
+    }
+}
+
+/// The picture on one of the second row's buttons (see `winset::quick::ROW`).
+fn quick2_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    let code = match key {
+        "vpn" => glyphs::VPN,
+        "project" => glyphs::PROJECT,
+        _ => glyphs::ACCESS,
+    };
+    fluent(p, f, code, cx, cy, 16.0, c, || quick2_drawn(p, key, cx, cy, c));
+}
+
+/// `quick2_icon` without the icon font.
+fn quick2_drawn(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+    match key {
+        "vpn" => {
+            // A shield.
+            p.line(cx - 6.0, cy - 6.0, cx, cy - 8.0, c, 1.7);
+            p.line(cx, cy - 8.0, cx + 6.0, cy - 6.0, c, 1.7);
+            p.line(cx - 6.0, cy - 6.0, cx - 5.0, cy + 2.0, c, 1.7);
+            p.line(cx + 6.0, cy - 6.0, cx + 5.0, cy + 2.0, c, 1.7);
+            p.line(cx - 5.0, cy + 2.0, cx, cy + 8.0, c, 1.7);
+            p.line(cx + 5.0, cy + 2.0, cx, cy + 8.0, c, 1.7);
+        }
+        "project" => {
+            // Two screens, one in front of the other.
+            p.stroke_rrect(cx - 8.0, cy - 7.0, 11.0, 8.0, 1.5, c, 1.5);
+            p.stroke_rrect(cx - 3.0, cy - 2.0, 11.0, 8.0, 1.5, c, 1.5);
+        }
+        _ => {
+            // A person with their arms out.
+            p.circle(cx, cy - 6.0, 2.2, c);
+            p.line(cx - 7.0, cy - 2.0, cx + 7.0, cy - 2.0, c, 1.8);
+            p.line(cx, cy - 2.0, cx, cy + 3.0, c, 1.8);
+            p.line(cx, cy + 3.0, cx - 4.0, cy + 9.0, c, 1.8);
+            p.line(cx, cy + 3.0, cx + 4.0, cy + 9.0, c, 1.8);
+        }
+    }
+}
+
 /// The picture on one of Controls' quick toggles (see `QUICK`).
-fn quick_icon(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
+fn quick_icon(p: &Painter, f: &Fonts, key: &str, cx: f32, cy: f32, c: Color) {
+    let code = match key {
+        "win_airplane" => glyphs::AIRPLANE,
+        "win_night" => glyphs::MOON,
+        "win_hotspot" => glyphs::HOTSPOT,
+        "win_dnd" => glyphs::RINGER_SILENT,
+        _ => glyphs::VOLUME[2],
+    };
+    fluent(p, f, code, cx, cy, 16.0, c, || quick_drawn(p, key, cx, cy, c));
+}
+
+/// `quick_icon` without the icon font.
+fn quick_drawn(p: &Painter, key: &str, cx: f32, cy: f32, c: Color) {
     match key {
         "win_airplane" => airplane(p, cx, cy, c),
         "win_night" => {
@@ -7951,7 +8148,17 @@ fn bluetooth(p: &Painter, cx: f32, cy: f32, c: Color) {
 
 /// A small picture of a Bluetooth device's kind: headphones, a mouse, a phone,
 /// or the Bluetooth mark.
-fn device_glyph(p: &Painter, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+pub(crate) fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Color) {
+    let code = match kind {
+        bt::Kind::Audio => 0xE7F6,
+        bt::Kind::Input => 0xE962,
+        bt::Kind::Phone => 0xE8EA,
+        bt::Kind::Other => 0xE702,
+    };
+    if f.icons.is_some() {
+        fluent(p, f, code, cx, cy, 16.0, c, || {});
+        return;
+    }
     match kind {
         bt::Kind::Audio => {
             // A headband over two ear cups.
