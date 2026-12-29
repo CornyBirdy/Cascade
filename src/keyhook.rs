@@ -6,6 +6,9 @@
 //! while Cascade is the shell, Win+Shift+S and Print Screen (the snip) are
 //! taken here too, so they work over any app.
 //!
+//! F12 and Shift+F12 come through here too when one of Clips' shortcuts is
+//! set to them, as Windows won't register those for any app (see `take_f12`).
+//!
 //! A shortcut's key press and release are kept from Windows, so it never
 //! sees the combination; a mask key tap (see below) stops the Win release
 //! that follows from opening its Start menu.
@@ -193,6 +196,12 @@ const MASK_DELAY: Duration = Duration::from_millis(8);
 /// A swallowed shortcut key held longer than this without repeating was
 /// released unseen: the next press is a new one.
 const REPEAT_GAP: u32 = 1500;
+/// The shortcut ids F12 and Shift+F12 stand for (0: not taken), see `take_f12`.
+static F12: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
+/// F12's press was kept from Windows, so its repeats and release are too.
+static F12_HELD: AtomicBool = AtomicBool::new(false);
+/// Tick count of the latest F12 press (repeats included).
+static F12_AT: AtomicU32 = AtomicU32::new(0);
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
@@ -360,6 +369,24 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if down && !injected && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0) {
             notify(msg::VOLUME_KEY, vk as usize);
         }
+        // F12 or Shift+F12 as one of Clips' shortcuts (see `take_f12`). Sent
+        // ones count too (a macro key, say), as they do for registered shortcuts.
+        if vk == VK_F12.0 {
+            if down {
+                let gap = k.time.wrapping_sub(F12_AT.swap(k.time, Ordering::Relaxed));
+                if F12_HELD.load(Ordering::Relaxed) && gap <= REPEAT_GAP {
+                    return LRESULT(1);
+                }
+                let id = f12_id([VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down_now), down_now(VK_SHIFT));
+                F12_HELD.store(id != 0, Ordering::Relaxed);
+                if id != 0 {
+                    msg::post(WM_HOTKEY, id as usize, 0);
+                    return LRESULT(1);
+                }
+            } else if up && F12_HELD.swap(false, Ordering::Relaxed) {
+                return LRESULT(1);
+            }
+        }
         if injected {
             // Window-drag tools press a key of their own while Win is held,
             // to keep Windows' Start menu shut: that makes it a combination.
@@ -382,8 +409,13 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             // Alt+Tab.
             if TAB_ON.load(Ordering::Relaxed) {
                 if vk == VK_TAB.0 && ALT_DOWN.load(Ordering::Relaxed) && !CTRL_DOWN.load(Ordering::Relaxed) {
-                    // Games and fullscreen video keep Windows' own Alt+Tab.
-                    if down && handled_here() && !crate::shell::fullscreen_now() {
+                    // With Explorer running, games and fullscreen video keep
+                    // Windows' own Alt+Tab. In shell mode there is none to keep:
+                    // Explorer draws it (Windows 11 24H2 dropped the classic one
+                    // that used to stand in), so Windows just flips to the last
+                    // window with nothing on screen. Cascade's switcher takes it
+                    // there, games included.
+                    if down && handled_here() && (crate::shellmode::active() || !crate::shell::fullscreen_now()) {
                         TAB_ACTIVE.store(true, Ordering::Relaxed);
                         TAB_CANCEL.store(false, Ordering::Relaxed);
                         notify(msg::SWITCH, SHIFT_DOWN.load(Ordering::Relaxed) as usize);
@@ -618,12 +650,52 @@ pub fn watch_super(on: bool) {
     sync_thread();
 }
 
+/// The shortcut id F12 stands for now (0: none). `other`: Ctrl, Alt or Win is
+/// held, and Windows registers F12 with those as it does any key.
+fn f12_id(other: bool, shift: bool) -> i32 {
+    if other {
+        0
+    } else {
+        F12[shift as usize].load(Ordering::Relaxed)
+    }
+}
+
+/// Takes F12 (or Shift+F12) as the shortcut `id`: the main window gets
+/// WM_HOTKEY for it, as if it were registered. Windows keeps those two for
+/// debuggers and refuses them to every app ("already registered"), so the
+/// hook is the only way to have them. Over a program with admin rights the
+/// hook isn't told of keys, so there they do nothing. False if the hook
+/// couldn't be installed, or another of Cascade's shortcuts has the key.
+pub fn take_f12(shift: bool, id: i32) -> bool {
+    if F12[shift as usize].compare_exchange(0, id, Ordering::Relaxed, Ordering::Relaxed).is_err_and(|has| has != id) {
+        return false;
+    }
+    sync_thread();
+    let ok = THREAD.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if !ok {
+        F12[shift as usize].store(0, Ordering::Relaxed);
+    }
+    ok
+}
+
+/// Lets go of F12 and Shift+F12 where they stand for the shortcut `id`.
+pub fn drop_f12(id: i32) {
+    let mut had = false;
+    for f in &F12 {
+        had |= f.compare_exchange(id, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    }
+    if had {
+        sync_thread();
+    }
+}
+
 /// Starts or stops the hook's thread to match what's wanted of it.
 fn sync_thread() {
     let wanted = WIN_ON.load(Ordering::Relaxed)
         || TAB_ON.load(Ordering::Relaxed)
         || SHORTCUTS.load(Ordering::Relaxed) != 0
-        || SUPER_ON.load(Ordering::Relaxed);
+        || SUPER_ON.load(Ordering::Relaxed)
+        || F12.iter().any(|f| f.load(Ordering::Relaxed) != 0);
     let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
     if wanted && thread.is_none() {
         *thread = start();
@@ -641,7 +713,7 @@ fn stop(thread: &mut Option<(u32, JoinHandle<()>)>) {
     let _ = handle.join();
     // Lets the mask worker finish.
     *MASK_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    for flag in [&WIN_DOWN, &WIN_LAST_DOWN, &COMBO, &ALT_DOWN, &CTRL_DOWN, &SHIFT_DOWN, &TAB_ACTIVE] {
+    for flag in [&WIN_DOWN, &WIN_LAST_DOWN, &COMBO, &ALT_DOWN, &CTRL_DOWN, &SHIFT_DOWN, &TAB_ACTIVE, &F12_HELD] {
         flag.store(false, Ordering::Relaxed);
     }
     HELD_SHORTCUTS.store(0, Ordering::Relaxed);
@@ -677,7 +749,7 @@ fn start() -> Option<(u32, JoinHandle<()>)> {
     let handle = std::thread::spawn(move || unsafe {
         // Keys are waiting on it: it goes first.
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        // For the shell's fullscreen check (Alt+Tab leaves games alone).
+        // For the shell's fullscreen check (with Explorer, Alt+Tab leaves games alone).
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let mut m = MSG::default();
         // Makes its message queue, so it can be told to stop.
@@ -699,6 +771,36 @@ fn start() -> Option<(u32, JoinHandle<()>)> {
             *MASK_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
             crate::config::log("keys: the keyboard hook could not be installed");
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f12_stands_for_the_shortcut_that_took_it() {
+        F12[0].store(5, Ordering::Relaxed);
+        F12[1].store(7, Ordering::Relaxed);
+        assert_eq!(f12_id(false, false), 5);
+        assert_eq!(f12_id(false, true), 7);
+        // Ctrl+F12 and the like are registered with Windows, not taken here.
+        assert_eq!(f12_id(true, false), 0);
+        F12[0].store(0, Ordering::Relaxed);
+        F12[1].store(0, Ordering::Relaxed);
+        assert_eq!(f12_id(false, false), 0);
+    }
+
+    /// Why F12 needs the hook at all: Windows refuses it, but not with Ctrl.
+    #[test]
+    fn windows_keeps_f12_for_debuggers() {
+        for (mods, free) in [(0, false), (4, false), (2, true)] {
+            let ok = unsafe { RegisterHotKey(None, 0x3F12, HOT_KEY_MODIFIERS(mods), VK_F12.0 as u32) }.is_ok();
+            assert_eq!(ok, free, "F12 with modifiers {mods}");
+            if ok {
+                let _ = unsafe { UnregisterHotKey(None, 0x3F12) };
+            }
         }
     }
 }

@@ -26,11 +26,19 @@ pub struct Settings {
     /// `clips_shot_key`: saves a screenshot of the game (or, with nothing
     /// recording, of the window in front) in the clips folder's Screenshots.
     pub shot_key: String,
+    /// `clips_two_games`: with a second game open, front (record the one in
+    /// front) or first (stay on the one already recording).
+    pub two_games: String,
     /// `clips_shot_copy`: each screenshot also goes on the clipboard.
     pub shot_copy: bool,
     /// `clips_export_mb`: the size limit Clips' Share > Export last used, in
     /// MB (0: none). Remembered there, not set in Clips' settings.
     pub export_mb: u32,
+    /// `clips_show`: what Clips' gallery shows: both, clips or screenshots.
+    /// Remembered there, not set in Clips' settings.
+    pub show: String,
+    /// `clips_group`: what they're grouped by there: none, game or time.
+    pub group: String,
     /// `clips_export_copy`: an export goes on the clipboard once it's made.
     pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
@@ -107,8 +115,11 @@ impl Default for Settings {
             shot_key: "Alt+F8".into(),
             shot_copy: true,
             export_mb: 10,
+            show: "both".into(),
+            group: "none".into(),
             export_copy: true,
             target: "games".into(),
+            two_games: "front".into(),
             seconds: 60,
             timeline: true,
             timeline_seconds: 3600,
@@ -165,10 +176,13 @@ impl Settings {
             "clips_export_mb" => {
                 self.export_mb = n.map(|n| if n < 1.0 { 0 } else { (n as u32).clamp(MIN_EXPORT_MB, MAX_EXPORT_MB) }).unwrap_or(self.export_mb)
             }
+            "clips_group" => self.group = one_of(&["none", "game", "time"]).unwrap_or(self.group.clone()),
+            "clips_show" => self.show = one_of(&["both", "clips", "screenshots"]).unwrap_or(self.show.clone()),
             "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
                 self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
             }
+            "clips_two_games" => self.two_games = one_of(&["front", "first"]).unwrap_or(self.two_games.clone()),
             "clips_seconds" => self.seconds = num(MIN_SECONDS as f32, MAX_SECONDS as f32).unwrap_or(self.seconds),
             "clips_ram_mb" => self.ram_mb = num(128.0, MAX_RAM_MB as f32).unwrap_or(self.ram_mb),
             "clips_limits" => self.limits = one_of(&["auto", "manual"]).unwrap_or(self.limits.clone()),
@@ -219,8 +233,11 @@ impl Settings {
             "clips_shot_key" => self.shot_key.clone(),
             "clips_shot_copy" => self.shot_copy.to_string(),
             "clips_export_mb" => self.export_mb.to_string(),
+            "clips_group" => self.group.clone(),
+            "clips_show" => self.show.clone(),
             "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),
+            "clips_two_games" => self.two_games.clone(),
             "clips_seconds" => self.seconds.to_string(),
             "clips_ram_mb" => self.ram_mb.to_string(),
             "clips_limits" => self.limits.clone(),

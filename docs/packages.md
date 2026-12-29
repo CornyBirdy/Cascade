@@ -1,5 +1,9 @@
 # Making a Cascade package
 
+To get started quickly (templates, a pretend Cascade to test against, zipping
+and Developer mode), read the SDK guide, [sdk.md](sdk.md). This page is the
+reference.
+
 A package is an optional part of Cascade with its own program. Cascade finds it
 by its folder, shows it in Settings > Cascade > Packages, Start's Tools and
 Files' sidebar, and starts it only while it's on. A package that's off is as
@@ -57,9 +61,14 @@ you don't use:
 | `files` | Folders in Files' sidebar (`%VAR%` allowed) |
 | `settings` | Arguments that open your own settings (the Settings button on the Packages page) |
 | `host` | Run in the background while on, talking to Cascade (see below) |
+| `widgets` | Cards it adds to the widgets panel (see "Widgets" below). Needs `host` |
+| `options` | Settings Cascade asks for and keeps for it, such as a sign-in key (see "Options" below) |
 | `source` | Where Update looks: a GitHub repo's latest release and the zip asset in it |
 
-Cascade starts your exe with `CASCADE_PACKAGE=<id>` set, in your folder.
+Cascade starts your exe with `CASCADE_PACKAGE=<id>` and
+`CASCADE_PACKAGE_DIR=<its folder>` set, in that folder. Find your own files
+through those, not the exe's own path: in Developer mode the exe that runs is
+a copy (see [sdk.md](sdk.md)).
 
 ## Talking to Cascade (host packages)
 
@@ -71,11 +80,131 @@ are ignored.
 | Direction | Line | Meaning |
 | --- | --- | --- |
 | You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages page. `info` and `recording` wait for Quiet hours to end |
+| You to Cascade | `job <id>\t<json>` / `job-end <id>` | A long job of yours as a row in the open notch, and that it's over (see "Jobs in the notch") |
 | You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
 | Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
+| You to Cascade | `card <widget>\t<json>` | What one of your widgets shows now (see "Widgets") |
+| Cascade to you | `option <key>\t<value>` | One of your options, sent when you start and whenever it changes (secrets decrypted) |
+| Cascade to you | `widgets <a>,<b>` | Which of your widgets are on the panel now (empty: none) |
+| Cascade to you | `panel open` / `panel closed` | The widgets panel opened or closed |
+| Cascade to you | `refresh [<widget>]` | Read again now (the refresh button, or new options) |
+| Cascade to you | `click <widget>\t<action>` | A row with an `action` was clicked |
+| Cascade to you | `job-stop <id>` / `job-open <id>` | The × on one of your jobs was pressed, or its row was clicked |
+| You to Cascade | `notify <json>`, `unnotify <id>` | A notification of yours, and taking it back (see "Notifications") |
+| Cascade to you | `noted <id>\t<what>` | What was done with one of them |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
 
 When you're off, you're not running: no process, thread, timer or hotkey.
+
+### Jobs in the notch
+
+Something that takes a while (a download, a backup, a print) can be a row in
+the open notch, beside Cascade's own background jobs: there when you look,
+never popping up by itself. Any host package can do it; there's nothing to
+ask for in the manifest.
+
+```
+job 620\t{"title":"Downloading Portal 2","progress":0.42,"note":"42% · 35 MB/s","stop":true}
+job-end 620
+```
+
+Send `job` again whenever it moves on (once a second is plenty), with the
+same id: any text up to 64 characters. Its row stays until `job-end` or
+until your package stops running, so end it however it ends, failed or
+stopped too. Say how it went with a `popup`, if it's worth one.
+
+| Field | Meaning |
+| --- | --- |
+| `title` | What it's doing: "Downloading Portal 2". The only one it needs |
+| `progress` | 0 to 1, for the bar. Leave it out when you can't tell |
+| `note` | Short, at the right (40 characters at most). Left out: the percentage |
+| `icon` | A Segoe Fluent Icons glyph, as hex. Left out: your package's |
+| `stop` | `true` gives the row a ×. Pressed, you hear `job-stop <id>`: stop, then send `job-end <id>` (the row says "Stopping…" until you do) |
+| `url` | An https page a click opens |
+| `open` | `true`: a click sends you `job-open <id>` instead |
+
+The notch shows three jobs at a time and counts the rest; one package can
+have eight. In Rust it's `kit::job(id, &Job::new("…").progress(0.42))` and
+`kit::job_end(id)`, or `kit::Jobs` to hand over the whole list each time and
+send only what changed.
+
+### Sharing: Cascade somewhere else
+
+A package that shows Cascade somewhere else (Desk dashboard shows it on a
+phone beside the PC) can ask for more in `host.events`. Each event lets it
+hear some lines and send others; Cascade ignores the rest. Settings >
+Packages says on each card what its package can see.
+
+| Event | Cascade to you | You to Cascade |
+| --- | --- | --- |
+| `power` | `power <what>`: `sleep`, `wake`, `shutdown`, `lock`, `unlock`, `display-off`, `display-on` | `power done` once you've acted on `sleep` or `shutdown` (Cascade waits up to 2 seconds for it, then Windows goes on) |
+| `media` | `media <json>` on each change (`{}`: nothing playing), and before it `art <key>\t<w>\t<h>\t<base64>` once per album art (straight RGBA) | `media play-pause`, `next`, `previous`, `source` |
+| `stats` | `stats <json>` each second, only while you're `showing` | `showing on` / `showing off` |
+| `weather` | `weather <json>`, each new reading (every 30 minutes) | |
+| `cards` | `cards-list <json>` (other packages' widgets, at the start and when packages change), `card-of <pkg>.<widget>\t<json>` (a card you watch, now and on each change) | `watch <pkg>.<widget>,…`, `press <pkg>.<widget>\t<action>` (a row's action on a watched card, as if clicked in the panel; only actions that card offers), `showing on` / `showing off` |
+| `controls` | `mic muted` / `mic on`, after each `do mic` or `do mic-state` | `do clip`, `do shot`, `do record`, `do mark` (as if the game clips keys were pressed: save a clip, a screenshot, start or stop a recording, a bookmark), `do mic` (mute or unmute the default microphone, with a note in the notch), `do mic-state` |
+
+`showing` is the debloated promise again: while you say your own screen is
+on show, Cascade reads stats each second and tells the packages whose cards
+you watch that their widgets are on an open panel, so they read them. Say
+`showing off` when nobody can see it (Desk dashboard does when its page
+goes hidden, the phone's screen off) and it all stops.
+
+Cascade's own widgets panel cards can be watched the same way, under the
+name `cascade`: `cascade.notifications`, `cascade.phone`, `cascade.calendar`,
+`cascade.focus`, `cascade.timer`, `cascade.clocks`, `cascade.storage`,
+`cascade.recycle`, `cascade.files` and `cascade.clipboard`. They come as
+`card-of` lines like any card, made only while you're `showing` and watch
+them, and their rows' actions (`toggle`, `start:5`, `open:<id>`, `empty`…)
+go back with `press`, doing what the same click in the panel does. What's
+playing, the weather and stats come as their own lines instead.
+
+The JSON, field by field:
+
+```json
+media:   { "title": "Midnight City", "artist": "M83", "playing": true, "position": 83.2, "duration": 243.0,
+           "source": "Spotify.exe", "phone": false, "sources": 1, "art": "9f3c…" }
+stats:   { "cpu": 21.5, "ram": 46.2, "ram_used": 14.8, "ram_total": 32.0, "gpu": 12.0, "disk": 3.0,
+           "down": 1200000, "up": 80000,
+           "gpus": [{ "name": "RTX 5070 Ti", "load": 40.0, "temp": 61.0, "mem_used": 6.2, "mem_total": 16.0, "power": 180.0, "fan": 40 }] }
+weather: { "temp": 27.4, "high": 31, "low": 19, "code": 2, "describe": "Partly cloudy", "day": true, "place": "Melbourne",
+           "unit": "C", "days": [{ "weekday": 4, "high": 31, "low": 19, "code": 2 }] }
+cards-list: [{ "id": "discord.voice", "name": "Discord call", "icon": "E8BD", "description": "…", "package": "Discord" }]
+```
+
+`code` is Open-Meteo's weather code; `weekday` 0 is Monday. cascade-kit
+reads all of these (`Said::Power`, `Said::Media`, `Said::Art`, …) and has
+`kit::showing`, `kit::watch`, `kit::press`, `kit::media` and
+`kit::power_done`.
+
+### Notifications
+
+`notify <json>` puts a notification in the notch and in the widgets panel's
+Notifications list, where it stays until it's dismissed or you take it back
+with `unnotify <id>`:
+
+```json
+{ "id": "42", "app": "WhatsApp", "title": "Sam", "text": "On my way",
+  "icon": "C:\\Users\\you\\AppData\\Roaming\\Cascade\\hello\\whatsapp.png",
+  "reply": "Reply to Sam", "actions": ["Mark as read"], "silent": false, "urgent": false }
+```
+
+Only `id` and a `title` or `text` are needed. Sent again with the same `id`,
+it takes the old one's place. `icon` is the full path of a PNG on the PC.
+`reply` gives it a Reply button and is what the empty box says; `actions` are
+up to three more buttons; Dismiss is always there. `silent` lists it without
+popping up. In Quiet hours it waits, as Windows' do, unless it's `urgent`
+(which also keeps it up for 20 seconds): keep that for something the person
+is waiting for this moment, like a pairing code.
+
+What's done with it comes back as `noted <id>\t<what>`: `open` (it was
+clicked), `dismiss` (it's gone from Cascade already), `reply\t<text>` or
+`action\t<the button's text>`. After a reply or a button it stays in the list
+until you send `unnotify`. When your package stops, its notifications go.
+
+For something that just happened and needs no answer, use `popup` instead. In
+cascade-kit: `kit::notify(&Note { .. })`, `kit::unnotify(id)` and
+`Said::Noted(id, Did)` from `kit::listen()`.
 
 ### A minimal host package
 
@@ -117,7 +246,166 @@ With this `package.json`:
 Build it as a Windows-subsystem exe (`#![windows_subsystem = "windows"]`) if
 it opens windows, so no console flashes.
 
+## Widgets
+
+A host package can add cards to the widgets panel. List them in `widgets`:
+
+```json
+"widgets": [
+  { "id": "prs", "name": "Pull requests", "icon": "E943", "description": "Reviews asked of you",
+    "min": [2, 1], "max": [4, 6], "start": false }
+]
+```
+
+`min` and `max` are the smallest and biggest the card can be made (cells
+across, down; at most 4 by 9). They show up in the panel's **Add widget** and
+in the widget bank on Settings > Personalisation > Widgets (saved as `<package>.<widget>`). With `"start": true`
+the card can show in Start too, under the left column (Sticky notes' list does).
+
+A card is JSON, every field optional:
+
+```json
+{ "title": "Stripe sales", "badge": "3", "value": "A$1,240.00", "delta": "+12%", "tone": "good",
+  "sub": "8 payments today", "spark": [3, 5, 2, 8], "link": "https://dashboard.stripe.com",
+  "rows": [{ "text": "Jo Smith", "sub": "Paid · 5m", "value": "A$40.00", "tone": "good",
+             "icon": "E8C7", "url": "https://…", "action": "" }],
+  "empty": "No payments yet", "error": "", "setup": false, "updated": 1766540000 }
+```
+
+`tone` is `good`, `bad` or `warn`. A row opens its `url` (https only) or, with
+an `action`, Cascade sends you `click <widget>\t<action>`. `error` shows a
+problem, and with `setup: true` a **Set up** button that opens your options.
+Twelve rows at most.
+
+**The debloated promise:** packages that go online should only do so while
+the panel is open (`panel open`), and only for the widgets on it. Cascade's
+own packages use `packages/kit` (cascade-kit, the SDK's Rust library), which does this for you: implement
+`kit::Service` (`read` a widget's card; `tick` for one that pushes cards as
+things happen, like Discord or Sticky notes) and call `kit::run`.
+
+## Options
+
+```json
+"options": [
+  { "key": "token", "label": "Personal access token", "description": "…",
+    "kind": "secret", "link": "https://github.com/settings/tokens/new" },
+  { "key": "currency", "label": "Prices in", "kind": "choice",
+    "choices": [["aud", "AUD"], ["usd", "USD"]], "default": "aud" }
+]
+```
+
+`kind` is `text`, `secret`, `toggle` (`true`/`false`) or `choice`. Cascade
+draws the settings window from them (the **Set up** / **Settings** button on
+the Packages page, or `cascade.exe --package-setup <id>`) unless you have your
+own `settings`. Values are kept in `packages\.options\<id>.json`; secrets are
+encrypted to the Windows account (DPAPI) and only decrypted to send them to
+you. A package that's installed with a secret not set yet opens its settings
+straight away. Removing the package deletes its options, and anything it kept
+with `kit::seal` (`packages\.secrets\<id>.*`).
+
+## Cascade's own packages
+
+`packages/` in this repo is a cargo workspace of its own (`packages/Cargo.toml`):
+`kit` (cascade-kit: talking to Cascade, cards, WinHTTP, DPAPI, numbers),
+`manifest` (cascade-manifest: package.json and the checks Install makes,
+used by cascade.exe too), `sdk` (cascade-pkg, the SDK's tool) and one crate
+per package, the folder named after the package's id. CI builds each into
+`<id>.zip` (its exe and `package.json`) on the same release as `cascade.exe`,
+and `src/packages/catalog.rs` lists their manifests, so Settings > Packages
+offers them under **Get more packages** and installs them from the release
+that matches the Cascade running. To add one: make the crate, add it to the
+workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
+
+| Package | Cards | Signs in with |
+| --- | --- | --- |
+| GitHub | Pull requests, notifications | A personal access token |
+| Linear | My issues | A personal API key |
+| Stripe | Sales (with the week), balance, latest payments | A restricted key (read Charges and Balance) |
+| Shopify | Sales (with the week), latest orders | A Dev Dashboard app's client ID and secret, or an older `shpat_` token |
+| Crypto prices | Prices, one coin's week | Nothing (CoinGecko's free API) |
+| Stocks | Watchlist, one symbol's day | Nothing (Yahoo Finance's public charts) |
+| Claude Code usage | Today by model, the 5-hour window | Nothing (reads Claude Code's own logs on the PC, offline) |
+| Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
+| Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
+| Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
+| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
+| Phone alerts | The phone (battery, its notifications) | Nothing (the free KDE Connect app on an Android phone, on the same network) |
+
+Phone alerts speaks KDE Connect's own protocol (version 8), written from the
+protocol and with none of KDE Connect's code, so the phone needs only the KDE
+Connect app and the PC only the package. It finds the phone with Windows' own
+mDNS search (`_kdeconnect._udp`) and always makes the connection itself, so
+Windows' firewall has nothing to ask. Everything after the first hello is
+encrypted (TLS), and once paired the phone's certificate is pinned: another
+device can't pass itself off as it. The PC's certificate and the paired phones
+are kept with `kit::seal`, the apps' icons in
+`%APPDATA%\Cascade\phone-alerts\icons`. It uses only the notification and
+battery parts of KDE Connect and says so when connecting, so the phone doesn't
+offer it anything else. Android hides sign-in codes from apps like KDE Connect
+since version 15, so those may come without the code.
+
+Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
+and passes it to the phone with `adb reverse` (over USB or Wi-Fi); the
+phone opens it in its browser. It talks to adb's server in its own protocol
+(no adb.exe per command), turns the phone's screen on and off with `power`
+lines (`input keyevent 224` / `223`, `svc power stayon true` so it doesn't
+time out while on any charger), and its layout (tiles: clock, now playing, PC stats, CPU, GPU,
+memory, network, weather, 3D printer, button deck, Cascade's own panel cards, other packages'
+cards, each with a few settings of its own in `opts`) is changed in Settings >
+Personalisation > Widgets, on the phone by holding a tile, or at
+`http://localhost:8777/?edit`, and kept in
+`%APPDATA%\Cascade\desk-dashboard\layout.json`. The CPU's temperature
+comes from LibreHardwareMonitor's web server when that's turned on, as
+Windows gives it to no program.
+
+With **Connect over Wi-Fi** on, a phone plugged in is set up for Wi-Fi
+(`adb tcpip 5555`, its `wlan0` address kept in `wifi.json`) and connected
+to there too, so it can be unplugged; that lasts until the phone restarts.
+Without USB it pairs with Wireless debugging (Android 11 and later): the
+code typed in its settings goes to `adb pair`, the phone's address coming
+from mDNS (`adb mdns services`). With no phone, it looks every 10 seconds:
+the kept address, then mDNS (`_adb._tcp` named for its serial, or
+`_adb-tls-connect._tcp`). adb.exe runs only for these; moving between USB
+and Wi-Fi doesn't open the page again.
+
+The **3D printer** tile reads a Bambu Lab printer (a P2S, say) on the same
+network, the way Bambu Studio does in LAN mode: MQTT over TLS on port 8883,
+user `bblp` and the printer's access code, `device/<serial>/report` merged
+report by report after a `pushall`. While something prints it's a row in
+the open notch too (see "Jobs in the notch"), so one quiet connection to
+the printer stays up while it's set up. With **Prints in the notch** off
+it's connected only while a printer tile can be seen. Its camera is RTSP over TLS on port 322 (LAN Only
+Liveview on); FFmpeg turns it into pictures served at `/printer/cam`
+(`multipart/x-mixed-replace`), and runs only while a page watches it.
+
+The **button deck**'s buttons (`b1` to `b6` in its `opts`; a game's key in
+`g1` to `g6`) go back to Cascade with the `controls` event: save a clip,
+screenshot, record, bookmark, mute the mic. Play/pause, next and previous
+are media keys, and a game is one of the Steam or Epic games found on the
+PC, started by its own launcher.
+
+`layout.json` can hold named layouts besides the main tiles:
+`"layouts": [{"name": "Gaming", "tiles": [...]}]`, and `"using": "Gaming"`
+says which shows (missing, or `"main"`, is the main tiles; `main` is kept
+for those). Editing, on the phone or in Settings, changes the one showing.
+Cascade's routines switch it: `POST /do` on the dashboard's port (written
+to `%APPDATA%\Cascade\desk-dashboard\port`) with the `X-Desk-Dash: 1`
+header and `{"do": "use", "layout": "Gaming"}`. `desk-dashboard.exe
+--layout Gaming` does the same. A name it doesn't have is ignored.
+
+Discord's friends card needs the `relationships.read` scope, which Discord
+may only grant to apps it has approved; the call card works for an app's
+owner and its testers.
+
+Steam's friends card needs the friends list public (Steam answers 401
+otherwise) and shows a friend's game only when their game details are
+public. The wishlist comes from `IWishlistService/GetWishlist` and its
+prices from `IStoreBrowseService/GetItems` in the chosen store region.
+
 ## Packaging and installing
+
+`cascade-pkg pack` does all of this and checks the zip (see [sdk.md](sdk.md)).
+By hand:
 
 1. Zip `package.json` and your files, either at the top of the zip or in one
    folder inside it.
@@ -130,7 +418,22 @@ it opens windows, so no console flashes.
 
 The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked
 (the JSON reads, the id is valid, the entry is inside and there,
-`min_cascade` fits), then swapped in for the old copy, which is stopped first.
+`min_cascade` fits: `cascade_manifest::check_folder`, which `cascade-pkg
+check` and `pack` run too), then swapped in for the old copy, which is
+stopped first.
+
+## Developer mode
+
+Settings > Cascade > Packages > **Make your own** has a Developer mode
+switch; while it's on, **Load a folder…** runs a package straight from the
+folder it's made in (`cascade-pkg link` does the same). The links are kept in
+`packages\state.json` as `dev` (`{ "dir": "...", "target": "..." }`, where
+`target` is a cargo target folder outside the package's own) and only count
+while `dev_mode` is true. A loaded package stands in for an installed one
+with the same id, runs from a copy of its newest build in
+`packages\.dev\<id>\`, and is restarted when it's rebuilt (`msg::PACKAGES`
+with wParam 3: lParam is its place in `packages::all()` plus one, or 0 for
+all). Unload forgets the link; Cascade never deletes a loaded folder.
 
 ## Roles
 

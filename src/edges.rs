@@ -283,6 +283,20 @@ impl Anchor {
         }
     }
 
+    /// Which way a `w` x `h` pop-up grows when it gets `more` px taller and
+    /// wider: (up, left). Across the bar it always grows away from the bar,
+    /// even when it's so big that the far side of the screen pushes it back
+    /// (that only happens at its biggest, and must not turn it round, or the
+    /// panel's free corner jumps to the bar's side). Along the bar it grows
+    /// the way it really moves, since the screen's ends stop it there.
+    pub fn grows(&self, w: i32, h: i32, more: (i32, i32)) -> (bool, bool) {
+        let at = self.place(w, h, 0);
+        match self.edge {
+            Edge::Bottom | Edge::Top => (self.edge == Edge::Bottom, self.place(w + more.0, h, 0).x < at.x),
+            Edge::Left | Edge::Right => (self.place(w, h + more.1, 0).y < at.y, self.edge == Edge::Right),
+        }
+    }
+
     /// How far a pop-up `px` from its place is moved while it slides in or
     /// out: towards the bar.
     pub fn slide(&self, px: i32) -> (i32, i32) {
@@ -313,6 +327,20 @@ mod tests {
     use super::*;
 
     const SCREEN: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+
+    #[test]
+    fn grows_away_from_the_bar_even_when_squeezed() {
+        // A top bar; the panel almost as tall as the screen, lined up on its end.
+        let a = Anchor { edge: Edge::Top, line: 40, along: Along::End(1900), bounds: SCREEN };
+        assert_eq!(a.grows(400, 1030, (100, 100)), (false, true));
+        assert_eq!(a.grows(400, 300, (100, 100)), (false, true));
+        let b = Anchor { edge: Edge::Bottom, line: 1040, along: Along::Start(20), bounds: SCREEN };
+        assert_eq!(b.grows(400, 1030, (100, 100)), (true, false));
+        let l = Anchor { edge: Edge::Left, line: 60, along: Along::End(1060), bounds: SCREEN };
+        assert_eq!(l.grows(1900, 300, (100, 100)), (true, false));
+        let r = Anchor { edge: Edge::Right, line: 1860, along: Along::Start(0), bounds: SCREEN };
+        assert_eq!(r.grows(300, 300, (100, 100)), (false, true));
+    }
 
     #[test]
     fn above_a_bottom_bar_is_as_before() {

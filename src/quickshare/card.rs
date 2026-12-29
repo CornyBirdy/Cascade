@@ -1,6 +1,8 @@
 //! The card Quick Share shows at the bottom right: someone wants to send you
 //! something (who, what, the PIN to match with theirs, Accept or Decline),
-//! then how far it's got, then what arrived (Open, Show in folder). Drawn in
+//! then how far it's got, then what arrived (Open, Show in folder). While the
+//! files come across it's tucked away if the open notch shows how far they
+//! are (see `bgtasks`), and comes back with what arrived. Drawn in
 //! Cascade's look on a layered window of its own thread, as Snip's preview is.
 
 use std::path::PathBuf;
@@ -49,6 +51,8 @@ struct Shared {
     decision: Option<bool>,
     cancelled: bool,
     closed: bool,
+    /// Out of the way while under way: the notch says how far it is.
+    tucked: bool,
 }
 
 /// A card on screen; the connection's thread updates it.
@@ -72,6 +76,28 @@ impl Card {
     pub fn cancelled(&self) -> bool {
         let s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         s.cancelled || s.closed
+    }
+
+    pub fn cancel(&self) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).cancelled = true;
+    }
+
+    /// Out of the way while the files come across (it's back once they have).
+    pub fn tuck(&self) {
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).tucked = true;
+        self.poke();
+    }
+
+    /// How far it is, as a background job.
+    pub fn progress(&self) -> Option<crate::bgtasks::State> {
+        match &self.shared.lock().unwrap_or_else(|e| e.into_inner()).view {
+            Some(View::Progress { title, done, total }) => Some(crate::bgtasks::State {
+                title: title.clone(),
+                note: String::new(),
+                frac: Some(*done as f32 / (*total).max(1) as f32),
+            }),
+            _ => None,
+        }
     }
 
     fn poke(&self) {
@@ -103,6 +129,9 @@ struct Ui {
     shown: Instant,
     last: Instant,
     closing: Option<Instant>,
+    /// Since when it's tucked away (see `Card::tuck`), and that it's hidden.
+    tucking: Option<Instant>,
+    hidden: bool,
     /// When it last changed to Done or Failed (it goes by itself after a while).
     finished: Option<Instant>,
     inside: bool,
@@ -129,9 +158,9 @@ fn height(v: &View) -> f32 {
 fn draw(ui: &mut Ui) -> bool {
     let dt = ui.last.elapsed().as_secs_f32().min(0.05);
     ui.last = Instant::now();
-    let (view, closed) = {
+    let (view, closed, tucked) = {
         let s = ui.card.shared.lock().unwrap_or_else(|e| e.into_inner());
-        (s.view.clone(), s.closed)
+        (s.view.clone(), s.closed, s.tucked)
     };
     let Some(view) = view else { return true };
     let finished = matches!(view, View::Done { .. } | View::Failed { .. });
@@ -147,9 +176,32 @@ fn draw(ui: &mut Ui) -> bool {
     if closed && ui.closing.is_none() {
         ui.closing = Some(Instant::now());
     }
-    let out = ui.closing.map_or(0.0, |t| ease(t.elapsed().as_secs_f32() / 0.2));
+    // Tucked away while under way; back, as if new, with how it went.
+    if tucked && matches!(view, View::Progress { .. }) {
+        ui.tucking.get_or_insert_with(Instant::now);
+    } else if ui.tucking.take().is_some() && ui.hidden {
+        ui.hidden = false;
+        ui.shown = Instant::now();
+        unsafe {
+            let _ = ShowWindow(ui.s.hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(Some(ui.s.hwnd), 1, 16, None);
+        }
+    }
+    let out = ui.closing.or(ui.tucking).map_or(0.0, |t| ease(t.elapsed().as_secs_f32() / 0.2));
     if out >= 1.0 {
-        return false;
+        if ui.closing.is_some() {
+            return false;
+        }
+        if !ui.hidden {
+            ui.hidden = true;
+            ui.inside = false;
+            ui.hot = None;
+            unsafe {
+                let _ = ShowWindow(ui.s.hwnd, SW_HIDE);
+                SetTimer(Some(ui.s.hwnd), 1, 500, None);
+            }
+        }
+        return true;
     }
     for (b, a) in &mut ui.lit {
         let to = if ui.hot == Some(*b) { 1.0 } else { 0.0 };
@@ -320,7 +372,8 @@ fn press(ui: &mut Ui, b: Btn) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let k = UI.with(|u| u.borrow().as_ref().map_or(1.0, |u| u.s.k));
+    // (Hiding or showing it while drawing comes back here.)
+    let k = UI.with(|u| u.try_borrow().ok().and_then(|u| u.as_ref().map(|u| u.s.k)).unwrap_or(1.0));
     let hit = |x: f32, y: f32| {
         UI.with(|u| {
             u.borrow().as_ref().and_then(|u| {
@@ -398,9 +451,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 }
 
 /// Puts up a card showing `view`, on a thread of its own. Returns at once.
-pub fn show(view: View) -> Card {
+/// `tucked`: it starts tucked away (see `Card::tuck`).
+pub fn show(view: View, tucked: bool) -> Card {
     let card = Card {
-        shared: Arc::new(Mutex::new(Shared { view: Some(view), ..Default::default() })),
+        shared: Arc::new(Mutex::new(Shared { view: Some(view), tucked, ..Default::default() })),
         hwnd: Arc::new(Mutex::new(0)),
     };
     let c = card.clone();
@@ -428,6 +482,8 @@ pub fn show(view: View) -> Card {
                 shown: Instant::now(),
                 last: Instant::now(),
                 closing: None,
+                tucking: tucked.then(Instant::now),
+                hidden: tucked,
                 finished: None,
                 inside: false,
                 hot: None,
@@ -442,8 +498,12 @@ pub fn show(view: View) -> Card {
                 draw(u);
             }
         });
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        SetTimer(Some(hwnd), 1, 16, None);
+        if tucked {
+            SetTimer(Some(hwnd), 1, 500, None);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(Some(hwnd), 1, 16, None);
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);

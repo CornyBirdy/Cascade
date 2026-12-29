@@ -12,6 +12,9 @@
 //! on pen smoothing for the Pencil, Brush and Eraser (`penstab`), and its
 //! menu sets the style (Smooth or Rope), the strength and the rest. The
 //! settings are kept in Cascade's config (`paint_smooth*`).
+//!
+//! A picture that isn't saved is kept as a draft, and offered back by the
+//! next window (see `drafts`, `recover`), which opens blank as ever.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -24,7 +27,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::penstab::{self, Stab, Style};
+use super::recover::{Act, Recover};
 use super::{App, Ctx, Kit, Look, Mouse, FRAME};
+use crate::drafts::{self, Body, Keeper};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
 
@@ -57,6 +62,7 @@ const PALETTE: [u32; 14] = [
     0xB97A57, 0xFFAEC9, 0x99D9EA,
 ];
 
+#[derive(Clone)]
 struct Canvas {
     w: i32,
     h: i32,
@@ -357,6 +363,17 @@ impl Floating {
         })
     }
 
+    /// Puts the piece down on `c`, where and as big as it's shown.
+    fn lay_on(&self, c: &mut Canvas) {
+        let (w, h) = ((self.size.0.round() as i32).max(1), (self.size.1.round() as i32).max(1));
+        let (x, y) = (self.at.0.round() as i32, self.at.1.round() as i32);
+        if (w, h) == (self.piece.w, self.piece.h) {
+            c.blit(&self.piece, x, y);
+        } else {
+            c.blit(&self.piece.resized(w, h, true), x, y);
+        }
+    }
+
     /// Drags handle `i` (from the picture's `start` rectangle) to canvas
     /// point `at`: the corners keep its shape (Shift lets them go), the
     /// sides move one edge.
@@ -485,8 +502,8 @@ const PEN_LOOK: Duration = Duration::from_millis(1500);
 
 struct Paint {
     canvas: Canvas,
-    undo: Vec<Vec<u32>>,
-    redo: Vec<Vec<u32>>,
+    undo: Vec<Canvas>,
+    redo: Vec<Canvas>,
     tool: Tool,
     colour: u32,
     size: f32,
@@ -498,7 +515,14 @@ struct Paint {
     before: Option<Vec<u32>>,
     bmp: Option<ID2D1Bitmap>,
     path: Option<PathBuf>,
+    /// The file's `drafts::stamp` when it was opened or saved.
+    base: u64,
+    /// What to call it until it has a file: a recovered picture's old name.
+    named: Option<String>,
     dirty: bool,
+    /// The draft of what isn't saved, and the ones other windows left behind.
+    draft: Keeper,
+    rec: Recover,
     hwnd: HWND,
     /// A pasted picture waiting to be put down, and its bitmap.
     floating: Option<Floating>,
@@ -538,14 +562,15 @@ const EDGE: f32 = 8.0;
 /// Space round the canvas inside the workspace.
 const MARGIN: f32 = 24.0;
 
-/// The workspace the canvas sits in, sunk back under the ribbon: (x, y, w, h).
-fn workspace(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    (EDGE, BAR, (w - 2.0 * EDGE).max(40.0), (h - BAR - STATUS).max(40.0))
+/// The workspace the canvas sits in, sunk back under the ribbon: (x, y, w, h),
+/// with `strip` left under it for the recovery strip.
+fn workspace(w: f32, h: f32, strip: f32) -> (f32, f32, f32, f32) {
+    (EDGE, BAR, (w - 2.0 * EDGE).max(40.0), (h - BAR - STATUS - strip).max(40.0))
 }
 
 /// Where the canvas can be shown: the workspace less its margin.
-fn area(w: f32, h: f32) -> (f32, f32, f32, f32) {
-    let (x, y, ww, wh) = workspace(w, h);
+fn area(w: f32, h: f32, strip: f32) -> (f32, f32, f32, f32) {
+    let (x, y, ww, wh) = workspace(w, h, strip);
     (x + MARGIN, y + MARGIN, (ww - 2.0 * MARGIN).max(20.0), (wh - 2.0 * MARGIN).max(20.0))
 }
 const T_TOOL: u32 = 100;
@@ -741,7 +766,7 @@ impl Paint {
     }
 
     fn snapshot(&mut self) {
-        self.undo.push(self.canvas.px.clone());
+        self.undo.push(self.canvas.clone());
         if self.undo.len() > 40 {
             self.undo.remove(0);
         }
@@ -751,18 +776,87 @@ impl Paint {
 
     fn changed(&mut self) {
         self.bmp = None;
+        self.draft.touch();
+    }
+
+    /// Whether there's anything here that would be lost (a pasted picture not
+    /// put down yet counts).
+    fn unsaved(&self) -> bool {
+        self.dirty || self.floating.is_some()
+    }
+
+    /// Writes the draft if there are changes it doesn't have (or drops it, if
+    /// there's nothing left to keep).
+    fn keep_draft(&mut self) {
+        if !self.draft.behind() {
+            return;
+        }
+        if !self.unsaved() {
+            self.draft.saved();
+            return;
+        }
+        let mut c = self.canvas.clone();
+        if let Some(f) = &self.floating {
+            f.lay_on(&mut c);
+        }
+        // A picture with only a name keeps that, with no file to match (stamp 0).
+        let named = self.named.as_ref().map(PathBuf::from);
+        let base = if self.path.is_some() { self.base } else { 0 };
+        let size = format!("{} \u{d7} {} px", c.w, c.h);
+        self.draft.keep(self.path.as_ref().or(named.as_ref()), base, size, Body::Picture { px: c.px, w: c.w, h: c.h });
+    }
+
+    /// Done with what's in the window: saved, or left unsaved on purpose (its
+    /// draft stays behind).
+    fn let_go(&mut self) {
+        if self.unsaved() {
+            self.draft.let_go();
+        } else {
+            self.draft.saved();
+        }
+    }
+
+    /// Shows `c` as a picture just opened.
+    fn start_with(&mut self, c: Canvas) {
+        self.canvas = c;
+        self.undo.clear();
+        self.redo.clear();
+        self.floating = None;
+        self.float_bmp = None;
+        self.zoom = 0.0;
+        self.changed();
+    }
+
+    /// Brings a draft back: here, if this window hasn't been used, or in one
+    /// of its own.
+    fn recover(&mut self, id: &str) {
+        if self.unsaved() || self.path.is_some() || !self.undo.is_empty() {
+            crate::appwin::launch(&["--paint", "--recover", id]);
+            return;
+        }
+        let Some(m) = self.draft.adopt(id) else { return };
+        let Some((px, w, h)) = drafts::picture(drafts::PAINT, &m) else {
+            self.draft.put_back();
+            return;
+        };
+        self.start_with(Canvas { w, h, px: px.into_iter().map(|p| p | 0xFF00_0000).collect() });
+        self.path = m.target();
+        self.named = m.name();
+        self.base = m.stamp;
+        self.dirty = true;
+    }
+
+    /// The picture's name (or what it was called), if it has one.
+    fn name(&self) -> Option<String> {
+        let file = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        file.or_else(|| self.named.clone())
     }
 
     /// Puts a pasted picture down where it is.
     fn commit(&mut self) {
         if let Some(f) = self.floating.take() {
             self.snapshot();
-            let (w, h) = ((f.size.0.round() as i32).max(1), (f.size.1.round() as i32).max(1));
-            if (w, h) == (f.piece.w, f.piece.h) {
-                self.canvas.blit(&f.piece, f.at.0.round() as i32, f.at.1.round() as i32);
-            } else {
-                self.canvas.blit(&f.piece.resized(w, h, true), f.at.0.round() as i32, f.at.1.round() as i32);
-            }
+            f.lay_on(&mut self.canvas);
             self.float_bmp = None;
             self.changed();
         }
@@ -779,7 +873,7 @@ impl Paint {
             self.changed();
         }
         let (vx, vy, s) = self.view;
-        let (ax, ay, _, _) = area(self.win.0, self.win.1);
+        let (ax, ay, _, _) = area(self.win.0, self.win.1, self.rec.height());
         // The top left of the visible canvas (the canvas's own, when it all shows).
         let at = (
             ((ax - vx) / s).max(0.0).min((self.canvas.w - piece.w) as f32),
@@ -788,6 +882,7 @@ impl Paint {
         self.float_bmp = None;
         let size = (piece.w as f32, piece.h as f32);
         self.floating = Some(Floating { piece, at, size, grab: None, resize: None });
+        self.draft.touch();
     }
 
     /// The picture on the clipboard (a pasted piece waiting is put down first).
@@ -918,11 +1013,7 @@ impl Paint {
         let path = match (&self.path, ask) {
             (Some(p), false) => p.clone(),
             _ => {
-                let name = self
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .map_or("Untitled.png".into(), |n| n.to_string_lossy().into_owned());
+                let name = self.name().unwrap_or("Untitled.png".into());
                 match super::save_path(self.hwnd, &name, &[("PNG", "*.png"), ("JPEG", "*.jpg")], "png") {
                     Some(p) => p,
                     None => return false,
@@ -931,13 +1022,17 @@ impl Paint {
         };
         let ok = unsafe { crate::snip::save_image(&path, &self.canvas.px, self.canvas.w, self.canvas.h) };
         if ok {
+            self.base = drafts::stamp(&path);
             self.path = Some(path);
+            self.named = None;
             self.dirty = false;
+            self.draft.saved();
         }
         ok
     }
 
     fn open(&mut self, path: PathBuf) {
+        let base = drafts::stamp(&path);
         if let Some((px, w, h)) = crate::viewer::load_pixels(&path) {
             let mut c = Canvas::new(w as i32, h as i32);
             for (i, p) in px.as_chunks::<4>().0.iter().enumerate() {
@@ -946,20 +1041,22 @@ impl Paint {
                 let ch = |v: u8| (v as u32 + (255 - a)).min(255);
                 c.px[i] = 0xFF00_0000 | ch(p[2]) << 16 | ch(p[1]) << 8 | ch(p[0]);
             }
-            self.canvas = c;
-            self.undo.clear();
-            self.redo.clear();
+            self.let_go();
+            self.start_with(c);
+            self.base = base;
             self.path = Some(path);
+            self.named = None;
             self.dirty = false;
-            self.zoom = 0.0;
-            self.changed();
         }
     }
 
     fn keep_going(&mut self) -> bool {
-        if !self.dirty {
+        if !self.unsaved() {
             return true;
         }
+        // Safe on the disk before the question: it can wait there for hours.
+        self.keep_draft();
+        self.draft.finish();
         use windows::Win32::UI::WindowsAndMessaging::*;
         let r = unsafe {
             MessageBoxW(Some(self.hwnd), w!("Save your picture first?"), w!("Paint"), MB_YESNOCANCEL | MB_ICONQUESTION)
@@ -1088,12 +1185,12 @@ impl App for Paint {
 
         // The workspace, sunk back, and the canvas on it, fitted (or at the
         // zoom asked for), lifted off it by a soft shadow.
-        let (wx, wy, ww, wh) = workspace(w, h);
+        let (wx, wy, ww, wh) = workspace(w, h, self.rec.height());
         let well = if st.dark { Color(0.0, 0.0, 0.0, 0.22) } else { Color(0.0, 0.0, 0.0, 0.05) };
         p.rrect(wx, wy, ww, wh, st.r(wh, 10.0), well);
         let line = p.px(1.0);
         p.stroke_rrect(wx + line / 2.0, wy + line / 2.0, ww - line, wh - line, st.r(wh, 10.0), st.line(), line);
-        let (ax, ay, aw, ah) = area(w, h);
+        let (ax, ay, aw, ah) = area(w, h, self.rec.height());
         let (cw, ch) = (self.canvas.w as f32, self.canvas.h as f32);
         let fit = (aw / cw).min(ah / ch).min(1.0);
         let s = if self.zoom > 0.0 { self.zoom } else { fit };
@@ -1163,11 +1260,7 @@ impl App for Paint {
 
         // The status line: the picture, where the pointer is, its size; the zoom at the right.
         let sy = h - STATUS;
-        let name = self
-            .path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map_or("Untitled".into(), |n| n.to_string_lossy().into_owned());
+        let name = self.name().unwrap_or("Untitled".into());
         let mut parts: Vec<(u32, String)> =
             vec![(0xE8A5, format!("{}{name}", if self.dirty { "\u{2022} " } else { "" }))];
         if let Some((px, py)) = self.pointer {
@@ -1183,20 +1276,26 @@ impl App for Paint {
                 "Drag into place or by its handles (Shift: any shape), Enter puts it down, Esc drops it".into(),
             ));
         }
+        let zx = w - EDGE - 196.0;
+        let room = self.rec.draw_button(p, f, zx - 8.0, sy + 3.0, 28.0, kit);
         let mut tx = EDGE + 8.0;
         for (g, t) in &parts {
             if let (Some(font), Some(c)) = (&f.icons, char::from_u32(*g)) {
                 p.text(&c.to_string(), font, tx, sy, 16.0, STATUS, Align::Center, st.ink(0.55));
             }
             tx += 22.0;
-            p.text(t, &f.small, tx, sy, (w - tx - 220.0).max(40.0), STATUS, Align::Left, st.ink(0.65));
+            p.text(t, &f.small, tx, sy, (room - tx - 8.0).max(40.0), STATUS, Align::Left, st.ink(0.65));
             tx += p.measure(t, &f.small) + 20.0;
         }
-        let zx = w - EDGE - 196.0;
         kit.button(p, f, zx, sy + 3.0, 30.0, 28.0, "", Some(0xE71F), Look::Plain, T_ZOOM_OUT);
         p.text(&format!("{:.0}%", s * 100.0), &f.small, zx + 30.0, sy, 56.0, STATUS, Align::Center, st.ink(0.8));
         kit.button(p, f, zx + 86.0, sy + 3.0, 30.0, 28.0, "", Some(0xE8A3), Look::Plain, T_ZOOM_IN);
         kit.button(p, f, zx + 120.0, sy + 3.0, 76.0, 28.0, "Fit", Some(0xE9A6), Look::Plain, T_FIT);
+        self.rec.draw_strip(p, f, wx, ww, sy, kit);
+        if self.rec.listing() {
+            p.rrect(wx, wy, ww, wh, st.r(wh, 10.0), st.window.alpha(1.0));
+            self.rec.draw_list(p, f, wx, wy, ww, wh, kit);
+        }
         if self.pen_menu && self.pen_group() {
             self.draw_pen_menu(p, f, w, kit);
         } else {
@@ -1228,6 +1327,15 @@ impl App for Paint {
             ctx.redraw();
             return;
         }
+        if Recover::owns(id) {
+            if let Act::Take(m) = self.rec.press(id) {
+                self.recover(&m.id);
+            }
+            ctx.redraw();
+            return;
+        }
+        // Anything on the ribbon goes back to the picture first.
+        self.rec.close();
         if (T_PEN..=T_PEN_MOUSE).contains(&id) {
             self.pen_press(id);
             ctx.redraw();
@@ -1249,15 +1357,15 @@ impl App for Paint {
             T_UNDO if self.floating.is_some() => {
                 self.floating = None;
                 self.float_bmp = None;
+                self.draft.touch();
             }
             T_IMAGE => self.image_menu(),
             T_NEW if self.keep_going() => {
-                self.canvas = Canvas::new(1280, 720);
-                self.undo.clear();
-                self.redo.clear();
+                self.let_go();
+                self.start_with(Canvas::new(1280, 720));
                 self.path = None;
+                self.named = None;
                 self.dirty = false;
-                self.changed();
             }
             T_OPEN if self.keep_going() => {
                 if let Some(p) = super::pick_file(
@@ -1274,14 +1382,16 @@ impl App for Paint {
                 self.save(true);
             }
             T_UNDO => {
-                if let Some(px) = self.undo.pop() {
-                    self.redo.push(std::mem::replace(&mut self.canvas.px, px));
+                if let Some(c) = self.undo.pop() {
+                    self.redo.push(std::mem::replace(&mut self.canvas, c));
+                    self.dirty = true;
                     self.changed();
                 }
             }
             T_REDO => {
-                if let Some(px) = self.redo.pop() {
-                    self.undo.push(std::mem::replace(&mut self.canvas.px, px));
+                if let Some(c) = self.redo.pop() {
+                    self.undo.push(std::mem::replace(&mut self.canvas, c));
+                    self.dirty = true;
                     self.changed();
                 }
             }
@@ -1304,11 +1414,15 @@ impl App for Paint {
     }
 
     fn mouse(&mut self, ev: Mouse, x: f32, y: f32, _: &Ctx) -> bool {
+        // The list of unsaved pictures covers the canvas.
+        if self.rec.listing() {
+            return false;
+        }
         let at = self.to_canvas(x, y);
         // Where the pointer is on the canvas, for the status line and the
         // pen's outline: a redraw only when it moves a whole canvas pixel (or
         // leaves the canvas).
-        let (wx, wy, ww, wh) = workspace(self.win.0, self.win.1);
+        let (wx, wy, ww, wh) = workspace(self.win.0, self.win.1, self.rec.height());
         let over = x >= wx
             && y >= wy
             && x < wx + ww
@@ -1403,6 +1517,7 @@ impl App for Paint {
                 Mouse::Up if fl.grab.is_some() || fl.resize.is_some() => {
                     fl.grab = None;
                     fl.resize = None;
+                    self.draft.touch();
                     return true;
                 }
                 _ => {}
@@ -1490,6 +1605,9 @@ impl App for Paint {
     }
 
     fn wheel(&mut self, delta: i32, _: &Ctx) -> bool {
+        if self.rec.listing() {
+            return self.rec.wheel(delta);
+        }
         if unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 {
             return false;
         }
@@ -1499,6 +1617,14 @@ impl App for Paint {
     }
 
     fn key(&mut self, vk: u16, ctx: &Ctx) -> bool {
+        // The list of unsaved pictures: Esc leaves it, and nothing reaches
+        // the picture behind it.
+        if self.rec.listing() {
+            if vk == VK_ESCAPE.0 {
+                self.rec.close();
+            }
+            return true;
+        }
         // The Resize canvas box takes the keys while it's open.
         if let Some(d) = &mut self.dialog {
             match vk {
@@ -1521,6 +1647,7 @@ impl App for Paint {
                 v if v == VK_ESCAPE.0 || v == 0x2E => {
                     self.floating = None;
                     self.float_bmp = None;
+                    self.draft.touch();
                     return true;
                 }
                 _ => {}
@@ -1579,7 +1706,16 @@ impl App for Paint {
     }
 
     fn closing(&mut self, _: &Ctx) -> bool {
-        self.keep_going()
+        let go = self.keep_going();
+        if go {
+            self.let_go();
+        }
+        go
+    }
+
+    fn ending(&mut self) {
+        self.keep_draft();
+        self.draft.finish();
     }
 
     /// Every frame while a smoothed line is still easing after the pen;
@@ -1602,6 +1738,10 @@ impl App for Paint {
                 self.stroke_to(to);
                 redraw = true;
             }
+        }
+        // Not in the middle of a stroke: copying the picture could be felt.
+        if self.drag.is_none() && self.draft.due() {
+            self.keep_draft();
         }
         if self.pen_looked.elapsed() >= PEN_LOOK {
             self.pen_looked = Instant::now();
@@ -1692,8 +1832,8 @@ fn pick(owner: HWND, c: u32) -> Option<u32> {
     unsafe { ChooseColorW(&mut cc).as_bool() }.then(|| bgr(cc.rgbResult.0))
 }
 
-/// `cascade.exe --paint [picture]`.
-pub fn run(file: Option<String>) {
+/// `cascade.exe --paint [picture]`, or `--paint --recover <draft>`.
+pub fn run(file: Option<String>, recover: Option<String>) {
     super::run(w!("CascadePaint"), "Paint", "Cascade.Paint", 1280, 820, |ctx| {
         let mut p = Paint {
             canvas: Canvas::new(1280, 720),
@@ -1709,7 +1849,11 @@ pub fn run(file: Option<String>) {
             before: None,
             bmp: None,
             path: None,
+            base: 0,
+            named: None,
             dirty: false,
+            draft: Keeper::new(drafts::PAINT),
+            rec: Recover::new(drafts::PAINT, "picture", "pictures"),
             hwnd: ctx.hwnd,
             floating: None,
             float_bmp: None,
@@ -1731,6 +1875,33 @@ pub fn run(file: Option<String>) {
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             p.open(PathBuf::from(f));
         }
+        if let Some(id) = recover {
+            p.recover(&id);
+            // That one's in hand now: the strip is for any others.
+            p.rec = Recover::new(drafts::PAINT, "picture", "pictures");
+        }
         Box::new(p)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pasted_picture_is_laid_where_and_as_big_as_its_shown() {
+        let mut piece = Canvas::new(2, 2);
+        piece.px.fill(0xFF00_00FF);
+        let mut f = Floating { piece, at: (3.0, 1.0), size: (2.0, 2.0), grab: None, resize: None };
+        let blue = |c: &Canvas| c.px.iter().filter(|p| **p == 0xFF00_00FF).count();
+        let mut c = Canvas::new(8, 4);
+        f.lay_on(&mut c);
+        assert_eq!((blue(&c), c.get(3, 1), c.get(2, 1)), (4, Some(0xFF00_00FF), Some(0xFFFF_FFFF)));
+        // Stretched, and partly off the edge.
+        f.size = (4.0, 4.0);
+        f.at = (6.0, 0.0);
+        let mut c = Canvas::new(8, 4);
+        f.lay_on(&mut c);
+        assert_eq!(blue(&c), 8);
+    }
 }

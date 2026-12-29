@@ -1,0 +1,14 @@
+{
+  "id": "__ID__",
+  "name": "__NAME__",
+  "version": "0.1.0",
+  "publisher": "__PUBLISHER__",
+  "description": "Runs in the background while Cascade does.",
+  "icon": "E9F5",
+  "entry": "__ID__.exe",
+  "host": { "args": [], "events": ["foreground"] },
+  "options": [
+    { "key": "watch", "label": "Program to watch", "description": "Its exe name, such as notepad.exe.", "kind": "text", "default": "notepad.exe" }
+  ],
+  "source": { "github": "__REPO__", "asset": "__ID__.zip" }
+}

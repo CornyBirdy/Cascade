@@ -59,14 +59,21 @@ pub(super) fn clip_path(shared: &Shared, label: &str) -> PathBuf {
     path
 }
 
-/// The packets from the last keyframe at or before `seconds` ago, to the newest.
+/// The packets from the keyframe nearest `seconds` before the newest one
+/// ends, to the newest. A clip has to start on a keyframe (one a second), so
+/// taking the one at or before that point made clips up to a second longer
+/// than asked (a 30 s clip often said 0:31); the nearest one keeps it within
+/// half a second either way.
 pub fn pick(packets: &[Packet], seconds: i64) -> &[Packet] {
     let Some(last) = packets.last() else { return packets };
-    let want = last.time - seconds * SECOND;
+    let want = last.time + last.dur - seconds * SECOND;
     let start = packets
         .iter()
-        .rposition(|p| p.key && p.time <= want)
-        .or_else(|| packets.iter().position(|p| p.key))
+        .enumerate()
+        .filter(|(_, p)| p.key)
+        // The earlier of two as near (ties keep the longer clip).
+        .min_by_key(|(i, p)| ((p.time - want).abs(), *i))
+        .map(|(i, _)| i)
         .unwrap_or(packets.len());
     &packets[start..]
 }
@@ -235,6 +242,7 @@ pub(super) fn side_file(shared: &Shared, path: &std::path::Path, kind: &str, cod
         codec: codec.to_string(),
         audio_tracks: tracks.to_vec(),
         bookmarks: marks,
+        ..Default::default()
     };
     side.save(path);
 }
@@ -251,12 +259,25 @@ mod tests {
     #[test]
     fn starts_on_a_keyframe() {
         let ps: Vec<Packet> = (0..600).map(|i| pk(i * SECOND / 60, i % 60 == 0)).collect();
-        // The last 3 s of 10 s: from the keyframe at 6 s (7 s ago would be too much).
+        // The last 3 s of 10 s: from the keyframe at 7 s, so it's 3 s long.
         let p = pick(&ps, 3);
         assert!(p[0].key);
-        assert_eq!(p[0].time, 6 * SECOND);
+        assert_eq!(p[0].time, 7 * SECOND);
         // More than the ring holds: all of it.
         assert_eq!(pick(&ps, 60)[0].time, 0);
+    }
+
+    #[test]
+    fn never_more_than_half_a_second_off() {
+        // 40 s, keyframes a second apart, the newest frame anywhere between them.
+        for extra in 0..60 {
+            let ps: Vec<Packet> = (0..2400 + extra).map(|i| pk(i * SECOND / 60, i % 60 == 0)).collect();
+            let p = pick(&ps, 30);
+            let last = p.last().unwrap();
+            let len = last.time + last.dur - p[0].time;
+            assert!(p[0].key);
+            assert!((len - 30 * SECOND).abs() <= SECOND / 2, "{extra} frames over: {len}");
+        }
     }
 
     #[test]

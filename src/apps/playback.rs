@@ -14,13 +14,16 @@
 //! app hands it to `Video::event`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::{implement, Interface, BSTR, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantToGUID, PROPVARIANT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -29,16 +32,38 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The Media Engine's news, posted to the app's window.
 pub const ENGINE_EVENT: u32 = WM_APP + 40;
 
-/// The window the Media Engine draws into now (0: none). Its window
-/// procedure mustn't paint over it.
-static ENGINE_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// From its first picture on, how long the one before stays over it: until
+/// it's surely on the screen.
+const SETTLE: Duration = Duration::from_millis(40);
+/// Its metadata in but no word of a picture, how long before it's taken to be showing.
+const NO_WORD: Duration = Duration::from_millis(700);
+/// How long a file may take to open before nothing waits for it any more.
+const SLOW: Duration = Duration::from_millis(1500);
+
 /// Each player made gets a number, so news from one already let go is ignored.
 static MADE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the Media Engine draws in `hwnd` (its window procedure should
 /// only validate WM_PAINT, never fill it).
+///
+/// Not while a file opens: its window has nothing in it yet but what was on
+/// the screen there before, so it's painted black until then.
 pub fn engine_draws(hwnd: HWND) -> bool {
-    ENGINE_WINDOW.load(Ordering::Acquire) == hwnd.0 as isize
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 }
+}
+
+/// The Media Engine draws in `window` from now on, or has stopped (see `engine_draws`).
+fn set_engine_draws(window: HWND, on: bool) {
+    unsafe {
+        SetWindowLongPtrW(window, GWLP_USERDATA, on as isize);
+    }
+}
+
+/// Paints `window` now, rather than when its turn comes.
+pub fn paint_now(window: HWND) {
+    unsafe {
+        let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
 }
 
 #[implement(IMFMediaEngineNotify)]
@@ -54,6 +79,8 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
             MF_MEDIA_ENGINE_EVENT_ERROR,
             MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,
+            MF_MEDIA_ENGINE_EVENT_SEEKED,
         ];
         if worth.iter().any(|e| e.0 as u32 == event) {
             unsafe {
@@ -117,6 +144,14 @@ pub struct Video {
     rate: f32,
     volume: f32,
     muted: bool,
+    opened: Instant,
+    /// When its metadata came.
+    known: Option<Instant>,
+    /// It has a picture, and it's still on its way to where it starts.
+    frame: bool,
+    seeking: bool,
+    /// When the picture it starts on was ready.
+    pictured: Option<Instant>,
 }
 
 impl Video {
@@ -128,7 +163,7 @@ impl Video {
         unsafe {
             match engine(owner, window, id, path) {
                 Ok((me, gpu)) => {
-                    ENGINE_WINDOW.store(window.0 as isize, Ordering::Release);
+                    set_engine_draws(window, false);
                     let gpu_note = if gpu.is_some() { "graphics card" } else { "processor" };
                     crate::config::log(&format!(
                         "clips: opening {file} with the Media Engine (decoding on the {gpu_note})"
@@ -144,6 +179,11 @@ impl Video {
                         rate: 1.0,
                         volume: 1.0,
                         muted: false,
+                        opened: Instant::now(),
+                        known: None,
+                        frame: false,
+                        seeking: false,
+                        pictured: None,
                     })
                 }
                 Err(e) => {
@@ -158,9 +198,7 @@ impl Video {
     pub fn open_old(window: HWND, path: &Path, at: f64, listen: usize) -> Result<Video, String> {
         let id = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        if engine_draws(window) {
-            ENGINE_WINDOW.store(0, Ordering::Release);
-        }
+        set_engine_draws(window, false);
         unsafe {
             let news: IMFPMediaPlayerCallback = PlayerNews.into();
             let mut mf: Option<IMFPMediaPlayer> = None;
@@ -194,6 +232,11 @@ impl Video {
                 rate: 1.0,
                 volume: 1.0,
                 muted: false,
+                opened: Instant::now(),
+                known: None,
+                frame: false,
+                seeking: false,
+                pictured: None,
             })
         }
     }
@@ -211,8 +254,10 @@ impl Video {
                 *ready = true;
                 let note = engine_sound(&me, self.listen);
                 crate::config::log(&format!("clips: playing {} with the Media Engine: {note}", self.file));
+                self.known = Some(Instant::now());
+                set_engine_draws(self.window, true);
                 if self.at > 0.0 {
-                    let _ = me.SetCurrentTime(self.at);
+                    self.seeking = me.SetCurrentTime(self.at).is_ok();
                 }
                 self.at = 0.0;
                 if self.rate != 1.0 {
@@ -226,6 +271,12 @@ impl Video {
                 }
             } else if event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE {
                 self.fit();
+            } else if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY || event == MF_MEDIA_ENGINE_EVENT_SEEKED {
+                self.frame |= event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY;
+                self.seeking &= event != MF_MEDIA_ENGINE_EVENT_SEEKED;
+                if self.frame && !self.seeking && self.pictured.is_none() {
+                    self.pictured = Some(Instant::now());
+                }
             } else if event == MF_MEDIA_ENGINE_EVENT_ERROR {
                 let (code, ext) = match me.GetError() {
                     Ok(e) => {
@@ -241,6 +292,22 @@ impl Video {
             }
         }
         Said::Nothing
+    }
+
+    /// Whether its picture is on the screen (it opens in the background).
+    pub fn shown(&self) -> bool {
+        match &self.kind {
+            Kind::Engine { .. } => {
+                self.pictured.is_some_and(|t| t.elapsed() >= SETTLE) || self.known.is_some_and(|t| t.elapsed() >= NO_WORD)
+            }
+            Kind::Old(_) => true,
+        }
+    }
+
+    /// Still opening, and worth waiting for: what's asked of it next can
+    /// wait, and the picture before it stays up.
+    pub fn waiting(&self) -> bool {
+        !self.shown() && self.opened.elapsed() < SLOW
     }
 
     /// Where the player's at (seconds), if it knows.
@@ -431,9 +498,9 @@ impl Drop for Video {
             match &self.kind {
                 Kind::Engine { me, .. } => {
                     let _ = me.Shutdown();
-                    if engine_draws(self.window) {
-                        ENGINE_WINDOW.store(0, Ordering::Release);
-                    }
+                    // Its picture goes with it: black, not what was there before it.
+                    set_engine_draws(self.window, false);
+                    paint_now(self.window);
                 }
                 Kind::Old(mf) => {
                     let _ = mf.Shutdown();
@@ -480,7 +547,32 @@ unsafe fn engine(
 }
 
 /// A Direct3D 11 device for decoding, shared with the Media Engine.
+///
+/// One for every player: making one takes longer than opening a file does.
 unsafe fn gpu() -> windows::core::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
+    static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+    let mut made = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    // (Lost with its driver restarted or updated: a new one.)
+    if let Some(g) = made.as_ref().filter(|g| g.0.GetDeviceRemovedReason().is_ok()) {
+        return Ok((g.0.clone(), g.1.clone()));
+    }
+    let (device, manager) = new_gpu()?;
+    *made = Some(Gpu(device.clone(), manager.clone()));
+    Ok((device, manager))
+}
+
+/// The graphics card's device and Media Foundation's manager of it.
+struct Gpu(ID3D11Device, IMFDXGIDeviceManager);
+// Both are made to be used from any thread (the manager is how Media
+// Foundation's own threads share the device).
+unsafe impl Send for Gpu {}
+
+/// Gets the graphics card ready for the first player (call it on a thread).
+pub fn warm() {
+    let _ = unsafe { gpu() };
+}
+
+unsafe fn new_gpu() -> windows::core::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
     let mut device = None;
     D3D11CreateDevice(
         None,
@@ -528,10 +620,11 @@ fn is_sound(v: windows::core::Result<PROPVARIANT>) -> Option<bool> {
 }
 
 /// Which streams are sound (picture first, then sound, when not told) and
-/// which of them to hear: track `listen`, or the first.
+/// which of them to hear: track `listen`, or the first. In the file's own
+/// order, which isn't always how Windows lists them (see `sound_order`).
 fn pick(n: u32, sound: impl Fn(u32) -> Option<bool>, listen: usize) -> (Vec<u32>, bool, usize) {
     let told: Vec<Option<bool>> = (0..n).map(&sound).collect();
-    let mut audio: Vec<u32> = (0..n).filter(|&i| told[i as usize] == Some(true)).collect();
+    let mut audio = crate::clips::sound_order(&told);
     let known = told.iter().any(|t| t.is_some());
     if !known && n > 1 {
         audio = (1..n).collect();
@@ -581,7 +674,99 @@ unsafe fn old_sound(item: &IMFPMediaItem, listen: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::*;
+
+    /// The Media Engine hears the track asked for, whichever way it lists them.
+    #[test]
+    fn the_engine_hears_the_track_asked_for() {
+        unsafe {
+            let file = crate::clips::tests::tracks_file("engine", 4);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let (me, _gpu) = engine(HWND::default(), window, 0, &file).unwrap();
+            let started = std::time::Instant::now();
+            while me.GetReadyState() < 1 && started.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let n = me.GetNumberOfStreams().unwrap_or(0);
+            let (audio, known, _) = pick(n, |i| is_sound(me.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)), 0);
+            let number = |i: u32, key| {
+                me.GetStreamAttribute(i, key).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(0)
+            };
+            let forms: Vec<(u32, u32)> = audio
+                .iter()
+                .map(|&i| (number(i, &MF_MT_AUDIO_SAMPLES_PER_SECOND), number(i, &MF_MT_AUDIO_NUM_CHANNELS)))
+                .collect();
+            let state = me.GetReadyState();
+            let _ = me.Shutdown();
+            let _ = DestroyWindow(window);
+            let _ = std::fs::remove_file(&file);
+            let want: Vec<(u32, u32)> = (0..4).map(crate::clips::tests::track_form).collect();
+            assert_eq!(forms, want, "state {state}, {n} streams, sound at {audio:?} (known: {known})");
+        }
+    }
+
+    /// Opened paused part-way in (as dragging along the timeline does), it
+    /// says when its picture is there: the one before stays up until then.
+    #[test]
+    fn says_when_its_picture_is_there() {
+        unsafe {
+            let file = crate::clips::tests::tracks_file("shown", 2);
+            let make = |parent: Option<HWND>, style| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    style,
+                    0,
+                    0,
+                    320,
+                    240,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let owner = make(None, WS_POPUP | WS_VISIBLE);
+            let window = make(Some(owner), WS_CHILD | WS_VISIBLE);
+            let mut v = Video::open(owner, window, &file, 1.5, 0).unwrap();
+            v.pause();
+            assert!(!v.shown() && !engine_draws(window));
+            let mut events = Vec::new();
+            while v.pictured.is_none() && v.opened.elapsed().as_secs() < 20 {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    if m.message == ENGINE_EVENT {
+                        events.push((m.wParam.0, v.opened.elapsed().as_millis()));
+                        let _ = v.event(m.wParam.0, m.lParam.0);
+                    }
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (pictured, draws) = (v.pictured.is_some(), engine_draws(window));
+            drop(v);
+            let after = engine_draws(window);
+            let _ = DestroyWindow(owner);
+            let _ = std::fs::remove_file(&file);
+            assert!(pictured && draws && !after, "events {events:?}, drawing {draws}, after {after}");
+        }
+    }
 
     #[test]
     fn picks_the_track_asked_for() {
@@ -589,6 +774,8 @@ mod tests {
         let told = |i: u32| Some(i > 0);
         assert_eq!(pick(4, told, 0), (vec![1, 2, 3], true, 0));
         assert_eq!(pick(4, told, 2), (vec![1, 2, 3], true, 2));
+        // The same, listed last first.
+        assert_eq!(pick(4, |i| Some(i < 3), 0), (vec![2, 1, 0], true, 0));
         // A track that isn't there: the first (the Mix).
         assert_eq!(pick(4, told, 7), (vec![1, 2, 3], true, 0));
         // Not told: the picture first, then the sound.

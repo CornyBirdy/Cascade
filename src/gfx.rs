@@ -634,7 +634,7 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
 }
 
-fn pt(x: f32, y: f32) -> windows_numerics::Vector2 {
+pub fn pt(x: f32, y: f32) -> windows_numerics::Vector2 {
     windows_numerics::Vector2 { X: x, Y: y }
 }
 
@@ -1010,6 +1010,25 @@ impl Painter<'_> {
             self.rt.PushAxisAlignedClip(&rect(x, y, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
             self.rt.Clear(Some(&Color(0.0, 0.0, 0.0, 0.004).d2d()));
             self.rt.PopAxisAlignedClip();
+        }
+    }
+
+    /// A slider's track with a level meter in it (as Discord's input
+    /// sensitivity slider), centred on `cy`: `fill` up to the handle's place
+    /// (`split`), grey past it, and the sound heard now (`level`) as a darker
+    /// shade running along both. All 0 to 1.
+    pub fn level_track(&self, x: f32, cy: f32, w: f32, split: f32, level: f32, fill: Color, alpha: f32) {
+        const H: f32 = 6.0;
+        let (y, r) = (cy - H / 2.0, H / 2.0);
+        // Light enough for the shade to show on it.
+        self.rrect(x, y, w, H, r, Color::white(0.30 * alpha));
+        let filled = w * split.clamp(0.0, 1.0);
+        if filled > 0.5 {
+            self.rrect(x, y, filled, H, r, fill.alpha(alpha));
+        }
+        let heard = w * level.clamp(0.0, 1.0);
+        if heard > 0.5 {
+            self.rrect(x, y, heard, H, r, Color(0.0, 0.0, 0.0, 0.30 * alpha));
         }
     }
 

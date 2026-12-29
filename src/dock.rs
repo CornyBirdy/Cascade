@@ -61,7 +61,7 @@ const BATTERY_PCT_W: f32 = 32.0;
 /// Space between floating islands.
 const ISLAND_GAP: f32 = 8.0;
 const CHIP_STAT_W: f32 = 48.0;
-/// Each NVIDIA card's column on the GPU widget (its load and temperature),
+/// Each graphics card's column on the GPU widget (its load and temperature),
 /// and with the card's name over it (`gpu_label = name`).
 const CHIP_GPU_W: f32 = 66.0;
 const CHIP_GPU_NAMED_W: f32 = 92.0;
@@ -290,7 +290,7 @@ fn parse_chips(list: &str) -> Vec<Chip> {
 /// What the taskbar widgets show.
 pub struct WidgetData<'a> {
     pub stats: &'a Stats,
-    /// Each NVIDIA card's own readings (the GPU widget shows one column each).
+    /// Each graphics card's own readings (the GPU widget shows one column each).
     pub gpus: &'a [Gpu],
     /// The first shown card's place among all of them (0 unless `gpu_cards`
     /// picks a later one), so "GPU 2" stays GPU 2 shown alone.
@@ -554,7 +554,7 @@ unsafe extern "system" fn collect_windows(h: HWND, out: LPARAM) -> BOOL {
 }
 
 /// The reasons DWM has hidden window `h` (0 if it hasn't).
-fn cloaked_by(h: HWND) -> u32 {
+pub(crate) fn cloaked_by(h: HWND) -> u32 {
     let mut cloaked = 0u32;
     let ok = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() };
     if ok {
@@ -596,9 +596,9 @@ fn app_window(h: HWND, own_pid: u32, any_desktop: bool) -> bool {
         let mut pid = 0u32;
         GetWindowThreadProcessId(h, Some(&mut pid));
         // Cascade's own settings and snip editor windows are normal app
-        // windows, and so is the progress of a copy started on the desktop
+        // windows, and so is the progress of a copy or zip started on the desktop
         // (it's Files', see `own_app_of`).
-        if pid == own_pid && !matches!(class.as_str(), "CascadeSettings" | "CascadeSnipEditor" | PROGRESS_CLASS) {
+        if pid == own_pid && !matches!(class.as_str(), "CascadeSettings" | "CascadeSnipEditor") && !is_progress(h) {
             return false;
         }
         !matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
@@ -620,7 +620,7 @@ pub fn process_path(pid: u32) -> Option<String> {
 /// The process behind window `h`. A Store app's frame belongs to
 /// ApplicationFrameHost, which hosts every Store app's frame, so that one
 /// answers with the app inside it instead.
-fn app_pid(h: HWND) -> Option<u32> {
+pub(crate) fn app_pid(h: HWND) -> Option<u32> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     if pid == 0 {
@@ -804,6 +804,11 @@ fn window_class(h: HWND) -> String {
     String::from_utf16_lossy(&class[..n])
 }
 
+/// A progress box for files: Windows' copy one, or Cascade's zip one.
+fn is_progress(h: HWND) -> bool {
+    window_class(h) == PROGRESS_CLASS || !unsafe { GetPropW(h, crate::archive::PROGRESS_PROP) }.is_invalid()
+}
+
 /// One of Cascade's own apps (Files, Photos...) as its own app, not "Cascade".
 fn own_app_of(h: HWND, path: &str) -> Option<String> {
     let own = std::env::current_exe().ok()?;
@@ -813,9 +818,9 @@ fn own_app_of(h: HWND, path: &str) -> Option<String> {
     if let Some(aumid) = app_user_model_id(h).filter(|a| crate::appwin::own_app(a).is_some()) {
         return Some(crate::appwin::own_app_id(&aumid));
     }
-    // A copy, move or delete's progress is Files', wherever in Cascade it was
+    // A copy, move, delete or zip's progress is Files', wherever in Cascade it was
     // started (Files, the desktop), as Explorer's is File Explorer's.
-    (window_class(h) == PROGRESS_CLASS).then(|| crate::appwin::own_app_id("Cascade.Files"))
+    is_progress(h).then(|| crate::appwin::own_app_id("Cascade.Files"))
 }
 
 pub(crate) fn app_user_model_id(h: HWND) -> Option<String> {
@@ -940,7 +945,7 @@ pub fn start_logo(p: &Painter, cx: f32, cy: f32, size: f32, alpha: f32) {
 
 /// How wide a widget is, or None if it has nothing to show right now. The
 /// music and weather widgets fit what they show (`music` and `weather`), and
-/// the GPU widget has a column for each of the `gpus` NVIDIA cards.
+/// the GPU widget has a column for each of the `gpus` graphics cards.
 /// `gpu_col` is one card's column.
 /// The language button's width.
 const CHIP_LANG_W: f32 = 44.0;
@@ -1337,7 +1342,7 @@ impl Dock {
     /// Applies config and screen geometry, and reserves screen space when the
     /// taskbar is always shown. Visibility is separate (`set_visible`) so a
     /// fullscreen game never changes the work area of other windows.
-    /// One NVIDIA card's column on the GPU widget.
+    /// One graphics card's column on the GPU widget.
     fn gpu_col(&self) -> f32 {
         if self.gpu_names {
             CHIP_GPU_NAMED_W
@@ -3070,7 +3075,7 @@ impl Dock {
                     }
                     Chip::Cpu => two("CPU", &format!("{:.0}%", st.cpu), grey, white, &f.label),
                     Chip::Ram => two("RAM", &format!("{:.0}%", st.ram), grey, white, &f.label),
-                    // One column per NVIDIA card: its figure (load, memory or
+                    // One column per graphics card: its figure (load, memory or
                     // power), under its number (or name) and temperature.
                     Chip::Gpu if !wd.gpus.is_empty() => {
                         let n = wd.gpus.len();
@@ -3312,7 +3317,7 @@ impl Dock {
             }
             Chip::Cpu => two("CPU", &format!("{:.0}%", st.cpu), grey, white, s.x),
             Chip::Ram => two("RAM", &format!("{:.0}%", st.ram), grey, white, s.x),
-            // One block per NVIDIA card, stacked: its number over its figure.
+            // One block per graphics card, stacked: its number over its figure.
             Chip::Gpu if !wd.gpus.is_empty() => {
                 let n = wd.gpus.len();
                 for (i, g) in wd.gpus.iter().enumerate() {

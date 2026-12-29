@@ -25,6 +25,38 @@ pub fn parse(text: &str) -> Option<(u32, u32)> {
     (mods != 0 || !plain).then_some((mods, key))
 }
 
+/// F12 on its own or with Shift: Windows keeps those two for debuggers and
+/// won't register them for any app, so Cascade's keyboard hook takes them.
+/// Some(whether Shift is in it) for one of them.
+pub fn reserved_f12(mods: u32, vk: u32) -> Option<bool> {
+    (vk == 0x7B && mods & !SHIFT == 0).then_some(mods & SHIFT != 0)
+}
+
+/// Windows only matches a shortcut when exactly its own modifiers are held, so
+/// in a game F8 does nothing while Shift is held to sprint. These are the
+/// combinations to take as well so that it does: for each of `taken`, its key
+/// with more of Ctrl, Alt and Shift held, as (index in `taken`, modifiers, key).
+/// One that is another of `taken`, or closer to it, is that one's; and Alt+F4
+/// and Alt+Space stay the game's.
+pub fn with_held(taken: &[(u32, u32)]) -> Vec<(usize, u32, u32)> {
+    let mut list = Vec::new();
+    for (i, &(mods, vk)) in taken.iter().enumerate() {
+        for held in 1..=(ALT | CTRL | SHIFT) {
+            if held & mods != mods || held == mods || (held & ALT != 0 && matches!(vk, 0x73 | 0x20)) {
+                continue;
+            }
+            let better = |(j, &(m, k)): (usize, &(u32, u32))| {
+                let more = m.count_ones().cmp(&mods.count_ones());
+                k == vk && held & m == m && (more.is_gt() || (more.is_eq() && j < i))
+            };
+            if !taken.iter().enumerate().any(better) {
+                list.push((i, held, vk));
+            }
+        }
+    }
+    list
+}
+
 /// Named keys: (the name shown, virtual key, other spellings read).
 const NAMED: &[(&str, u32, &[&str])] = &[
     ("Home", 0x24, &[]),
@@ -101,6 +133,42 @@ mod tests {
         assert_eq!(parse("S"), None);
         assert_eq!(parse("Alt+Nope"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn knows_the_f12s_windows_keeps() {
+        let f12 = |t: &str| parse(t).and_then(|(m, k)| reserved_f12(m, k));
+        assert_eq!(f12("F12"), Some(false));
+        assert_eq!(f12("Shift+F12"), Some(true));
+        assert_eq!(f12("Ctrl+F12"), None);
+        assert_eq!(f12("Alt+F12"), None);
+        assert_eq!(f12("F11"), None);
+    }
+
+    #[test]
+    fn works_with_other_modifiers_held() {
+        let of = |t: &[&str]| {
+            let taken: Vec<_> = t.iter().map(|t| parse(t).unwrap()).collect();
+            with_held(&taken).into_iter().map(|(i, m, k)| (t[i].to_string(), text(m, k).unwrap())).collect::<Vec<_>>()
+        };
+        let all = of(&["F8"]);
+        assert_eq!(all.len(), 7);
+        for t in ["Shift+F8", "Ctrl+F8", "Alt+F8", "Ctrl+Alt+Shift+F8"] {
+            assert!(all.contains(&("F8".into(), t.into())), "{t}");
+        }
+        // Each combination is one shortcut's: its own, or the one nearest to it.
+        let two = of(&["F12", "Ctrl+F12"]);
+        assert!(two.contains(&("F12".into(), "Shift+F12".into())));
+        assert!(two.contains(&("Ctrl+F12".into(), "Ctrl+Shift+F12".into())));
+        assert!(!two.iter().any(|(_, t)| t == "Ctrl+F12"));
+        let mut texts: Vec<_> = of(&["F12", "Ctrl+F12", "Alt+F12"]).into_iter().map(|(_, t)| t).collect();
+        texts.sort();
+        let n = texts.len();
+        texts.dedup();
+        assert_eq!((n, texts.len()), (5, 5));
+        // Ctrl+F11 needs its Ctrl, and closing the game stays Alt+F4.
+        assert!(of(&["Ctrl+F11"]).iter().all(|(_, t)| t.starts_with("Ctrl+")));
+        assert!(!of(&["F4"]).iter().any(|(_, t)| t.contains("Alt+")));
     }
 
     #[test]

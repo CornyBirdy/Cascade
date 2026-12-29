@@ -1,7 +1,8 @@
 //! Answers for the Start menu's search box beyond apps: sums ("12*4+3",
 //! "sqrt(2)", "2^10"), unit conversions ("10 km to mi", "180 lb in kg",
-//! "25 c to f"), quick commands ("lock", "restart", "bluetooth") and a web
-//! search for whatever was typed.
+//! "25 c to f"), quick commands ("lock", "restart", "bluetooth"), timers and
+//! alarms for Clock ("timer 10 min", "alarm 7am") and a web search for
+//! whatever was typed.
 
 /// What picking an answer does.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +15,8 @@ pub enum Run {
     Power(&'static str),
     /// Open one of Start's tools (see `tools`); "" for the Tools page.
     Tool(&'static str),
+    /// Start a timer or set an alarm ("timer 10 min", "alarm 7am").
+    Clock(crate::clockdata::Ask),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +31,8 @@ pub enum Kind {
     Setting,
     /// One of Start's tools.
     Tool,
+    /// A timer or alarm for Clock.
+    Clock,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -442,7 +447,10 @@ pub fn web_url(engine: &str, q: &str) -> Option<String> {
 /// `engine` is the web search (or "none").
 pub fn answers(q: &str, engine: &str) -> (Vec<Answer>, Vec<Answer>) {
     let mut top = Vec::new();
-    if let Some((value, from, out, to)) = convert(q) {
+    if let Some(ask) = crate::clockdata::parse_ask(q) {
+        let (title, detail) = crate::clockdata::ask_text(&ask);
+        top.push(Answer { kind: Kind::Clock, title, detail, run: Run::Clock(ask) });
+    } else if let Some((value, from, out, to)) = convert(q) {
         let result = number(out);
         top.push(Answer {
             kind: Kind::Unit,

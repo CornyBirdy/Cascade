@@ -91,8 +91,8 @@ impl Pomodoro {
     }
 }
 
-/// A plain countdown (the Timers card's quick timer): runs, can be paused,
-/// and says when it's done.
+/// The Timer card's countdown, as it draws it: one of Clock's timers (which
+/// Cascade runs and rings, see `clockhost`).
 pub struct QuickTimer {
     pub total: Duration,
     left: Duration,
@@ -100,10 +100,11 @@ pub struct QuickTimer {
 }
 
 impl QuickTimer {
-    /// A timer of `minutes`, running.
-    pub fn start(minutes: u32) -> Self {
-        let total = Duration::from_secs(minutes as u64 * 60);
-        Self { total, left: total, started: Some(Instant::now()) }
+    /// The card's view of one of Clock's timers: its whole length, what's
+    /// left and whether it's running (see `clockdata::Data::front_timer`).
+    pub fn view(total_ms: u64, left_ms: u64, running: bool) -> Self {
+        let left = Duration::from_millis(left_ms);
+        Self { total: Duration::from_millis(total_ms), left, started: running.then(Instant::now) }
     }
 
     pub fn running(&self) -> bool {
@@ -120,23 +121,6 @@ impl QuickTimer {
     /// 0 at the start, 1 when it's done.
     pub fn progress(&self) -> f32 {
         1.0 - self.remaining().as_secs_f32() / self.total.as_secs_f32().max(1.0)
-    }
-
-    pub fn toggle(&mut self) {
-        match self.started.take() {
-            Some(t) => self.left = self.left.saturating_sub(t.elapsed()),
-            None => self.started = Some(Instant::now()),
-        }
-    }
-
-    /// A minute more (to the time left and the whole).
-    pub fn add_minute(&mut self) {
-        self.left += Duration::from_secs(60);
-        self.total += Duration::from_secs(60);
-    }
-
-    pub fn done(&self) -> bool {
-        self.running() && self.remaining().is_zero()
     }
 
     pub fn label(&self) -> String {
@@ -171,14 +155,11 @@ mod tests {
     }
 
     #[test]
-    fn quick_timer_counts_down() {
-        let mut q = QuickTimer::start(5);
-        assert!(q.running());
-        assert_eq!(q.label(), "5:00");
-        q.toggle();
+    fn quick_timer_view() {
+        let q = QuickTimer::view(300_000, 300_000, false);
         assert!(!q.running());
-        q.add_minute();
-        assert_eq!(q.label(), "6:00");
-        assert!(!q.done());
+        assert_eq!(q.label(), "5:00");
+        assert_eq!(QuickTimer::view(7_200_000, 3_661_000, false).label(), "1:01:01");
+        assert!(QuickTimer::view(60_000, 30_000, true).running());
     }
 }

@@ -31,10 +31,19 @@ use crate::theme;
 use crate::weather::Lookup;
 
 pub mod tree;
+mod board;
 mod changelog;
+mod deskdash;
 mod packages;
+mod scenepick;
+mod scenes;
+mod wbpreview;
+mod widgetboard;
+mod winrows;
 
 use packages::PkgPart;
+pub use scenepick::{run as pick_for_scene, SCENE_PICK};
+use scenes::ScPart;
 
 /// The window's size when it opens (less on a small screen), and the least it goes to.
 const DEF_W: f32 = 1120.0;
@@ -206,10 +215,11 @@ enum Nav {
 
 /// The sidebar, in order: as Windows 11's Settings, a short list of
 /// categories, each opening a page of the pages under it (see `tree`).
-const NAV: [Nav; 9] = [
+const NAV: [Nav; 10] = [
     Nav::Page(tree::HOME),
     Nav::Page(tree::PERSONALISE),
     Nav::Page(tree::DESKTOP),
+    Nav::Page(tree::SCENES),
     Nav::Page(tree::SYSTEM),
     Nav::Page(tree::DEVICES),
     Nav::Page(tree::APPS),
@@ -367,6 +377,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
         "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
         "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
+        "clips_two_games" => "two second game switch follow stay first front hold another",
         "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_shot_key" | "clips_shot_copy" => "screenshot screen shot capture picture image print screen prtsc hotkey shortcut clipboard",
@@ -374,7 +385,8 @@ fn aliases(key: &str) -> &'static str {
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
         "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",
         "clips_seconds" | "clips_limits" | "clips_ram_mb" => "clip length memory ram limit space calculator how long automatic advanced",
-        "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional",
+        "pg_scenes" | "scenes" => "scene modes routines mode routine automation automations automate automatic shortcuts bixby tasker if then trigger condition when gaming bedtime focus schedule profile profiles",
+        "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional make your own sdk developer mode ai prompt load folder",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -414,6 +426,30 @@ fn aliases(key: &str) -> &'static str {
         "win_file_ext" | "win_hidden" | "win_full_path" | "win_compact_view" | "win_recent_items" => {
             "file explorer folder options"
         }
+        k if k.starts_with("win_gesture") => "touchpad trackpad gestures swipe three four fingers tap task view desktops",
+        k if k.starts_with("win_tp_") => "touchpad trackpad laptop tap click scroll zoom pinch gestures",
+        k if k.starts_with("win_wu_") || k == "win_update" => "windows update pause active hours restart patch",
+        "win_brightness" => "screen brightness dim monitor backlight",
+        "win_app_notifs" => "notifications per app turn off toasts",
+        "win_sense_when" | "win_sense_bin" | "win_sense_downloads" => "storage sense clean recycle bin downloads temporary files",
+        "win_dev_mode" | "win_sudo" | "win_terminal" | "win_ps_scripts" | "win_long_paths" => {
+            "for developers developer mode sudo terminal powershell execution policy long paths"
+        }
+        "win_hand" | "win_pen_effects" | "win_pen_cursor" => "pen windows ink stylus handedness left right",
+        "win_usb_errors" | "win_usb_weak" => "usb notifications charging",
+        "win_net_profile" | "win_net_discovery" | "win_net_files" => {
+            "network profile public private discovery file printer sharing advanced sharing settings"
+        }
+        "win_region" | "win_format" => "country region locale regional format language",
+        "win_dst" => "daylight saving summer time",
+        "win_type_suggest" | "win_type_multi" | "win_type_autocorrect" | "win_type_spelling" | "win_type_insights" => {
+            "typing text suggestions autocorrect spelling keyboard"
+        }
+        "win_sound_flash" => "hearing deaf visual notifications sound sentry flash",
+        "win_mouse_keys" => "mouse keys number pad numpad",
+        "win_dynamic_lock" | "win_restart_apps" => "sign-in options lock phone bluetooth",
+        "win_search_history" | "win_search_msa" | "win_search_aad" => "search permissions history cloud bing",
+        "win_bitlocker" => "bitlocker encryption",
         _ => "",
     }
 }
@@ -498,6 +534,18 @@ fn searchable(s: usize) -> Vec<Row> {
                 "Install, turn on or off, update or remove packages",
                 "Optional parts of Cascade, such as Clips.",
                 Ctl::Open(tree::PACKAGES),
+            )),
+            Ctl::Scenes => out.push(row(
+                r.key,
+                "Make, change or turn on a scene",
+                "Modes and routines: when something happens, Cascade does what you picked.",
+                Ctl::Open(tree::SCENES),
+            )),
+            Ctl::Widgets => out.push(row(
+                r.key,
+                "Add, move or remove widgets",
+                "Drag widgets onto the taskbar, the widgets panel or the desk dashboard.",
+                Ctl::Open(tree::WIDGETS),
             )),
             Ctl::Cards(Shelf::Motion) => {
                 out.extend(library::MOTION.iter().map(|c| row(c.key, c.name, c.desc, Ctl::Toggle)));
@@ -632,6 +680,8 @@ enum Ctl {
     /// A pad to try the pen on.
     PenPad,
     Note,
+    /// The maker's mark: small and grey, opens their page.
+    Maker,
     /// A group title with no control.
     Heading,
     /// A choice made from drawn pictures (see `library::Picker`).
@@ -642,7 +692,7 @@ enum Ctl {
     Looks(bool),
     /// Cards with a picture and a switch (see `library::Card`).
     Cards(Shelf),
-    /// Pictures that open other pages: (label, page).
+    /// Shortcut cards that open other pages: (label, page).
     Links(&'static [(&'static str, usize)]),
     /// The page's part of Cascade drawn as it's set up now (true: with Start open).
     Preview(bool),
@@ -657,6 +707,12 @@ enum Ctl {
     /// Packages: install one, and every package as a card to turn on or
     /// off, open, update or remove (see `packages`).
     Packages,
+    /// Scenes: the list of them, and the editor (see `scenes`).
+    Scenes,
+    /// Every widget and where it shows: a picture of the taskbar, the
+    /// widgets panel and the desk dashboard to drag them onto from a bank
+    /// (see `widgetboard`).
+    Widgets,
 }
 
 /// Which cards a `Ctl::Cards` row shows.
@@ -666,8 +722,6 @@ enum Shelf {
     Features,
     /// The animations.
     Motion,
-    /// A few features that are off, for Home.
-    Suggested,
     /// The extras first-run setup offers.
     Setup,
 }
@@ -693,15 +747,16 @@ fn row_h(r: &Row) -> f32 {
         Ctl::Heading => HEAD_H,
         Ctl::Gallery => BOARD_HEAD + gallery_rows() as f32 * (SWATCH_H + SWATCH_GAP) - SWATCH_GAP + 16.0,
         Ctl::Accents(_) => BOARD_HEAD + accent_rows() as f32 * (DOT + DOT_GAP) - DOT_GAP + 16.0,
-        Ctl::Board(b) => BOARD_HEAD + b.lanes().len() as f32 * (lane_h(b.rows()) + LANE_GAP) - LANE_GAP + 16.0,
+        // Sized to what its lanes hold in `refit`; this is only a first guess.
+        Ctl::Board(b) => BOARD_HEAD + b.lanes().len() as f32 * 70.0 + 16.0,
         Ctl::Arrange => BOARD_HEAD + ARRANGE_H + 16.0,
         Ctl::PenCurve => BOARD_HEAD + CURVE_H + 16.0,
         Ctl::PenPad => BOARD_HEAD + PAD_H + 16.0,
-        Ctl::Note => ROW_H,
+        Ctl::Note | Ctl::Maker => ROW_H,
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => 200.0,
+        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => 400.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -751,13 +806,6 @@ struct ScreenDrag {
     at: (f32, f32),
     moved: bool,
 }
-const LANE_H: f32 = 52.0;
-const LANE_GAP: f32 = 6.0;
-/// The lane's name, left of its tiles.
-const LANE_LABEL: f32 = 70.0;
-const TILE_W: f32 = 66.0;
-const TILE_H: f32 = 42.0;
-const TILE_GAP: f32 = 6.0;
 
 /// The theme gallery: columns of samples, each a preview over its name.
 const SWATCH_COLS: usize = 5;
@@ -833,15 +881,11 @@ fn swatch_rect(area: (f32, f32, f32, f32), k: usize) -> (f32, f32, f32) {
     (area.0 + col as f32 * (w + SWATCH_GAP), area.1 + line as f32 * (SWATCH_H + SWATCH_GAP), w)
 }
 
-/// A set of things arranged by dragging tiles between lanes: shown lanes
-/// (each saved as a comma-separated config value) and a last lane holding
-/// the hidden ones.
+/// A set of things arranged by dragging tiles between lanes: the shown lane
+/// and a last lane holding the hidden ones. (Widgets have a picture of
+/// their own: see `widgetboard`.)
 #[derive(Clone, Copy, PartialEq)]
 enum Board {
-    /// The taskbar's widgets: left of the apps, right of them, or off.
-    Taskbar,
-    /// The widgets panel's cards.
-    Panel,
     /// Start's left column: Pinned, Recent and Tools, in order, or left out.
     /// (Not a list of its own: shown means `start_show_pinned` /
     /// `start_show_recent` / `start_tools_place = column`, the order is
@@ -851,133 +895,69 @@ enum Board {
 
 impl Board {
     /// (config name, label) of everything on the board.
-    fn items(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Board::Taskbar => &[
-                ("weather", "Weather"),
-                ("music", "Music"),
-                ("cpu", "CPU"),
-                ("ram", "Memory"),
-                ("gpu", "GPU"),
-                ("net", "Network"),
-                ("desktops", "Desktops"),
-                ("lang", "Language"),
-                ("widgets", "Widgets"),
-            ],
-            Board::Panel => &[
-                ("media", "Media"),
-                ("system", "System"),
-                ("weather", "Weather"),
-                ("calendar", "Calendar"),
-                ("clipboard", "Clipboard"),
-                ("phone", "Phone"),
-                ("focus", "Focus"),
-                ("timer", "Timer"),
-                ("clocks", "Clocks"),
-                ("storage", "Storage"),
-                ("recycle", "Recycle"),
-                ("files", "Files"),
-                ("notes", "Notes"),
-            ],
-            Board::Start => &[("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")],
-        }
+    fn items(self) -> Vec<(&'static str, &'static str)> {
+        vec![("pinned", "Pinned"), ("recent", "Recent"), ("tools", "Tools")]
     }
 
-    /// Rows of tiles in each lane (the panel's cards are many).
-    fn rows(self) -> usize {
-        match self {
-            Board::Panel | Board::Taskbar => 2,
-            Board::Start => 1,
+    /// A tile's glyph in Windows' icon font, if it isn't one Cascade draws (see `tile_icon`).
+    fn glyph(self, item: &str) -> Option<u32> {
+        tile_glyph(item).map(|c| c as u32)
+    }
+
+    /// The hint beside a lane's name.
+    fn hint(self, j: usize, empty: bool) -> &'static str {
+        let add = j + 1 == self.lanes().len();
+        match (add, empty) {
+            (true, true) => "Everything's on",
+            (true, false) => "Click one to put it on",
+            (false, true) => "Drag one here",
+            (false, false) => "",
         }
     }
 
     fn lanes(self) -> &'static [&'static str] {
-        match self {
-            Board::Taskbar => &["Left", "Right", "Hidden"],
-            Board::Panel => &["Shown", "Hidden"],
-            Board::Start => &["Left column", "Left out"],
-        }
+        &["Left column", "Add"]
     }
 
-    /// The config value behind each shown lane.
-    fn keys(self) -> &'static [&'static str] {
-        match self {
-            Board::Taskbar => &["taskbar_left", "taskbar_right"],
-            Board::Panel => &["widgets_panel"],
-            Board::Start => &["start_order"],
-        }
-    }
-
-    /// The settings to write for lanes arranged like `lanes` (shown lanes
+    /// The settings to write for lanes arranged like `lanes` (shown lane
     /// first, the hidden one last).
     fn changes(self, lanes: &[Vec<&'static str>]) -> Vec<(&'static str, String)> {
-        if self == Board::Start {
-            let shown = lanes.first().map_or(&[][..], |l| &l[..]);
-            let on = |n: &str| shown.contains(&n).to_string();
-            // The ones left out keep their place after the shown ones.
-            let order: Vec<&str> = lanes.iter().flatten().copied().collect();
-            let mut out = vec![
-                ("start_order", order.join(",")),
-                ("start_show_pinned", on("pinned")),
-                ("start_show_recent", on("recent")),
-                ("start_tools_place", if shown.contains(&"tools") { "column" } else { "button" }.to_string()),
-            ];
-            // Putting Tools in the column turns the tools on.
-            if shown.contains(&"tools") {
-                out.push(("start_show_tools", "true".to_string()));
-            }
-            return out;
+        let shown = lanes.first().map_or(&[][..], |l| &l[..]);
+        let on = |n: &str| shown.contains(&n).to_string();
+        // The ones left out keep their place after the shown ones.
+        let order: Vec<&str> = lanes.iter().flatten().copied().collect();
+        let mut out = vec![
+            ("start_order", order.join(",")),
+            ("start_show_pinned", on("pinned")),
+            ("start_show_recent", on("recent")),
+            ("start_tools_place", if shown.contains(&"tools") { "column" } else { "button" }.to_string()),
+        ];
+        // Putting Tools in the column turns the tools on.
+        if shown.contains(&"tools") {
+            out.push(("start_show_tools", "true".to_string()));
         }
-        self.keys().iter().zip(lanes).map(|(key, l)| (*key, l.join(","))).collect()
+        out
     }
 
     fn label(self, item: &str) -> &'static str {
-        self.items().iter().find(|(k, _)| *k == item).map_or("", |(_, l)| *l)
+        self.items().into_iter().find(|(k, _)| *k == item).map_or("", |(_, l)| l)
     }
 
-    /// What each lane holds, in order; the hidden lane last. Unknown names
-    /// and repeats in the config are dropped.
+    /// What each lane holds, in order; the hidden lane last.
     fn read(self, get: &dyn Fn(&str) -> String) -> Vec<Vec<&'static str>> {
-        if self == Board::Start {
-            let on = |k: &str| get(k) == "true";
-            let shown = |n: &str| match n {
-                "pinned" => on("start_show_pinned"),
-                "recent" => on("start_show_recent"),
-                _ => on("start_show_tools") && get("start_tools_place") == "column",
-            };
-            let order = crate::config::start_order(&get("start_order"));
-            let mut lanes = vec![Vec::new(), Vec::new()];
-            for name in order.split(',') {
-                if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
-                    lanes[if shown(item) { 0 } else { 1 }].push(item);
-                }
+        let on = |k: &str| get(k) == "true";
+        let shown = |n: &str| match n {
+            "pinned" => on("start_show_pinned"),
+            "recent" => on("start_show_recent"),
+            _ => on("start_show_tools") && get("start_tools_place") == "column",
+        };
+        let order = crate::config::start_order(&get("start_order"));
+        let mut lanes = vec![Vec::new(), Vec::new()];
+        for name in order.split(',') {
+            if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
+                lanes[if shown(item) { 0 } else { 1 }].push(item);
             }
-            return lanes;
         }
-        let mut seen: Vec<&'static str> = Vec::new();
-        let mut lanes = Vec::new();
-        for key in self.keys() {
-            let mut lane = Vec::new();
-            for name in get(key).split(',') {
-                let name = name.trim().to_ascii_lowercase();
-                // Other spellings the taskbar and panel accept.
-                let name = match (self, name.as_str()) {
-                    (Board::Taskbar, "memory") => "ram",
-                    (Board::Taskbar, "network") => "net",
-                    (Board::Panel, "music") => "media",
-                    (Board::Panel, "stats") => "system",
-                    (_, n) => n,
-                };
-                if let Some(&(item, _)) = self.items().iter().find(|(k, _)| *k == name) {
-                    if !seen.contains(&item) {
-                        seen.push(item);
-                        lane.push(item);
-                    }
-                }
-            }
-            lanes.push(lane);
-        }
-        lanes.push(self.items().iter().map(|(k, _)| *k).filter(|k| !seen.contains(k)).collect());
         lanes
     }
 }
@@ -994,55 +974,6 @@ struct TileDrag {
     grab: (f32, f32),
     /// Dragged rather than only clicked.
     moved: bool,
-}
-
-/// How tall a lane with `rows` rows of tiles is.
-fn lane_h(rows: usize) -> f32 {
-    LANE_H + rows.saturating_sub(1) as f32 * (TILE_H + TILE_GAP)
-}
-
-/// Lane `j` of a board whose lanes (`rows` rows of tiles each) start at `area`.
-fn lane_rect(area: (f32, f32, f32, f32), j: usize, rows: usize) -> (f32, f32, f32, f32) {
-    let h = lane_h(rows);
-    (area.0, area.1 + j as f32 * (h + LANE_GAP), area.2, h)
-}
-
-/// How many rows of tiles a lane holds, and how many tiles fit in a row.
-fn lane_rows(lane: (f32, f32, f32, f32)) -> usize {
-    ((lane.3 - LANE_H) / (TILE_H + TILE_GAP)).round().max(0.0) as usize + 1
-}
-
-fn per_row(lane: (f32, f32, f32, f32)) -> usize {
-    (((lane.2 - LANE_LABEL + TILE_GAP) / (TILE_W + TILE_GAP)).floor().max(1.0)) as usize
-}
-
-/// Tile slot `k` in a lane: rows fill left to right, then the next row down
-/// (a lane of one row, or its last row, carries on to the right).
-fn tile_rect(lane: (f32, f32, f32, f32), k: usize) -> (f32, f32) {
-    let (rows, per) = (lane_rows(lane), per_row(lane));
-    let (row, col) = if k / per < rows { (k / per, k % per) } else { (rows - 1, k - (rows - 1) * per) };
-    (
-        lane.0 + LANE_LABEL + col as f32 * (TILE_W + TILE_GAP),
-        lane.1 + (LANE_H - TILE_H) / 2.0 + row as f32 * (TILE_H + TILE_GAP),
-    )
-}
-
-/// The lane and slot a tile dropped at (x, y) goes to, given the lanes
-/// without it (each `rows` rows of tiles).
-fn drop_slot(area: (f32, f32, f32, f32), lanes: &[Vec<&'static str>], x: f32, y: f32, rows: usize) -> (usize, usize) {
-    let h = lane_h(rows);
-    let j = ((y - area.1) / (h + LANE_GAP)).floor().clamp(0.0, lanes.len() as f32 - 1.0) as usize;
-    let lane = lane_rect(area, j, rows);
-    let first = lane.1 + (LANE_H - TILE_H) / 2.0;
-    let row = ((y - first + TILE_GAP / 2.0) / (TILE_H + TILE_GAP)).floor().clamp(0.0, rows as f32 - 1.0);
-    let k = (0..lanes[j].len())
-        .filter(|&k| {
-            let (tx, ty) = tile_rect(lane, k);
-            let r = ((ty - first) / (TILE_H + TILE_GAP)).round();
-            r < row || (r == row && tx + TILE_W / 2.0 < x)
-        })
-        .count();
-    (j, k)
 }
 
 /// The little picture on a board tile.
@@ -1169,6 +1100,27 @@ fn tile_icon(p: &Painter, item: &str, cx: f32, cy: f32, c: Color) {
             p.line(cx - 2.5, cy, cx + 2.5, cy, c, 1.1);
             p.line(cx - 2.5, cy + 3.0, cx + 2.5, cy + 3.0, c, 1.1);
         }
+        "clock" => {
+            // A clock face.
+            p.stroke_circle(cx, cy, 7.0, c, 1.3);
+            p.line(cx, cy, cx, cy - 4.5, c, 1.3);
+            p.line(cx, cy, cx + 3.5, cy + 1.5, c, 1.3);
+        }
+        "blank" => {
+            // An empty, dashed square.
+            for (x0, y0, x1, y1) in [
+                (-7.0, -7.0, -2.0, -7.0),
+                (2.0, -7.0, 7.0, -7.0),
+                (7.0, -7.0, 7.0, -2.0),
+                (7.0, 2.0, 7.0, 7.0),
+                (7.0, 7.0, 2.0, 7.0),
+                (-2.0, 7.0, -7.0, 7.0),
+                (-7.0, 7.0, -7.0, 2.0),
+                (-7.0, -2.0, -7.0, -7.0),
+            ] {
+                p.line(cx + x0, cy + y0, cx + x1, cy + y1, c, 1.2);
+            }
+        }
         "notes" => {
             // A ticked box and a line.
             p.stroke_rrect(cx - 7.0, cy - 6.0, 6.0, 6.0, 1.5, c, 1.2);
@@ -1202,20 +1154,13 @@ fn tile_glyph(item: &str) -> Option<char> {
         "recycle" => 0xE74D,
         "files" => 0xE8A5,
         "notes" => 0xE70B,
+        "clipboard" => 0xE77F,
+        "notifications" => 0xEA8F,
+        "printer" => 0xE749,
+        "deck" => 0xE80A,
         _ => return None,
     };
     char::from_u32(code)
-}
-
-/// A board tile: its picture over its name.
-fn draw_tile(p: &Painter, f: &Fonts, item: &str, label: &str, x: f32, y: f32, bg: f32, a: f32) {
-    p.rrect(x, y, TILE_W, TILE_H, 9.0, Color::white(bg));
-    let (cx, cy, c) = (x + TILE_W / 2.0, y + 15.0, Color::white(0.92 * a));
-    match (tile_glyph(item), &f.icons) {
-        (Some(ch), Some(font)) => p.text(&ch.to_string(), font, cx - 8.0, cy - 8.0, 16.0, 16.0, Align::Center, c),
-        _ => tile_icon(p, item, cx, cy, c),
-    }
-    p.text(label, &f.small, x, y + 24.0, TILE_W, 16.0, Align::Center, Color::white(0.8 * a));
 }
 
 const GOOD: Color = Color(0.42, 0.84, 0.52, 1.0);
@@ -1385,7 +1330,7 @@ fn rows(section: usize) -> Vec<Row> {
                 Choice(&[("bottom", "Bottom"), ("top", "Top"), ("left", "Left"), ("right", "Right")]),
             ),
             row("taskbar_layout", "Layout", "Its style, alignment and where the Start button sits, in one choice.", Tiles(Picker::TaskbarLayout)),
-            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are arranged in Desktop > Widgets.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
+            row("taskbar_parts", "What's on it", "Click one to show or hide it. Widgets are placed in Personalisation > Widgets.", Chips(&[("show_search", "Search box"), ("show_status", "Network, volume and battery"), ("show_clock", "Clock"), ("tray_icons", "App icons by the clock")])),
             row("dock_icon_size", "Icon size", "Size of the app icons.", slider(16.0, 48.0, 1.0, Unit::Px)),
             row(
                 "dock_magnify",
@@ -1512,7 +1457,7 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "start_board",
                 "Left column",
-                "Drag Pinned, Recent and Tools to put them in order, or into Left out. Click one to show or hide it.",
+                "Drag Pinned, Recent and Tools to put them in order. × takes one out of the column, + puts it back.",
                 Board(self::Board::Start),
             ),
             heading("h_shortcuts", "Your shortcuts"),
@@ -1676,26 +1621,8 @@ fn rows(section: usize) -> Vec<Row> {
             ),
         ],
         6 => vec![
-            heading("h_bar", "Taskbar"),
-            row(
-                "taskbar_board",
-                "Taskbar widgets",
-                "Drag to arrange, or between sides. Click one to show or hide it.",
-                Board(self::Board::Taskbar),
-            ),
-            heading("h_panel", "Widgets panel"),
-            row(
-                "panel_board",
-                "Panel cards",
-                "Drag to put them in order. Click one to show or hide it.",
-                Board(self::Board::Panel),
-            ),
-            row(
-                "widgets_notifications",
-                "Notifications card",
-                "Windows' notifications at the top of the panel. The clock opens it.",
-                Toggle,
-            ),
+            row("widget_board", "", "", Widgets),
+            heading("h_panel", "Widgets"),
             row(
                 "widget_visualizer",
                 "Music visualizer",
@@ -1749,7 +1676,12 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("more_widgets", "More options", "Panel columns, the desktops widget, graphics cards, how often stats refresh, what clicking the weather opens, and the calendar countdown.", More),
             heading("h_panel_more", "Panel and taskbar"),
-            row("widgets_columns", "Panel columns", "Cards side by side.", Choice(&[("1", "One"), ("2", "Two")])),
+            row(
+                "widgets_columns",
+                "Panel columns",
+                "Cards side by side. In the panel's edit mode you can also drag its free corner to make it wider, narrower or shorter.",
+                Choice(&[("1", "One"), ("2", "Two"), ("3", "Three"), ("4", "Four")]),
+            ),
             row(
                 "desktops_style",
                 "Desktops widget",
@@ -1762,7 +1694,7 @@ fn rows(section: usize) -> Vec<Row> {
                 "Seconds between readings (only while one is on screen).",
                 slider(1.0, 10.0, 1.0, Unit::Seconds),
             ),
-            heading("h_gpu", "Graphics cards (NVIDIA)"),
+            heading("h_gpu", "Graphics cards"),
             row(
                 "gpu_cards",
                 "Cards",
@@ -1804,18 +1736,16 @@ fn rows(section: usize) -> Vec<Row> {
             ),
         ],
         7 => vec![],
-        8 => vec![],
+        // Windows' settings added since (see `winrows`).
+        8 => winrows::rows(),
         9 => vec![],
-        // The pages people go to most come first; the looks follow in one
-        // slim row (on Home, see `compact_looks`), not two rows of big cards.
+        // The pages people go to most, then only the looks you've saved: the
+        // built-in ones are offered by first-run setup.
         page::HOME => vec![
             heading("h_yours", "Make it yours"),
             row("home_links", "", "", Links(&[("Taskbar", tree::TASKBAR), ("Start menu", tree::START), ("Theme & colour", tree::THEME), ("Notch", tree::NOTCH), ("Motion", tree::MOTION), ("Features", tree::FEATURES)])),
-            row("looks", "Looks", "Whole setups to switch to. Point at one to see what it is; clicking asks which parts to take, and can be undone.", Looks(true)),
             row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
             row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
-            heading("h_suggested", "You might like"),
-            row("suggested", "", "", Cards(Shelf::Suggested)),
             row(
                 "setup_again",
                 "First-run setup",
@@ -1971,6 +1901,12 @@ fn rows(section: usize) -> Vec<Row> {
                 "Counts as sound above",
                 "Lower hears quiet voices too; higher only loud sound.",
                 slider(-60.0, -10.0, 1.0, Unit::Db),
+            ),
+            row(
+                "ducker_attack",
+                "Ignore sounds shorter than",
+                "A click, a laugh or one word on someone's open mic won't turn the others down.",
+                slider(100.0, 3000.0, 100.0, Unit::Ms),
             ),
             row(
                 "ducker_level",
@@ -2459,7 +2395,7 @@ fn rows(section: usize) -> Vec<Row> {
         ],
         page::SYSTEM => vec![
             heading("h_about", "About"),
-            row("about", "Cascade", "A tiny native notch, taskbar and Start menu for Windows.", Note),
+            row("about", "Cascade", "A tiny native notch, taskbar and Start menu for Windows.", Maker),
             row("win_about", "This PC", "Its name, Windows and hardware.", Note),
             row("resources", "Cascade's resource use", "", Note),
             heading("h_cascade_files", "Cascade's files"),
@@ -2467,6 +2403,8 @@ fn rows(section: usize) -> Vec<Row> {
             row("open_folder", "Data folder", "Config, pinned apps and logs.", Button("Open")),
             // Packages (see `packages`): the whole page is this one row.
             row(packages::ROW, "", "", Packages),
+            // Scenes, the same (see `scenes`).
+            row(scenes::ROW, "", "", Scenes),
             row(
                 "defender_exclude",
                 "Stop Windows Security deleting Cascade",
@@ -2557,7 +2495,6 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
         (page::MOTION, "wobbly_strength" | "wobbly_friction") => on("animations") && on("wobbly"),
-        (page::HOME, "suggested" | "h_suggested") => !suggestions(get).is_empty(),
         // Your looks only once there's one (Save my current look, under it, makes one).
         (page::HOME, "my_looks") => library::all_looks().len() > library::LOOKS.len(),
         // Check first; Update now once there's something to update to.
@@ -2582,7 +2519,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (2, "hide_windows_flyout") => on("volume_osd") || on("brightness_osd"),
         (2, "usb_unplug" | "edit_devices") => get("usb_popups") != "off",
         (page::KEYS, "autoplay_forget") => on("autoplay"),
-        (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_level" | "ducker_release") => {
+        (page::SOUND, "ducker_trigger" | "ducker_targets" | "ducker_threshold" | "ducker_attack" | "ducker_level" | "ducker_release") => {
             on("ducker")
         }
         // Taskbar.
@@ -2614,24 +2551,14 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
             on("start_show_sidebar") && on("start_show_profile") && !get("profile_picture").trim().is_empty()
         }
         // Widgets: settings for widgets that aren't placed anywhere.
-        (6, "widget_visualizer") => {
-            let bar = Board::Taskbar.read(get);
-            bar[..2].iter().any(|l| l.contains(&"music")) || Board::Panel.read(get)[0].contains(&"media")
-        }
+        (6, "widget_visualizer") => widgetboard::on_taskbar(get, "music") || widgetboard::on_panel(get, "music"),
         // The open panel always reads once a second; this is the taskbar's.
-        (6, "stats_seconds") => {
-            Board::Taskbar.read(get)[..2].iter().flatten().any(|n| matches!(*n, "cpu" | "ram" | "gpu" | "net"))
-        }
-        (6, "widgets_columns") => Board::Panel.read(get)[0].len() > 1,
-        (6, "desktops_style") => Board::Taskbar.read(get)[..2].iter().flatten().any(|n| *n == "desktops"),
+        (6, "stats_seconds") => ["cpu", "ram", "gpu", "net"].iter().any(|n| widgetboard::on_taskbar(get, n)),
+        (6, "widgets_columns") => widgetboard::panel_count(get) > 1,
+        (6, "desktops_style") => widgetboard::on_taskbar(get, "desktops"),
         // The GPU widget on the taskbar, or the panel's system card.
-        (6, "gpu_cards") => {
-            Board::Taskbar.read(get)[..2].iter().flatten().any(|n| *n == "gpu")
-                || Board::Panel.read(get)[0].contains(&"system")
-        }
-        (6, "gpu_temp" | "gpu_value" | "gpu_label") => {
-            Board::Taskbar.read(get)[..2].iter().flatten().any(|n| *n == "gpu")
-        }
+        (6, "gpu_cards") => widgetboard::on_taskbar(get, "gpu") || widgetboard::on_panel(get, "system"),
+        (6, "gpu_temp" | "gpu_value" | "gpu_label") => widgetboard::on_taskbar(get, "gpu"),
         // Screens.
         // The pen tablet's settings only with the driver on.
         (page::DEVICES, "quickshare_accept" | "quickshare_name" | "quickshare_folder" | "quickshare_menus") => {
@@ -2666,18 +2593,6 @@ fn visible_rows(section: usize, get: &dyn Fn(&str) -> String) -> Vec<Row> {
         out.pop();
     }
     out
-}
-
-/// Features that are off and could be on, for Home's suggestions (the first few).
-fn suggestions(get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
-    const PICKS: [&str; 7] =
-        ["super_drag", "shortcut_win_v", "ducker", "file_index", "shortcut_win_tab", "quickshare", "wobbly"];
-    PICKS
-        .iter()
-        .filter_map(|k| library::feature(k))
-        .filter(|c| !c.is_on(get) && shown(c.page, c.key, get))
-        .take(3)
-        .collect()
 }
 
 /// Descriptions that depend on other settings: what a row does with the
@@ -2729,7 +2644,6 @@ fn live_desc(key: &str, get: &dyn Fn(&str) -> String) -> Option<(&'static str, b
         "status_click" if get("status_click") == "notch" && !on("notch") => {
             ("The notch is off, so Controls come down on their own and go again once they close.", false)
         }
-        "taskbar_board" | "panel_board" if !on("dock") => (taskbar_off, true),
         "start_opacity" if !on("launcher") => {
             ("Needs Cascade's Start menu: turn on Start menu > Cascade Start menu.", true)
         }
@@ -2815,6 +2729,8 @@ fn pad_clear(area: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
 enum Hit {
     Nav(usize),
     Row(usize),
+    /// Only a `glow` key: the pointer is somewhere on row `0`'s card.
+    Over(usize),
     /// The arrow before the breadcrumbs: up to the page this one is on.
     Back,
     /// One of the breadcrumbs over the page: that page.
@@ -2825,6 +2741,8 @@ enum Hit {
     Reset(usize),
     /// A board tile: row, lane, slot.
     Tile(usize, usize, usize),
+    /// Part of the widgets picture or bank: row, which.
+    Wb(usize, widgetboard::WPart),
     /// A theme in the gallery: row, theme.
     Swatch(usize, usize),
     /// A screen in the arrangement: row, screen.
@@ -2852,6 +2770,8 @@ enum Hit {
     SetupNext,
     /// A button in the Bluetooth list: row, which.
     Dev(usize, DevPart),
+    /// Something on the Scenes page: row, which.
+    Scene(usize, ScPart),
     /// A button or switch on the Packages page: row, which.
     Pkg(usize, PkgPart),
 }
@@ -3023,9 +2943,15 @@ pub struct Settings {
     section: usize,
     scroll: f32,
     hovered: Option<Hit>,
+    /// Where the pointer is, and the row whose card it's on: that card
+    /// stays lit all over, not just on its control.
+    pointer: Option<(f32, f32)>,
+    over: Option<usize>,
     tracking: bool,
     drag: Option<(usize, f32)>,
     tile_drag: Option<TileDrag>,
+    /// A widget being carried on Personalisation > Widgets.
+    wb_drag: Option<widgetboard::WbDrag>,
     screen_drag: Option<ScreenDrag>,
     /// A point of the pressure graph being dragged: row, which point, and
     /// the curve as it's being set (tip, full press, firmness).
@@ -3125,6 +3051,13 @@ pub struct Settings {
     /// Segmented buttons' highlight sliding to the picked option: where
     /// it's drawn and where it's going (option numbers).
     slides: RefCell<HashMap<&'static str, (f32, f32)>>,
+    /// Personalisation > Widgets: each placed widget's box on the picture
+    /// (from the row's corner), drawn and aimed at, so widgets slide aside
+    /// when one is carried in or moved (see `widgetboard`).
+    wb_slides: RefCell<widgetboard::Slides>,
+    /// The Desk dashboard tile whose settings show on the Widgets page: its
+    /// place and widget.
+    wb_tile: Option<(usize, String)>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
     /// The PIN being typed for a Bluetooth pairing that asks for one.
@@ -3133,6 +3066,8 @@ pub struct Settings {
     bt_remove: Option<String>,
     /// The Packages page's state (see `packages`).
     pkg: RefCell<packages::PkgUi>,
+    /// The Scenes page's (see `scenes`).
+    sc: RefCell<scenes::ScUi>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
@@ -3548,6 +3483,9 @@ impl Settings {
         if self.in_setup() || self.apply.is_some() {
             return false;
         }
+        if self.sc_back(get) {
+            return true;
+        }
         let up = if self.section == SEARCH { None } else { tree::parent(self.section) };
         let Some(up) = up else { return false };
         let came_from = tree::get(self.section).map(|g| g.key);
@@ -3568,6 +3506,7 @@ impl Settings {
         if self.grab.take().is_some() {
             crate::keygrab::stop();
         }
+        self.sc_leave();
         if section != self.section {
             self.page_since = Instant::now();
             // Setup's steps come in from the side they're on.
@@ -3589,6 +3528,7 @@ impl Settings {
         self.scroll = 0.0;
         self.scroll_to = 0.0;
         self.hovered = None;
+        self.over = None;
         self.apply = None;
         // The sidebar scrolls to show the page.
         if let Some(pos) = nav_pos(section) {
@@ -3841,14 +3781,20 @@ impl Settings {
         follow(&mut self.scroll, self.scroll_to, 20.0);
         let mark = self.nav_target();
         follow(&mut self.nav_mark, mark, 18.0);
+        // Scrolling moves the cards under a still pointer.
+        if before != self.scroll {
+            self.over = self.card_at();
+        }
         let hovered = self.hovered;
-        if let Some(h) = hovered {
+        let over = self.over.map(Hit::Over);
+        let wanted = |g: Hit| Some(g) == hovered || Some(g) == over;
+        for h in [hovered, over].into_iter().flatten() {
             if !self.glow.iter().any(|(g, _)| *g == h) {
                 self.glow.push((h, 0.0));
             }
         }
         for (g, a) in &mut self.glow {
-            let to = if Some(*g) == hovered { 1.0 } else { 0.0 };
+            let to = if wanted(*g) { 1.0 } else { 0.0 };
             *a = if !motion {
                 to
             } else if to > *a {
@@ -3857,7 +3803,7 @@ impl Settings {
                 (*a - dt / 0.18).max(0.0)
             };
         }
-        self.glow.retain(|(g, a)| *a > 0.0 || Some(*g) == hovered);
+        self.glow.retain(|(g, a)| *a > 0.0 || wanted(*g));
         let step = |pos: &mut f32, to: f32, secs: f32| {
             *pos = if !motion {
                 to
@@ -3877,6 +3823,14 @@ impl Settings {
             *pos += (*to - *pos) * (1.0 - (-dt * 18.0).exp());
             if !motion || (*to - *pos).abs() < 0.004 {
                 *pos = *to;
+            }
+        }
+        for (pos, to) in self.wb_slides.borrow_mut().values_mut() {
+            for (p, t) in pos.iter_mut().zip(to.iter()) {
+                *p += (*t - *p) * (1.0 - (-dt * 16.0).exp());
+                if !motion || (*t - *p).abs() < 0.3 {
+                    *p = *t;
+                }
             }
         }
         let sliding = self.page_sliding();
@@ -3914,10 +3868,11 @@ impl Settings {
             || self.playing.get()
             || self.scroll != self.scroll_to
             || self.nav_mark != mark
-            || self.glow.iter().any(|(g, a)| *a < 1.0 && Some(*g) == hovered || *a > 0.0 && Some(*g) != hovered)
+            || self.glow.iter().any(|(g, a)| *a < 1.0 && wanted(*g) || *a > 0.0 && !wanted(*g))
             || self.knobs.borrow().values().any(|(p, t)| p != t)
             || self.fades.borrow().values().any(|(p, t)| p != t)
             || self.slides.borrow().values().any(|(p, t)| p != t)
+            || self.wb_slides.borrow().values().any(|(p, t)| p != t)
             || self.pen_drag.is_some()
             || self.flash.is_some()
             || growing;
@@ -4088,9 +4043,12 @@ impl Settings {
                 section: tree::HOME,
                 scroll: 0.0,
                 hovered: None,
+                pointer: None,
+                over: None,
                 tracking: false,
                 drag: None,
                 tile_drag: None,
+                wb_drag: None,
                 screen_drag: None,
                 pen_drag: None,
                 pad: RefCell::default(),
@@ -4140,10 +4098,13 @@ impl Settings {
                 motion: Cell::new(true),
                 fades: RefCell::default(),
                 slides: RefCell::default(),
+                wb_slides: RefCell::default(),
+                wb_tile: None,
                 pressed: None,
                 bt_pin: String::new(),
                 bt_remove: None,
                 pkg: RefCell::default(),
+                sc: RefCell::default(),
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
@@ -4474,7 +4435,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4626,13 +4587,20 @@ impl Settings {
                         | Ctl::Preview(_)
                         | Ctl::Devices
                         | Ctl::Packages
+                        | Ctl::Scenes
+                        | Ctl::Widgets
                 ) {
                     return self.visual_row_h(r, get);
                 }
+                if let Ctl::Board(b) = r.ctl {
+                    let counts: Vec<usize> = b.read(get).iter().map(Vec::len).collect();
+                    let dragging = self.tile_drag.is_some_and(|d| d.moved && rows.get(d.row).is_some_and(|d| d.key == r.key));
+                    let w = self.content_w() - 36.0;
+                    return BOARD_HEAD + board::height(w, &counts, dragging) + 16.0;
+                }
                 if matches!(
                     r.ctl,
-                    Ctl::Board(_)
-                        | Ctl::Gallery
+                    Ctl::Gallery
                         | Ctl::Arrange
                         | Ctl::Accents(_)
                         | Ctl::PenCurve
@@ -4671,12 +4639,21 @@ impl Settings {
         let rows = self.rows();
         for &(e, key, _) in &self.edits {
             unsafe {
-                let Some(i) = rows.iter().position(|r| r.key == key) else {
+                // (The Scenes page's row has two boxes.)
+                let row_key = if key == scenes::WORDS { scenes::ROW } else { key };
+                let Some(i) = rows.iter().position(|r| r.key == row_key) else {
                     let _ = ShowWindow(e, SW_HIDE);
                     continue;
                 };
                 let (x, y, w, h) = match rows[i].ctl {
                     Ctl::Packages => self.pkg_link_rect(i),
+                    Ctl::Scenes => match self.sc_box(i, key) {
+                        Some(r) => r,
+                        None => {
+                            let _ = ShowWindow(e, SW_HIDE);
+                            continue;
+                        }
+                    },
                     _ => self.ctl_rect(i, &rows[i].ctl),
                 };
                 let _ = SetWindowPos(
@@ -4707,6 +4684,7 @@ impl Settings {
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
             }
             Ctl::Button(_) => (x1 - 130.0, y + (h - 32.0) / 2.0, 130.0, 32.0),
+            Ctl::Maker => (x1 - 104.0, y + (h - 24.0) / 2.0, 104.0, 24.0),
             Ctl::Pick => (x1 - 260.0, y + (h - 32.0) / 2.0, 260.0, 32.0),
             // The samples, under the title.
             Ctl::Gallery => (
@@ -4722,13 +4700,8 @@ impl Settings {
                 self.content_w() - 36.0,
                 accent_rows() as f32 * (DOT + DOT_GAP) - DOT_GAP,
             ),
-            // The lanes, under the title.
-            Ctl::Board(b) => (
-                self.x0() + 18.0,
-                y + BOARD_HEAD,
-                self.content_w() - 36.0,
-                b.lanes().len() as f32 * (lane_h(b.rows()) + LANE_GAP) - LANE_GAP,
-            ),
+            // The lanes, under the title (as tall as `refit` made the row).
+            Ctl::Board(_) => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0)),
             // The screens, under the title.
             Ctl::Arrange => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, ARRANGE_H),
             Ctl::PenCurve => (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, CURVE_H),
@@ -4739,7 +4712,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4764,6 +4737,7 @@ impl Settings {
 
     /// Creates the text boxes for the current section.
     pub fn sync_edits(&mut self, get: &dyn Fn(&str) -> String) {
+        self.sc_take_boxes();
         self.refit(get, crate::update::current());
         unsafe {
             for (h, _, _) in self.edits.drain(..) {
@@ -4772,18 +4746,25 @@ impl Settings {
             let instance = GetWindowLongPtrW(self.hwnd, GWLP_HINSTANCE);
             // One for every text row, shown or not, so a row coming back
             // finds its box; `place_edits` puts them on their rows.
-            for (i, r) in rows(self.section).iter().enumerate() {
-                // The Packages page's link box, kept out of the config (see `packages`).
-                let secret = match r.ctl {
-                    Ctl::Text { secret } => secret,
-                    Ctl::Packages => false,
-                    _ => continue,
-                };
+            let mut boxes: Vec<(&'static str, bool, String)> = Vec::new();
+            for r in rows(self.section) {
+                match r.ctl {
+                    Ctl::Text { secret } => boxes.push((r.key, secret, get(r.key))),
+                    // The Packages page's link box, and the Scenes page's name and
+                    // words: kept out of the config (see `packages` and `scenes`).
+                    Ctl::Packages => boxes.push((r.key, false, String::new())),
+                    Ctl::Scenes => {
+                        boxes.push((scenes::ROW, false, self.sc_name()));
+                        boxes.push((scenes::WORDS, false, String::new()));
+                    }
+                    _ => {}
+                }
+            }
+            for (i, (key, secret, loaded)) in boxes.into_iter().enumerate() {
                 let mut style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
                 if secret {
                     style |= WINDOW_STYLE(0x20); // ES_PASSWORD
                 }
-                let loaded = if matches!(r.ctl, Ctl::Packages) { String::new() } else { get(r.key) };
                 let Ok(e) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     w!("EDIT"),
@@ -4802,10 +4783,10 @@ impl Settings {
                 };
                 SendMessageW(e, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
                 crate::editbox::adopt(e);
-                if matches!(r.ctl, Ctl::Packages) {
+                if key == packages::ROW {
                     Self::pkg_adopt_edit(e);
                 }
-                self.edits.push((e, r.key, loaded));
+                self.edits.push((e, key, loaded));
             }
         }
         self.place_edits();
@@ -4887,6 +4868,9 @@ impl Settings {
     /// A text box lost focus: returns its new value.
     pub fn commit_edit(&self, edit: HWND) -> Option<Change> {
         let (_, key, loaded) = self.edits.iter().find(|(h, key, _)| *h == edit && *key != packages::ROW)?;
+        if self.sc_commit(key) {
+            return None;
+        }
         let text = edit_text(edit).trim().to_string();
         if text == loaded.trim() {
             return None;
@@ -4896,7 +4880,21 @@ impl Settings {
 
     /// All text boxes' values (when the window closes).
     pub fn commit_all(&self) -> Vec<Change> {
+        self.sc_leave();
         self.edits.iter().filter_map(|(h, _, _)| self.commit_edit(*h)).collect()
+    }
+
+    /// The lanes' boxes of the board on row `i`, holding `lanes`.
+    fn board_lanes(&self, i: usize, b: Board, lanes: &[Vec<&'static str>]) -> Vec<board::Rect> {
+        let moving = self.tile_drag.is_some_and(|d| d.row == i && d.moved);
+        self.board_lanes_as(i, b, lanes, moving)
+    }
+
+    /// The same, with room for a tile in each lane (`dragging`) or not.
+    fn board_lanes_as(&self, i: usize, b: Board, lanes: &[Vec<&'static str>], dragging: bool) -> Vec<board::Rect> {
+        let (x, y, w, _) = self.ctl_rect(i, &Ctl::Board(b));
+        let counts: Vec<usize> = lanes.iter().map(Vec::len).collect();
+        board::lanes((x, y, w), &counts, dragging)
     }
 
     fn hit(&self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Hit> {
@@ -4942,6 +4940,8 @@ impl Settings {
                     | Ctl::Links(_)
                     | Ctl::Devices
                     | Ctl::Packages
+                    | Ctl::Scenes
+                    | Ctl::Widgets
             ) {
                 if ly < TOP - 8.0 {
                     continue;
@@ -4992,11 +4992,11 @@ impl Settings {
                 continue;
             }
             if let Ctl::Board(b) = r.ctl {
-                let area = self.ctl_rect(i, &r.ctl);
-                for (j, lane) in b.read(get).iter().enumerate() {
-                    for k in 0..lane.len() {
-                        let (tx, ty) = tile_rect(lane_rect(area, j, b.rows()), k);
-                        if lx >= tx && lx < tx + TILE_W && ly >= ty && ly < ty + TILE_H && ly >= TOP - 8.0 {
+                let lanes = b.read(get);
+                for (j, rect) in self.board_lanes(i, b, &lanes).into_iter().enumerate() {
+                    for k in 0..lanes[j].len() {
+                        let (tx, ty) = board::tile_at(rect, k);
+                        if lx >= tx && lx < tx + board::TILE_W && ly >= ty && ly < ty + board::TILE_H && ly >= TOP - 8.0 {
                             return Some(Hit::Tile(i, j, k));
                         }
                     }
@@ -5051,11 +5051,17 @@ impl Settings {
                 self.tracking = TrackMouseEvent(&mut t).is_ok();
             }
         }
+        if self.wb_drag.is_some() {
+            self.wb_move(x, y);
+            return;
+        }
         if let Some(d) = &mut self.tile_drag {
             let at = (x as f32 / self.k, y as f32 / self.k);
             d.at = at;
-            if (at.0 - d.start.0).hypot(at.1 - d.start.1) > 4.0 {
+            if !d.moved && (at.0 - d.start.0).hypot(at.1 - d.start.1) > 4.0 {
+                // Picked up: each lane it could go to makes room for it.
                 d.moved = true;
+                self.fit_dirty.set(true);
             }
             self.redraw();
             return;
@@ -5086,6 +5092,12 @@ impl Settings {
             }
             return;
         }
+        self.pointer = Some((x as f32 / self.k, y as f32 / self.k));
+        let over = self.card_at();
+        if over != self.over {
+            self.over = over;
+            self.redraw();
+        }
         // Pointing reads what drawing read (see `values`), not Windows afresh on every move.
         self.freshen();
         let h = {
@@ -5099,8 +5111,35 @@ impl Settings {
         }
     }
 
+    /// The row whose card the pointer is on, for the rows that are one
+    /// setting and its control.
+    fn card_at(&self) -> Option<usize> {
+        let (lx, ly) = self.pointer?;
+        let x0 = self.x0();
+        let off_page = lx < x0 || lx >= x0 + self.content_w() || ly < TOP - 8.0;
+        if off_page || self.apply.is_some() || self.in_setup() && ly >= self.view_h() {
+            return None;
+        }
+        let rows = self.rows();
+        let i = (0..rows.len()).find(|&i| ly >= self.row_y(i) && ly < self.row_y(i) + self.row_h(i))?;
+        let one = matches!(
+            rows[i].ctl,
+            Ctl::Toggle
+                | Ctl::Slider { .. }
+                | Ctl::Text { .. }
+                | Ctl::Choice(_)
+                | Ctl::Button(_)
+                | Ctl::Pick
+                | Ctl::More
+                | Ctl::Open(_)
+        );
+        one.then_some(i)
+    }
+
     pub fn on_leave(&mut self) {
         self.tracking = false;
+        self.pointer = None;
+        self.over = None;
         self.hovered = None;
         self.pressed = None;
         self.redraw();
@@ -5116,6 +5155,7 @@ impl Settings {
         let hit = self.hit(x, y, get)?;
         self.pressed = Some(hit);
         match hit {
+            Hit::Over(_) => None,
             Hit::Pick(..)
             | Hit::LookDel(..)
             | Hit::Card(..)
@@ -5128,8 +5168,10 @@ impl Settings {
             | Hit::SetupSkip
             | Hit::SetupNext
             | Hit::Dev(..)
-            | Hit::Pkg(..) => self.visual_down(hit, get),
+            | Hit::Pkg(..)
+            | Hit::Scene(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
+            Hit::Wb(i, part) => self.wb_down(i, part, x, y, get),
             Hit::Reset(i) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let d = changed(&r, &get(r.key))?;
@@ -5175,8 +5217,9 @@ impl Settings {
             Hit::Tile(i, j, k) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let Ctl::Board(b) = r.ctl else { return None };
-                let item = *b.read(get).get(j)?.get(k)?;
-                let (tx, ty) = tile_rect(lane_rect(self.ctl_rect(i, &r.ctl), j, b.rows()), k);
+                let lanes = b.read(get);
+                let item = *lanes.get(j)?.get(k)?;
+                let (tx, ty) = board::tile_at(*self.board_lanes(i, b, &lanes).get(j)?, k);
                 let at = (x as f32 / self.k, y as f32 / self.k);
                 self.tile_drag =
                     Some(TileDrag { row: i, item, lane: j, start: at, at, grab: (at.0 - tx, at.1 - ty), moved: false });
@@ -5252,6 +5295,7 @@ impl Settings {
                         Some(done) => done,
                         None => Some(Change::Action(r.key)),
                     },
+                    Ctl::Maker => Some(Change::Action("maker")),
                     Ctl::More => {
                         self.fold(get);
                         None
@@ -5378,6 +5422,9 @@ impl Settings {
             std::thread::spawn(move || crate::winset::display::move_screen(screen, left, top));
             return None;
         }
+        if let Some(d) = self.wb_drag.take() {
+            return self.wb_up(d, get);
+        }
         if let Some(d) = self.tile_drag.take() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -5386,12 +5433,14 @@ impl Settings {
             let r = self.rows().into_iter().nth(d.row)?;
             let Ctl::Board(b) = r.ctl else { return None };
             let mut lanes = b.read(get);
+            // Where the lanes were while it was carried (with room for it).
+            let rects = self.board_lanes_as(d.row, b, &lanes, d.moved);
             for lane in &mut lanes {
                 lane.retain(|&n| n != d.item);
             }
             let hidden = lanes.len() - 1;
             let (j, k) = if d.moved {
-                drop_slot(self.ctl_rect(d.row, &r.ctl), &lanes, x as f32 / self.k, y as f32 / self.k, b.rows())
+                board::drop_slot(&rects, &lanes, x as f32 / self.k, y as f32 / self.k)
             } else if d.lane == hidden {
                 // A click shows a hidden one, at the end of the last lane...
                 (hidden - 1, lanes[hidden - 1].len())
@@ -5401,6 +5450,8 @@ impl Settings {
             };
             let lane = &mut lanes[j];
             lane.insert(k.min(lane.len()), d.item);
+            // The lanes change size: the rows under the board move.
+            self.fit_dirty.set(true);
             return Some(Change::Many(b.changes(&lanes)));
         }
         let (i, v) = self.drag.take()?;
@@ -5609,7 +5660,11 @@ impl Settings {
             p.text(r.title, &f.title, x0 + 2.0, y + 16.0, cw, 24.0, Align::Left, Color::white(0.92));
             return;
         }
-        let lit = self.glow(Hit::Row(i)).max(self.glow(Hit::Reset(i)) * 0.6).max(self.glow(Hit::Jump(i)) * 0.7);
+        let lit = self
+            .glow(Hit::Row(i))
+            .max(self.glow(Hit::Over(i)))
+            .max(self.glow(Hit::Reset(i)) * 0.6)
+            .max(self.glow(Hit::Jump(i)) * 0.7);
         // A card, as Windows 11's: a faint layer over the backdrop
         // with a hairline edge, a touch lighter under the pointer.
         if matches!(r.ctl, Ctl::More) {
@@ -5700,23 +5755,17 @@ impl Settings {
                 };
                 let t = ((v - min) / (max - min)).clamp(0.0, 1.0);
                 let ty = cy + ch / 2.0;
-                let knob = 7.5 + 1.5 * self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
-                p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
-                p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
+                let held = self.fade(r.key, FADE_KNOB, hovered || self.drag.is_some_and(|(d, _)| d == i));
                 if r.key == "ducker_threshold" {
-                    // The trigger app's level now, on the same scale, under the
-                    // track: it turns the accent colour once it's past the cutoff.
-                    let (my, mh) = (ty + 11.0, 5.0);
-                    p.rrect(cx, my, cwid, mh, 2.5, Color::white(0.07));
-                    if let Some(db) = self.duck_db {
-                        let l = ((db - min) / (max - min)).clamp(0.0, 1.0);
-                        if l > 0.0 {
-                            let col = if db > v { theme::accent() } else { Color::white(0.45) };
-                            p.rrect(cx, my, (cwid * l).max(mh), mh, 2.5, col);
-                        }
-                    }
+                    // The trigger app's level now runs along the slider's
+                    // own track, on the same scale.
+                    let level = self.duck_db.map_or(0.0, |db| (db - min) / (max - min));
+                    p.level_track(cx, ty, cwid, t, level, theme::accent(), 1.0);
+                } else {
+                    p.rrect(cx, ty - 2.0, cwid, 4.0, 2.0, Color::white(0.18));
+                    p.rrect(cx, ty - 2.0, (cwid * t).max(4.0), 4.0, 2.0, theme::accent());
                 }
-                p.circle(cx + cwid * t, ty, knob, Color::white(1.0));
+                p.circle(cx + cwid * t, ty, 7.5 + 1.5 * held, Color::white(1.0));
                 p.text(&fmt(v, unit), &f.num, cx - 84.0, y, 70.0, h, Align::Right, Color::white(0.8));
             }
             Ctl::Text { .. } => {
@@ -5787,6 +5836,11 @@ impl Settings {
                 p.rrect(cx, cy, cwid, ch, 5.0, Color::white(fill));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 5.0, Color::white(0.08), 1.0);
                 p.text(label, &f.body, cx, cy, cwid, ch, Align::Center, Color::white(if held { 0.75 } else { 0.95 }));
+            }
+            Ctl::Maker => {
+                let c = Color::white(0.45 + 0.35 * self.glow(Hit::Row(i)));
+                crate::maker::draw(p, cx, cy + (ch - crate::maker::height(20.0)) / 2.0, 20.0, c);
+                p.text("by CornyBirdy", &f.small, cx + 24.0, cy, cwid - 24.0, ch, Align::Right, c);
             }
             Ctl::Pick => {
                 // As Windows' drop-down boxes.
@@ -5918,67 +5972,42 @@ impl Settings {
                 }
             }
             Ctl::Board(b) => {
-                let area = (cx, cy, cwid, ch);
                 let mut lanes = b.read(get);
                 let drag = self.tile_drag.filter(|d| d.row == i && d.moved);
+                let rects = self.board_lanes_as(i, b, &lanes, drag.is_some());
                 // While a tile is dragged, the others make room where it would land.
                 let target = drag.map(|d| {
                     for lane in &mut lanes {
                         lane.retain(|&n| n != d.item);
                     }
-                    drop_slot(area, &lanes, d.at.0, d.at.1, b.rows())
+                    board::drop_slot(&rects, &lanes, d.at.0, d.at.1)
                 });
-                let hidden = lanes.len() - 1;
+                let add = lanes.len() - 1;
                 for (j, lane) in lanes.iter().enumerate() {
-                    let lr = lane_rect(area, j, b.rows());
-                    p.rrect(lr.0, lr.1, lr.2, lr.3, 10.0, Color::white(if j == hidden { 0.02 } else { 0.035 }));
-                    p.stroke_rrect(lr.0 + 0.5, lr.1 + 0.5, lr.2 - 1.0, lr.3 - 1.0, 10.0, Color::white(0.06), 1.0);
-                    p.text(
-                        b.lanes()[j],
-                        &f.small,
-                        lr.0 + 14.0,
-                        lr.1,
-                        LANE_LABEL - 14.0,
-                        LANE_H,
-                        Align::Left,
-                        Color::white(0.5),
-                    );
+                    let lr = rects[j];
+                    board::draw_lane(p, f, lr, b.lanes()[j], b.hint(j, lane.is_empty() && target.is_none_or(|t| t.0 != j)), j == add);
                     let mut slot = 0;
                     for (k, &item) in lane.iter().enumerate() {
                         if target == Some((j, k)) {
                             slot += 1;
                         }
-                        let (tx, ty) = tile_rect(lr, slot);
-                        let pressed = self.tile_drag.is_some_and(|d| d.row == i && d.item == item);
-                        let hovered = self.hovered == Some(Hit::Tile(i, j, k));
-                        let bg = if pressed {
-                            0.16
-                        } else if hovered {
-                            0.12
-                        } else {
-                            0.075
-                        };
-                        let a = if j == hidden { 0.45 } else { 1.0 };
-                        draw_tile(p, f, item, b.label(item), tx, ty, bg, a);
+                        let (tx, ty) = board::tile_at(lr, slot);
+                        let hot = drag.is_none() && self.hovered == Some(Hit::Tile(i, j, k));
+                        let drawn = |p: &Painter, x: f32, y: f32, c: Color| tile_icon(p, item, x, y, c);
+                        board::draw_tile(p, f, tx, ty, b.label(item), b.glyph(item), &drawn, j == add, hot, false);
                         slot += 1;
                     }
                     if let Some((_, tk)) = target.filter(|&(tj, _)| tj == j) {
-                        let (tx, ty) = tile_rect(lr, tk);
-                        p.rrect(tx, ty, TILE_W, TILE_H, 9.0, theme::accent().alpha(0.14));
-                        p.stroke_rrect(tx + 0.75, ty + 0.75, TILE_W - 1.5, TILE_H - 1.5, 9.0, theme::accent(), 1.5);
-                    } else if lane.is_empty() {
-                        let hint = if j == hidden { "Nothing hidden" } else { "Drag one here" };
-                        let (tx, _) = tile_rect(lr, 0);
-                        p.text(hint, &f.small, tx, lr.1, 200.0, lr.3, Align::Left, Color::white(0.3));
+                        let (tx, ty) = board::tile_at(lr, tk);
+                        board::draw_slot(p, tx, ty);
                     }
                 }
                 // The dragged tile follows the pointer, lifted a little.
                 if let Some(d) = drag {
                     let (tx, ty) = (d.at.0 - d.grab.0, d.at.1 - d.grab.1);
-                    p.rrect(tx + 2.0, ty + 4.0, TILE_W, TILE_H, 9.0, Color(0.0, 0.0, 0.0, 0.35));
-                    p.rrect(tx, ty, TILE_W, TILE_H, 9.0, Color(0.20, 0.20, 0.22, 1.0));
-                    draw_tile(p, f, d.item, b.label(d.item), tx, ty, 0.06, 1.0);
-                    p.stroke_rrect(tx + 0.75, ty + 0.75, TILE_W - 1.5, TILE_H - 1.5, 9.0, theme::accent(), 1.5);
+                    let item = d.item;
+                    let drawn = |p: &Painter, x: f32, y: f32, c: Color| tile_icon(p, item, x, y, c);
+                    board::draw_tile(p, f, tx, ty, b.label(item), b.glyph(item), &drawn, false, false, true);
                 }
             }
             Ctl::Arrange => {
@@ -6201,7 +6230,9 @@ impl Settings {
             | Ctl::Links(_)
             | Ctl::Preview(_)
             | Ctl::Devices
-            | Ctl::Packages => {}
+            | Ctl::Packages
+            | Ctl::Scenes
+            | Ctl::Widgets => {}
         }
         let value = match self.drag {
             Some((d, v)) if d == i => format!("{v}"),
@@ -6227,7 +6258,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages)
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6349,6 +6380,9 @@ fn columns(w: f32, min: f32, most: usize) -> (usize, f32) {
     let cols = (((w + GRID_GAP) / (min + GRID_GAP)).floor() as usize).clamp(1, most.max(1));
     (cols, (w - GRID_GAP * (cols - 1) as f32) / cols as f32)
 }
+
+/// How tall a shortcut card is.
+const LINK_H: f32 = 56.0;
 
 /// How tall "Your looks" is with none saved.
 const LOOKS_EMPTY_H: f32 = 56.0;
@@ -6558,7 +6592,6 @@ impl Settings {
     fn shelf(&self, shelf: Shelf, get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
         match shelf {
             Shelf::Motion => library::MOTION.iter().collect(),
-            Shelf::Suggested => suggestions(get),
             Shelf::Setup => library::SETUP_FEATURES
                 .iter()
                 .filter_map(|k| library::feature(k))
@@ -6626,9 +6659,10 @@ impl Settings {
                 let (cols, cw) = columns(w, 116.0, p.options().len());
                 (cols, cw, cw * p.aspect() + 30.0)
             }
+            // Three across: the six on Home make two even rows.
             Ctl::Links(l) => {
-                let (cols, cw) = columns(w, 140.0, l.len());
-                (cols, cw, cw * 0.5 + 30.0)
+                let (cols, cw) = columns(w, 180.0, l.len().min(3));
+                (cols, cw, LINK_H)
             }
             Ctl::Looks(_) if self.compact_looks() => {
                 // Small: the picture and the name, all six in a row when there's room.
@@ -6688,6 +6722,8 @@ impl Settings {
                 return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
             }
             Ctl::Packages => return self.pkg_height(),
+            Ctl::Scenes => return self.sc_height(),
+            Ctl::Widgets => return self.wb_height(get),
             _ => return 0.0,
         };
         let (cols, _, h) = self.grid(r, get);
@@ -6714,6 +6750,8 @@ impl Settings {
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
             Ctl::Packages => self.pkg_hit(i, area, lx, ly, get),
+            Ctl::Scenes => self.sc_hit(i, area, lx, ly),
+            Ctl::Widgets => self.wb_hit(i, area, lx, ly, get),
             Ctl::Devices => {
                 let rep = crate::bt::report();
                 let mut y = area.1;
@@ -6878,6 +6916,10 @@ impl Settings {
                 None
             }
             Hit::Pkg(_, part) => self.pkg_press(part, get),
+            Hit::Scene(i, part) => {
+                self.sc_press(i, part, get);
+                None
+            }
             Hit::ApplyPart(p) => {
                 if let Some(b) = &mut self.apply {
                     b.parts[p] = !b.parts[p];
@@ -7117,7 +7159,7 @@ impl Settings {
             return true;
         }
         // The Packages page while a job runs, a card is outlined or Remove waits.
-        if self.pkg_moving() {
+        if self.pkg_moving() || self.sc_moving() {
             return true;
         }
         if let Some(Hit::Pick(i, _)) = self.hovered {
@@ -7183,43 +7225,9 @@ impl Settings {
                     // Lifts a little under the pointer, and settles back when pressed.
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
                     self.card(p, x, y, w, h, 7.0, if held { lit * 0.4 } else { lit });
-                    let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
-                    let tone = k;
-                    let page = *page;
-                    self.thumb(p, hash_of((r.key, k, wall.is_some())), px, py, pw, ph, |q, pw, ph| {
-                        let (px, py) = (0.0, 0.0);
-                        match page {
-                            tree::TASKBAR => library::desk(
-                                q,
-                                px,
-                                py,
-                                pw,
-                                ph,
-                                get,
-                                &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
-                            ),
-                            tree::START => library::desk(
-                                q,
-                                px,
-                                py,
-                                pw,
-                                ph,
-                                get,
-                                &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
-                            ),
-                            tree::NOTCH => {
-                                library::wallpaper(q, px, py, pw, ph, wall, tone);
-                                library::notch(q, px, py, pw, ph, get, 2.2);
-                            }
-                            tree::MOTION => library::art(q, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
-                            tree::FEATURES => library::art(q, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
-                            _ => {
-                                library::wallpaper(q, px, py, pw, ph, wall, tone);
-                                library::glass_panel(q, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
-                            }
-                        }
-                    });
-                    p.text(label, &f.body, x, y + h - 30.0, w, 26.0, Align::Center, Color::white(0.85 + 0.1 * lit));
+                    let c = Color::white(0.85 + 0.1 * lit);
+                    page_icon(p, f, *page, x + 28.0, y + h / 2.0, c);
+                    p.text(label, &f.body, x + OPEN_PAD, y, w - OPEN_PAD - 12.0, h, Align::Left, c);
                 }
             }
             Ctl::Looks(builtin) => {
@@ -7445,6 +7453,8 @@ impl Settings {
             }
             Ctl::Devices => self.paint_devices(p, f, i, area),
             Ctl::Packages => self.paint_packages(p, f, i, area, get),
+            Ctl::Scenes => self.paint_scenes(p, f, i, area),
+            Ctl::Widgets => self.wb_paint(p, f, i, area, get),
             _ => {}
         }
     }
@@ -7721,28 +7731,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn boards_read_lists() {
-        let get = |k: &str| match k {
-            "taskbar_left" => "Weather, memory,bogus".to_string(),
-            "taskbar_right" => "cpu,gpu,gpu,weather".to_string(),
-            _ => String::new(),
-        };
-        let lanes = Board::Taskbar.read(&get);
-        assert_eq!(
-            lanes,
-            vec![vec!["weather", "ram"], vec!["cpu", "gpu"], vec!["music", "net", "desktops", "lang", "widgets"]]
-        );
-        let lanes = Board::Panel.read(&|_: &str| "stats,calendar,notifications".to_string());
-        assert_eq!(
-            lanes,
-            vec![
-                vec!["system", "calendar"],
-                vec!["media", "weather", "clipboard", "phone", "focus", "timer", "clocks", "storage", "recycle", "files", "notes"]
-            ]
-        );
-    }
-
-    #[test]
     fn start_board_orders_and_hides_the_left_column() {
         let get = |set: &'static [(&'static str, &'static str)]| {
             move |k: &str| {
@@ -7772,9 +7760,6 @@ mod tests {
         let out = Board::Start.changes(&[vec!["pinned"], vec!["recent", "tools"]]);
         assert!(out.contains(&("start_tools_place", "button".to_string())));
         assert!(!out.iter().any(|(k, _)| *k == "start_show_tools"));
-        // The other boards still write one list per lane.
-        let out = Board::Panel.changes(&[vec!["media", "system"], vec!["weather"]]);
-        assert_eq!(out, vec![("widgets_panel", "media,system".to_string())]);
     }
 
     #[test]
@@ -8059,55 +8044,20 @@ mod tests {
     }
 
     #[test]
-    fn home_keeps_built_in_and_saved_looks_apart() {
+    fn home_shows_saved_looks_not_the_built_in_ones() {
         let home = rows(page::HOME);
-        assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true))));
+        assert!(!home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true) | Ctl::Cards(_))));
         assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(false))));
         assert!(home.iter().any(|r| r.key == "setup_again"));
         // The pages come first, the looks after them, not at the top.
         let at = |k: &str| home.iter().position(|r| r.key == k).unwrap();
-        assert!(at("home_links") < at("looks") && at("looks") < at("my_looks"));
-        // Small looks: all six in one row across the widest page.
+        assert!(at("home_links") < at("my_looks"));
+        // Small looks: six in one row across the widest page.
         let (cols, w) = columns(MAX_CONTENT, LOOK_MIN, 6);
         assert_eq!(cols, library::LOOKS.len());
         assert!(look_pic_h(w) + LOOK_PAD + LOOK_NAME_H < 140.0);
         assert_eq!(mix(Color::white(0.0), Color::white(1.0), 0.5).3, 0.5);
         assert_eq!(smooth(0.0), 0.0);
         assert_eq!(smooth(1.0), 1.0);
-    }
-
-    #[test]
-    fn tiles_drop_between_others() {
-        let area = (0.0, 0.0, 600.0, 2.0 * LANE_H + LANE_GAP);
-        let lanes = vec![vec!["media", "system"], vec!["weather"]];
-        let (x0, _) = tile_rect(lane_rect(area, 0, 1), 0);
-        // Left of the first tile's middle: first. Past the second: last.
-        assert_eq!(drop_slot(area, &lanes, x0 + 10.0, 10.0, 1), (0, 0));
-        assert_eq!(drop_slot(area, &lanes, x0 + 2.0 * (TILE_W + TILE_GAP), 10.0, 1), (0, 2));
-        // Lower down, the hidden lane; below everything, still the last lane.
-        assert_eq!(drop_slot(area, &lanes, 0.0, LANE_H + 10.0, 1).0, 1);
-        assert_eq!(drop_slot(area, &lanes, 0.0, 999.0, 1).0, 1);
-    }
-
-    #[test]
-    fn tiles_wrap_onto_a_second_row() {
-        // Room for three tiles a row, two rows a lane.
-        let w = LANE_LABEL + 3.0 * (TILE_W + TILE_GAP);
-        let area = (0.0, 0.0, w, 2.0 * lane_h(2) + LANE_GAP);
-        let lane = lane_rect(area, 0, 2);
-        assert_eq!(lane_rows(lane), 2);
-        assert_eq!(per_row(lane), 3);
-        let (x0, y0) = tile_rect(lane, 0);
-        let (x3, y3) = tile_rect(lane, 3);
-        assert_eq!(x3, x0);
-        assert!(y3 > y0);
-        // Past the last row's room, the last row carries on.
-        let (x7, y7) = tile_rect(lane, 7);
-        assert_eq!(y7, y3);
-        assert!(x7 > tile_rect(lane, 5).0);
-        // Dropped on the second row's start: after the first row's three.
-        let lanes = vec![vec!["a", "b", "c", "d"], vec![]];
-        assert_eq!(drop_slot(area, &lanes, x0 + 4.0, y3 + 4.0, 2), (0, 3));
-        assert_eq!(drop_slot(area, &lanes, x0 + 4.0, y0 + 4.0, 2), (0, 0));
     }
 }

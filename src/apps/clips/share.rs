@@ -33,6 +33,7 @@ const EXPORT: u32 = 905;
 const EXPORT_STOP: u32 = 906;
 const EXPORT_COPY: u32 = 907;
 const EXPORT_SHOW: u32 = 908;
+const EXPORT_AUDIO: u32 = 909;
 /// The size chips (`clipexport::SIZES`), then Custom.
 const SIZE: u32 = 920;
 const CUSTOM: u32 = SIZE + clipexport::SIZES.len() as u32;
@@ -65,6 +66,8 @@ pub(super) struct Share {
     pub typing: Option<String>,
     /// The export goes on the clipboard once made.
     pub copy: bool,
+    /// The sound alone (an .m4a), no picture.
+    pub audio: bool,
     pub running: Option<Running>,
     /// The last export made: its file and size.
     pub made: Option<(PathBuf, u64)>,
@@ -74,7 +77,16 @@ pub(super) struct Share {
 
 impl Share {
     pub fn new(s: &crate::capture::settings::Settings) -> Self {
-        Share { open: false, mb: s.export_mb, typing: None, copy: s.export_copy, running: None, made: None, source: None }
+        Share {
+            open: false,
+            mb: s.export_mb,
+            typing: None,
+            copy: s.export_copy,
+            audio: false,
+            running: None,
+            made: None,
+            source: None,
+        }
     }
 
     /// Stops an export running (the window is closing).
@@ -88,12 +100,16 @@ impl Share {
 impl Clips {
     /// How much room the panel takes at the right now (it slides in and out).
     pub(super) fn share_w(&self) -> f32 {
-        SHARE_W * self.anim.share.value.clamp(0.0, 1.0)
+        // The Sound mixer takes the same room (one or the other is open).
+        (SHARE_W * self.anim.share.value.clamp(0.0, 1.0)).max(self.mixer_w())
     }
 
     pub(super) fn set_share(&mut self, on: bool) {
         if on == self.share.open {
             return;
+        }
+        if on && self.mixer.open {
+            self.set_mixer(false);
         }
         self.share.open = on;
         self.share.typing = None;
@@ -133,6 +149,7 @@ impl Clips {
                 self.share.copy = !self.share.copy;
                 crate::config::Config::set("clips_export_copy", &self.share.copy.to_string());
             }
+            EXPORT_AUDIO => self.share.audio = !self.share.audio,
             EXPORT_SHOW => {
                 if let Some(dir) = self.share.made.as_ref().and_then(|(p, _)| p.parent()) {
                     crate::shell::open_file(dir);
@@ -206,23 +223,25 @@ impl Clips {
         Ok((self.pieces.clone(), from, to, part))
     }
 
-    /// The sound tracks an export takes: the Mix when every track's kept;
-    /// the ones kept (added together) when some were left out in Edit.
-    fn export_sound(&self) -> Vec<usize> {
-        let names = self.track_names();
-        let kept: Vec<usize> = (0..names.len()).filter(|&i| self.keep.get(i).copied().unwrap_or(true)).collect();
-        if kept.len() == names.len() {
-            return vec![0];
+    /// The sound tracks an export takes from each piece (each at its
+    /// volume in the mixer): what's heard is what's exported. Empty when
+    /// it's the whole Mix all along (it's copied as it is).
+    fn export_by_piece(&self, pieces: &[(PathBuf, f64)]) -> Vec<Vec<(usize, f32)>> {
+        let by: Vec<Vec<(usize, f32)>> = pieces.iter().map(|(p, _)| self.places_for(p)).collect();
+        if by.iter().all(|v| v == &[(0, 1.0)]) {
+            Vec::new()
+        } else {
+            by
         }
-        if names.first().is_some_and(|n| n == "Mix") && kept.contains(&0) {
-            let others: Vec<usize> = kept.iter().copied().filter(|&i| i != 0).collect();
-            return if others.is_empty() { vec![0] } else { others };
-        }
-        kept
+    }
+
+    /// Whether an export would have any sound (some app isn't off).
+    fn export_has_sound(&self) -> bool {
+        self.pieces.iter().any(|(p, _)| !self.places_for(p).is_empty())
     }
 
     fn start_export(&mut self) {
-        if self.share.running.is_some() {
+        if self.share.running.is_some() || self.still_saving() {
             return;
         }
         // A size typed but not yet kept with Enter counts.
@@ -249,23 +268,47 @@ impl Clips {
         } else {
             clip.name()
         };
-        let dst = crate::clips::export_path(&self.root, &name, &label);
+        let audio_only = self.share.audio;
+        if audio_only && !self.export_has_sound() {
+            self.say("Every track is off in Sound: there's nothing to export");
+            return;
+        }
+        let label = if audio_only { "sound".to_string() } else { label };
+        let mut dst = crate::clips::export_path(&self.root, &name, &label);
+        if audio_only {
+            dst.set_extension("m4a");
+        }
+        let by_piece = self.export_by_piece(&pieces);
         let job = clipexport::Job {
             pieces,
             from,
             to,
-            sound: self.export_sound(),
-            names: self.track_names(),
-            limit,
+            sound: vec![(0, 1.0)],
+            by_piece,
+            limit: if audio_only { None } else { limit },
+            exact: self.solo,
+            audio_only,
             dst,
         };
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let what = if part { format!("the part picked ({})", hms(to - from)) } else { format!("{} ({})", name, hms(to - from)) };
+        // How far, for whoever opens the notch to see.
+        let (seen, halt, title) = (progress.clone(), cancel.clone(), format!("Exporting {what}"));
+        let row = crate::bgtasks::follow(
+            0xE72D,
+            Some(self.hwnd),
+            move || {
+                let frac = Some(f32::from_bits(seen.load(Ordering::Acquire)));
+                Some(crate::bgtasks::State { title: title.clone(), note: String::new(), frac })
+            },
+            Some(Box::new(move || halt.store(true, Ordering::Relaxed))),
+        );
         self.share.running = Some(Running { progress: progress.clone(), cancel: cancel.clone(), what });
         self.share.made = None;
         let hwnd = self.hwnd.0 as isize;
         crate::named("clips export", move || {
+            let _row = row;
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
                     None,
@@ -311,7 +354,7 @@ impl Clips {
         if crate::recui::copy_file(self.hwnd, &c.path) {
             self.say("Copied: paste it in a chat or a folder");
         } else {
-            self.say("Couldn't copy the clip");
+            self.say(format!("Couldn't copy the {}", self.noun()));
         }
     }
 
@@ -327,6 +370,7 @@ impl Clips {
         let s = crate::config::Config::load().clips;
         let (root, copy, hwnd) = (self.root.clone(), s.shot_copy, self.hwnd.0 as isize);
         let game = if clip.game.is_empty() { clip.name() } else { clip.game.clone() };
+        let solo = self.solo;
         crate::named("clips frame", move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -336,6 +380,13 @@ impl Clips {
             }
             let done: FrameDone = match crate::clips::frame_at(&path, at) {
                 None => ("Couldn't take the frame".into(), None),
+                // A recording's goes with the other screenshots of the screen.
+                Some((px, w, h)) if save && solo => match crate::snip::screenshots_path() {
+                    Some(p) if unsafe { crate::snip::save_image(&p, &px, w as i32, h as i32) } => {
+                        ("Saved in Pictures\\Screenshots".into(), Some(p))
+                    }
+                    _ => ("Couldn't save the screenshot".into(), None),
+                },
                 Some((mut px, w, h)) if save => match crate::capture::shot::save(&root, &game, &mut px, w, h, copy) {
                     Ok((p, true)) => ("Screenshot saved and copied".into(), Some(p)),
                     Ok((p, false)) => ("Screenshot saved in Screenshots".into(), Some(p)),
@@ -388,14 +439,23 @@ impl Clips {
             Ok((_, a, b, part)) => (a, b, part),
             Err(e) => return (e, true),
         };
-        let what = if part { format!("Part picked \u{00B7} {}", hms(to - from)) } else { format!("Whole clip \u{00B7} {}", hms(to - from)) };
+        let whole = if self.solo { "Whole recording" } else { "Whole clip" };
+        let what = format!("{} \u{00B7} {}", if part { "Part picked" } else { whole }, hms(to - from));
         let Some((_, Some((w, h, fps, h264)))) = &self.share.source else { return (what, false) };
         let limit = clipexport::limit_bytes(self.share.mb);
         if limit.is_none() {
-            let how = if *h264 { "copied as it is" } else { "as H.264, plays everywhere" };
+            let how = match h264 {
+                // From inside a recording it may have to be encoded (see `Job::exact`).
+                true if self.solo && from > 0.0 => "at full quality",
+                true => "copied as it is",
+                false => "as H.264, plays everywhere",
+            };
             return (format!("{what} \u{00B7} {how}"), false);
         }
-        let sound = !self.export_sound().is_empty();
+        if self.share.audio {
+            return (format!("{what} \u{00B7} sound only, as .m4a"), false);
+        }
+        let sound = self.export_has_sound();
         match clipexport::plan(limit, to - from, *w, *h, *fps, sound) {
             Ok(p) => (format!("{what} \u{00B7} {}p, {} fps", p.h, p.fps), false),
             Err(e) => (e, true),
@@ -434,7 +494,8 @@ impl Clips {
             self.plate(p, cx, y, cw, 44.0);
             let bw = (cw - 8.0 - 4.0) / 2.0;
             if self.tl.is_none() {
-                kit.button(p, f, cx + 4.0, y + 6.0, bw, 32.0, "Clip", Some(0xE8C8), Look::Soft, COPY_CLIP);
+                let what = if self.solo { "Video" } else { "Clip" };
+                kit.button(p, f, cx + 4.0, y + 6.0, bw, 32.0, what, Some(0xE8C8), Look::Soft, COPY_CLIP);
                 kit.button(p, f, cx + 8.0 + bw, y + 6.0, bw, 32.0, "This frame", Some(0xEB9F), Look::Soft, COPY_FRAME);
             } else {
                 kit.button(p, f, cx + 4.0, y + 6.0, cw - 8.0, 32.0, "This frame", Some(0xEB9F), Look::Soft, COPY_FRAME);
@@ -449,12 +510,13 @@ impl Clips {
             y += 56.0;
 
             // Export as an MP4: the size limit, what it'll be, then Export.
-            label(y, "Export as MP4");
+            label(y, "Export");
             y += 20.0;
             let (line, warn) = self.export_line();
             let busy = self.export_progress();
             let made = self.share.made.clone();
-            let plate_h = 8.0 + 3.0 * 36.0 + 44.0 + 36.0 + 48.0 + if made.is_some() && busy.is_none() { 40.0 } else { 0.0 };
+            let plate_h =
+                8.0 + 3.0 * 36.0 + 44.0 + 2.0 * 36.0 + 48.0 + if made.is_some() && busy.is_none() { 40.0 } else { 0.0 };
             self.plate(p, cx, y, cw, plate_h);
             let mut ry = y + 6.0;
             let chip_w = (cw - 8.0 - 8.0) / 3.0;
@@ -492,8 +554,12 @@ impl Clips {
             let ink = if warn { Color(1.0, 0.72, 0.25, 1.0) } else { st.ink(0.65) };
             p.text_wrap(&line, &f.small, cx + 8.0, ry, cw - 16.0, 36.0, ink);
             ry += 40.0;
-            let check = if self.share.copy { 0xE73A } else { 0xE739 };
-            kit.button(p, f, cx + 4.0, ry, cw - 8.0, 32.0, "Copy it when it's done", Some(check), Look::Plain, EXPORT_COPY);
+            let check = |on: bool| if on { 0xE73A } else { 0xE739 };
+            let audio = check(self.share.audio);
+            kit.button(p, f, cx + 4.0, ry, cw - 8.0, 32.0, "Sound only (.m4a)", Some(audio), Look::Plain, EXPORT_AUDIO);
+            ry += 36.0;
+            let copy = check(self.share.copy);
+            kit.button(p, f, cx + 4.0, ry, cw - 8.0, 32.0, "Copy it when it's done", Some(copy), Look::Plain, EXPORT_COPY);
             ry += 36.0 + 4.0;
             match busy {
                 Some(k) => {

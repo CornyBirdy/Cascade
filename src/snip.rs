@@ -598,7 +598,7 @@ unsafe fn keep(r: RECT, outline: Option<Vec<POINT>>) {
 }
 
 /// Where a new screenshot goes: Pictures\Screenshots\Screenshot (date time).png.
-fn screenshots_path() -> Option<PathBuf> {
+pub(crate) fn screenshots_path() -> Option<PathBuf> {
     let dir = unsafe {
         match SHGetKnownFolderPath(&FOLDERID_Screenshots, KF_FLAG_DEFAULT, None) {
             Ok(p) => {

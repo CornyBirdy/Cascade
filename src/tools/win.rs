@@ -801,7 +801,9 @@ impl ToolWin {
         self.ran = super::plan::describe(self.tool.id, &opts);
         let job = Job { tool: self.tool.id, files: self.files.clone(), opts, pasted: self.pasted.clone() };
         let p = self.progress.clone();
+        let row = row(self.tool.name, &self.progress, ctx.hwnd, true);
         self.worker = Some(std::thread::spawn(move || {
+            let _row = row;
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
                     None,
@@ -812,14 +814,16 @@ impl ToolWin {
         }));
     }
 
-    fn fetch(&mut self) {
+    fn fetch(&mut self, ctx: &Ctx) {
         if self.running() || self.needs.is_empty() {
             return;
         }
         self.progress = Arc::new(Mutex::new(Progress::default()));
         let p = self.progress.clone();
         let needs = self.needs.clone();
+        let row = row("", &self.progress, ctx.hwnd, false);
         self.fetching = Some(std::thread::spawn(move || {
+            let _row = row;
             for prog in needs {
                 let label = format!("Downloading {}", prog.name());
                 jobs::say(&p, 0.0, label.clone());
@@ -911,6 +915,29 @@ fn choose(multi: bool, folders: bool, filters: &[(String, String)]) -> Vec<PathB
     out
 }
 
+/// The job's row in the open notch: how far it is, for whoever looks. An
+/// empty `title` shows the job's own line ("Downloading FFmpeg: 40 MB").
+fn row(title: &'static str, p: &Shared, hwnd: windows::Win32::Foundation::HWND, can_stop: bool) -> crate::bgtasks::Guard {
+    let (seen, halt) = (p.clone(), p.clone());
+    let stop = move || {
+        if let Ok(g) = halt.lock() {
+            g.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    };
+    crate::bgtasks::follow(
+        if can_stop { 0xE90F } else { 0xE896 },
+        Some(hwnd),
+        move || {
+            let g = seen.lock().ok()?;
+            let (from, share) = g.span.unwrap_or((0.0, 1.0));
+            let frac = (g.done >= 0.0).then(|| from + g.done.clamp(0.0, 1.0) * share);
+            let title = if title.is_empty() { g.line.clone() } else { title.to_string() };
+            Some(crate::bgtasks::State { title, note: String::new(), frac })
+        },
+        can_stop.then(|| Box::new(stop) as Box<dyn Fn() + Send>),
+    )
+}
+
 /// Text on the clipboard.
 pub fn clipboard_text() -> Option<String> {
     use windows::Win32::System::DataExchange::*;
@@ -978,7 +1005,10 @@ impl App for ToolWin {
             let what: Vec<&str> = self.needs.iter().map(|n| n.what()).collect();
             let msg = format!(
                 "This tool uses {}: {}. Cascade downloads it once into its own folder (%LOCALAPPDATA%\\Cascade\\Tools); nothing else on your PC changes, and you can delete that folder any time.",
-                names.join(" and "),
+                match names.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                    _ => names.concat(),
+                },
                 what.join("; ")
             );
             let lines = (p.measure(&msg, &f.body) / (cw - 24.0)).ceil().max(1.0) + 1.0;
@@ -1406,7 +1436,7 @@ impl App for ToolWin {
                     crate::shell::copy_text(t);
                 }
             }
-            FETCH => self.fetch(),
+            FETCH => self.fetch(ctx),
             ADVANCED => {
                 self.advanced = !self.advanced;
                 self.focus = None;

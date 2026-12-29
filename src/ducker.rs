@@ -2,12 +2,19 @@
 //! your friends talking), the apps you chose (or everything else) are turned
 //! down, and brought back a moment after it goes quiet.
 //!
-//! A thread of its own looks at Windows' audio sessions a few times a second.
+//! A thread of its own looks at Windows' audio sessions a few times a second,
+//! keeping them open in between (`Sessions`), and less often while the chosen
+//! app has nothing playing.
 //! An app counts as speaking when its session is active and its meter is above
-//! the threshold (`ducker_threshold`) for most of a short window, and well
-//! above its own background level (`Detector`): stray blips don't count, and
+//! the threshold (`ducker_threshold`) for most of a window as long as
+//! `ducker_attack` (a second by default), and well above its own background
+//! level (`Detector`): short sounds (a click, a laugh, one word on an open
+//! mic) don't count, stray blips don't count, and
 //! neither does a steady hiss or hum that sits over the threshold (a friend's
-//! open mic in a quiet call). Others fade down to `level` of what they were
+//! open mic in a quiet call). Nor does sound that is only a copy of another
+//! app's (`echo_of`): Discord playing your own music back, as when you watch
+//! your own stream with its sound on, follows that app's level a moment
+//! later, and is let go while it does. Others fade down to `level` of what they were
 //! and back up again. Which app a session belongs to is read from the session
 //! itself (its exe path), not looked up by process id, since Windows hands a
 //! closed process's id to the next one. Volumes you change by hand while
@@ -27,12 +34,19 @@ use windows::Win32::System::Com::*;
 
 /// How often the sessions are looked at.
 const TICK: Duration = Duration::from_millis(80);
-/// The trigger counts as making sound when it was loud on at least `NEEDED`
-/// of the last `WINDOW` looks (3 of 5, about 400 ms): speech stays up across a
-/// window like that, while the odd spike or click doesn't. It's also how long
-/// the trigger has to be loud before the others go down.
-const WINDOW: u32 = 5;
-const NEEDED: u32 = 3;
+/// How often the sessions on the default output are listed again. Between
+/// those, a look only reads the ones already open: listing them all takes
+/// dozens of calls into Windows' audio service.
+const REFRESH: Duration = Duration::from_secs(1);
+/// How often to look while the trigger has nothing playing at all (Discord
+/// outside a call), which it has to be for `BACKGROUND` looks first.
+const IDLE: Duration = Duration::from_millis(400);
+/// The trigger counts as making sound when it was loud on two thirds of the
+/// looks in a window half as long again as `Params::attack` (so for at least
+/// `attack` in all): talking stays up across it, gaps between words and all,
+/// while a click, a laugh or a word on an open mic is over too soon. The most
+/// looks a window can hold.
+const MAX_WINDOW: u32 = 64;
 /// A look is loud only when it's this many dB over the trigger's background
 /// level: the quietest reading of the last `BACKGROUND` looks (about 3 s).
 /// Talking dips between words and phrases, so its background stays low and
@@ -42,6 +56,14 @@ const ABOVE_BACKGROUND: f32 = 10.0;
 const BACKGROUND: usize = 38;
 /// What a session with nothing playing (or none at all) reads as, in dB.
 const SILENT: f32 = -100.0;
+/// How many recent looks (about 2 s) are compared to tell an echo of another
+/// app, how far behind the other app it may run (about 300 ms), and how
+/// closely its level has to follow (Pearson's r on the dB readings).
+const ECHO_LOOKS: usize = 25;
+const ECHO_LAG: usize = 4;
+const ECHO_R: f32 = 0.75;
+/// Readings are floored here for that comparison, so silence doesn't weigh more than sound.
+const ECHO_FLOOR: f32 = -60.0;
 /// "Ducking for..." goes in the log at most this often.
 const LOG_EVERY: Duration = Duration::from_secs(30);
 /// How long a full fade down or up takes.
@@ -60,6 +82,9 @@ pub struct Params {
     pub level: f32,
     /// How long after the trigger goes quiet the others come back.
     pub release: Duration,
+    /// How long the trigger has to make sound before the others go down
+    /// (`ducker_attack`): shorter sounds are let go.
+    pub attack: Duration,
     /// A meter reading above this is sound (`ducker_threshold`, in dB, as a
     /// share of full scale: -34 dB is 0.02).
     pub loud: f32,
@@ -93,12 +118,17 @@ pub fn configure(params: Option<Params>) {
             if thread.is_none() {
                 let stop = Arc::new(AtomicBool::new(false));
                 let flag = stop.clone();
-                *thread = Some((stop, std::thread::spawn(move || run(flag))));
+                match std::thread::Builder::new().name("auto ducker".into()).spawn(move || run(flag)) {
+                    Ok(handle) => *thread = Some((stop, handle)),
+                    Err(e) => crate::config::log(&format!("couldn't start the auto ducker thread: {e}")),
+                }
             }
         }
         None => {
             if let Some((stop, handle)) = thread.take() {
                 stop.store(true, Ordering::Relaxed);
+                // It may be in the middle of a long wait (`IDLE`).
+                handle.thread().unpark();
                 let _ = handle.join();
             }
             *PARAMS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -137,29 +167,38 @@ struct State {
     /// When "ducking for..." was last logged, and how many ducks since.
     logged: Option<Instant>,
     unlogged: u32,
+    /// Each session's recent readings in dB (newest last), for `echo_of`.
+    history: HashMap<String, std::collections::VecDeque<f32>>,
+    /// When an echo was last logged.
+    echo_logged: Option<Instant>,
+    /// How many looks in a row the trigger has had nothing playing.
+    quiet: usize,
 }
 
 /// Whether the trigger is really making sound, from one reading (its loudest
 /// session's peak, in dB) per look.
 #[derive(Default, Clone)]
 struct Detector {
-    /// The last `WINDOW` looks, loud or not, as bits.
-    recent: u32,
+    /// The last looks, loud or not, as bits (newest lowest).
+    recent: u64,
     /// The last `BACKGROUND` readings, oldest first.
     levels: std::collections::VecDeque<f32>,
 }
 
 impl Detector {
     /// Takes this look's reading `db` and says whether the trigger is making
-    /// sound with the threshold at `threshold` dB.
-    fn feed(&mut self, db: f32, threshold: f32) -> bool {
-        let loud = db > threshold && db >= self.background(db) + ABOVE_BACKGROUND;
+    /// sound with the threshold at `threshold` dB, counting only sound that
+    /// lasts `attack`.
+    /// An `echo` (sound that's a copy of another app's) is never loud.
+    fn feed(&mut self, db: f32, threshold: f32, attack: Duration, echo: bool) -> bool {
+        let loud = !echo && db > threshold && db >= self.background(db) + ABOVE_BACKGROUND;
         self.levels.push_back(db);
         while self.levels.len() > BACKGROUND {
             self.levels.pop_front();
         }
-        self.recent = ((self.recent << 1) | loud as u32) & ((1 << WINDOW) - 1);
-        self.recent.count_ones() >= NEEDED
+        let (needed, window) = looks(attack);
+        self.recent = (self.recent << 1) | loud as u64;
+        (self.recent & ((1u64 << window) - 1)).count_ones() >= needed
     }
 
     /// The quietest of the recent readings and `now`.
@@ -173,6 +212,45 @@ impl Detector {
     }
 }
 
+/// How closely `a` follows `b` (Pearson's r, -1 to 1) with `a` running `lag`
+/// looks behind; both newest last. None when either is flat or too short.
+fn follows(a: &[f32], b: &[f32], lag: usize) -> Option<f32> {
+    let n = a.len().min(b.len().saturating_sub(lag));
+    if n < ECHO_LOOKS / 2 {
+        return None;
+    }
+    let a = &a[a.len() - n..];
+    let b = &b[b.len() - lag - n..b.len() - lag];
+    let floor = |v: f32| v.max(ECHO_FLOOR);
+    let ma = a.iter().map(|&v| floor(v)).sum::<f32>() / n as f32;
+    let mb = b.iter().map(|&v| floor(v)).sum::<f32>() / n as f32;
+    let (mut sab, mut saa, mut sbb) = (0.0, 0.0, 0.0);
+    for (&x, &y) in a.iter().zip(b) {
+        let (dx, dy) = (floor(x) - ma, floor(y) - mb);
+        sab += dx * dy;
+        saa += dx * dx;
+        sbb += dy * dy;
+    }
+    // Under about a dB of movement either way is too flat to compare.
+    (saa > n as f32 && sbb > n as f32).then(|| sab / (saa * sbb).sqrt())
+}
+
+/// Whether readings `trigger` are only a copy of one of `others` (another
+/// app's sound played back a moment later): which one and how closely.
+fn echo_of<'a>(trigger: &[f32], others: impl Iterator<Item = (&'a str, &'a [f32])>) -> Option<(&'a str, f32)> {
+    others
+        .filter_map(|(name, b)| (0..=ECHO_LAG).filter_map(|lag| follows(trigger, b, lag)).reduce(f32::max).map(|r| (name, r)))
+        .filter(|&(_, r)| r >= ECHO_R)
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// For sound that lasts `attack`: how many loud looks it takes, out of how
+/// many recent ones (two thirds of a window half as long again).
+fn looks(attack: Duration) -> (u32, u32) {
+    let needed = ((attack.as_secs_f32() / TICK.as_secs_f32()).round() as u32).clamp(2, MAX_WINDOW * 2 / 3);
+    (needed, (needed * 3 / 2).min(MAX_WINDOW))
+}
+
 /// A meter reading (0 to 1) in dB.
 fn db(peak: f32) -> f32 {
     if peak > 0.0 {
@@ -183,6 +261,13 @@ fn db(peak: f32) -> f32 {
 }
 
 impl State {
+    /// Whether nothing is turned down and the trigger has been stopped for so
+    /// long that looking less often misses nothing: the detector has only
+    /// silence left in it, as it would after any longer wait.
+    fn idle(&self) -> bool {
+        self.quiet >= BACKGROUND && !self.on && self.amount <= 0.0 && self.saved.is_empty()
+    }
+
     /// Puts every turned-down app back.
     fn restore(&mut self) {
         for (_, s) in self.saved.drain() {
@@ -221,62 +306,157 @@ fn name_in_id(id: &str) -> Option<String> {
     Some(exe_name(path)).filter(|n| !n.is_empty())
 }
 
-/// The app ("discord") session `id` of process `pid` belongs to, kept in
-/// `cache` by session, not by process id: Windows reuses a closed process's
-/// id, so a cache by id could go on calling another app's session "discord"
+/// The app ("discord") session `id` of process `pid` belongs to. It's kept
+/// with the session (`Open`), never by process id: Windows reuses a closed
+/// process's id, so going by that could call another app's session "discord"
 /// (one of Discord's helper processes closes, a game gets its id) and that
 /// app's sound ducked the others.
-fn session_name(id: &str, pid: u32, cache: &mut HashMap<String, String>) -> String {
-    if let Some(name) = cache.get(id) {
-        return name.clone();
-    }
-    let name = name_in_id(id).unwrap_or_else(|| exe_name(&crate::dock::process_path(pid).unwrap_or_default()));
-    if !id.is_empty() {
-        cache.insert(id.to_string(), name.clone());
-    }
-    name
+fn session_name(id: &str, pid: u32) -> String {
+    name_in_id(id).unwrap_or_else(|| exe_name(&crate::dock::process_path(pid).unwrap_or_default()))
 }
 
-/// The sessions playing through the default output. `names` keeps the app of
-/// each session seen; ones that are gone are let go.
-fn sessions(names: &mut HashMap<String, String>) -> Result<Vec<Sess>> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-        let list = manager.GetSessionEnumerator()?;
+/// A session kept open between looks, with what never changes about it.
+struct Open {
+    id: String,
+    pid: u32,
+    name: String,
+    control: IAudioSessionControl,
+    meter: Option<IAudioMeterInformation>,
+    volume: ISimpleAudioVolume,
+}
+
+/// The sessions playing through the default output, listed again every
+/// `REFRESH` and only read in between.
+#[derive(Default)]
+struct Sessions {
+    enumerator: Option<IMMDeviceEnumerator>,
+    open: Vec<Open>,
+    listed_at: Option<Instant>,
+}
+
+impl Sessions {
+    /// Lists the sessions again if it's time to. When that fails (no output
+    /// to list), there are none until the next try.
+    fn refresh(&mut self) -> Result<()> {
+        if self.listed_at.is_some_and(|t| t.elapsed() < REFRESH) {
+            return Ok(());
+        }
+        self.listed_at = Some(Instant::now());
+        let old = std::mem::take(&mut self.open);
+        self.open = self.list(old)?;
+        Ok(())
+    }
+
+    /// The default output's sessions now, keeping the ones already in `old`.
+    fn list(&mut self, mut old: Vec<Open>) -> Result<Vec<Open>> {
+        unsafe {
+            let enumerator = match &self.enumerator {
+                Some(e) => e.clone(),
+                None => self.enumerator.insert(CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?).clone(),
+            };
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let list = manager.GetSessionEnumerator()?;
+            let mut out = Vec::new();
+            for i in 0..list.GetCount()? {
+                let Ok(control) = list.GetSession(i) else { continue };
+                let Ok(control2) = control.cast::<IAudioSessionControl2>() else { continue };
+                if control.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
+                    continue;
+                }
+                let id = control2.GetSessionInstanceIdentifier().map(|p| take(p)).unwrap_or_default();
+                if let Some(k) = old.iter().position(|o| !id.is_empty() && o.id == id) {
+                    out.push(old.swap_remove(k));
+                    continue;
+                }
+                // Windows' own sounds (process 0) are left alone.
+                let pid = control2.GetProcessId().unwrap_or(0);
+                if pid == 0 {
+                    continue;
+                }
+                let Ok(volume) = control.cast::<ISimpleAudioVolume>() else { continue };
+                let name = session_name(&id, pid);
+                out.push(Open { id, pid, name, meter: control.cast().ok(), control, volume });
+            }
+            Ok(out)
+        }
+    }
+
+    /// Reads the sessions of the apps `want` picks by name.
+    fn read(&mut self, want: impl Fn(&str) -> bool) -> Result<Vec<Sess>> {
+        self.refresh()?;
         let mut out = Vec::new();
-        for i in 0..list.GetCount()? {
-            let Ok(session) = list.GetSession(i) else { continue };
-            let Ok(session2) = session.cast::<IAudioSessionControl2>() else { continue };
-            let Ok(volume) = session.cast::<ISimpleAudioVolume>() else { continue };
-            let state = session.GetState().unwrap_or(AudioSessionStateInactive);
+        for o in self.open.iter().filter(|o| want(&o.name)) {
+            let state = unsafe { o.control.GetState() }.unwrap_or(AudioSessionStateInactive);
             if state == AudioSessionStateExpired {
                 continue;
             }
-            // Windows' own sounds (process 0) are left alone.
-            let pid = session2.GetProcessId().unwrap_or(0);
-            if pid == 0 {
-                continue;
-            }
-            let id = session2.GetSessionInstanceIdentifier().map(|p| take(p)).unwrap_or_default();
-            let peak = session.cast::<IAudioMeterInformation>().and_then(|m| m.GetPeakValue()).unwrap_or(0.0);
-            let name = session_name(&id, pid, names);
-            out.push(Sess { id, pid, name, active: state == AudioSessionStateActive, peak, volume });
+            let active = state == AudioSessionStateActive;
+            // Only a playing session has a level.
+            let meter = o.meter.as_ref().filter(|_| active);
+            let peak = meter.and_then(|m| unsafe { m.GetPeakValue() }.ok()).unwrap_or(0.0);
+            out.push(Sess { id: o.id.clone(), pid: o.pid, name: o.name.clone(), active, peak, volume: o.volume.clone() });
         }
-        names.retain(|id, _| out.iter().any(|s| s.id == *id));
         Ok(out)
+    }
+
+    /// Whether one of the `trigger` apps has something playing, silence included.
+    fn playing(&mut self, trigger: &[String]) -> Result<bool> {
+        self.refresh()?;
+        let mut mine = self.open.iter().filter(|o| listed(&o.name, trigger));
+        Ok(mine.any(|o| unsafe { o.control.GetState() }.is_ok_and(|s| s == AudioSessionStateActive)))
     }
 }
 
 /// One look at the sessions: decides whether the others should be down, moves
 /// them a step towards it and applies that.
-fn tick(st: &mut State, p: &Params, dt: Duration, names: &mut HashMap<String, String>) -> Result<()> {
-    let list = sessions(names)?;
+fn tick(st: &mut State, p: &Params, dt: Duration, sessions: &mut Sessions) -> Result<()> {
+    if st.idle() {
+        if !sessions.playing(&p.trigger)? {
+            return Ok(());
+        }
+        // The levels from before the wait say nothing about now.
+        st.history.clear();
+    }
+    let list = sessions.read(|_| true)?;
     let now = Instant::now();
     let loudest = list.iter().filter(|s| s.active && listed(&s.name, &p.trigger)).max_by(|a, b| a.peak.total_cmp(&b.peak));
     let level = loudest.map_or(SILENT, |s| db(s.peak));
-    if st.sound.feed(level, db(p.loud)) {
+    st.quiet = if loudest.is_some() { 0 } else { st.quiet.saturating_add(1) };
+
+    // Every session's recent levels, to tell whether the trigger's sound is
+    // only another app's played back.
+    for s in &list {
+        let h = st.history.entry(s.id.clone()).or_default();
+        h.push_back(if s.active { db(s.peak) } else { SILENT });
+        while h.len() > ECHO_LOOKS + ECHO_LAG {
+            h.pop_front();
+        }
+    }
+    st.history.retain(|id, _| list.iter().any(|s| s.id == *id));
+    let echo = loudest.filter(|_| level > db(p.loud)).and_then(|t| {
+        let recent = |id: &str| st.history.get(id).map(|h| h.iter().copied().collect::<Vec<f32>>());
+        let mine = recent(&t.id)?;
+        // Cascade's own sessions (Clips recording an app) copy whatever
+        // they record, the trigger included, so they're never compared.
+        let others: Vec<(&str, Vec<f32>)> = list
+            .iter()
+            .filter(|s| s.active && !listed(&s.name, &p.trigger) && s.name != "cascade")
+            .filter_map(|s| Some((s.name.as_str(), recent(&s.id)?)))
+            .collect();
+        echo_of(&mine, others.iter().map(|(n, h)| (*n, h.as_slice()))).map(|(name, r)| (name.to_string(), r))
+    });
+    if let Some((app, r)) = &echo {
+        if st.echo_logged.is_none_or(|t| now.duration_since(t) >= LOG_EVERY) {
+            crate::config::log(&format!(
+                "ducker: not counting {}'s sound, it follows {app}'s (r = {r:.2}): {app} played back through it",
+                loudest.map_or("", |s| s.name.as_str())
+            ));
+            st.echo_logged = Some(now);
+        }
+    }
+
+    if st.sound.feed(level, db(p.loud), p.attack, echo.is_some()) {
         // Only sound that lasts holds the others down: a stray blip during
         // the release doesn't start it over.
         st.last_loud = Some(now);
@@ -351,29 +531,31 @@ fn run(stop: Arc<AtomicBool>) {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let mut st = State::default();
-    let mut names: HashMap<String, String> = HashMap::new();
+    let mut sessions = Sessions::default();
     let mut last = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(TICK);
+        // Not a sleep, so turning the ducker off doesn't have to wait for it.
+        std::thread::park_timeout(if st.idle() { IDLE } else { TICK });
         let now = Instant::now();
         let dt = now.duration_since(last);
         last = now;
         let params = PARAMS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match params {
             Some(p) => {
-                if tick(&mut st, &p, dt, &mut names).is_err() {
+                if tick(&mut st, &p, dt, &mut sessions).is_err() {
                     // The output went away (a device change): start over on the next one.
                     st.saved.clear();
                     st.amount = 0.0;
                     st.on = false;
                     st.sound.clear();
-                    names.clear();
                 }
             }
             None => st.restore(),
         }
     }
     st.restore();
+    // Let go of the sessions before COM is.
+    drop(sessions);
     unsafe {
         CoUninitialize();
     }
@@ -383,10 +565,10 @@ fn run(stop: Arc<AtomicBool>) {
 
 /// A look at how loud the trigger apps are, for Settings' live meter beside
 /// "Counts as sound above". It reads the same session meters the ducker
-/// does (`sessions`), so the bar and the cutoff are on the same scale.
+/// does (`Sessions`), so the bar and the cutoff are on the same scale.
 #[derive(Default)]
 pub struct Meter {
-    names: HashMap<String, String>,
+    sessions: Sessions,
 }
 
 impl Meter {
@@ -398,8 +580,8 @@ impl Meter {
         if trigger.is_empty() {
             return None;
         }
-        let list = sessions(&mut self.names).ok()?;
-        Some(list.iter().filter(|s| s.active && listed(&s.name, trigger)).fold(0.0, |m, s| m.max(s.peak)))
+        let list = self.sessions.read(|name| listed(name, trigger)).ok()?;
+        Some(list.iter().fold(0.0, |m, s| m.max(s.peak)))
     }
 }
 
@@ -540,8 +722,11 @@ mod tests {
 
     /// Readings for `d` with the threshold at -22 dB; what it said for each.
     fn hear(d: &mut Detector, levels: &[f32]) -> Vec<bool> {
-        levels.iter().map(|&l| d.feed(l, -22.0)).collect()
+        levels.iter().map(|&l| d.feed(l, -22.0, SHORT, false)).collect()
     }
+
+    /// The shortest sound setting, so these tests look at loudness alone.
+    const SHORT: Duration = Duration::from_millis(240);
 
     #[test]
     fn stray_blips_are_not_sound() {
@@ -553,10 +738,9 @@ mod tests {
         let mut d = Detector::default();
         hear(&mut d, &[SILENT; 5]);
         let heard = hear(&mut d, &[-12.0, -10.0, -30.0, -9.0, -14.0, -45.0, -11.0]);
-        assert_eq!(heard, [false, false, false, true, true, true, true]);
+        assert_eq!(heard, [false, false, false, true, true, false, true]);
         // And it stops counting once it's mostly quiet again.
-        assert!(d.feed(SILENT, -22.0));
-        assert!(!d.feed(SILENT, -22.0));
+        assert!(!d.feed(SILENT, -22.0, SHORT, false));
     }
 
     #[test]
@@ -569,5 +753,89 @@ mod tests {
         // Someone talking over it still counts.
         let talk: Vec<f32> = (0..20).map(|i| if i % 4 == 3 { -22.0 } else { -6.0 }).collect();
         assert!(hear(&mut d, &talk).iter().filter(|&&h| h).count() >= 15);
+    }
+
+    #[test]
+    fn short_sounds_on_an_open_mic_are_let_go() {
+        // From a measurement on 2026-12-26, in a call: an open mic's hiss at
+        // about -33 dB with bursts up to -15 dB for under a second (a word, a
+        // laugh, a click), threshold -22. With the default second, none count.
+        let second = Duration::from_millis(1000);
+        let hiss = [-33.0, -32.6, -31.6, -34.2, -30.5, -33.3, -32.5, -29.1, -33.1, -32.1];
+        let burst = [-15.4, -14.8, -17.6, -17.7, -18.0, -22.6, -20.5, -19.4];
+        let mut d = Detector::default();
+        let mut heard = false;
+        for _ in 0..3 {
+            for l in hiss.iter().chain(&burst).chain(&hiss) {
+                heard |= d.feed(*l, -22.0, second, false);
+            }
+        }
+        assert!(!heard);
+        // A friend talking for a couple of seconds (short dips between words) does.
+        let talk: Vec<f32> = (0..30).map(|i| if i % 5 == 4 { -30.0 } else { -12.0 }).collect();
+        assert!(talk.iter().any(|&l| d.feed(l, -22.0, second, false)));
+    }
+
+    #[test]
+    fn it_only_rests_once_the_trigger_has_long_stopped() {
+        let mut st = State { quiet: BACKGROUND - 1, ..State::default() };
+        assert!(!st.idle());
+        st.quiet = BACKGROUND;
+        assert!(st.idle());
+        // Never while something is down or still fading back up.
+        st.amount = 0.2;
+        assert!(!st.idle());
+        st.amount = 0.0;
+        st.on = true;
+        assert!(!st.idle());
+        // By then the detector holds only silence, so a longer wait between
+        // looks changes nothing about what it hears next.
+        let mut d = Detector::default();
+        hear(&mut d, &[-12.0; 5]);
+        hear(&mut d, &[SILENT; BACKGROUND]);
+        assert!(d.levels.iter().all(|&l| l == SILENT));
+        assert_eq!(d.recent & ((1 << looks(Duration::from_secs(1)).1) - 1), 0);
+    }
+
+    #[test]
+    fn the_window_fits_the_setting() {
+        assert_eq!(looks(Duration::from_millis(1000)), (13, 19));
+        assert_eq!(looks(Duration::from_millis(100)), (2, 3));
+        assert_eq!(looks(Duration::from_secs(60)), (42, 63));
+    }
+
+    /// Measured on 2026-12-26 with music in Opera: Discord's session played
+    /// it back about 9 dB lower and a look later (watching one's own stream).
+    const OPERA: [f32; 25] = [
+        -32.5, -33.3, -28.0, -28.1, -30.6, -30.3, -31.8, -33.8, -34.2, -32.1, -33.6, -36.9, -30.7, -29.7, -29.2, -30.9, -32.9,
+        -33.5, -32.7, -33.1, -34.7, -36.0, -33.6, -27.5, -27.8,
+    ];
+    const DISCORD: [f32; 25] = [
+        -40.4, -41.9, -39.8, -37.0, -38.6, -40.4, -41.7, -41.2, -42.7, -41.0, -41.1, -44.8, -45.9, -38.4, -37.7, -40.5, -39.7,
+        -40.9, -42.0, -41.5, -42.6, -44.4, -43.0, -39.7, -36.5,
+    ];
+
+    #[test]
+    fn an_app_played_back_through_discord_is_an_echo() {
+        let found = echo_of(&DISCORD, [("opera", &OPERA[..])].into_iter());
+        assert_eq!(found.map(|(n, _)| n), Some("opera"));
+    }
+
+    #[test]
+    fn a_friend_talking_over_music_is_not_an_echo() {
+        // Speech: loud words with gaps, nothing like the music's shape.
+        let talk: Vec<f32> = (0..25).map(|i| if i % 6 < 4 { -12.0 - (i % 3) as f32 * 2.0 } else { -50.0 }).collect();
+        assert_eq!(echo_of(&talk, [("opera", &OPERA[..])].into_iter()), None);
+        // Silence or a flat hum can't be compared, so it's never called an echo.
+        assert_eq!(echo_of(&[-40.0; 25], [("opera", &OPERA[..])].into_iter()), None);
+    }
+
+    #[test]
+    fn follows_finds_the_lag() {
+        let b: Vec<f32> = (0..29).map(|i| ((i * 7) % 11) as f32 * -3.0).collect();
+        let a: Vec<f32> = b[..27].iter().map(|v| v - 9.0).collect();
+        // a is b two looks late.
+        assert!(follows(&a, &b, 2).unwrap() > 0.99);
+        assert!(follows(&a, &b, 0).unwrap() < 0.5);
     }
 }

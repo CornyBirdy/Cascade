@@ -237,7 +237,7 @@ pub fn needs(tool: &str, opts: &HashMap<&'static str, String>) -> Vec<Prog> {
         "convert-audio" | "trim-audio" | "extract-audio" => vec![Prog::Ffmpeg],
         "convert-video" | "compress-video" | "trim-video" | "merge-video" | "gif" | "frames" => vec![Prog::Ffmpeg],
         "transcribe" => vec![Prog::Ffmpeg, Prog::Whisper],
-        "download-video" => vec![Prog::YtDlp, Prog::Ffmpeg],
+        "download-video" => vec![Prog::YtDlp, Prog::Ffmpeg, Prog::Deno],
         _ => Vec::new(),
     };
     v.retain(|p| fetch::find(*p).is_none());
@@ -1547,6 +1547,12 @@ fn download_video(job: &Job, p: &Shared) -> Result<Done, String> {
     cmd.args(["--newline", "--no-playlist", "--restrict-filenames", "-P"]).arg(&dir).args(["-o", "%(title)s.%(ext)s"]);
     if let Some(ff) = fetch::find(Prog::Ffmpeg) {
         cmd.arg("--ffmpeg-location").arg(ff.parent().unwrap_or(&ff));
+    }
+    // One on PATH yt-dlp finds by itself; the fetched one it has to be told of.
+    if let Some(deno) = fetch::find(Prog::Deno).filter(|d| d.starts_with(fetch::dir())) {
+        let mut runtime = std::ffi::OsString::from("deno:");
+        runtime.push(deno);
+        cmd.arg("--js-runtimes").arg(runtime);
     }
     cmd.args(plan::download(&job.opts).0);
     cmd.arg(&url).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());

@@ -1,5 +1,5 @@
-//! Clips' Screenshots tab: the screenshots the screenshot key (and Share >
-//! Save this frame) saved, as cards a game at a time, as the clips are. One
+//! Clips' screenshots: the ones the screenshot key (and Share > Save this
+//! frame) saved, as cards in the gallery beside the clips. One
 //! opens big, with Copy (the picture, to paste anywhere), Show in folder and
 //! Delete; the arrows step through the others.
 
@@ -12,12 +12,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::super::{Kit, Look};
-use super::{when, Card, Clips, CARD, LOADED, STAGE_IN, STAGE_RIM, TOP, WM_APP};
+use super::{card_title, when, Card, Clips, LOADED, STAGE_IN, STAGE_RIM, TOP, WM_APP};
 use crate::clips::Shot;
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
 
-pub(super) const TAB_SHOTS: u32 = 22;
 const SHOT_COPY: u32 = 940;
 const SHOT_SHOW: u32 = 941;
 const SHOT_DELETE: u32 = 942;
@@ -44,21 +43,19 @@ impl Clips {
         (0..self.shots.len()).filter(|&i| self.filter.as_ref().is_none_or(|g| &self.shots[i].game == g)).collect()
     }
 
-    /// Screenshot `i`'s card.
-    pub(super) fn shot_card(&self, i: usize) -> Card {
+    /// Screenshot `i`'s card (its button `id`).
+    pub(super) fn shot_card(&self, id: u32, i: usize) -> Card {
         let s = &self.shots[i];
-        let mut line = when(s.modified);
-        if self.filter.is_none() && !s.game.is_empty() {
-            line = format!("{} \u{00B7} {line}", s.game);
-        }
         Card {
-            id: CARD + i as u32,
+            id,
             thumb: s.path.clone(),
-            title: s.name(),
-            line: format!("{line} \u{00B7} {}", crate::appwin::size_text(s.bytes)),
+            title: card_title(&s.game, s.name()),
+            line: format!("{} \u{00B7} {}", when(s.modified), crate::appwin::size_text(s.bytes)),
             secs: None,
             recording: false,
             marks: 0,
+            fav: false,
+            shot: true,
         }
     }
 
@@ -84,8 +81,7 @@ impl Clips {
 
     pub(super) fn close_shot(&mut self) {
         self.shot = None;
-        self.anim.born.clear();
-        self.anim.restart_scene();
+        self.anim.cards_back();
         self.refresh();
     }
 

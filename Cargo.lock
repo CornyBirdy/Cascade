@@ -48,6 +48,7 @@ name = "cascade"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "cascade-manifest",
  "cbc",
  "embed-resource",
  "getrandom",
@@ -66,6 +67,14 @@ dependencies = [
  "windows-core",
  "windows-future",
  "windows-numerics",
+]
+
+[[package]]
+name = "cascade-manifest"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

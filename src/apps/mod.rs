@@ -17,8 +17,10 @@ pub mod clock;
 pub mod notepad;
 pub mod paint;
 pub mod penstab;
+pub mod pkgset;
 pub mod playback;
 pub mod player;
+pub mod recover;
 pub mod soundrec;
 
 use std::cell::RefCell;
@@ -117,6 +119,9 @@ pub trait App {
     fn closing(&mut self, ctx: &Ctx) -> bool {
         true
     }
+    /// Windows is signing out or shutting down, and may end the app any
+    /// moment: put unsaved work somewhere safe (see `drafts`).
+    fn ending(&mut self) {}
     /// Files were dropped on the window (after `DragAcceptFiles`); true to redraw.
     fn dropped(&mut self, files: Vec<std::path::PathBuf>, ctx: &Ctx) -> bool {
         false
@@ -654,6 +659,9 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             if with(|h| h.app.closing(&c)) == Some(false) {
                 return LRESULT(0);
             }
+        }
+        WM_QUERYENDSESSION => {
+            with(|h| h.app.ending());
         }
         WM_DESTROY => {
             PostQuitMessage(0);

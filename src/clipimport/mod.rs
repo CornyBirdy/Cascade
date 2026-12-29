@@ -4,6 +4,9 @@
 //! MP4 by `fmp4`, nothing re-encoded) and Medal (ordinary MP4s, copied), or
 //! any folder the user adds. The originals stay where they are.
 //!
+//! Screenshots too, copied into `Screenshots\<Game>` there: Steam's, Game
+//! Bar's, and pictures in the folders added.
+//!
 //! What's been imported, the folders added and the Steam games' names are
 //! remembered in `<clips>\.import.json` (hidden from the gallery: it lists
 //! videos only).
@@ -230,23 +233,26 @@ fn steam_name(appid: u32, libs: &[PathBuf], titles: &HashMap<u32, String>, state
 pub fn find(root: &Path) -> (Vec<Found>, State) {
     let mut state = State::load(root);
     let mut all = Vec::new();
+    let mut libs = Vec::new();
+    let mut titles = HashMap::new();
     if let Some(steam) = steam_dir() {
-        let libs = steam_libraries(&steam);
-        let mut found: Vec<Found> = steam_recordings(&steam).iter().flat_map(|r| scan::steam(r)).collect();
-        let titles: HashMap<u32, String> =
+        libs = steam_libraries(&steam);
+        let found: Vec<Found> = steam_recordings(&steam).iter().flat_map(|r| scan::steam(r)).collect();
+        titles =
             found.iter().filter(|f| !f.game.is_empty()).filter_map(|f| Some((f.appid?, f.game.clone()))).collect();
-        for f in &mut found {
-            if f.game.is_empty() {
-                f.game = f.appid.map_or_else(|| "Steam".into(), |a| steam_name(a, &libs, &titles, &mut state));
-            }
-        }
         all.extend(found);
+        all.extend(dirs_in(&steam.join("userdata")).iter().flat_map(|u| scan::steam_shots(u)));
     }
     for r in medal_roots() {
         all.extend(scan::videos(&r, Source::Medal));
+        all.extend(scan::pictures(&r.join("Screenshots"), Source::Medal));
+    }
+    if let Some(v) = crate::apps::known_folder(&windows::Win32::UI::Shell::FOLDERID_Videos) {
+        all.extend(scan::pictures(&v.join("Captures"), Source::GameBar));
     }
     for r in state.folders.clone() {
         all.extend(scan::videos(&r, Source::Folder));
+        all.extend(scan::pictures(&r, Source::Folder));
     }
     // Not Cascade's own clips folder, and each clip once.
     let own = root.to_string_lossy().to_lowercase();
@@ -255,8 +261,20 @@ pub fn find(root: &Path) -> (Vec<Found>, State) {
         let mine = matches!(&f.how, How::Copy(p) if p.to_string_lossy().to_lowercase().starts_with(&own));
         !mine && seen.insert(f.key.clone())
     });
+    // The Steam games' names, each looked for once.
+    let mut names: HashMap<u32, String> = HashMap::new();
     for f in &mut all {
-        if let (How::Copy(p), None) = (&f.how, f.secs) {
+        if f.game.is_empty() {
+            if let Some(a) = f.appid {
+                f.game = names.entry(a).or_insert_with(|| steam_name(a, &libs, &titles, &mut state)).clone();
+            } else if f.source == Source::Steam {
+                f.game = "Steam".into();
+            }
+        }
+        if std::mem::take(&mut f.local) {
+            f.when = crate::calendar::to_utc(f.when);
+        }
+        if let (How::Copy(p), None, false) = (&f.how, f.secs, f.shot) {
             f.secs = crate::clips::duration(p);
         }
     }
@@ -272,15 +290,22 @@ fn file_safe(s: &str) -> String {
     clean.trim().trim_end_matches('.').to_string()
 }
 
-/// `dir\<base>.mp4`, or with (2), (3)... if taken.
-fn unique(dir: &Path, base: &str) -> PathBuf {
-    let mut p = dir.join(format!("{base}.mp4"));
+/// `dir\<base>.<ext>`, or with (2), (3)... if taken.
+fn unique(dir: &Path, base: &str, ext: &str) -> PathBuf {
+    let mut p = dir.join(format!("{base}.{ext}"));
     let mut n = 2;
-    while p.exists() || p.with_extension("mp4.part").exists() {
-        p = dir.join(format!("{base} ({n}).mp4"));
+    while p.exists() || part_of(&p).exists() {
+        p = dir.join(format!("{base} ({n}).{ext}"));
         n += 1;
     }
     p
+}
+
+/// What `p` is called until it's whole.
+fn part_of(p: &Path) -> PathBuf {
+    let mut name = p.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
 }
 
 /// Unix seconds as local "YYYY-MM-DD HH-MM-SS".
@@ -297,17 +322,22 @@ fn local_stamp(unix: i64) -> String {
     format!("{:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
-/// Where a found clip goes: its game's folder, under its own name or the game's and when.
+/// Where a found clip goes: its game's folder (a screenshot, the one in
+/// Screenshots), under its own name or the game's and when.
 pub fn target(f: &Found, root: &Path) -> PathBuf {
     let game = file_safe(&f.game);
     let game = if game.is_empty() { "Imported".to_string() } else { game };
-    let dir = root.join(&game);
+    let dir = if f.shot { root.join(crate::clips::SHOTS).join(&game) } else { root.join(&game) };
     let base = match (&f.title, f.source) {
         (Some(t), _) if !file_safe(t).is_empty() => file_safe(t),
         _ => format!("{game} {}", local_stamp(f.when)),
     };
     let base = if f.recording { format!("{base} (recording)") } else { base };
-    unique(&dir, &base)
+    let ext = match &f.how {
+        How::Copy(p) if f.shot => p.extension().map(|e| e.to_string_lossy().to_lowercase()),
+        _ => None,
+    };
+    unique(&dir, &base, ext.as_deref().unwrap_or("mp4"))
 }
 
 /// Copies `from` to `to`, telling `progress` how far (0 to 1); false from it stops.
@@ -331,14 +361,14 @@ fn copy(from: &Path, to: &Path, progress: &mut dyn FnMut(f64) -> bool) -> std::i
     dst.flush()
 }
 
-/// Imports one found clip into `root`; the new clip's path. The file is
-/// written as `.mp4.part` and named only once it's whole.
+/// Imports one found clip or screenshot into `root`; the new file's path.
+/// It's written with `.part` after its name, and named only once it's whole.
 pub fn import(f: &Found, root: &Path, progress: &mut dyn FnMut(f64) -> bool) -> Result<PathBuf, String> {
     let dst = target(f, root);
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
-    let part = dst.with_extension("mp4.part");
+    let part = part_of(&dst);
     let mut side = crate::clips::Side {
         game: f.game.clone(),
         kind: if f.recording { "recording".into() } else { "clip".into() },
@@ -382,7 +412,9 @@ pub fn import(f: &Found, root: &Path, progress: &mut dyn FnMut(f64) -> bool) -> 
             let _ = file.set_modified(t);
         }
     }
-    side.save(&dst);
+    if !f.shot {
+        side.save(&dst);
+    }
     Ok(dst)
 }
 
@@ -391,8 +423,6 @@ pub fn import(f: &Found, root: &Path, progress: &mut dyn FnMut(f64) -> bool) -> 
 /// What a pop-up from the Import window is about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Note {
-    /// Importing, with how far along.
-    Busy,
     /// Done: `path` opens the clip.
     Done,
     Problem,
@@ -403,7 +433,6 @@ pub enum Note {
 pub fn note(kind: Note, text: &str, path: Option<&Path>, ms: u32) -> bool {
     let Some(main) = crate::helper::main_window() else { return false };
     let k = match kind {
-        Note::Busy => "busy",
         Note::Done => "done",
         Note::Problem => "problem",
     };
@@ -433,7 +462,6 @@ pub fn read_note(cds: &COPYDATASTRUCT) -> Option<(Note, String, Option<PathBuf>,
     let line = crate::run::copied_text(cds);
     let mut it = line.splitn(4, '\t');
     let kind = match it.next()? {
-        "busy" => Note::Busy,
         "done" => Note::Done,
         _ => Note::Problem,
     };

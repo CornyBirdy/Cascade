@@ -1,0 +1,11 @@
+{
+  "id": "__ID__",
+  "name": "__NAME__",
+  "version": "0.1.0",
+  "publisher": "__PUBLISHER__",
+  "description": "Opens a window from Start.",
+  "icon": "E737",
+  "entry": "__ID__.exe",
+  "start": [{ "name": "__NAME__", "icon": "E737", "args": [] }],
+  "source": { "github": "__REPO__", "asset": "__ID__.zip" }
+}

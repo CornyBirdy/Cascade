@@ -4,12 +4,13 @@
 //! `nvml.dll` comes with the driver, so nothing extra is shipped; it's loaded
 //! at run time only while a GPU reading is on screen, and let go again after.
 //! Starting NVML takes a moment, so that happens on a short-lived thread.
-//! Machines without an NVIDIA card (or driver) simply get no readings and the
-//! performance-counter figure is used instead.
+//! Machines without an NVIDIA card (or driver) simply get no readings here;
+//! `sysmon` fills in every card from Windows' own performance counters, and
+//! uses them for any figure NVML leaves out.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
 
 use windows::core::{s, w, HSTRING, PCSTR};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -66,13 +67,17 @@ pub struct Gpu {
     pub fan: Option<u32>,
 }
 
-/// "NVIDIA GeForce RTX 5070 Ti" -> "RTX 5070 Ti".
+/// "NVIDIA GeForce RTX 5070 Ti" -> "RTX 5070 Ti", "Intel(R) UHD Graphics 620"
+/// -> "UHD Graphics 620", "AMD Radeon(TM) Graphics" -> "Radeon Graphics".
 pub fn short_name(name: &str) -> String {
-    let n = name.trim();
-    let n = n.strip_prefix("NVIDIA").unwrap_or(n).trim_start();
-    let n = n.strip_prefix("GeForce").unwrap_or(n).trim_start();
+    let full = name.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
+    let full = full.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut n = full.as_str();
+    for brand in ["NVIDIA", "GeForce", "Intel", "AMD"] {
+        n = n.strip_prefix(brand).filter(|r| r.is_empty() || r.starts_with(' ')).unwrap_or(n).trim_start();
+    }
     if n.is_empty() {
-        name.trim().to_string()
+        full
     } else {
         n.to_string()
     }
@@ -217,8 +222,9 @@ impl Drop for Api {
     }
 }
 
-/// Set once NVML turned out not to be there, so it isn't looked for again.
-static MISSING: AtomicBool = AtomicBool::new(false);
+/// How long to wait before looking for NVML again after it wasn't there (a
+/// laptop's NVIDIA chip can be asleep or still starting at sign-in).
+const RETRY: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 enum State {
@@ -232,6 +238,8 @@ enum State {
 #[derive(Default)]
 pub struct Nvml {
     state: State,
+    /// When NVML last turned out not to be there.
+    missing: Option<Instant>,
 }
 
 impl Nvml {
@@ -242,7 +250,7 @@ impl Nvml {
             match rx.try_recv() {
                 Ok(Some(api)) => self.state = State::Ready(api),
                 Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    MISSING.store(true, Ordering::Relaxed);
+                    self.missing = Some(Instant::now());
                     self.state = State::Off;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -250,7 +258,7 @@ impl Nvml {
         }
         match &self.state {
             State::Ready(api) => api.read(),
-            State::Off if !MISSING.load(Ordering::Relaxed) => {
+            State::Off if self.missing.is_none_or(|at| at.elapsed() > RETRY) => {
                 let (tx, rx) = channel();
                 std::thread::spawn(move || {
                     let _ = tx.send(unsafe { Api::open() });
@@ -260,6 +268,11 @@ impl Nvml {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// NVML is starting and hasn't said yet whether it's there.
+    pub fn pending(&self) -> bool {
+        matches!(self.state, State::Opening(_))
     }
 
     /// Lets go of NVML (and its DLL) until it's wanted again.
@@ -280,5 +293,10 @@ mod tests {
         assert_eq!(short_name("NVIDIA RTX A2000"), "RTX A2000");
         assert_eq!(short_name("Quadro P400"), "Quadro P400");
         assert_eq!(short_name("NVIDIA"), "NVIDIA");
+        assert_eq!(short_name("NVIDIA GeForce RTX 4060 Laptop GPU"), "RTX 4060 Laptop GPU");
+        assert_eq!(short_name("Intel(R) UHD Graphics 620"), "UHD Graphics 620");
+        assert_eq!(short_name("Intel(R) Iris(R) Xe Graphics"), "Iris Xe Graphics");
+        assert_eq!(short_name("AMD Radeon(TM) Graphics"), "Radeon Graphics");
+        assert_eq!(short_name("AMD Radeon RX 7600S"), "Radeon RX 7600S");
     }
 }

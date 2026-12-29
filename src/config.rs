@@ -176,6 +176,9 @@ ducker_targets =
 ducker_level = 0.25
 # How long after it stops they come back, in milliseconds.
 ducker_release = 1500
+# How long it has to make sound before they go down, in milliseconds: shorter
+# sounds (a click, a laugh, one word on an open mic) are let go.
+ducker_attack = 1000
 # How loud it has to be to count as making sound, in dB (-60 hears a whisper,
 # -10 only loud sound).
 ducker_threshold = -34
@@ -321,18 +324,21 @@ taskbar_right = music,cpu,ram,desktops,widgets
 # The panel's cards, in order (remove one to hide it): notifications, media, system, weather, calendar,
 # phone (your Android phone's notifications through Phone Link, and a way into it), timer (the focus
 # timer and a quick countdown), clocks (world clocks), storage (your drives), recycle (the Recycle
-# Bin), files (the newest in Downloads and Screenshots) and notes (to-dos and a quick note).
+# Bin), and files (the newest in Downloads and Screenshots). Packages can add more (sticky notes, say).
 # Cards left out read nothing at all.
 widgets_panel = media,system,weather,calendar
 # Each card's size and corners, set in the panel's edit mode (card:scale:shape).
 widgets_style =
 # Windows' notifications as a card at the top of the panel (also opened by the clock).
 widgets_notifications = true
-# 1 or 2 columns of cards.
+# 1 to 4 columns of cards (dragged in the panel's edit mode, by its free corner).
 widgets_columns = 1
+# How tall the panel may be (pixels at 100% scale; 0 = as tall as its cards,
+# up to the screen). Taller cards than that scroll.
+widgets_height = 0
 # The taskbar's desktops widget: dots, or numbers (one box per desktop).
 desktops_style = dots
-# NVIDIA cards: which to show (all, or 1, 2... for one of them), on the taskbar
+# Graphics cards: which to show (all, or 1, 2... for one of them), on the taskbar
 # and in the panel.
 gpu_cards = all
 # The GPU widget on the taskbar: the temperature over each card's figure, what
@@ -496,6 +502,9 @@ clips_shot_copy = true
 # any app that fills its screen) or everything (the main screen, all the time,
 # the desktop included).
 clips_target = games
+# With two games open: front records the one in front (the other is put on
+# hold), first stays on the game already recording until it closes.
+clips_two_games = front
 # Seconds the replay keeps (5 to 1800).
 clips_seconds = 60
 # auto: the memory is sized from the clip length and the quality; manual: at
@@ -548,6 +557,8 @@ clips_popups = all
 clips_cursor = false
 # Clips' Share > Export keeps its size limit here (clips_export_mb, in MB, 0
 # for none) and whether the export goes on the clipboard (clips_export_copy).
+# What its gallery shows is kept in clips_show (both,
+# clips or screenshots), and what they're grouped by in clips_group (none, game or time).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).
@@ -656,6 +667,7 @@ pub struct Config {
     pub ducker_targets: String,
     pub ducker_level: f32,
     pub ducker_release: u32,
+    pub ducker_attack: u32,
     pub ducker_threshold: f32,
     pub live_activity: bool,
     pub visualizer: bool,
@@ -720,6 +732,7 @@ pub struct Config {
     pub widgets_panel: String,
     pub widgets_style: String,
     pub widgets_columns: u32,
+    pub widgets_height: u32,
     pub gpu_cards: String,
     pub gpu_temp: bool,
     pub gpu_value: String,
@@ -856,6 +869,7 @@ impl Default for Config {
             ducker_targets: String::new(),
             ducker_level: 0.25,
             ducker_release: 1500,
+            ducker_attack: 1000,
             ducker_threshold: -34.0,
             live_activity: true,
             visualizer: true,
@@ -946,6 +960,7 @@ impl Default for Config {
             widgets_panel: "media,system,weather,calendar".into(),
             widgets_style: String::new(),
             widgets_columns: 1,
+            widgets_height: 0,
             gpu_cards: "all".into(),
             gpu_temp: true,
             gpu_value: "load".into(),
@@ -1062,6 +1077,7 @@ impl Config {
             targets: crate::ducker::parse_list(&self.ducker_targets),
             level: self.ducker_level,
             release: std::time::Duration::from_millis(self.ducker_release as u64),
+            attack: std::time::Duration::from_millis(self.ducker_attack as u64),
             loud: 10f32.powf(self.ducker_threshold / 20.0),
         })
     }
@@ -1243,6 +1259,7 @@ impl Config {
                 "ducker_targets" => c.ducker_targets = v.trim_matches('"').to_string(),
                 "ducker_level" => set_f(&mut c.ducker_level, 0.0, 1.0),
                 "ducker_release" => set_u(&mut c.ducker_release, 200.0, 10000.0),
+                "ducker_attack" => set_u(&mut c.ducker_attack, 100.0, 3000.0),
                 "ducker_threshold" => set_f(&mut c.ducker_threshold, -60.0, -6.0),
                 "live_activity" => set_b(&mut c.live_activity),
                 "visualizer" => set_b(&mut c.visualizer),
@@ -1342,7 +1359,8 @@ impl Config {
                 "taskbar_right" => c.taskbar_right = v.trim_matches('"').to_string(),
                 "widgets_panel" => c.widgets_panel = v.trim_matches('"').to_string(),
                 "widgets_style" => c.widgets_style = v.trim_matches('"').to_string(),
-                "widgets_columns" => set_u(&mut c.widgets_columns, 1.0, 2.0),
+                "widgets_columns" => set_u(&mut c.widgets_columns, 1.0, 4.0),
+                "widgets_height" => set_u(&mut c.widgets_height, 0.0, 4000.0),
                 "gpu_cards" if v == "all" || matches!(v.parse::<u32>(), Ok(1..=8)) => c.gpu_cards = v.into(),
                 "gpu_temp" => set_b(&mut c.gpu_temp),
                 "gpu_value" if matches!(v, "load" | "memory" | "power") => c.gpu_value = v.into(),
@@ -1482,6 +1500,7 @@ impl Config {
             "ducker_targets" => self.ducker_targets.clone(),
             "ducker_level" => self.ducker_level.to_string(),
             "ducker_release" => self.ducker_release.to_string(),
+            "ducker_attack" => self.ducker_attack.to_string(),
             "ducker_threshold" => self.ducker_threshold.to_string(),
             "live_activity" => b(self.live_activity),
             "visualizer" => b(self.visualizer),
@@ -1573,6 +1592,7 @@ impl Config {
             "widgets_panel" => self.widgets_panel.clone(),
             "widgets_style" => self.widgets_style.clone(),
             "widgets_columns" => self.widgets_columns.to_string(),
+            "widgets_height" => self.widgets_height.to_string(),
             "gpu_cards" => self.gpu_cards.clone(),
             "gpu_temp" => b(self.gpu_temp),
             "gpu_value" => self.gpu_value.clone(),

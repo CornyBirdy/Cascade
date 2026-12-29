@@ -72,6 +72,21 @@ fn tag_for(branch: &str) -> String {
     format!("branch-{slug}")
 }
 
+/// The download link of a file attached to the release this Cascade
+/// updates from (packages' zips sit beside cascade.exe): the branch picked
+/// in Settings > Updates, else the one this exe came from, else this
+/// build's own release (or, for a local build, the newest).
+pub fn asset_url(name: &str) -> String {
+    let picked = setup().0;
+    let channel = if picked.is_empty() { running_channel().to_string() } else { picked };
+    let tag = match (channel.as_str(), current()) {
+        ("", 0) => return format!("https://github.com/{REPO}/releases/latest/download/{name}"),
+        ("", n) => format!("build-{n}"),
+        (c, _) => tag_for(c),
+    };
+    format!("https://github.com/{REPO}/releases/download/{tag}/{name}")
+}
+
 /// `<branch> (build N)`, a branch release's name, split.
 fn parse_branch_name(name: &str) -> Option<(String, u32)> {
     let at = name.rfind(" (build ")?;
@@ -270,18 +285,18 @@ fn exe_asset_url(assets: &str) -> Option<String> {
     }
 }
 
-fn download_once(asset_url: &str, token: &str) -> Result<Vec<u8>, String> {
+fn download_once(asset_url: &str, token: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
     // The asset endpoint redirects to a signed storage URL; follow it
     // ourselves so the token is never sent to the storage host.
     let r = get(asset_url, &headers(token, "application/octet-stream"), false).ok_or("no answer from GitHub")?;
     let body = match (r.status, r.location) {
         (200, _) => r.body,
         (301 | 302 | 303 | 307 | 308, Some(loc)) => {
-            let r = http::get(&loc, &[], true).ok_or("no answer from GitHub's file storage")?;
-            if r.status != 200 {
-                return Err(format!("file storage answered {}", r.status));
-            }
-            r.body
+            let part = std::env::temp_dir().join(format!("cascade-update-{}.part", std::process::id()));
+            http::download(&loc, &part, progress).map_err(|e| format!("GitHub's file storage: {e}"))?;
+            let body = std::fs::read(&part);
+            let _ = std::fs::remove_file(&part);
+            body.map_err(|e| format!("reading {}: {e}", part.display()))?
         }
         (s, _) => return Err(format!("GitHub answered {s}")),
     };
@@ -294,10 +309,10 @@ fn download_once(asset_url: &str, token: &str) -> Result<Vec<u8>, String> {
 }
 
 /// The new exe, with a couple of tries (a dropped connection is common on a 4 MB file).
-fn download(asset_url: &str, token: &str) -> Result<Vec<u8>, String> {
+fn download(asset_url: &str, token: &str, progress: &dyn Fn(u64, u64)) -> Result<Vec<u8>, String> {
     let mut last = String::new();
     for i in 0..3 {
-        match download_once(asset_url, token) {
+        match download_once(asset_url, token, progress) {
             Ok(b) => return Ok(b),
             Err(e) => {
                 crate::config::log(&format!("update: download try {}: {e}", i + 1));
@@ -406,9 +421,28 @@ pub fn spawn_install() {
             return;
         }
         msg::post(msg::UPDATE, INSTALLING, release.build as isize);
-        let result = download(&release.asset_url, &token)
+        // How far, for whoever opens the notch to see.
+        let far = std::sync::Arc::new(std::sync::Mutex::new((0u64, 0u64)));
+        let (seen, build) = (far.clone(), release.build);
+        let row = crate::bgtasks::follow(
+            0xE895,
+            None,
+            move || {
+                let (a, b) = *seen.lock().unwrap_or_else(|e| e.into_inner());
+                let frac = (b > 0).then_some(a as f32 / b as f32);
+                Some(crate::bgtasks::State {
+                    title: format!("Downloading Cascade build {build}"),
+                    note: String::new(),
+                    frac,
+                })
+            },
+            None,
+        );
+        let report = |a: u64, b: u64| *far.lock().unwrap_or_else(|e| e.into_inner()) = (a, b);
+        let result = download(&release.asset_url, &token, &report)
             .map_err(|e| (FAIL_DOWNLOAD, e))
             .and_then(|bytes| stage(&bytes).map_err(|e| (FAIL_REPLACE, e)));
+        drop(row);
         match result {
             Ok(()) => {
                 crate::config::log(&format!("update: build {} downloaded", release.build));

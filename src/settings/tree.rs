@@ -69,7 +69,7 @@ const fn whole(
 pub const PAGES: &[Page] = &[
     whole("pg_home", "Home", "", 0xE80F, "", page::HOME),
     // Personalisation: how everything looks and moves.
-    list("pg_personalise", "Personalisation", "Theme, colour, glass, background, lock screen and motion", 0xE771, ""),
+    list("pg_personalise", "Personalisation", "Theme, colour, glass, background, lock screen, motion and widgets", 0xE771, ""),
     part("pg_theme", "Theme & colour", "The theme, accent colour, and light or dark", 0xE790, "pg_personalise", &[
         "look_preview",
         "theme",
@@ -82,6 +82,8 @@ pub const PAGES: &[Page] = &[
         "win_transparency",
         "#Cascade's apps",
         "app_layers",
+        "#Fonts",
+        "win_fonts",
     ]),
     part("pg_glass", "Glass", "Corners, blur, refraction, tint and edge", 0xE81E, "pg_personalise", &[
         "corners",
@@ -116,8 +118,45 @@ pub const PAGES: &[Page] = &[
         "login_unlock",
         "login_try",
     ]),
+    part("pg_widgets", "Widgets", "Taskbar, panel and desk dashboard widgets, weather, calendar and clocks", 0xE8A9, "pg_personalise", &[
+        "widget_board",
+        "#Widgets",
+        "widget_visualizer",
+        "widgets_columns",
+        "desktops_style",
+        "stats_seconds",
+    ]),
+    part("pg_weather", "Weather", "Location, units, and what clicking it opens", 0xE753, "pg_widgets", &[
+        "weather",
+        "weather_location",
+        "fahrenheit",
+        "weather_click",
+        "weather_url",
+    ]),
+    part("pg_calendar", "Calendar and focus timer", "Your calendar's link, the countdown, and focus and break lengths", 0xE787, "pg_widgets", &[
+        "#Calendar",
+        "calendar_url",
+        "calendar_soon",
+        "#Focus timer",
+        "focus_minutes",
+        "break_minutes",
+    ]),
+    part("pg_clocks", "World clocks", "The places on the World clocks card", 0xE774, "pg_widgets", &[
+        "world_clocks",
+    ]),
+    part("pg_widget_links", "Widgets working together", "Meetings pausing music or the focus timer, focus playing music", 0xE71B, "pg_widgets", &[
+        "link_meeting_music",
+        "link_meeting_focus",
+        "link_focus_music",
+    ]),
+    part("pg_gpu", "Graphics cards", "Every graphics card (built-in too) on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
+        "gpu_cards",
+        "gpu_temp",
+        "gpu_value",
+        "gpu_label",
+    ]),
     // Desktop: Cascade's own parts of the screen.
-    list("pg_desktop", "Desktop", "Taskbar, Start menu, notch, widgets and shortcuts", 0, ""),
+    list("pg_desktop", "Desktop", "Taskbar, Start menu, notch and shortcuts", 0, ""),
     part("pg_taskbar", "Taskbar", "Position, layout, what's on it, icons and the top bar", 0, "pg_desktop", &[
         "taskbar_preview",
         "dock",
@@ -231,46 +270,6 @@ pub const PAGES: &[Page] = &[
         "controls_mixer",
         "quick_more",
     ]),
-    part("pg_widgets", "Widgets", "Taskbar widgets, the panel and its cards, weather, calendar, clocks and graphics cards", 0xE8A9, "pg_desktop", &[
-        "#Taskbar",
-        "taskbar_board",
-        "desktops_style",
-        "stats_seconds",
-        "#Widgets panel",
-        "panel_board",
-        "widgets_columns",
-        "widgets_notifications",
-        "widget_visualizer",
-    ]),
-    part("pg_weather", "Weather", "Location, units, and what clicking it opens", 0xE753, "pg_widgets", &[
-        "weather",
-        "weather_location",
-        "fahrenheit",
-        "weather_click",
-        "weather_url",
-    ]),
-    part("pg_calendar", "Calendar and focus timer", "Your calendar's link, the countdown, and focus and break lengths", 0xE787, "pg_widgets", &[
-        "#Calendar",
-        "calendar_url",
-        "calendar_soon",
-        "#Focus timer",
-        "focus_minutes",
-        "break_minutes",
-    ]),
-    part("pg_clocks", "World clocks", "The places on the World clocks card", 0xE774, "pg_widgets", &[
-        "world_clocks",
-    ]),
-    part("pg_widget_links", "Widgets working together", "Meetings pausing music or the focus timer, focus playing music", 0xE71B, "pg_widgets", &[
-        "link_meeting_music",
-        "link_meeting_focus",
-        "link_focus_music",
-    ]),
-    part("pg_gpu", "Graphics cards", "NVIDIA cards on the taskbar and in the panel", 0xE7F4, "pg_widgets", &[
-        "gpu_cards",
-        "gpu_temp",
-        "gpu_value",
-        "gpu_label",
-    ]),
     part("pg_keys", "Windows & shortcuts", "Super drag, snapping, Alt+Tab and the Win+key menus", 0xE765, "pg_desktop", &[
         "super_drag",
         "snap_drag",
@@ -287,6 +286,10 @@ pub const PAGES: &[Page] = &[
         "run_open",
         "shortcuts_note",
     ]),
+    // Scenes: when something happens, do something (see `crate::scenes`).
+    part("pg_scenes", "Scenes", "When something happens, change your settings and put them back after", 0xE945, "", &[
+        "scenes",
+    ]),
     // System: Windows' own settings for this PC.
     list("pg_system", "System", "Display, sound, power, storage, notifications, time and accessibility", 0xE770, ""),
     part("pg_display", "Display", "Screens, scale, resolution, refresh rate and night light", 0xE7F4, "pg_system", &[
@@ -302,7 +305,11 @@ pub const PAGES: &[Page] = &[
         "win_orientation",
         "win_hdr",
         "win_display_info",
+        "#Brightness & colour",
+        "win_brightness",
         "@",
+        "#More",
+        "win_video_enhance",
         "win_gpu_note",
     ]),
     part("pg_night", "Night light", "Warmer colours at night, how warm and when", 0xE708, "pg_display", &[
@@ -355,6 +362,7 @@ pub const PAGES: &[Page] = &[
         "ducker_trigger",
         "ducker_targets",
         "ducker_threshold",
+        "ducker_attack",
         "ducker_level",
         "ducker_release",
     ]),
@@ -363,8 +371,12 @@ pub const PAGES: &[Page] = &[
         "win_dnd_schedule",
         "win_dnd_fullscreen",
         "win_toasts",
+        "win_app_notifs",
         "win_notif_sounds",
         "win_notif_lock",
+        "win_notif_calls_lock",
+        "#Additional settings",
+        "win_notif_finish",
     ]),
     part("pg_power", "Power & battery", "Power mode, sleep, energy saver, buttons and the lid", 0xE7E8, "pg_system", &[
         "win_battery",
@@ -401,7 +413,13 @@ pub const PAGES: &[Page] = &[
         "win_storage",
         "win_diskmap",
         "win_storage_sense",
+        "win_sense_when",
+        "win_sense_bin",
+        "win_sense_downloads",
         "win_cleanup",
+        "#Advanced storage settings",
+        "win_disks",
+        "win_storage_spaces",
     ]),
     part("pg_multitask", "Multitasking", "Snapping, snap layouts, shaking and clipboard history", 0xE7C4, "pg_system", &[
         "win_snap",
@@ -416,8 +434,33 @@ pub const PAGES: &[Page] = &[
         "win_recent_items",
         "win_full_path",
         "win_compact_view",
+        "win_empty_drives",
+        "win_super_hidden",
     ]),
-    whole("pg_time", "Time & language", "Time zone, clock format, dates and keyboard layouts", 0xE774, "pg_system", page::TIME),
+    part("pg_time", "Time & language", "Time zone, region, formats, keyboard layouts and typing", 0xE774, "pg_system", &[
+        "#Date & time",
+        "win_time_auto",
+        "win_tz_auto",
+        "win_timezone",
+        "win_dst",
+        "win_time_sync",
+        "win_time_cpl",
+        "#Formats",
+        "win_time_24h",
+        "win_time_date",
+        "win_time_week",
+        "#Language & region",
+        "win_region",
+        "win_format",
+        "win_layouts",
+        "win_intl",
+        "#Typing",
+        "win_type_suggest",
+        "win_type_multi",
+        "win_type_autocorrect",
+        "win_type_spelling",
+        "win_type_insights",
+    ]),
     list("pg_access", "Accessibility", "Text size, pointer, high contrast, sticky keys and tools", 0xE776, "pg_system"),
     part("pg_vision", "Vision", "Text size, pointer size, scrollbars, contrast and colour filters", 0xE890, "pg_access", &[
         "win_acc_text",
@@ -428,16 +471,24 @@ pub const PAGES: &[Page] = &[
         "win_acc_notif",
         "win_acc_contrast",
         "win_acc_colour",
+        "win_touch_points",
     ]),
+    part("pg_hearing", "Hearing", "Alerts you can see as well as hear", 0xE7F6, "pg_access", &["win_sound_flash"]),
     part("pg_access_keys", "Keyboard", "Sticky, filter and toggle keys", 0xE765, "pg_access", &[
         "win_acc_sticky",
         "win_acc_sticky_shortcut",
         "win_acc_filter",
         "win_acc_toggle",
+        "#Mouse",
+        "win_mouse_keys",
     ]),
     part("pg_access_tools", "Tools", "Magnifier, Narrator, the on-screen keyboard and more", 0xE90F, "pg_access", &[
         "win_magnifier",
+        "win_magnifier_step",
+        "win_magnifier_invert",
         "win_narrator",
+        "win_narrator_key",
+        "win_voice_access",
         "win_osk",
         "win_ease",
     ]),
@@ -447,6 +498,12 @@ pub const PAGES: &[Page] = &[
         "win_account",
         "win_accounts",
         "win_lock",
+        "#Sign-in",
+        "win_dynamic_lock",
+        "win_restart_apps",
+        "#Windows",
+        "win_activation",
+        "win_bitlocker",
     ]),
     part("pg_advanced", "Advanced", "Remote Desktop, Device Manager, environment variables and recovery", 0xE90F, "pg_system", &[
         "win_rdp",
@@ -454,10 +511,33 @@ pub const PAGES: &[Page] = &[
         "win_env",
         "win_sysprops",
         "win_taskmgr",
+        "#For developers",
+        "win_dev_mode",
+        "win_sudo",
+        "win_terminal",
+        "win_ps_scripts",
+        "win_long_paths",
         "#Recovery",
         "win_restore",
         "win_advanced_startup",
         "win_reset_pc",
+    ]),
+    part("pg_winupdate", "Windows Update", "Check, pause, active hours, advanced options and history", 0xE895, "pg_system", &[
+        "win_update",
+        "win_wu_pause",
+        "#Active hours",
+        "win_wu_hours_auto",
+        "win_wu_hours_start",
+        "win_wu_hours_end",
+        "#Advanced options",
+        "win_wu_asap",
+        "win_wu_other",
+        "win_wu_expedite",
+        "win_wu_metered",
+        "win_wu_restart_note",
+        "#History",
+        "win_wu_history",
+        "win_wu_uninstall",
     ]),
     // Network & devices.
     list("pg_devices", "Network & devices", "Wi-Fi, IP and DNS, Bluetooth, mouse, keyboard, pen tablet and Quick Share", 0xE772, ""),
@@ -467,6 +547,10 @@ pub const PAGES: &[Page] = &[
         "win_wifi_info",
         "win_metered",
         "win_airplane",
+        "#Sharing",
+        "win_net_profile",
+        "win_net_discovery",
+        "win_net_files",
         "@",
         "#More",
         "win_vpn",
@@ -514,7 +598,9 @@ pub const PAGES: &[Page] = &[
     part("pg_bluetooth", "Bluetooth & printers", "Pair devices, and printers and scanners", 0xE702, "pg_devices", &[
         "win_bt",
         "win_bt_list",
+        "win_bt_swift",
         "win_printers",
+        "win_printer_default",
     ]),
     part("pg_mouse", "Mouse", "Speed, acceleration, scrolling, the buttons and the pointer", 0xE962, "pg_devices", &[
         "win_mouse_primary",
@@ -531,6 +617,49 @@ pub const PAGES: &[Page] = &[
         "win_mouse_snap",
         "win_mouse_shadow",
         "win_mouse_pointers",
+    ]),
+    part("pg_touchpad", "Touchpad", "Taps, scrolling, gestures: Windows' own and Cascade's", 0xEFA5, "pg_devices", &[
+        "win_tp_with_mouse",
+        "win_tp_speed",
+        "#Taps",
+        "win_tp_sensitivity",
+        "win_tp_tap",
+        "win_tp_two_tap",
+        "win_tp_tap_drag",
+        "win_tp_corner",
+        "#Scroll & zoom",
+        "win_tp_scroll",
+        "win_tp_scroll_dir",
+        "win_tp_zoom",
+        "#Feel",
+        "win_tp_haptics",
+        "win_tp_intensity",
+        "win_tp_force",
+        "#Gestures",
+        "win_gestures",
+        "win_gesture_3_up",
+        "win_gesture_3_down",
+        "win_gesture_3_side",
+        "win_gesture_3_tap",
+        "win_gesture_4_up",
+        "win_gesture_4_down",
+        "win_gesture_4_side",
+        "win_gesture_4_tap",
+        "#Windows' own gestures",
+        "win_tp_3swipe",
+        "win_tp_3tap",
+        "win_tp_4swipe",
+        "win_tp_4tap",
+        "win_tp_more",
+    ]),
+    part("pg_pen", "Pen & Windows Ink", "Handedness, and what shows where the pen is", 0xEDC6, "pg_devices", &[
+        "win_hand",
+        "win_pen_effects",
+        "win_pen_cursor",
+    ]),
+    part("pg_usb", "USB", "Notifications about USB problems and slow charging", 0xECF0, "pg_devices", &[
+        "win_usb_errors",
+        "win_usb_weak",
     ]),
     part("pg_keyboard", "Keyboard", "Key repeat and the text cursor", 0xE765, "pg_devices", &[
         "win_kb_delay",
@@ -577,6 +706,7 @@ pub const PAGES: &[Page] = &[
         "quickshare_menus",
     ]),
     part("pg_autoplay", "AutoPlay", "What happens when a drive, memory card or disc goes in", 0xE88E, "pg_devices", &[
+        "win_autoplay_all",
         "autoplay",
         "autoplay_forget",
     ]),
@@ -587,6 +717,8 @@ pub const PAGES: &[Page] = &[
         "win_startup",
         "win_appwiz",
         "win_features",
+        "#Advanced app settings",
+        "win_app_source",
     ]),
     part("pg_defaults", "Default apps", "What opens folders, pictures and each kind of file", 0xE7AC, "pg_apps", &[
         "file_manager",
@@ -598,6 +730,7 @@ pub const PAGES: &[Page] = &[
         "#Gaming",
         "win_game_mode",
         "win_game_bar",
+        "win_game_controller",
         "win_game_capture",
         "#Graphics",
         "win_gpu_add",
@@ -620,14 +753,21 @@ pub const PAGES: &[Page] = &[
         "win_tailored",
         "win_speech",
     ]),
+    part("pg_search_perm", "Search", "Search history, and searching your accounts", 0xE721, "pg_privacy", &[
+        "win_search_history",
+        "win_search_msa",
+        "win_search_aad",
+    ]),
     part("pg_permissions", "App permissions", "Camera, microphone, location, files and more", 0xE72E, "pg_privacy", &[
         "win_camera",
         "win_mic_access",
         "win_location",
+        "win_voice_activation",
         "#Your things",
         "win_cap_contacts",
         "win_cap_calendar",
         "win_cap_calls",
+        "win_cap_callhistory",
         "win_cap_account",
         "win_cap_email",
         "win_cap_messaging",
@@ -648,6 +788,7 @@ pub const PAGES: &[Page] = &[
         "win_cap_usb",
         "win_cap_motion",
         "win_cap_diagnostics",
+        "win_cap_ai",
     ]),
     whole("pg_debloat", "Debloat", "Telemetry, Copilot, Recall, ads and suggestions", 0xE74D, "pg_privacy", page::DEBLOAT),
     // Cascade itself.
@@ -664,14 +805,13 @@ pub const PAGES: &[Page] = &[
     part("pg_packages", "Packages", "Optional parts of Cascade: install, update, turn on or off and remove", 0xE7B8, "pg_cascade", &[
         "packages",
     ]),
-    part("pg_updates", "Updates", "New builds of Cascade, where they come from, and Windows Update", 0xE895, "pg_cascade", &[
+    part("pg_updates", "Updates", "New builds of Cascade, and where they come from", 0xE895, "pg_cascade", &[
         "update_check_now",
         "update_now",
         "update_check",
         "#More",
         "update_branch",
         "github_token",
-        "win_update",
     ]),
     whole("pg_changelog", "What's new", "What changed in the latest builds of Cascade", 0xE81C, "pg_cascade", page::CHANGELOG),
     part("pg_cascade_files", "Files and data", "The config file, the data folder and Windows Security", 0xE8B7, "pg_cascade", &[
@@ -722,6 +862,7 @@ pub const START: usize = id("pg_start");
 pub const NOTCH: usize = id("pg_notch");
 pub const WIDGETS: usize = id("pg_widgets");
 pub const KEYS: usize = id("pg_keys");
+pub const SCENES: usize = id("pg_scenes");
 pub const SYSTEM: usize = id("pg_system");
 pub const DISPLAY: usize = id("pg_display");
 pub const NIGHT: usize = id("pg_night");
@@ -740,6 +881,11 @@ pub const PROXY: usize = id("pg_proxy");
 pub const BLUETOOTH: usize = id("pg_bluetooth");
 pub const MOUSE: usize = id("pg_mouse");
 pub const DEVICES: usize = id("pg_devices");
+pub const TOUCHPAD: usize = id("pg_touchpad");
+pub const PEN: usize = id("pg_pen");
+pub const USB: usize = id("pg_usb");
+pub const WINUPDATE: usize = id("pg_winupdate");
+pub const SEARCH_PERM: usize = id("pg_search_perm");
 pub const INSTALLED: usize = id("pg_installed");
 pub const DEFAULTS: usize = id("pg_defaults");
 pub const APPS: usize = id("pg_apps");

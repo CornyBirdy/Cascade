@@ -16,7 +16,11 @@
 //! for the new one; switching back lets the held one carry on, so its clip
 //! still has what came before. The two share the memory limit, only one is
 //! ever held (a third game ends the oldest), and a held one ends by itself
-//! after a while. The clip key always saves the game that was last in front.
+//! after a while. The clip key always saves the game being recorded.
+//!
+//! Or the recording stays put (`clips_two_games = first`, or Switch back
+//! pressed on the pop-up): another game coming to the front only gets a
+//! pop-up offering to switch to it.
 
 pub mod cue;
 pub mod games;
@@ -59,9 +63,17 @@ fn hotkey_id(a: Action) -> i32 {
     }
 }
 
-/// What a WM_HOTKEY id is, if it's one of these.
-pub fn action_of(id: i32) -> Option<Action> {
-    [Action::Clip, Action::Record, Action::Mark, Action::This, Action::Shot].into_iter().find(|&a| hotkey_id(a) == id)
+/// The id of a shortcut pressed with `mods` held, more than it's made of (see `Watch::sync_held`).
+fn held_id(id: i32, mods: u32) -> i32 {
+    id + ((mods as i32) << 8)
+}
+
+/// What a WM_HOTKEY id is, if it's one of these, and whether it came with
+/// more modifiers held than the shortcut has.
+pub fn action_of(id: i32) -> Option<(Action, bool)> {
+    [Action::Clip, Action::Record, Action::Mark, Action::This, Action::Shot]
+        .into_iter()
+        .find_map(|a| (0..8).find(|&m| held_id(hotkey_id(a), m) == id).map(|m| (a, m != 0)))
 }
 
 /// What the helper said.
@@ -88,6 +100,9 @@ pub enum Event {
     Stopped(u32),
     /// The game on hold came back to the front and carries on; the one put on hold instead.
     Back { held: Option<String> },
+    /// Cascade's own: another game came to the front and the recording stayed
+    /// where it was (the pop-up's game); `Watch::switch` moves it.
+    Other,
     /// Cascade's own: the game list has been read, so the window in front
     /// can be looked at (a game already playing when Cascade started, such
     /// as after an update, records straight away instead of at the next alt-tab).
@@ -194,12 +209,18 @@ pub struct Watch {
     names: (String, String),
     /// A recording (the record key) is running.
     pub recording: bool,
+    /// Switch back was pressed: the recording stays on this game until it ends.
+    stay: bool,
+    /// The game offered a switch to (`Event::Other`): pid, window, name.
+    offer: Option<(u32, isize, String)>,
     /// The game that last failed to record, so a broken one isn't retried at every alt-tab.
     failed: Option<(u32, Instant)>,
     /// The "record this window" key is registered (whenever clips are on).
     this_key: bool,
     /// The screenshot key is registered (whenever clips are on).
     shot_key: bool,
+    /// The shortcuts taken with more modifiers held, while a game is in front: (id, modifiers, key).
+    held_keys: Vec<(i32, u32, u32)>,
     /// Runs started, for `Running::id`.
     runs: u32,
     /// The app in front last told to a whole-screen helper.
@@ -238,9 +259,12 @@ impl Watch {
             names: (String::new(), String::new()),
             keys: Vec::new(),
             recording: false,
+            stay: false,
+            offer: None,
             failed: None,
             this_key: false,
             shot_key: false,
+            held_keys: Vec::new(),
             runs: 0,
             told: String::new(),
             problem: None,
@@ -287,6 +311,9 @@ impl Watch {
             self.set_shot_key(false);
         }
         self.set_shot_key(true);
+        if old.two_games != s.two_games {
+            (self.stay, self.offer) = (false, None);
+        }
         let loaded = self.games.lock().is_ok_and(|g| g.is_some());
         if old == *s && loaded {
             return;
@@ -294,7 +321,7 @@ impl Watch {
         // Only the game lists changed (a game added with the key or from Settings):
         // read them again, but leave what's recording now as it is.
         // The sound cues are Cascade's, not the helper's: changing them leaves it alone too,
-        // as do the screenshot key and what Clips' Share remembers.
+        // as do the screenshot key and what Clips (its gallery, its Share) remembers.
         let lists_only = Settings {
             games: s.games.clone(),
             blocked: s.blocked.clone(),
@@ -303,7 +330,10 @@ impl Watch {
             shot_key: s.shot_key.clone(),
             shot_copy: s.shot_copy,
             export_mb: s.export_mb,
+            show: s.show.clone(),
+            group: s.group.clone(),
             export_copy: s.export_copy,
+            two_games: s.two_games.clone(),
             ..old.clone()
         } == *s;
         if !(lists_only && loaded) {
@@ -401,8 +431,10 @@ impl Watch {
         if self.recording {
             return;
         }
+        // Staying on the game recording: another one is only offered.
+        let stays = self.running.is_some() && self.stays();
         // The game on hold came back: it carries on, and the other goes on hold.
-        if self.held.as_ref().is_some_and(|r| r.pid == pid) {
+        if !stays && self.held.as_ref().is_some_and(|r| r.pid == pid) {
             self.swap();
             return;
         }
@@ -421,9 +453,57 @@ impl Watch {
         if !(is_game || fullscreen) || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !is_big(hwnd) {
             return; // not a game: the one recording (if any) carries on
         }
+        if stays {
+            // Said once, not at every alt-tab.
+            if self.offer.as_ref().is_none_or(|o| o.0 != pid) {
+                let name = app_name(&path);
+                self.offer = Some((pid, hwnd.0 as isize, name.clone()));
+                post(Event::Other, &name);
+            }
+            return;
+        }
         // Another game came to the front: the one recording goes on hold.
         self.hold_running();
         self.start(pid, hwnd, &app_name(&path));
+    }
+
+    /// The recording stays on its game when another comes to the front.
+    pub fn stays(&self) -> bool {
+        self.stay || self.settings.two_games == "first"
+    }
+
+    /// Switch back, on the pop-up: the game on hold records again, and stays
+    /// recorded though the other is in front.
+    pub fn switch_back(&mut self) {
+        if self.recording || !self.held.as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None))) {
+            return;
+        }
+        self.stay = true;
+        // The one left isn't offered again straight away.
+        self.offer = self.running.as_ref().map(|r| (r.pid, 0, String::new()));
+        self.swap();
+    }
+
+    /// Switch, on the pop-up: the game offered is recorded instead.
+    pub fn switch(&mut self) {
+        let Some((pid, hwnd, name)) = self.offer.take() else { return };
+        let hwnd = HWND(hwnd as *mut _);
+        let mut now = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut now));
+        }
+        // (Gone since, or a recording by hand started: leave things be.)
+        if !self.settings.clipping() || self.recording || now != pid {
+            return;
+        }
+        self.stay = false;
+        if self.held.as_mut().is_some_and(|r| r.pid == pid && matches!(r.child.try_wait(), Ok(None))) {
+            self.swap();
+        } else {
+            self.hold_running();
+            self.failed = None;
+            self.start(pid, hwnd, &name);
+        }
     }
 
     /// The game recording goes on hold (and the one held before it ends: only one is kept).
@@ -476,6 +556,11 @@ impl Watch {
         self.recording && self.running.is_some()
     }
 
+    /// The game being recorded.
+    pub fn recording_game(&self) -> Option<&str> {
+        self.running.as_ref().map(|_| self.names.0.as_str())
+    }
+
     /// The game on hold, if one is (for pop-ups: which game a clip is of).
     pub fn held_game(&self) -> Option<&str> {
         self.held.as_ref().map(|_| self.names.1.as_str())
@@ -523,6 +608,7 @@ impl Watch {
         if self.running.as_mut().is_some_and(|r| r.pid == pid && matches!(r.child.try_wait(), Ok(None))) {
             return This::Already(name);
         }
+        (self.stay, self.offer) = (false, None);
         if self.held.as_ref().is_some_and(|r| r.pid == pid) && !self.recording {
             self.swap();
             return This::Started { name, add: None };
@@ -663,13 +749,23 @@ impl Watch {
         match e {
             // Only this run's end (a late one from the run before is old news).
             Event::Stopped(id) if self.running.as_ref().is_some_and(|r| r.id == *id) => {
+                let mut ended = 0;
                 if let Some(mut r) = self.running.take() {
                     let _ = r.child.wait();
+                    ended = r.pid;
                 }
                 self.recording = false;
                 if !self.everything() {
-                    // The game on hold, if it's the one in front now, carries on.
-                    if self.held.is_some() {
+                    let stayed = self.stays();
+                    (self.stay, self.offer) = (false, None);
+                    // The game on hold, if it's the one in front now, carries on;
+                    // so does one that was passed over while staying on this one
+                    // (not this one again, if its recorder just died).
+                    let mut front = 0u32;
+                    unsafe {
+                        GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), Some(&mut front));
+                    }
+                    if self.held.is_some() || (stayed && front != ended) {
                         self.look_again();
                     }
                     if self.running.is_none() {
@@ -738,6 +834,7 @@ impl Watch {
 
     /// Stops recording (turned off, or settings changed): the helpers are told, then ended.
     pub fn stop(&mut self) {
+        (self.stay, self.offer) = (false, None);
         if let Some(r) = self.held.take() {
             end(r);
         }
@@ -753,12 +850,84 @@ impl Watch {
         self.unregister_keys();
     }
 
+    /// Takes a shortcut from every app: WM_HOTKEY with `id` when it's pressed.
+    /// False if another app has it.
+    fn take_key(&self, id: i32, mods: u32, vk: u32) -> bool {
+        const NO_REPEAT: u32 = 0x4000;
+        unsafe { RegisterHotKey(Some(self.main), id, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok()
+            || keys::reserved_f12(mods, vk).is_some_and(|shift| crate::keyhook::take_f12(shift, id))
+    }
+
+    /// Lets go of a shortcut taken with `take_key`.
+    fn drop_key(&self, id: i32) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.main), id);
+        }
+        crate::keyhook::drop_f12(id);
+    }
+
+    /// A game (or anything fullscreen) is in front.
+    pub fn game_in_front(&self) -> bool {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() || is_shell(fg) {
+            return false;
+        }
+        [&self.running, &self.held].into_iter().flatten().any(|r| r.pid == pid)
+            || crate::shell::fullscreen_screen().is_some()
+            || crate::dock::process_path(pid)
+                .is_some_and(|p| self.games.lock().is_ok_and(|g| g.as_ref().is_some_and(|g| g.is_game(&p))))
+    }
+
+    /// While a game is in front, the shortcuts work with Shift, Ctrl or Alt
+    /// held too (sprinting, crouching): Windows wants a shortcut's modifiers
+    /// exactly, so each combination is taken as well (see `keys::with_held`).
+    /// Only then: elsewhere Ctrl+F8 and the like belong to the app in front.
+    /// Call when the window in front, the settings or what's recording change.
+    pub fn sync_held(&mut self) {
+        let mut want = Vec::new();
+        if self.settings.on && self.game_in_front() {
+            let mut ids = self.keys.clone();
+            ids.extend(self.this_key.then_some(THIS_ID));
+            ids.extend(self.shot_key.then_some(SHOT_ID));
+            let taken: Vec<(i32, (u32, u32))> = self
+                .settings
+                .keys()
+                .into_iter()
+                .filter(|(a, _)| ids.contains(&hotkey_id(*a)))
+                .filter_map(|(a, text)| Some((hotkey_id(a), keys::parse(text)?)))
+                .collect();
+            let combos: Vec<(u32, u32)> = taken.iter().map(|t| t.1).collect();
+            want = keys::with_held(&combos).into_iter().map(|(i, m, vk)| (held_id(taken[i].0, m), m, vk)).collect();
+        }
+        if want == self.held_keys {
+            return;
+        }
+        self.drop_held();
+        // (One another app has is left to it.)
+        for &(id, mods, vk) in &want {
+            self.take_key(id, mods, vk);
+        }
+        self.held_keys = want;
+    }
+
+    /// Lets go of the ones `sync_held` took: before a shortcut is taken, which
+    /// may be one of them (`sync_held` runs again after).
+    fn drop_held(&mut self) {
+        for (id, ..) in std::mem::take(&mut self.held_keys) {
+            self.drop_key(id);
+        }
+    }
+
     /// The shortcuts, taken only while a game records (so they're free otherwise).
     fn register_keys(&mut self) {
         if !self.keys.is_empty() {
             return;
         }
-        const NO_REPEAT: u32 = 0x4000;
+        self.drop_held();
         let background = self.settings.background();
         for (a, text) in self.settings.keys() {
             // Recording by hand only: there's nothing kept to save as a clip.
@@ -768,7 +937,7 @@ impl Watch {
             }
             let Some((mods, vk)) = keys::parse(text) else { continue };
             let id = hotkey_id(a);
-            if unsafe { RegisterHotKey(Some(self.main), id, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok() {
+            if self.take_key(id, mods, vk) {
                 self.keys.push(id);
             } else {
                 let what = match a {
@@ -790,16 +959,13 @@ impl Watch {
         }
         if !on {
             self.this_key = false;
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.main), THIS_ID);
-            }
+            self.drop_key(THIS_ID);
             return;
         }
+        self.drop_held();
         let text = self.settings.this_key.clone();
         let Some((mods, vk)) = keys::parse(&text) else { return };
-        const NO_REPEAT: u32 = 0x4000;
-        self.this_key =
-            unsafe { RegisterHotKey(Some(self.main), THIS_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
+        self.this_key = self.take_key(THIS_ID, mods, vk);
         if !self.this_key {
             msg::note(format!("{text} is taken by another app, so it can't start recording a window"));
         }
@@ -812,16 +978,13 @@ impl Watch {
         }
         if !on {
             self.shot_key = false;
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.main), SHOT_ID);
-            }
+            self.drop_key(SHOT_ID);
             return;
         }
+        self.drop_held();
         let text = self.settings.shot_key.clone();
         let Some((mods, vk)) = keys::parse(&text) else { return };
-        const NO_REPEAT: u32 = 0x4000;
-        self.shot_key =
-            unsafe { RegisterHotKey(Some(self.main), SHOT_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
+        self.shot_key = self.take_key(SHOT_ID, mods, vk);
         if !self.shot_key {
             msg::note(format!("{text} is taken by another app, so it can't take screenshots"));
         }
@@ -829,9 +992,7 @@ impl Watch {
 
     fn unregister_keys(&mut self) {
         for id in std::mem::take(&mut self.keys) {
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.main), id);
-            }
+            self.drop_key(id);
         }
     }
 }
@@ -946,13 +1107,16 @@ mod tests {
             parse("shot copied C:\\Clips\\Screenshots\\Game\\Game 1.png"),
             Some(Event::Shot { path: "C:\\Clips\\Screenshots\\Game\\Game 1.png".into(), copied: true })
         );
-        assert_eq!(action_of(SHOT_ID), Some(Action::Shot));
+        assert_eq!(action_of(SHOT_ID), Some((Action::Shot, false)));
+        assert_eq!(action_of(held_id(SHOT_ID, keys::SHIFT)), Some((Action::Shot, true)));
+        assert_eq!(action_of(held_id(HOTKEY_ID, 7)), Some((Action::Clip, true)));
+        assert_eq!(action_of(0x5C05), None);
         assert_eq!(parse("notice Drive full"), Some(Event::Notice("Drive full".into())));
         assert_eq!(
             parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
             Some(Event::Recorded { secs: 125, path: "C:\\Clips\\Game\\Game Recording.mp4".into() })
         );
-        assert_eq!(action_of(RECORD_ID), Some(Action::Record));
+        assert_eq!(action_of(RECORD_ID), Some((Action::Record, false)));
         assert_eq!(action_of(1), None);
         assert_eq!(parse("hello"), None);
     }

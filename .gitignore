@@ -1,2 +1,4 @@
 /target
 /setup/target
+/packages/target
+/packages/dist
