@@ -1141,6 +1141,62 @@ pub(crate) mod tests {
         file
     }
 
+    /// A real clip `secs` long with a busy picture and `tracks` sound tracks (a tone each).
+    pub(crate) unsafe fn movie(name: &str, w: u32, h: u32, fps: u32, secs: u32, tracks: usize) -> PathBuf {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        let file = std::env::temp_dir().join(format!("cascade-{name}-{}.mp4", std::process::id()));
+        let write = || -> Result<()> {
+            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
+            let kind = |sub: &GUID| -> Result<IMFMediaType> {
+                let t = MFCreateMediaType()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
+                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+                Ok(t)
+            };
+            let out = kind(&MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, 20_000_000)?;
+            let video = sink.AddStream(&out)?;
+            sink.SetInputMediaType(video, &kind(&MFVideoFormat_NV12)?, None)?;
+            let mut outs = Vec::new();
+            for _ in 0..tracks {
+                let (out, input) = crate::clipexport::aac_types(48_000, 2, 96_000)?;
+                let o = sink.AddStream(&out)?;
+                sink.SetInputMediaType(o, &input, None)?;
+                outs.push(o);
+            }
+            sink.BeginWriting()?;
+            let mut seed = 1u32;
+            for sec in 0..secs {
+                let at = sec as i64 * 10_000_000;
+                let step = 10_000_000 / fps as i64;
+                for n in 0..fps {
+                    let frame: Vec<u8> = (0..w * h * 3 / 2)
+                        .map(|i| {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            if i < w * h { ((i / 7 + n * 3) as u8 / 2) + (seed >> 27) as u8 } else { 100 + sec as u8 * 5 }
+                        })
+                        .collect();
+                    sink.WriteSample(video, &crate::recorder::sample(&frame, at + n as i64 * step, step)?)?;
+                }
+                for (k, o) in outs.iter().enumerate() {
+                    let tone = 0.02 * (k + 1) as f32;
+                    let bytes: Vec<u8> = (0..96_000)
+                        .flat_map(|i| ((((i / 2) as f32 * tone).sin() * 6000.0) as i16).to_le_bytes())
+                        .collect();
+                    sink.WriteSample(*o, &crate::recorder::sample(&bytes, at, 10_000_000)?)?;
+                }
+            }
+            sink.Finalize()
+        };
+        write().unwrap();
+        file
+    }
+
     unsafe fn write_tracks(file: &Path, tracks: usize) -> Result<()> {
         let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
         let (w, h) = (320u32, 240u32);

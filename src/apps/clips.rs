@@ -975,6 +975,8 @@ impl Clips {
     }
 
     fn place(&self) {
+        #[cfg(test)]
+        let _took = tests::Took(Instant::now());
         unsafe {
             if self.open.is_none() {
                 let _ = ShowWindow(self.video, SW_HIDE);
@@ -3340,6 +3342,8 @@ impl App for Clips {
     }
 
     fn tick(&mut self, _: &Ctx) -> bool {
+        #[cfg(test)]
+        tests::TICKS.fetch_add(1, Ordering::Relaxed);
         if let Some(s) = &mut self.settings {
             let moved = s.tick();
             return self.settings_gone() || moved;
@@ -3523,14 +3527,21 @@ impl App for Clips {
         self.place();
     }
 
-    fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, _: &Ctx) -> bool {
+    fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, c: &Ctx) -> bool {
+        let _ = c;
         match m {
+            #[cfg(test)]
+            tests::PRESS => self.press(wp.0 as u32, c),
             VIDEO_PAINT => {
+                #[cfg(test)]
+                tests::PAINTS.fetch_add(1, Ordering::Relaxed);
                 for v in self.player.iter().chain(&self.held) {
                     v.fit();
                 }
             }
             playback::ENGINE_EVENT => {
+                #[cfg(test)]
+                eprintln!("    engine event {}", wp.0);
                 let said = self.player.as_mut().map(|v| v.event(wp.0, lp.0));
                 if let Some(Said::TryOld) = said {
                     self.try_old();
@@ -3654,6 +3665,120 @@ pub fn run_recording(file: String) {
     start(Some(file), None, true);
 }
 
+impl Clips {
+    /// Clips in the window `ctx` is, with nothing read or opened yet: the
+    /// clips kept in `root`, or (`solo`) a screen recording's own window.
+    fn new(ctx: &Ctx, s: &crate::capture::settings::Settings, root: PathBuf, solo: bool) -> Clips {
+        unsafe {
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(video_proc),
+                hInstance: crate::appwin::instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: w!("CascadeClipVideo"),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            // Two of them: see `Clips::held`.
+            let video = || {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("CascadeClipVideo"),
+                    w!(""),
+                    WS_CHILD | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(ctx.hwnd),
+                    None,
+                    Some(crate::appwin::instance()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            Clips {
+                hwnd: ctx.hwnd,
+                solo,
+                video: video(),
+                spare: video(),
+                held: None,
+                leaving: Vec::new(),
+                left_files: Vec::new(),
+                left: Instant::now(),
+                start_at: None,
+                root,
+                clips: Vec::new(),
+                filter: None,
+                favs_only: false,
+                group: pick::GroupBy::of(&s.group),
+                sort: pick::SortBy::of(&s.sort),
+                ranks: Default::default(),
+                folded: HashSet::new(),
+                menu: None,
+                group_x: 24.0,
+                group_w: 100.0,
+                eye: eyes::Eye::of(&s.eye),
+                view: View::of(&s.show),
+                drawn: Vec::new(),
+                reads: 0,
+                scroll: 0.0,
+                max_scroll: 0.0,
+                thumbs: thumbs::Thumbs::new(ctx.hwnd),
+                open: None,
+                editing: false,
+                sel_was: (0.0, None),
+                player: None,
+                pos: 0.0,
+                len: 0.0,
+                playing: false,
+                sel: (0.0, None),
+                drag: None,
+                renaming: None,
+                busy: false,
+                cut_progress: Default::default(),
+                trimming: false,
+                status: None,
+                keys: (s.key.clone(), s.record_key.clone()),
+                timeline_tab: false,
+                sessions: Vec::new(),
+                tl: None,
+                tl_games: Vec::new(),
+                jump_max: 0.0,
+                jump_drag: None,
+                drawn_seg: None,
+                pieces: Vec::new(),
+                piece: 0,
+                timeline: (s.timeline && s.background(), s.timeline_seconds),
+                anim: Anim::new(),
+                hover_h: None,
+                volume: 1.0,
+                muted: false,
+                vols: std::collections::BTreeMap::new(),
+                gain: 1.0,
+                remakes: mix::Remakes::default(),
+                piece_apps: HashMap::new(),
+                zoom: None,
+                speed: 1.0,
+                speed_check: None,
+                vol_drag: false,
+                hover_vol: false,
+                scrub: None,
+                last_seek: Instant::now(),
+                resume: false,
+                settings: None,
+                share: share::Share::new(s),
+                mixer: mixer::Mixer::default(),
+                shots: Vec::new(),
+                shot: None,
+                shot_key: s.shot_key.clone(),
+                clipping: s.capture,
+            }
+        }
+    }
+}
+
 /// The gallery (a clip open in the editor, or the settings open at a
 /// setting), or (`solo`) the screen recording `file` alone in the editor.
 fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
@@ -3662,117 +3787,14 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
     } else {
         (w!("CascadeClips"), "Clips", "Cascade.Clips")
     };
-    super::run(class, title, aumid, 1180, 780, |ctx| unsafe {
-        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(video_proc),
-            hInstance: crate::appwin::instance(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("CascadeClipVideo"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        // Two of them: see `Clips::held`.
-        let video = || {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("CascadeClipVideo"),
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS,
-                0,
-                0,
-                10,
-                10,
-                Some(ctx.hwnd),
-                None,
-                Some(crate::appwin::instance()),
-                None,
-            )
-            .unwrap_or_default()
-        };
+    super::run(class, title, aumid, 1180, 780, |ctx| {
         let s = crate::config::Config::load().clips;
-        let mut app = Clips {
-            hwnd: ctx.hwnd,
-            solo,
-            video: video(),
-            spare: video(),
-            held: None,
-            leaving: Vec::new(),
-            left_files: Vec::new(),
-            left: Instant::now(),
-            start_at: None,
-            // A recording's exports go in a folder beside it.
-            root: match file.as_deref().and_then(|f| Path::new(f).parent()) {
-                Some(dir) if solo => dir.to_path_buf(),
-                _ => s.folder(),
-            },
-            clips: Vec::new(),
-            filter: None,
-            favs_only: false,
-            group: pick::GroupBy::of(&s.group),
-            sort: pick::SortBy::of(&s.sort),
-            ranks: Default::default(),
-            folded: HashSet::new(),
-            menu: None,
-            group_x: 24.0,
-            group_w: 100.0,
-            eye: eyes::Eye::of(&s.eye),
-            view: View::of(&s.show),
-            drawn: Vec::new(),
-            reads: 0,
-            scroll: 0.0,
-            max_scroll: 0.0,
-            thumbs: thumbs::Thumbs::new(ctx.hwnd),
-            open: None,
-            editing: false,
-            sel_was: (0.0, None),
-            player: None,
-            pos: 0.0,
-            len: 0.0,
-            playing: false,
-            sel: (0.0, None),
-            drag: None,
-            renaming: None,
-            busy: false,
-            cut_progress: Default::default(),
-            trimming: false,
-            status: None,
-            keys: (s.key.clone(), s.record_key.clone()),
-            timeline_tab: false,
-            sessions: Vec::new(),
-            tl: None,
-            tl_games: Vec::new(),
-            jump_max: 0.0,
-            jump_drag: None,
-            drawn_seg: None,
-            pieces: Vec::new(),
-            piece: 0,
-            timeline: (s.timeline && s.background(), s.timeline_seconds),
-            anim: Anim::new(),
-            hover_h: None,
-            volume: 1.0,
-            muted: false,
-            vols: std::collections::BTreeMap::new(),
-            gain: 1.0,
-            remakes: mix::Remakes::default(),
-            piece_apps: HashMap::new(),
-            zoom: None,
-            speed: 1.0,
-            speed_check: None,
-            vol_drag: false,
-            hover_vol: false,
-            scrub: None,
-            last_seek: Instant::now(),
-            resume: false,
-            settings: None,
-            share: share::Share::new(&s),
-            mixer: mixer::Mixer::default(),
-            shots: Vec::new(),
-            shot: None,
-            shot_key: s.shot_key.clone(),
-            clipping: s.capture,
+        // A recording's exports go in a folder beside it.
+        let root = match file.as_deref().and_then(|f| Path::new(f).parent()) {
+            Some(dir) if solo => dir.to_path_buf(),
+            _ => s.folder(),
         };
+        let mut app = Clips::new(ctx, &s, root, solo);
         if !solo {
             // (Clips may be open too: its scratch files aren't a recording's to clear.)
             mix::sweep();
@@ -3844,5 +3866,169 @@ mod tests {
             assert_eq!(View::of(&s.show), view);
         }
         assert_eq!(View::of("something else"), View::Both);
+    }
+
+    pub(super) const PRESS: u32 = WM_APP + 99;
+    pub(super) static PAINTS: AtomicU32 = AtomicU32::new(0);
+    pub(super) static TICKS: AtomicU32 = AtomicU32::new(0);
+    static PLACED: AtomicU32 = AtomicU32::new(0);
+    static PLACED_MAX: AtomicU32 = AtomicU32::new(0);
+    pub(super) struct Took(pub Instant);
+    impl Drop for Took {
+        fn drop(&mut self) {
+            PLACED.fetch_add(1, Ordering::Relaxed);
+            PLACED_MAX.fetch_max(self.0.elapsed().as_micros() as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// What's on the screen where `hwnd` is, into the test's output.
+    unsafe fn look(hwnd: HWND, name: &str) {
+        use windows::Win32::Graphics::Gdi::*;
+        let mut r = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut r);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(dc, bmp.into());
+        let _ = BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY);
+        SelectObject(dc, old);
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        (bi.bmiHeader.biWidth, bi.bmiHeader.biHeight) = (w, -h);
+        (bi.bmiHeader.biPlanes, bi.bmiHeader.biBitCount) = (1, 32);
+        let mut px = vec![0u32; (w * h) as usize];
+        GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        for p in px.iter_mut() {
+            *p |= 0xFF00_0000;
+        }
+        let file = std::env::temp_dir().join(format!("look-{name}.png"));
+        if crate::snip::save_image(&file, &mut px, w, h) {
+            let b = crate::packages::share::base64(&std::fs::read(&file).unwrap());
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "LOOK {name} {b} KOOL");
+        }
+    }
+
+    #[test]
+    fn editing_on_the_timeline_try() {
+        use std::io::Write;
+        unsafe {
+            let root = std::env::temp_dir().join(format!("cascade-tl-{}", std::process::id()));
+            let dir = crate::clips::timeline_root(&root).join("one");
+            std::fs::create_dir_all(&dir).unwrap();
+            let t = Instant::now();
+            let made = crate::clips::tests::movie("tl", 1280, 720, 30, 10, 3);
+            let _ = writeln!(std::io::stderr(), "movie {} bytes in {:?}", made.metadata().unwrap().len(), t.elapsed());
+            let bytes = made.metadata().unwrap().len();
+            let n = 30;
+            let pieces = (0..n)
+                .map(|i| {
+                    let file = format!("{i}.mp4");
+                    std::fs::copy(&made, dir.join(&file)).unwrap();
+                    crate::clips::Piece {
+                        file,
+                        start: i as f64 * 10.0,
+                        len: 10.0,
+                        bytes,
+                        tracks: vec!["Game".into(), "Discord".into()],
+                    }
+                })
+                .collect::<Vec<_>>();
+            Session { game: "Test".into(), started: 1, codec: "H.264".into(), pieces: pieces.clone(), ..Default::default() }
+                .save(&dir);
+            // How long saving takes.
+            let list: Vec<(PathBuf, f64)> = pieces.iter().map(|p| (dir.join(&p.file), p.start)).collect();
+            let dst = root.join("saved.mp4");
+            for (name, places) in [("mix", vec![(0usize, 1.0f32)]), ("two", vec![(1, 1.0), (2, 0.5)])] {
+                let t = Instant::now();
+                let r = crate::clips::join_picking(&list, &dst, 0.0, n as f64 * 10.0, &|_| places.clone());
+                let len = dst.metadata().map_or(0, |m| m.len());
+                let _ = writeln!(std::io::stderr(), "picking {name}: {r:?} {len} bytes in {:?}", t.elapsed());
+            }
+            let only: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
+            let t = Instant::now();
+            let r = crate::clips::join(&list, &dst, 0.0, n as f64 * 10.0, &only, &[]);
+            let _ = writeln!(std::io::stderr(), "join as is: {r:?} in {:?}", t.elapsed());
+            let t = Instant::now();
+            let _ = std::fs::copy(&dst, root.join("copy.mp4"));
+            let _ = writeln!(std::io::stderr(), "plain copy in {:?}", t.elapsed());
+
+            let folder = root.clone();
+            std::thread::spawn(move || {
+                super::super::run(w!("CascadeClipsTry"), "Clips try", "Cascade.ClipsTry", 1180, 780, |ctx| {
+                    let mut app = Clips::new(ctx, &Default::default(), folder, false);
+                    app.timeline = (true, 3600);
+                    app.refresh_now();
+                    app.press(TAB_TIMELINE, ctx);
+                    Box::new(app)
+                });
+            });
+            let mut hwnd = HWND::default();
+            for _ in 0..200 {
+                if let Ok(h) = FindWindowW(w!("CascadeClipsTry"), PCWSTR::null()) {
+                    hwnd = h;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(!hwnd.0.is_null());
+            let watch = |what: &str, secs: f32| {
+                for c in [&PAINTS, &TICKS, &PLACED, &PLACED_MAX] {
+                    c.store(0, Ordering::Relaxed);
+                }
+                let (t, mut worst) = (Instant::now(), 0u128);
+                while t.elapsed().as_secs_f32() < secs {
+                    let q = Instant::now();
+                    let mut out = 0usize;
+                    SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 20_000, Some(&mut out));
+                    worst = worst.max(q.elapsed().as_millis());
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                let g = |a: &AtomicU32| a.load(Ordering::Relaxed);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "{what}: worst answer {worst} ms, {} ticks, {} video paints, {} places (slowest {} us) in {secs} s",
+                    g(&TICKS), g(&PAINTS), g(&PLACED), g(&PLACED_MAX)
+                );
+            };
+            let press = |id: u32| {
+                let _ = PostMessageW(Some(hwnd), PRESS, WPARAM(id as usize), LPARAM(0));
+            };
+            watch("opened", 3.0);
+            look(hwnd, "watch");
+            for round in ["playing", "paused", "maximised", "maximised playing"] {
+                if round == "paused" || round == "maximised playing" {
+                    press(PLAY);
+                }
+                if round == "maximised" {
+                    let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
+                    watch("maximise", 1.0);
+                }
+                press(EDIT);
+                watch(&format!("{round}: edit"), 2.0);
+                if round == "playing" {
+                    look(hwnd, "edit");
+                }
+                press(SET_START);
+                watch(&format!("{round}: start"), 0.5);
+                press(DONE);
+                watch(&format!("{round}: done"), 2.0);
+            }
+            press(EDIT);
+            watch("edit", 1.0);
+            press(SAVE_NEW);
+            watch("save", 1.0);
+            press(DONE);
+            watch("done while saving", 5.0);
+            look(hwnd, "done");
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let _ = std::fs::remove_dir_all(&root);
+            panic!("looked");
+        }
     }
 }
