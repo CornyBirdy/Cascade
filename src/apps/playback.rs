@@ -14,13 +14,15 @@
 //! app hands it to `Video::event`.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::core::{implement, Interface, BSTR, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Gdi::{RedrawWindow, RDW_INVALIDATE, RDW_UPDATENOW};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::StructuredStorage::{PropVariantToGUID, PROPVARIANT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -29,16 +31,38 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// The Media Engine's news, posted to the app's window.
 pub const ENGINE_EVENT: u32 = WM_APP + 40;
 
-/// The window the Media Engine draws into now (0: none). Its window
-/// procedure mustn't paint over it.
-static ENGINE_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// From its first picture on, how long the one before stays over it: until
+/// it's surely on the screen.
+const SETTLE: Duration = Duration::from_millis(40);
+/// Its metadata in but no word of a picture, how long before it's taken to be showing.
+const NO_WORD: Duration = Duration::from_millis(700);
+/// How long a file may take to open before nothing waits for it any more.
+const SLOW: Duration = Duration::from_millis(1500);
+
 /// Each player made gets a number, so news from one already let go is ignored.
 static MADE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the Media Engine draws in `hwnd` (its window procedure should
 /// only validate WM_PAINT, never fill it).
+///
+/// Not while a file opens: its window has nothing in it yet but what was on
+/// the screen there before, so it's painted black until then.
 pub fn engine_draws(hwnd: HWND) -> bool {
-    ENGINE_WINDOW.load(Ordering::Acquire) == hwnd.0 as isize
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 1 }
+}
+
+/// The Media Engine draws in `window` from now on, or has stopped (see `engine_draws`).
+fn set_engine_draws(window: HWND, on: bool) {
+    unsafe {
+        SetWindowLongPtrW(window, GWLP_USERDATA, on as isize);
+    }
+}
+
+/// Paints `window` now, rather than when its turn comes.
+pub fn paint_now(window: HWND) {
+    unsafe {
+        let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+    }
 }
 
 #[implement(IMFMediaEngineNotify)]
@@ -54,6 +78,8 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
             MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
             MF_MEDIA_ENGINE_EVENT_ERROR,
             MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+            MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY,
+            MF_MEDIA_ENGINE_EVENT_SEEKED,
         ];
         if worth.iter().any(|e| e.0 as u32 == event) {
             unsafe {
@@ -117,6 +143,14 @@ pub struct Video {
     rate: f32,
     volume: f32,
     muted: bool,
+    opened: Instant,
+    /// When its metadata came.
+    known: Option<Instant>,
+    /// It has a picture, and it's still on its way to where it starts.
+    frame: bool,
+    seeking: bool,
+    /// When the picture it starts on was ready.
+    pictured: Option<Instant>,
 }
 
 impl Video {
@@ -128,7 +162,7 @@ impl Video {
         unsafe {
             match engine(owner, window, id, path) {
                 Ok((me, gpu)) => {
-                    ENGINE_WINDOW.store(window.0 as isize, Ordering::Release);
+                    set_engine_draws(window, false);
                     let gpu_note = if gpu.is_some() { "graphics card" } else { "processor" };
                     crate::config::log(&format!(
                         "clips: opening {file} with the Media Engine (decoding on the {gpu_note})"
@@ -144,6 +178,11 @@ impl Video {
                         rate: 1.0,
                         volume: 1.0,
                         muted: false,
+                        opened: Instant::now(),
+                        known: None,
+                        frame: false,
+                        seeking: false,
+                        pictured: None,
                     })
                 }
                 Err(e) => {
@@ -158,9 +197,7 @@ impl Video {
     pub fn open_old(window: HWND, path: &Path, at: f64, listen: usize) -> Result<Video, String> {
         let id = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        if engine_draws(window) {
-            ENGINE_WINDOW.store(0, Ordering::Release);
-        }
+        set_engine_draws(window, false);
         unsafe {
             let news: IMFPMediaPlayerCallback = PlayerNews.into();
             let mut mf: Option<IMFPMediaPlayer> = None;
@@ -194,6 +231,11 @@ impl Video {
                 rate: 1.0,
                 volume: 1.0,
                 muted: false,
+                opened: Instant::now(),
+                known: None,
+                frame: false,
+                seeking: false,
+                pictured: None,
             })
         }
     }
@@ -211,8 +253,10 @@ impl Video {
                 *ready = true;
                 let note = engine_sound(&me, self.listen);
                 crate::config::log(&format!("clips: playing {} with the Media Engine: {note}", self.file));
+                self.known = Some(Instant::now());
+                set_engine_draws(self.window, true);
                 if self.at > 0.0 {
-                    let _ = me.SetCurrentTime(self.at);
+                    self.seeking = me.SetCurrentTime(self.at).is_ok();
                 }
                 self.at = 0.0;
                 if self.rate != 1.0 {
@@ -226,6 +270,12 @@ impl Video {
                 }
             } else if event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE {
                 self.fit();
+            } else if event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY || event == MF_MEDIA_ENGINE_EVENT_SEEKED {
+                self.frame |= event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY;
+                self.seeking &= event != MF_MEDIA_ENGINE_EVENT_SEEKED;
+                if self.frame && !self.seeking && self.pictured.is_none() {
+                    self.pictured = Some(Instant::now());
+                }
             } else if event == MF_MEDIA_ENGINE_EVENT_ERROR {
                 let (code, ext) = match me.GetError() {
                     Ok(e) => {
@@ -241,6 +291,22 @@ impl Video {
             }
         }
         Said::Nothing
+    }
+
+    /// Whether its picture is on the screen (it opens in the background).
+    pub fn shown(&self) -> bool {
+        match &self.kind {
+            Kind::Engine { .. } => {
+                self.pictured.is_some_and(|t| t.elapsed() >= SETTLE) || self.known.is_some_and(|t| t.elapsed() >= NO_WORD)
+            }
+            Kind::Old(_) => true,
+        }
+    }
+
+    /// Still opening, and worth waiting for: what's asked of it next can
+    /// wait, and the picture before it stays up.
+    pub fn waiting(&self) -> bool {
+        !self.shown() && self.opened.elapsed() < SLOW
     }
 
     /// Where the player's at (seconds), if it knows.
@@ -431,9 +497,9 @@ impl Drop for Video {
             match &self.kind {
                 Kind::Engine { me, .. } => {
                     let _ = me.Shutdown();
-                    if engine_draws(self.window) {
-                        ENGINE_WINDOW.store(0, Ordering::Release);
-                    }
+                    // Its picture goes with it: black, not what was there before it.
+                    set_engine_draws(self.window, false);
+                    paint_now(self.window);
                 }
                 Kind::Old(mf) => {
                     let _ = mf.Shutdown();
@@ -624,6 +690,55 @@ mod tests {
             let _ = std::fs::remove_file(&file);
             let want: Vec<(u32, u32)> = (0..4).map(crate::clips::tests::track_form).collect();
             assert_eq!(forms, want, "state {state}, {n} streams, sound at {audio:?} (known: {known})");
+        }
+    }
+
+    /// Opened paused part-way in (as dragging along the timeline does), it
+    /// says when its picture is there: the one before stays up until then.
+    #[test]
+    fn says_when_its_picture_is_there() {
+        unsafe {
+            let file = crate::clips::tests::tracks_file("shown", 2);
+            let make = |parent: Option<HWND>, style| {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    windows::core::w!("STATIC"),
+                    None,
+                    style,
+                    0,
+                    0,
+                    320,
+                    240,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let owner = make(None, WS_POPUP | WS_VISIBLE);
+            let window = make(Some(owner), WS_CHILD | WS_VISIBLE);
+            let mut v = Video::open(owner, window, &file, 1.5, 0).unwrap();
+            v.pause();
+            assert!(!v.shown() && !engine_draws(window));
+            let mut events = Vec::new();
+            while v.pictured.is_none() && v.opened.elapsed().as_secs() < 20 {
+                let mut m = MSG::default();
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    if m.message == ENGINE_EVENT {
+                        events.push((m.wParam.0, v.opened.elapsed().as_millis()));
+                        let _ = v.event(m.wParam.0, m.lParam.0);
+                    }
+                    DispatchMessageW(&m);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (pictured, draws) = (v.pictured.is_some(), engine_draws(window));
+            drop(v);
+            let after = engine_draws(window);
+            let _ = DestroyWindow(owner);
+            let _ = std::fs::remove_file(&file);
+            assert!(pictured && draws && !after, "events {events:?}, drawing {draws}, after {after}");
         }
     }
 

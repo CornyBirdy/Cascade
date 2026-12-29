@@ -432,6 +432,11 @@ struct Clips {
     sel_was: (f64, Option<f64>),
     /// The clip playing (see `playback`).
     player: Option<Video>,
+    /// The player before it, stopped, over the new one until that has its
+    /// picture (a timeline's next piece opens in the background), and the
+    /// window that one's in: the two windows take turns.
+    held: Option<Video>,
+    spare: HWND,
     pos: f64,
     len: f64,
     playing: bool,
@@ -784,6 +789,7 @@ impl Clips {
         unsafe {
             if self.open.is_none() {
                 let _ = ShowWindow(self.video, SW_HIDE);
+                let _ = ShowWindow(self.spare, SW_HIDE);
                 return;
             }
             let mut r = RECT::default();
@@ -805,7 +811,7 @@ impl Clips {
             // The window takes the picture's own shape, centred in the room
             // (the frame's black shows round it): the player then fills its
             // window edge to edge, leaving none of it unpainted.
-            let (x, y, vw, vh) = match self.player.as_ref().and_then(|v| v.picture_size()) {
+            let shape = |size: Option<(u32, u32)>| match size {
                 Some((pw, ph)) => {
                     let k = (aw as f64 / pw as f64).min(ah as f64 / ph as f64);
                     let (vw, vh) =
@@ -814,10 +820,26 @@ impl Clips {
                 }
                 None => (side, top, aw, ah),
             };
+            // One still opening has no size yet: it takes the one's before it.
+            let before = self.held.as_ref().and_then(|v| v.picture_size());
+            if let Some(v) = &self.held {
+                let (x, y, vw, vh) = shape(before);
+                let _ = MoveWindow(self.spare, x, y, vw, vh, still);
+                v.fit();
+            }
+            let (x, y, vw, vh) = shape(self.player.as_ref().and_then(|v| v.picture_size()).or(before));
             let _ = MoveWindow(self.video, x, y, vw, vh, still);
             let _ = ShowWindow(self.video, SW_SHOWNA);
-            if let Some(v) = &self.player {
-                v.fit();
+            match &self.player {
+                Some(v) if v.shown() => v.fit(),
+                // Nothing in it yet: black at once, not what was on the screen there.
+                Some(v) => {
+                    if !playback::engine_draws(self.video) {
+                        playback::paint_now(self.video);
+                    }
+                    v.fit();
+                }
+                None => playback::paint_now(self.video),
             }
         }
     }
@@ -826,12 +848,46 @@ impl Clips {
     fn unload(&mut self) {
         // Let go of at once (dropping it shuts it down), so the file's free.
         self.player = None;
+        self.let_go_held();
         self.playing = false;
+    }
+
+    /// Another file is about to play: the picture there is now stays up,
+    /// stopped, over the new one's window until that has its own.
+    fn hold(&mut self) {
+        self.playing = false;
+        // One that never got as far as a picture just goes (one held already stays).
+        let Some(mut v) = self.player.take().filter(|v| v.shown()) else { return };
+        self.let_go_held();
+        v.pause();
+        v.set_sound(0.0, true);
+        self.held = Some(v);
+        std::mem::swap(&mut self.video, &mut self.spare);
+        unsafe {
+            // Right under the one held.
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            let _ = SetWindowPos(self.video, Some(self.spare), 0, 0, 0, 0, flags);
+        }
+    }
+
+    /// The held picture goes (its window first, so it doesn't turn black over the new one).
+    fn let_go_held(&mut self) {
+        if let Some(v) = self.held.take() {
+            unsafe {
+                let _ = ShowWindow(self.spare, SW_HIDE);
+            }
+            drop(v);
+        }
+    }
+
+    /// Whether the file playing is still opening (see `Video::waiting`).
+    fn opening(&self) -> bool {
+        self.player.as_ref().is_some_and(|v| v.waiting())
     }
 
     /// Plays from `at` (seconds along the whole, across pieces).
     fn load(&mut self, at: f64) {
-        self.unload();
+        self.hold();
         let Some(clip) = &self.open else { return };
         let Some(i) =
             self.pieces.iter().rposition(|(_, s)| *s <= at + 0.001).or((!self.pieces.is_empty()).then_some(0))
@@ -1200,11 +1256,13 @@ impl Clips {
     }
 
     /// Dragging along the timeline: the playhead follows the pointer at once,
-    /// the picture as fast as the player can keep up (see `SCRUB_GAP`).
+    /// the picture as fast as the player can keep up (see `SCRUB_GAP`). While
+    /// another piece opens, it waits: opened over and over, none would get as
+    /// far as a picture.
     fn scrub_to(&mut self, secs: f64) {
         let s = secs.clamp(0.0, self.len.max(0.0));
         self.pos = s;
-        if self.last_seek.elapsed() >= SCRUB_GAP {
+        if self.last_seek.elapsed() >= SCRUB_GAP && !self.opening() {
             self.scrub = None;
             self.seek(s);
         } else {
@@ -2797,7 +2855,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.held.is_some() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() {
             // An export's progress.
@@ -2830,9 +2888,13 @@ impl App for Clips {
             self.status = None;
             return true;
         }
+        // The new picture's there: the one before it goes.
+        if self.held.is_some() && !self.opening() {
+            self.let_go_held();
+        }
         // The picture catches up with a drag along the timeline.
         if let Some(t) = self.scrub {
-            if self.last_seek.elapsed() >= SCRUB_GAP {
+            if self.last_seek.elapsed() >= SCRUB_GAP && !self.opening() {
                 self.scrub = None;
                 self.seek(t);
             }
@@ -2975,7 +3037,7 @@ impl App for Clips {
     fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, _: &Ctx) -> bool {
         match m {
             VIDEO_PAINT => {
-                if let Some(v) = &self.player {
+                for v in self.player.iter().chain(&self.held) {
                     v.fit();
                 }
             }
@@ -3089,25 +3151,30 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let video = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("CascadeClipVideo"),
-            w!(""),
-            WS_CHILD | WS_CLIPSIBLINGS,
-            0,
-            0,
-            10,
-            10,
-            Some(ctx.hwnd),
-            None,
-            Some(crate::appwin::instance()),
-            None,
-        )
-        .unwrap_or_default();
+        // Two of them: see `Clips::held`.
+        let video = || {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("CascadeClipVideo"),
+                w!(""),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                0,
+                0,
+                10,
+                10,
+                Some(ctx.hwnd),
+                None,
+                Some(crate::appwin::instance()),
+                None,
+            )
+            .unwrap_or_default()
+        };
         let s = crate::config::Config::load().clips;
         let mut app = Clips {
             hwnd: ctx.hwnd,
-            video,
+            video: video(),
+            spare: video(),
+            held: None,
             root: s.folder(),
             clips: Vec::new(),
             filter: None,
