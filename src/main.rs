@@ -83,6 +83,8 @@ mod openwith;
 mod openwithhost;
 mod packages;
 mod panelinfo;
+mod pano;
+mod panomath;
 mod pomodoro;
 mod prevpane;
 mod preview;

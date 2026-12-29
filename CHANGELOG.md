@@ -7,6 +7,11 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-29
 
 **Added**
+- **View 360° photos as a sphere** (untested on a real PC): when Photos opens an equirectangular picture (from an Osmo 360, Insta360, a drone's panorama and so on), there's a **View in 360°** button at the bottom right, also in the right-click menu and on the **3** key. You look around from inside it.
+  - Drag to look around (let go while moving and it glides on), or use the arrow keys. The wheel or + and - zoom, and all the way out it turns into a little planet. Double-click or 0 goes back to how it started, F11 is fullscreen, and Esc or **Flat picture** goes back to the flat picture.
+  - It's drawn on the graphics card, and photos over 8K are read again at their full size (up to 16K) so they stay sharp zoomed in.
+  - Page Up and Page Down go through the folder's pictures, and the next 360° photo stays in 360°.
+  - A picture counts as one if its tags say so, or if it's twice as wide as it's high and its left and right ends meet. One that's only the right shape (a VR screenshot with both eyes in it, say) has it in the right-click menu but no button. Panoramas that only cover part of the sphere work too if they're tagged.
 - **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
   - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
   - The panel's card says when the phone is on Wi-Fi.

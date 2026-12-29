@@ -10,9 +10,16 @@
 //! for the other pictures in the folder; R / Shift+R to rotate; F11 for
 //! fullscreen; Delete to recycle; Ctrl+C to copy the picture; right-click
 //! for Open with, Show in Files, Set as wallpaper, Save rotation and more.
+//!
+//! A 360° photo (equirectangular: tagged as one, or twice as wide as it's
+//! high with ends that meet) also has View in 360° (the button in the bar, the menu or the 3
+//! key): it's wrapped round you and you look about from the middle of it
+//! (see `pano`). Drag or the arrow keys turn the view, the wheel zooms (all
+//! the way out it's a little planet), Esc goes back to the flat picture.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
@@ -25,6 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::appwin::{self, size_text};
 use crate::gfx::{Align, Color, Gfx};
+use crate::pano::{self, Sphere, Upload};
+use crate::panomath::{self, Cover};
 
 const BAR_H: f32 = 34.0;
 /// The biggest side a picture is kept at (Direct2D's limit, and memory).
@@ -58,6 +67,10 @@ struct Picture {
     h: u32,
     /// Its real size (before any shrinking to fit memory).
     full: (u32, u32),
+    /// It could be a 360° photo, and how much of the sphere it has.
+    pano: Option<Cover>,
+    /// It surely is one, so the bar has the button for it.
+    sure: bool,
 }
 
 /// A picture file as BGRA pixels and its size (for Paint).
@@ -65,8 +78,28 @@ pub(crate) fn load_pixels(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
     decode(path).map(|p| (p.pixels, p.w, p.h))
 }
 
+impl Picture {
+    /// Finds out whether it's a 360° photo (its tags are near the start of its file, `path`).
+    fn find_pano(&mut self, path: &Path) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        if let Ok(f) = std::fs::File::open(path) {
+            let _ = f.take(512 * 1024).read_to_end(&mut head);
+        }
+        let tags = panomath::tags(&head).filter(|t| !t.projection.is_empty());
+        self.pano = panomath::cover(self.w, self.h, tags.as_ref());
+        self.sure = self.pano.is_some()
+            && (tags.is_some() || panomath::ends_meet(&self.pixels, self.w as usize, self.h as usize));
+    }
+}
+
 /// Decodes `path` to premultiplied BGRA (on the calling thread).
 fn decode(path: &Path) -> Option<Picture> {
+    decode_to(path, MAX_SIDE)
+}
+
+/// Decodes `path` to premultiplied BGRA, no side over `most` (on the calling thread).
+fn decode_to(path: &Path, most: u32) -> Option<Picture> {
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let dec = wic
@@ -92,8 +125,8 @@ fn decode(path: &Path) -> Option<Picture> {
         };
         let (mut w, mut h) = (0u32, 0u32);
         source.GetSize(&mut w, &mut h).ok()?;
-        let source: IWICBitmapSource = if w.max(h) > MAX_SIDE {
-            let k = MAX_SIDE as f64 / w.max(h) as f64;
+        let source: IWICBitmapSource = if w.max(h) > most {
+            let k = most as f64 / w.max(h) as f64;
             let (nw, nh) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
             let s = wic.CreateBitmapScaler().ok()?;
             s.Initialize(&source, nw, nh, WICBitmapInterpolationModeFant).ok()?;
@@ -113,9 +146,9 @@ fn decode(path: &Path) -> Option<Picture> {
             WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let mut pixels = vec![0u8; w as usize * h as usize * 4];
         conv.CopyPixels(std::ptr::null(), w * 4, &mut pixels).ok()?;
-        Some(Picture { pixels, w, h, full })
+        Some(Picture { pixels, w, h, full, pano: None, sure: false })
     }
 }
 
@@ -157,6 +190,17 @@ struct State {
     generation: u32,
     /// When the file in view was last written (to show it again once edited).
     modified: Option<std::time::SystemTime>,
+    /// The 360° view while it's on, and the child window it draws in (made the first time).
+    sphere: Option<Sphere>,
+    stage: HWND,
+    /// Counts the pictures shown in 360°, so a sharper copy only goes to the one it's of.
+    wraps: u32,
+    /// The pointer's last places and when (window pixels, newest last), to
+    /// carry on turning the view when it's let go.
+    trail: Vec<(Instant, f32, f32)>,
+    /// The bar's 360° button, where it was drawn, and whether the pointer's on it.
+    button: Option<(f32, f32, f32, f32)>,
+    hot: bool,
 }
 
 thread_local! {
@@ -202,6 +246,9 @@ impl WideNull for std::ffi::OsStr {
 
 const LOADED: u32 = WM_APP + 1;
 static DECODED: std::sync::Mutex<Option<(u32, Option<Picture>)>> = std::sync::Mutex::new(None);
+/// The 360° photo in view at its full size is on the graphics card (see `State::sharpen`).
+const SHARPER: u32 = WM_APP + 2;
+static SHARP: std::sync::Mutex<Option<(u32, Upload)>> = std::sync::Mutex::new(None);
 
 impl State {
     fn path(&self) -> Option<&PathBuf> {
@@ -230,7 +277,10 @@ impl State {
         let (generation, hwnd) = (self.generation, self.hwnd.0 as isize);
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let pic = decode(&path);
+            let mut pic = decode(&path);
+            if let Some(p) = &mut pic {
+                p.find_pano(&path);
+            }
             *DECODED.lock().unwrap_or_else(|e| e.into_inner()) = Some((generation, pic));
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
         });
@@ -245,7 +295,211 @@ impl State {
         self.failed = pic.is_none();
         self.bmp = pic.as_ref().and_then(|p| self.gfx.as_ref()?.bitmap(p.w, p.h, &p.pixels).ok());
         self.pic = pic;
+        // From one 360° photo to the next it stays wrapped round you.
+        if self.sphere.is_some() {
+            self.wrap();
+        }
         appwin::redraw(self.hwnd);
+    }
+
+    /// Shows the picture in 360°, or goes back to flat if it isn't one or can't be.
+    fn wrap(&mut self) {
+        let Some((pic, cover)) = self.pic.as_ref().and_then(|p| Some((p, p.pano?))) else { return self.flatten() };
+        let flat = (pic.w, pic.h, pic.pixels.as_slice());
+        let moves = crate::snapanim::windows_animates();
+        let made = match self.sphere.as_mut() {
+            Some(s) => s.set(flat, cover, moves),
+            None => self.make_stage().and_then(|stage| {
+                self.stage = stage;
+                Sphere::new(stage, flat, cover, moves).map(|s| self.sphere = Some(s))
+            }),
+        };
+        if let Err(e) = made {
+            crate::config::log(&format!("photos: no 360 view: {e}"));
+            crate::winset::tell("The 360\u{b0} view couldn't start on this PC's graphics.".into());
+            return self.flatten();
+        }
+        self.wraps = self.wraps.wrapping_add(1);
+        self.drag = None;
+        self.trail.clear();
+        // Its first frame's there before its window is.
+        self.draw_sphere();
+        if self.sphere.is_some() {
+            unsafe {
+                let _ = ShowWindow(self.stage, SW_SHOWNA);
+            }
+            self.sharpen();
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    fn flatten(&mut self) {
+        self.sphere = None;
+        self.drag = None;
+        if !self.stage.is_invalid() {
+            unsafe {
+                // Its window goes too: a new view needs one nothing has drawn in.
+                let _ = DestroyWindow(self.stage);
+            }
+            self.stage = HWND::default();
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    fn toggle_sphere(&mut self) {
+        if self.sphere.is_some() {
+            self.flatten();
+        } else if self.is_pano() {
+            self.wrap();
+        }
+    }
+
+    fn is_pano(&self) -> bool {
+        self.pic.as_ref().is_some_and(|p| p.pano.is_some())
+    }
+
+    /// The child window the 360° view draws in: the mouse goes through it to this one.
+    fn make_stage(&self) -> Result<HWND, String> {
+        unsafe {
+            let class = w!("CascadePhotoSphere");
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(stage_proc),
+                hInstance: appwin::instance(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!(""),
+                WS_CHILD | WS_CLIPSIBLINGS,
+                0,
+                0,
+                8,
+                8,
+                Some(self.hwnd),
+                None,
+                Some(appwin::instance()),
+                None,
+            )
+            .map_err(|e| e.to_string())
+        }
+    }
+
+    /// Draws the 360° view's next frame, over all of the window but its bar.
+    fn draw_sphere(&mut self) {
+        let Some(sphere) = self.sphere.as_mut() else { return };
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut r);
+        }
+        let bar = if self.fullscreen.is_some() { 0 } else { (BAR_H * appwin::scale(self.hwnd)).round() as i32 };
+        let (w, h) = (r.right, r.bottom - bar);
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let fov = sphere.look.now.fov;
+        unsafe {
+            let mut at = RECT::default();
+            let _ = GetClientRect(self.stage, &mut at);
+            if (at.right, at.bottom) != (w, h) {
+                let _ = SetWindowPos(self.stage, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            }
+        }
+        match sphere.frame(w as u32, h as u32) {
+            Ok(moving) => {
+                if moving {
+                    appwin::redraw(self.stage);
+                }
+                if sphere.look.now.fov != fov && bar > 0 {
+                    // The bar says how much is in view.
+                    let part = RECT { top: h, ..r };
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), Some(&part), false);
+                    }
+                }
+            }
+            Err(e) => {
+                crate::config::log(&format!("photos: the 360 view stopped: {e}"));
+                self.flatten();
+            }
+        }
+    }
+
+    /// A 360° photo spreads over far more than the window shows, so one
+    /// that was shrunk to be shown flat is read again at its full size, on a
+    /// thread (if there's memory to spare).
+    fn sharpen(&self) {
+        let (Some(sphere), Some(p), Some(path)) = (&self.sphere, &self.pic, self.path().cloned()) else { return };
+        let big = p.full.0.max(p.full.1).min(pano::MOST);
+        if big <= p.w.max(p.h) {
+            return;
+        }
+        let k = big as f64 / p.w.max(p.h) as f64;
+        // Its pixels, and as much again while they go to the card.
+        let need = (p.pixels.len() as f64 * k * k * 2.0) as u64 + (1 << 30);
+        if free_memory() < need {
+            return;
+        }
+        let (maker, wraps, hwnd) = (sphere.maker(), self.wraps, self.hwnd.0 as isize);
+        std::thread::spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let maker = maker;
+            let Some(pic) = decode_to(&path, big) else { return };
+            match maker.upload(pic.w, pic.h, &pic.pixels) {
+                Ok(up) => {
+                    *SHARP.lock().unwrap_or_else(|e| e.into_inner()) = Some((wraps, up));
+                    let _ = PostMessageW(Some(HWND(hwnd as *mut _)), SHARPER, WPARAM(0), LPARAM(0));
+                }
+                Err(e) => {
+                    crate::config::log(&format!("photos: 360 view kept at {MAX_SIDE} px, no room for {big} ({e})"))
+                }
+            }
+        });
+    }
+
+    fn sharpened(&mut self) {
+        let Some((wraps, up)) = SHARP.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+        let Some(sphere) = self.sphere.as_mut().filter(|_| wraps == self.wraps) else { return };
+        if let Err(e) = sphere.sharpen(up) {
+            crate::config::log(&format!("photos: the 360 view's full size: {e}"));
+        }
+        appwin::redraw(self.stage);
+    }
+
+    /// The 360° view's shorter side in window pixels (what a drag is measured by).
+    fn short_side(&self) -> f32 {
+        let (w, h) = appwin::client(self.hwnd);
+        w.min(if self.fullscreen.is_some() { h } else { h - BAR_H }).max(1.0)
+    }
+
+    /// Changes how the 360° view looks, and shows it.
+    fn look(&mut self, f: impl FnOnce(&mut panomath::Look)) {
+        if let Some(s) = self.sphere.as_mut() {
+            f(&mut s.look);
+            appwin::redraw(self.stage);
+        }
+    }
+
+    /// Let go of the 360° view: it glides on as fast as it was going.
+    fn let_go(&mut self) {
+        let now = Instant::now();
+        let recent = |t: &(Instant, f32, f32)| now.duration_since(t.0).as_secs_f32() < 0.09;
+        let (Some(first), Some(last)) = (self.trail.iter().find(|t| recent(t)).copied(), self.trail.last().copied())
+        else {
+            return;
+        };
+        let dt = last.0.duration_since(first.0).as_secs_f32();
+        if dt > 0.005 && recent(&last) && crate::snapanim::windows_animates() {
+            let short = self.short_side();
+            self.look(|l| l.fling((last.1 - first.1) / dt, (last.2 - first.2) / dt, short));
+        }
+    }
+
+    fn on_button(&self, x: f32, y: f32) -> bool {
+        self.button.is_some_and(|(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh)
     }
 
     /// How big the picture is drawn (window pixels per picture pixel).
@@ -383,7 +637,7 @@ impl State {
                         MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
                     let _ = GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
                     let m = mi.rcMonitor;
-                    SetWindowLongW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as i32);
+                    SetWindowLongW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN).0 as i32);
                     let _ = SetWindowPos(
                         self.hwnd,
                         Some(HWND_TOP),
@@ -398,6 +652,7 @@ impl State {
         }
         self.zoom = None;
         self.pan = (0.0, 0.0);
+        self.draw_sphere();
     }
 
     /// Saves the picture turned as it's shown (re-encoded in its own format).
@@ -421,7 +676,7 @@ impl State {
         use crate::menu::{item, show, Entry, Place};
         let Some(path) = self.path().cloned() else { return };
         let p = path.to_string_lossy().into_owned();
-        let entries = vec![
+        let mut entries = vec![
             item(1, "Open with\u{2026}"),
             item(2, "Show in Files"),
             Entry::Separator,
@@ -437,6 +692,10 @@ impl State {
             item(9, "Delete"),
             item(10, "Properties"),
         ];
+        if self.is_pano() {
+            entries.insert(0, crate::menu::check(12, "View in 360\u{b0}", self.sphere.is_some()));
+            entries.insert(1, Entry::Separator);
+        }
         match show(self.hwnd, entries, Place::Cursor) {
             // Without Explorer, Cascade's own list (Windows' box lands in a corner).
             1 if crate::openwith::wanted() => crate::openwith::pick(Some(self.hwnd), &p),
@@ -447,6 +706,7 @@ impl State {
                 crate::config::log(&format!("photos: open with {p}: {ok}"));
             }
             11 => self.edit(),
+            12 => self.toggle_sphere(),
             2 => {
                 let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                 appwin::launch(&["--files", &dir]);
@@ -471,12 +731,17 @@ impl State {
             _ => {}
         }
         appwin::redraw(self.hwnd);
+        // What it had to draw while the menu was up.
+        if !self.stage.is_invalid() {
+            appwin::redraw(self.stage);
+        }
     }
 
     fn paint(&mut self) {
         let Some(mut gfx) = self.gfx.take() else { return };
         let hwnd = self.hwnd;
-        appwin::paint(hwnd, &mut gfx, |p, f, w, h| {
+        let mut button = None;
+        appwin::paint_dirty(hwnd, &mut gfx, |p, f, w, h| {
             let st = crate::theme::app();
             let full = self.fullscreen.is_some();
             // Full screen, the picture on black; otherwise on the window's
@@ -486,6 +751,8 @@ impl State {
             }
             let area_h = if full { h } else { h - BAR_H };
             match (&self.bmp, &self.pic) {
+                // The 360° view's own window covers it.
+                _ if self.sphere.is_some() => {}
                 (Some(b), Some(pic)) => {
                     let s = self.scale(w, if full { h + BAR_H } else { h });
                     let (dw, dh) = (pic.w as f32 * s, pic.h as f32 * s);
@@ -509,12 +776,37 @@ impl State {
             let name =
                 self.path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let dims = self.pic.as_ref().map(|p| format!("{} \u{d7} {}", p.full.0, p.full.1)).unwrap_or_default();
-            let zoom = format!("{:.0}%", self.scale(w, h) * appwin::scale(self.hwnd) * 100.0);
+            let zoom = match &self.sphere {
+                // How much is in view, up and down (or across, if the window's taller).
+                Some(s) => format!("{:.0}\u{b0} in view", s.look.now.fov.to_degrees()),
+                None => format!("{:.0}%", self.scale(w, h) * appwin::scale(self.hwnd) * 100.0),
+            };
             let info =
                 format!("{name}    {dims}    {}    {} of {}", size_text(self.bytes), self.at + 1, self.files.len());
-            p.text(&info, &f.small, 14.0, h - BAR_H, w - 120.0, BAR_H, Align::Left, st.ink(0.7));
+            let mut right = w - 106.0;
+            if self.sphere.is_some() || self.pic.as_ref().is_some_and(|p| p.sure) {
+                let (icon, label) =
+                    if self.sphere.is_some() { (0xE8B9, "Flat picture") } else { (0xE774, "View in 360\u{b0}") };
+                let (bw, bh) = ((p.measure(label, &f.small) + 44.0).ceil(), 24.0);
+                let (bx, by) = (w - 106.0 - bw, h - BAR_H + (BAR_H - bh) / 2.0);
+                let held = self.hot && self.drag.is_none() && unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0;
+                let r = st.r(bh, 12.0);
+                let ink = if self.sphere.is_some() {
+                    st.plate(p, bx, by, bw, bh, r, self.hot, held);
+                    st.ink(0.9)
+                } else {
+                    st.accent_plate(p, bx, by, bw, bh, r, self.hot, held);
+                    st.on_accent
+                };
+                p.glyph_at(icon, bx + 18.0, by + bh / 2.0, 13.0, ink);
+                p.text(label, &f.small, bx + 30.0, by, bw - 34.0, bh, Align::Left, ink);
+                button = Some((bx, by, bw, bh));
+                right = bx - 12.0;
+            }
+            p.text(&info, &f.small, 14.0, h - BAR_H, (right - 14.0).max(0.0), BAR_H, Align::Left, st.ink(0.7));
             p.text(&zoom, &f.small, w - 100.0, h - BAR_H, 86.0, BAR_H, Align::Right, st.ink(0.7));
         });
+        self.button = button;
         self.gfx = Some(gfx);
     }
 }
@@ -559,6 +851,30 @@ unsafe fn save_rotated(path: &Path, turns: u8) -> Option<()> {
     std::fs::rename(&tmp, path).ok()
 }
 
+/// Memory free now, in bytes.
+fn free_memory() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    match unsafe { GlobalMemoryStatusEx(&mut m) } {
+        Ok(()) => m.ullAvailPhys,
+        Err(_) => 0,
+    }
+}
+
+unsafe extern "system" fn stage_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match m {
+        // The mouse is the viewer's.
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let _ = ValidateRect(Some(hwnd), None);
+            with(|s| s.draw_sphere());
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, m, wp, lp),
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     appwin::style_message(hwnd, m, wp, lp);
     match m {
@@ -569,39 +885,103 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_SIZE => appwin::redraw(hwnd),
+        WM_SIZE => {
+            appwin::redraw(hwnd);
+            with(|s| s.draw_sphere());
+        }
         LOADED => {
             with(|s| s.decoded());
+        }
+        SHARPER => {
+            with(|s| s.sharpened());
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
             let mut p = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
             let _ = ScreenToClient(hwnd, &mut p);
             let k = appwin::scale(hwnd);
-            with(|s| s.zoom_at(1.2f32.powf(delta), p.x as f32 / k, p.y as f32 / k));
+            with(|s| {
+                if s.sphere.is_some() {
+                    s.look(|l| l.zoom(1.15f32.powf(delta)));
+                } else {
+                    s.zoom_at(1.2f32.powf(delta), p.x as f32 / k, p.y as f32 / k);
+                }
+            });
         }
         WM_LBUTTONDOWN => {
             let (x, y) = appwin::mouse(hwnd, lp);
-            with(|s| s.drag = Some((x, y, s.pan)));
-            SetCapture(hwnd);
+            with(|s| {
+                if s.on_button(x, y) {
+                    appwin::redraw(hwnd);
+                    return;
+                }
+                s.drag = Some((x, y, s.pan));
+                s.trail = vec![(Instant::now(), x, y)];
+                // Caught while it was still turning.
+                if s.sphere.is_some() {
+                    s.look(|l| l.drag(0.0, 0.0, 1.0));
+                }
+                SetCapture(hwnd);
+            });
         }
         WM_MOUSEMOVE => {
             let (x, y) = appwin::mouse(hwnd, lp);
             with(|s| {
                 if let Some((sx, sy, (px, py))) = s.drag {
+                    if s.sphere.is_some() {
+                        let (_, lx, ly) = s.trail.last().copied().unwrap_or((Instant::now(), x, y));
+                        let short = s.short_side();
+                        s.look(|l| l.drag(x - lx, y - ly, short));
+                        if s.trail.len() >= 32 {
+                            s.trail.remove(0);
+                        }
+                        s.trail.push((Instant::now(), x, y));
+                        return;
+                    }
                     s.pan = (px + x - sx, py + y - sy);
+                    appwin::redraw(hwnd);
+                } else if s.on_button(x, y) != s.hot {
+                    s.hot = !s.hot;
+                    appwin::redraw(hwnd);
+                }
+            });
+            let mut t = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut t);
+        }
+        0x02A3 => {
+            // WM_MOUSELEAVE
+            with(|s| {
+                if std::mem::take(&mut s.hot) {
                     appwin::redraw(hwnd);
                 }
             });
         }
         WM_LBUTTONUP => {
-            with(|s| s.drag = None);
+            let (x, y) = appwin::mouse(hwnd, lp);
+            with(|s| {
+                if s.drag.take().is_some() {
+                    if s.sphere.is_some() {
+                        s.let_go();
+                    }
+                } else if s.hot && s.on_button(x, y) {
+                    s.toggle_sphere();
+                }
+            });
             let _ = ReleaseCapture();
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = appwin::mouse(hwnd, lp);
             with(|s| {
-                if s.zoom.is_some() {
+                if s.on_button(x, y) {
+                    // Two quick clicks on the button: the second one's release acts.
+                } else if s.sphere.is_some() {
+                    s.look(|l| l.reset());
+                } else if s.zoom.is_some() {
                     s.zoom = None;
                     s.pan = (0.0, 0.0);
                 } else {
@@ -628,6 +1008,16 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let (w, h) = appwin::client(hwnd);
             with(|s| match VIRTUAL_KEY(wp.0 as u16) {
+                // In 360° the arrows look around, and the picture stays as it is.
+                VK_LEFT if s.sphere.is_some() => s.look(|l| l.nudge(-0.12, 0.0)),
+                VK_RIGHT if s.sphere.is_some() => s.look(|l| l.nudge(0.12, 0.0)),
+                VK_UP if s.sphere.is_some() => s.look(|l| l.nudge(0.0, 0.12)),
+                VK_DOWN if s.sphere.is_some() => s.look(|l| l.nudge(0.0, -0.12)),
+                VK_ADD | VK_OEM_PLUS if s.sphere.is_some() => s.look(|l| l.zoom(1.25)),
+                VK_SUBTRACT | VK_OEM_MINUS if s.sphere.is_some() => s.look(|l| l.zoom(0.8)),
+                k if k.0 == b'0' as u16 && s.sphere.is_some() => s.look(|l| l.reset()),
+                k if matches!(k.0, 0x31 | 0x52) && s.sphere.is_some() => {}
+                k if k.0 == b'3' as u16 => s.toggle_sphere(),
                 VK_LEFT | VK_PRIOR => s.step(-1),
                 VK_RIGHT | VK_NEXT | VK_SPACE => s.step(1),
                 VK_HOME => s.show(0),
@@ -640,6 +1030,8 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 VK_ESCAPE => {
                     if s.fullscreen.is_some() {
                         s.toggle_fullscreen();
+                    } else if s.sphere.is_some() {
+                        s.flatten();
                     } else {
                         let _ = DestroyWindow(hwnd);
                     }
@@ -675,10 +1067,20 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 pub fn run(path: Option<String>) {
     appwin::init();
     appwin::follow_style();
-    let Some(path) = path.map(PathBuf::from) else { return };
-    let Ok(gfx) = Gfx::new() else { return };
-    let Some(hwnd) = appwin::create(w!("CascadePhotos"), "Photos", 1100, 760, Some(proc)) else { return };
+    if path.and_then(|p| open(PathBuf::from(p))).is_some() {
+        appwin::run();
+    }
+}
+
+/// Makes the viewer's window, showing `path`.
+fn open(path: PathBuf) -> Option<HWND> {
+    let gfx = Gfx::new().ok()?;
+    let hwnd = appwin::create(w!("CascadePhotos"), "Photos", 1100, 760, Some(proc))?;
     appwin::identity(hwnd, "Cascade.Photos");
+    unsafe {
+        // The window never draws over the 360° view's.
+        SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE) | WS_CLIPCHILDREN.0 as i32);
+    }
     let files = siblings(&path);
     let at = files.iter().position(|p| *p == path).unwrap_or(0);
     STATE.with(|s| {
@@ -698,8 +1100,120 @@ pub fn run(path: Option<String>) {
             bytes: 0,
             generation: 0,
             modified: None,
+            sphere: None,
+            stage: HWND::default(),
+            wraps: 0,
+            trail: Vec::new(),
+            button: None,
+            hot: false,
         })
     });
     with(|s| s.show(at));
-    appwin::run();
+    Some(hwnd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A plain 24-bit BMP, `w` x `h` (`w` a multiple of 4).
+    fn bmp(path: &Path, w: u32, h: u32, colour: impl Fn(u32, u32) -> [u8; 3]) {
+        let mut f = Vec::new();
+        f.extend_from_slice(b"BM");
+        for v in [54 + w * h * 3, 0, 54, 40, w, h, 1 | (24 << 16), 0, w * h * 3, 0, 0, 0, 0] {
+            f.extend_from_slice(&v.to_le_bytes());
+        }
+        for y in (0..h).rev() {
+            for x in 0..w {
+                f.extend_from_slice(&colour(x, y));
+            }
+        }
+        std::fs::write(path, f).unwrap();
+    }
+
+    /// Runs the window's messages until `done` (or it's taken far too long).
+    fn pump(mut done: impl FnMut(&mut State) -> bool) -> bool {
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut m = MSG::default();
+        while Instant::now() < until {
+            unsafe {
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&m);
+                }
+            }
+            if with(&mut done) == Some(true) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_360_photo_opens_as_a_sphere() {
+        appwin::init();
+        let dir = std::env::temp_dir().join(format!("cascade-pano-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ball, flat, two) = (dir.join("a.bmp"), dir.join("b.bmp"), dir.join("c.bmp"));
+        bmp(&ball, 2048, 1024, |x, y| [(x.abs_diff(1024) / 8) as u8, (y / 5) as u8, 90]);
+        bmp(&flat, 640, 480, |_, _| [40, 90, 200]);
+        // The right shape, but its ends don't meet: only the menu has it.
+        bmp(&two, 2048, 1024, |x, y| [(x / 8) as u8, (x / 9) as u8, (y / 5) as u8]);
+        let hwnd = open(ball).unwrap();
+        let key = |k: u16| unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(k as usize)), Some(LPARAM(0)));
+        };
+        let mouse = |m: u32, x: i32, y: i32| unsafe {
+            SendMessageW(hwnd, m, Some(WPARAM(0)), Some(LPARAM(((y << 16) | x) as isize)));
+        };
+        assert!(pump(|s| s.is_pano() && s.button.is_some()), "no 360 button");
+        assert_eq!(with(|s| s.sphere.is_some()), Some(false), "it opens flat");
+        // The button wraps it round.
+        let k = appwin::scale(hwnd);
+        let (bx, by) = with(|s| s.button.map(|(x, y, w, h)| (((x + w / 2.0) * k) as i32, ((y + h / 2.0) * k) as i32)))
+            .flatten()
+            .unwrap();
+        mouse(WM_MOUSEMOVE, bx, by);
+        mouse(WM_LBUTTONDOWN, bx, by);
+        mouse(WM_LBUTTONUP, bx, by);
+        assert_eq!(with(|s| s.sphere.is_some()), Some(true), "the button does nothing");
+        // Dragging left looks right; the wheel zooms.
+        mouse(WM_MOUSEMOVE, 300, 200);
+        mouse(WM_LBUTTONDOWN, 300, 200);
+        mouse(WM_MOUSEMOVE, 200, 200);
+        let yaw = with(|s| s.sphere.as_ref().map(|b| b.look.now.yaw)).flatten().unwrap();
+        assert!(yaw > 0.05, "{yaw}");
+        mouse(WM_LBUTTONUP, 200, 200);
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(WPARAM(120 << 16)), Some(LPARAM(0)));
+        }
+        assert!(pump(|s| s.sphere.as_ref().is_some_and(|b| b.look.now.fov < panomath::FOV * 0.9)), "no zoom");
+        // Fullscreen and back, still wrapped; then the menu key's way out and in.
+        key(VK_F11.0);
+        key(VK_F11.0);
+        assert_eq!(with(|s| s.sphere.is_some()), Some(true));
+        key(b'3' as u16);
+        assert_eq!(with(|s| s.sphere.is_none() && s.stage.is_invalid()), Some(true));
+        key(b'3' as u16);
+        assert_eq!(with(|s| s.sphere.is_some()), Some(true));
+        // An ordinary picture next to it is shown flat, with no button.
+        key(VK_NEXT.0);
+        assert!(pump(|s| s.pic.as_ref().is_some_and(|p| p.w == 640) && s.sphere.is_none() && s.button.is_none()));
+        key(b'3' as u16);
+        assert_eq!(with(|s| s.sphere.is_some()), Some(false));
+        key(VK_NEXT.0);
+        assert!(pump(|s| s.is_pano()));
+        assert_eq!(with(|s| s.pic.as_ref().map(|p| p.sure)).flatten(), Some(false));
+        // Esc leaves the 360 view before it closes the window.
+        key(VK_NEXT.0);
+        assert!(pump(|s| s.pic.as_ref().is_some_and(|p| p.sure)));
+        key(b'3' as u16);
+        key(VK_ESCAPE.0);
+        assert_eq!(with(|s| s.sphere.is_some()), Some(false));
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        key(VK_ESCAPE.0);
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
