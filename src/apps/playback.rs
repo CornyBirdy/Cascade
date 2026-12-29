@@ -450,6 +450,8 @@ impl Video {
     /// left and left the rest unpainted, so whatever was there before (the
     /// gallery's cards) showed beside it.
     pub fn fit(&self) {
+        #[cfg(test)]
+        let _s = crate::apps::Slow::new("fit");
         unsafe {
             match &self.kind {
                 Kind::Engine { me, ready: true, .. } => {

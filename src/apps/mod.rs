@@ -62,6 +62,25 @@ impl Ctx {
 /// 16 ms wait up to two of its 15.6 ms steps, about 32 a second.
 pub const FRAME: u32 = 16;
 
+#[cfg(test)]
+pub(crate) struct Slow(String, Instant);
+#[cfg(test)]
+impl Slow {
+    pub fn new(what: impl Into<String>) -> Slow {
+        Slow(what.into(), Instant::now())
+    }
+}
+#[cfg(test)]
+impl Drop for Slow {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let ms = self.1.elapsed().as_millis();
+        if ms >= 70 {
+            let _ = writeln!(std::io::stderr(), "  SLOW {} {ms} ms", self.0);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mouse {
     Down,
@@ -782,12 +801,20 @@ fn pump(hwnd: HWND) {
                 if m.message == WM_QUIT {
                     break 'run;
                 }
+                #[cfg(test)]
+                let _s = Slow::new(format!("message {:#x} {:#x}", m.message, m.wParam.0));
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
             step(hwnd);
             // Paint now, then wait for the screen's next refresh.
+            #[cfg(test)]
+            let sl = Slow::new("paint");
             let _ = UpdateWindow(hwnd);
+            #[cfg(test)]
+            drop(sl);
+            #[cfg(test)]
+            let _s = Slow::new("flush");
             let t = Instant::now();
             let flushed = DwmFlush().is_ok();
             if !flushed || t.elapsed() < Duration::from_millis(1) {

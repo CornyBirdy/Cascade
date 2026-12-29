@@ -1102,6 +1102,8 @@ impl Clips {
 
     /// The held picture goes (its window first, so it doesn't turn black over the new one).
     fn let_go_held(&mut self) {
+        #[cfg(test)]
+        let _s = crate::apps::Slow::new("let go held");
         if let Some(v) = self.held.take() {
             unsafe {
                 let _ = ShowWindow(self.spare, SW_HIDE);
@@ -1117,6 +1119,8 @@ impl Clips {
 
     /// Plays from `at` (seconds along the whole, across pieces).
     fn load(&mut self, at: f64) {
+        #[cfg(test)]
+        let _s = crate::apps::Slow::new("load");
         // (The file has to stay free while a trimmed recording takes its place.)
         if self.trimming {
             self.unload();
@@ -3438,6 +3442,8 @@ impl App for Clips {
 
     fn tick(&mut self, _: &Ctx) -> bool {
         #[cfg(test)]
+        let _s = crate::apps::Slow::new("tick");
+        #[cfg(test)]
         {
             tests::TICKS.fetch_add(1, Ordering::Relaxed);
             if let Some(t) = tests::LAST.lock().unwrap().replace(Instant::now()) {
@@ -3492,7 +3498,13 @@ impl App for Clips {
         let before = (self.len, self.pos);
         // Where it is along the whole (a timeline's pieces laid end to end).
         let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
+        #[cfg(test)]
+        let sl = crate::apps::Slow::new("position");
         let local = v.position();
+        #[cfg(test)]
+        drop(sl);
+        #[cfg(test)]
+        let _sl = crate::apps::Slow::new("after position");
         if let (None, Some(t)) = (self.drag, local) {
             self.pos = start + t;
         }
@@ -4121,9 +4133,7 @@ mod tests {
                     &mut m,
                     std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
                 );
-                let ms: Vec<u64> =
-                    crate::clips::tests::SPENT.iter().map(|s| s.swap(0, Ordering::Relaxed) / 1000).collect();
-                format!("(read, write, mix, end: {ms:?} ms; {} MB at most)", m.PeakWorkingSetSize / 1_000_000)
+                format!("({} MB at most)", m.PeakWorkingSetSize / 1_000_000)
             };
             for (name, places) in [("mix", vec![(0usize, 1.0f32)]), ("two", vec![(1, 1.0), (2, 0.5)]), ("again", vec![(1, 1.0), (2, 0.5)])] {
                 let t = Instant::now();
@@ -4183,6 +4193,7 @@ mod tests {
             };
             watch("opened", 3.0);
             look(hwnd, "watch");
+            watch("playing on", 14.0);
             for round in ["playing", "paused", "maximised", "maximised playing"] {
                 if round == "paused" || round == "maximised playing" {
                     press(PLAY);
@@ -4201,6 +4212,14 @@ mod tests {
                 press(CANCEL);
                 watch(&format!("{round}: done"), 2.0);
             }
+            press(super::mixer::MIXER);
+            watch("mixer opens", 3.0);
+            press(super::mixer::MIXER + 10 + 1);
+            watch("an app muted", 6.0);
+            press(EDIT);
+            watch("edit, muted", 3.0);
+            press(CANCEL);
+            watch("done, muted", 3.0);
             press(EDIT);
             watch("edit", 1.0);
             press(SAVE_NEW);

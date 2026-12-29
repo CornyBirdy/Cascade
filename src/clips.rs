@@ -637,97 +637,41 @@ fn join_with(
         }
         let has_video = picture_out.is_some();
         sink.BeginWriting()?;
-        let mut base: Option<i64> = None;
+        // The copy starts on the picture's keyframe at or before the start
+        // (sound before it is left out).
+        let mut base: Option<i64> = match has_video {
+            true => Some(keyframe(&first.0, (first.1 * 1e7) as i64, start)?),
+            false => None,
+        };
         let mut last = 0i64;
-        // The Mix made again, a piece ahead of the picture (from where the
-        // copy starts: known once the first picture's read).
-        let mut mix: Option<MixTrack> = None;
-        // The part to copy, as far as that's known (a whole file: `end` is past its end).
-        let mut span = end - start;
-        for (n, (path, at)) in used.iter().enumerate() {
-            let off = (at * 1e7) as i64;
-            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
-            // Only the streams copied: (its stream here, in the copy, the
-            // picture). Found in each piece: one can hold more tracks than
-            // the first, which moves the rest along.
-            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            if n + 1 == used.len() {
-                let len = reader.GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION);
-                if let Some(len) = len.ok().and_then(|v| u64::try_from(&v).ok()) {
-                    span = span.min(off + len as i64 - start);
-                }
-            }
-            let (picture, sounds) = layout(&reader);
-            let mut routes: Vec<(u32, u32, bool)> = Vec::new();
-            routes.extend(picture.zip(picture_out).map(|(i, o)| (i, o, true)));
-            routes.extend(sounds.iter().zip(&sound_out).filter_map(|(&i, o)| Some((i, (*o)?, false))));
-            for &(i, _, _) in &routes {
-                reader.SetStreamSelection(i, true)?;
-                reader.SetCurrentMediaType(i, None, &reader.GetNativeMediaType(i, 0)?)?;
-            }
-            let mut done = vec![false; routes.len()];
-            // The first piece from the keyframe at or before the start; the rest from their beginning.
-            if n == 0 && start > off {
-                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start - off))?;
-            }
-            while !done.iter().all(|d| *d) {
-                let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
-                let mut sample: Option<IMFSample> = None;
-                #[cfg(test)]
-                let clock = std::time::Instant::now();
-                reader.ReadSample(
-                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
-                    0,
-                    Some(&mut idx),
-                    Some(&mut flags),
-                    Some(&mut ts),
-                    Some(&mut sample),
-                )?;
-                #[cfg(test)]
-                tests::spent(0, clock);
-                let Some(i) = routes.iter().position(|r| r.0 == idx) else { break };
-                let (_, out, video) = routes[i];
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                    done[i] = true;
-                    continue;
-                }
-                let Some(s) = sample else { continue };
-                let t = ts + off;
-                if t > end {
-                    done[i] = true;
-                    let _ = reader.SetStreamSelection(idx, false);
-                    continue;
-                }
-                // The copy starts on the picture's first keyframe (sound before it is left out).
-                if base.is_none() && (video || !has_video) {
-                    base = Some(t);
-                    if let Some(out) = mix_out {
-                        let places = |p: &Path| places.map_or_else(|| mix_from.clone(), |f| f(p));
-                        mix = Some(MixTrack::new(&sink, out, Stretches::new(&used, &places, t, end)));
-                    }
-                }
-                let Some(b) = base else { continue };
+        // The Mix made again, a few pieces ahead of the picture.
+        let mut mix = mix_out.zip(base).map(|(out, b)| {
+            let places = |p: &Path| places.map_or_else(|| mix_from.clone(), |f| f(p));
+            MixTrack::new(&sink, out, Stretches::new(&used, &places, b, end))
+        });
+        // How long it'll be, as far as that's known (a whole file: `end` is past its end).
+        let from = base.unwrap_or(start);
+        let ends = used.last().and_then(|u| Some(((u.1 + duration(&u.0)?) * 1e7) as i64));
+        let span = (end.min(ends.unwrap_or(end)) - from).max(1);
+        let outs = Outs { picture: picture_out, sounds: sound_out };
+        let mut pieces = Pieces::new(&used, outs, from.min(start), end);
+        while let Some(mut lanes) = pieces.next() {
+            // Whichever comes first, of the tracks of this piece.
+            while let Some(Packet { out, video, t, sample: s }) = lanes.next()? {
+                let b = *base.get_or_insert(t);
                 if t < b {
                     continue;
                 }
                 s.SetSampleTime(t - b)?;
-                #[cfg(test)]
-                let clock = std::time::Instant::now();
                 sink.WriteSample(out, &s)?;
-                #[cfg(test)]
-                tests::spent(1, clock);
                 last = last.max(t - b + s.GetSampleDuration().unwrap_or(0));
-                if video {
+                if video || !has_video {
                     // Its sound goes in beside the picture, not all of it at
                     // the end: the file would hold the picture back for it.
                     if let Some(m) = &mut mix {
-                        #[cfg(test)]
-                        let clock = std::time::Instant::now();
                         m.up_to(t - b)?;
-                        #[cfg(test)]
-                        tests::spent(2, clock);
                     }
-                    said(((t - b) as f64 / span.max(1) as f64).min(0.99) as f32);
+                    said(((t - b) as f64 / span as f64).min(0.99) as f32);
                 }
             }
         }
@@ -735,15 +679,203 @@ fn join_with(
         if let Some(m) = mix {
             m.finish(last)?;
         }
-        #[cfg(test)]
-        let clock = std::time::Instant::now();
         sink.Finalize()?;
-        #[cfg(test)]
-        tests::spent(3, clock);
         said(1.0);
         (b, last)
     };
     Ok((base as f64 / 1e7, last as f64 / 1e7))
+}
+
+/// Where the picture of `path` (which starts at `off`) has its keyframe at or before `start`.
+unsafe fn keyframe(path: &Path, off: i64, start: i64) -> Result<i64> {
+    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+    reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    let nothing = || windows::core::Error::new(E_FAIL, "nothing in that part");
+    let i = layout(&reader).0.ok_or_else(nothing)?;
+    reader.SetStreamSelection(i, true)?;
+    reader.SetCurrentMediaType(i, None, &reader.GetNativeMediaType(i, 0)?)?;
+    if start > off {
+        reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start - off))?;
+    }
+    loop {
+        let (mut flags, mut ts, mut sample) = (0u32, 0i64, None::<IMFSample>);
+        reader.ReadSample(i, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))?;
+        if sample.is_some() {
+            return Ok(ts + off);
+        }
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            return Err(nothing());
+        }
+    }
+}
+
+/// Something of a track on its way into a copy, as it is in the file: the
+/// copy's stream, whether it's the picture's, and when (along the whole).
+struct Packet {
+    out: u32,
+    video: bool,
+    t: i64,
+    sample: IMFSample,
+}
+
+// Media Foundation's samples are made to go from thread to thread.
+unsafe impl Send for Packet {}
+
+/// Where the picture and each sound track (by its place) go in a copy (None: left out).
+#[derive(Clone)]
+struct Outs {
+    picture: Option<u32>,
+    sounds: Vec<Option<u32>>,
+}
+
+/// The pieces being copied, read on threads of their own ahead of the
+/// writing. Reading is nearly all of the time a copy takes, and most of that
+/// is waiting for one small sample after another: each piece's tracks are
+/// shared out over a few readers, and the next pieces are read meanwhile.
+struct Pieces {
+    /// Each piece still to open: its file, where it starts, and its size.
+    todo: std::collections::VecDeque<(PathBuf, i64, u64)>,
+    /// Those being read, and their sizes.
+    reading: std::collections::VecDeque<(Lanes, u64)>,
+    outs: Outs,
+    from: i64,
+    end: i64,
+}
+
+/// As many pieces as are read at once, and (past the first) how many bytes
+/// they may come to: what's read waits in memory for its turn.
+const PIECES: usize = 4;
+const READ_AHEAD: u64 = 600_000_000;
+/// The readers a piece's tracks are shared out over, and how many samples each reads ahead.
+const LANES: usize = 3;
+const LANE_ROOM: usize = 4096;
+
+impl Pieces {
+    /// Of `used`, what's from `from` to `end` (100 ns, along the whole).
+    fn new(used: &[&(PathBuf, f64)], outs: Outs, from: i64, end: i64) -> Pieces {
+        let size = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        let todo = used.iter().map(|(p, at)| (p.clone(), (at * 1e7) as i64, size(p))).collect();
+        let mut p = Pieces { todo, reading: Default::default(), outs, from, end };
+        p.start();
+        p
+    }
+
+    fn start(&mut self) {
+        while self.reading.len() < PIECES {
+            let ahead: u64 = self.reading.iter().map(|r| r.1).sum();
+            let Some(next) = self.todo.front() else { return };
+            if !self.reading.is_empty() && ahead + next.2 > READ_AHEAD {
+                return;
+            }
+            let Some((path, off, size)) = self.todo.pop_front() else { return };
+            self.reading.push_back((Lanes::open(path, off, &self.outs, self.from, self.end), size));
+        }
+    }
+
+    /// The next piece (None: that was the last).
+    fn next(&mut self) -> Option<Lanes> {
+        self.start();
+        let next = self.reading.pop_front().map(|r| r.0);
+        self.start();
+        next
+    }
+}
+
+/// A piece's tracks, being read.
+struct Lanes(Vec<(std::sync::mpsc::Receiver<Result<Packet>>, Option<Packet>)>);
+
+impl Lanes {
+    fn open(path: PathBuf, off: i64, outs: &Outs, from: i64, end: i64) -> Lanes {
+        let tracks = outs.picture.is_some() as usize + outs.sounds.iter().flatten().count();
+        let lanes = tracks.clamp(1, LANES);
+        let open = |k: usize| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(LANE_ROOM);
+            let (path, outs) = (path.clone(), outs.clone());
+            std::thread::spawn(move || unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+                if let Err(e) = read_lane(&path, off, &outs, (k, lanes), from, end, &tx) {
+                    let _ = tx.send(Err(e));
+                }
+            });
+            (rx, None)
+        };
+        Lanes((0..lanes).map(open).collect())
+    }
+
+    /// The earliest of what's next in each (None: they've all ended).
+    fn next(&mut self) -> Result<Option<Packet>> {
+        for (rx, next) in &mut self.0 {
+            if next.is_none() {
+                *next = rx.recv().ok().transpose()?;
+            }
+        }
+        let first = self.0.iter_mut().filter(|l| l.1.is_some()).min_by_key(|l| l.1.as_ref().map(|p| p.t));
+        Ok(first.and_then(|l| l.1.take()))
+    }
+}
+
+/// Reads every `n`th (from the `k`th) of the tracks `outs` keeps of `path`
+/// (which starts at `off`), from `from` to `end`, into `tx`.
+unsafe fn read_lane(
+    path: &Path,
+    off: i64,
+    outs: &Outs,
+    (k, n): (usize, usize),
+    from: i64,
+    end: i64,
+    tx: &std::sync::mpsc::SyncSender<Result<Packet>>,
+) -> Result<()> {
+    let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+    reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+    // (Its stream here, in the copy, the picture.) Found in each piece: one
+    // can hold more tracks than the first, which moves the rest along.
+    let (picture, sounds) = layout(&reader);
+    let mut routes: Vec<(u32, u32, bool)> = Vec::new();
+    routes.extend(picture.zip(outs.picture).map(|(i, o)| (i, o, true)));
+    routes.extend(sounds.iter().zip(&outs.sounds).filter_map(|(&i, o)| Some((i, (*o)?, false))));
+    let routes: Vec<_> = routes.into_iter().skip(k).step_by(n).collect();
+    for &(i, _, _) in &routes {
+        reader.SetStreamSelection(i, true)?;
+        reader.SetCurrentMediaType(i, None, &reader.GetNativeMediaType(i, 0)?)?;
+    }
+    // From the keyframe there (a piece after the first: from its beginning).
+    if from > off && !routes.is_empty() {
+        reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(from - off))?;
+    }
+    let mut done = vec![false; routes.len()];
+    while !done.iter().all(|d| *d) {
+        let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
+        let mut sample: Option<IMFSample> = None;
+        reader.ReadSample(
+            MF_SOURCE_READER_ANY_STREAM.0 as u32,
+            0,
+            Some(&mut idx),
+            Some(&mut flags),
+            Some(&mut ts),
+            Some(&mut sample),
+        )?;
+        let Some(i) = routes.iter().position(|r| r.0 == idx) else { break };
+        let (_, out, video) = routes[i];
+        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            done[i] = true;
+            continue;
+        }
+        let Some(sample) = sample else { continue };
+        let t = ts + off;
+        if t > end {
+            done[i] = true;
+            let _ = reader.SetStreamSelection(idx, false);
+            continue;
+        }
+        // (Nobody waiting for it any more: the copy was given up.)
+        if tx.send(Ok(Packet { out, video, t, sample })).is_err() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// The streams of `path` that are its sound tracks `places` (by their place among them), with their volumes.
@@ -1341,11 +1473,6 @@ pub fn take_place(owner: windows::Win32::Foundation::HWND, path: &Path, tmp: &Pa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
-    pub(crate) static SPENT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-    pub(super) fn spent(k: usize, since: std::time::Instant) {
-        SPENT[k].fetch_add(since.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
-    }
 
     /// What track `k` of `tracks_file`'s is made in: each its own, to tell them apart.
     pub(crate) fn track_form(k: usize) -> (u32, u32) {
