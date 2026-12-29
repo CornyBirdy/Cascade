@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Prices of the coins you pick, from CoinGecko. No account needed.",
   "icon": "E8C7",
+  "tag": "Money",
   "entry": "crypto.exe",
   "host": { "args": [] },
   "widgets": [

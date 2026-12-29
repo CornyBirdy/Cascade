@@ -43,7 +43,7 @@ pub fn run(dir: &Path, build: bool) -> Result<(), String> {
             "Publish it: make a release on github.com/{} tagged v{} and attach {name}. Cascade's Update button finds it.",
             s.github, p.m.version
         ),
-        None => println!("Install it: Settings > Cascade > Packages > From a file…"),
+        None => println!("Install it: Settings > Cascade > Features > Add your own > From a file…"),
     }
     Ok(())
 }

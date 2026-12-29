@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Your Shopify store's sales today and its latest orders.",
   "icon": "E7BF",
+  "tag": "Money",
   "entry": "shopify.exe",
   "host": { "args": [] },
   "widgets": [

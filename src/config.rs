@@ -476,7 +476,7 @@ weather_url =
 # Keeps the last moments of a game in memory while you play, and saves them
 # as a clip when you press clips_key (or click the notch). Off: nothing of it
 # runs. Uses the graphics card's own video encoder. This is the Clips
-# package's own switch (Settings > Cascade > Packages): off, it's as good as
+# package's own switch (Settings > Cascade > Features): off, it's as good as
 # uninstalled.
 clips = false
 # Clipping, inside the Clips package: off, nothing records (no clip keys, no
