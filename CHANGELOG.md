@@ -19,6 +19,7 @@ Settings > Cascade > What's new shows the latest.
   - **Cursor packs** you've downloaded: pick the .zip (or a file in the pack's folder) and Cascade works out which pointer is which. The files are copied, so the download can go.
   - The whole set shows at the top of the page, over light and dark.
   - It's Windows' own pointer setting underneath, so the pointers stay when Cascade isn't running. Pick **Windows** to get back the ones you had before.
+- **Match window size while dragging** (WORK IN PROGRESS, off by default, untested on real screens): in **Settings > System > Display > Moving between screens**. While you drag a window across two screens of different sizes, both halves are shown at the same real size and line up. It's a picture on the other screen, only for the length of the drag, so a window left across both goes back to two sizes. Expect glitches. It needs Cascade as the shell and Snap by dragging on, and doesn't work together with Wobbly windows.
 - **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
   - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
   - The panel's card says when the phone is on Wi-Fi.
@@ -83,6 +84,7 @@ Settings > Cascade > What's new shows the latest.
 
 **Fixed**
 - **Clips' playback speed** went back to 1x when you paused and played on, while the button still showed the speed you picked. It now stays until you change it.
+- **The pointer popping up when it crosses low down** between screens of different sizes (with **Match the pointer across screens** on). Coming from a sharper or taller screen, below the other one's last row of pixels, Windows brought the pointer in at the bottom, and Cascade matched the height from there instead of from where it really was. It now goes straight across. A pointer that had only been resting by the edge is no longer moved either.
 - Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
 - Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
 - **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.

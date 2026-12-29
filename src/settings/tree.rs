@@ -334,6 +334,7 @@ pub const PAGES: &[Page] = &[
         "mouse_match",
         "mouse_align",
         "screen_inches",
+        "drag_match",
         "screens_info",
     ]),
     part("pg_sound", "Sound", "Output, input, each device, and the auto ducker", 0xE767, "pg_system", &[

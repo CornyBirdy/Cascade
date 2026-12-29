@@ -5472,7 +5472,8 @@ impl App {
     /// (Re)builds the pointer-matching strips when their settings, or the
     /// screens, changed.
     fn apply_edges(&mut self, force: bool) {
-        let key = format!("{}|{}|{}", self.cfg.mouse_match, self.cfg.mouse_align, self.cfg.screen_inches);
+        let c = &self.cfg;
+        let key = format!("{}|{}|{}|{}", c.mouse_match, c.mouse_align, c.screen_inches, c.drag_match);
         if force || key != self.edge_key {
             self.edge_key = key;
             mouseedge::configure(&self.cfg);

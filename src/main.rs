@@ -37,6 +37,7 @@ mod diskmap;
 mod disktree;
 mod dock;
 mod drafts;
+mod dragmatch;
 mod editbox;
 mod eject;
 mod drop;

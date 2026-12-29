@@ -142,6 +142,8 @@ Cascade's own versions of Windows' shortcut menus, in the current theme and wher
 
 Turn on **Match the pointer across screens** (Settings → Screens) if you have monitors of different sizes. Windows lines screens up by pixels, so the pointer comes out at a different real-world height after crossing from, say, a 27" screen to a 24" one. Cascade reads each screen's real size (or you can type the diagonal sizes in inches, left to right, like `27,24`) and moves the pointer to where it would be if the screens were lined up the way they sit on your desk. Choose whether they line up at the top, middle or bottom, or leave it on Auto to read it from the Windows arrangement.
 
+**Match window size while dragging** (same page, `drag_match`, off by default) is a **work in progress**. A window has one size in pixels, so its two halves come out different sizes on two different screens. With this on, the half on the other screen is drawn over with a live picture at the matching size while you drag. Once you let go it's back to normal. It needs Cascade as the shell and **Snap by dragging** on, and doesn't work together with Wobbly windows.
+
 It doesn't watch the mouse at all: thin invisible strips along the shared edges let every click through, and Windows only asks them anything while the pointer is inside one. There's nothing running in between, even with a very fast mouse. If the pointer is blocked where your screens really do overlap, drag them so they overlap more in Windows' display settings.
 
 ## Shell mode (experimental)
@@ -287,6 +289,7 @@ Cascade also never injects code into Explorer or patches Windows files, unlike E
 | `src/backdrop.rs` | Acrylic blur behind the taskbar and Start menu |
 | `src/systray.rs` | Tray icons from apps, and the hidden-icons flyout |
 | `src/mouseedge.rs` | Pointer matching across screens of different sizes |
+| `src/dragmatch.rs` | A dragged window's two halves at one real size (work in progress) |
 | `src/usage.rs` | Cascade's own memory and CPU use, for Settings → About |
 | `src/helper.rs` | Optional admin helper for the Win key over admin apps |
 | `src/sysmon.rs` | CPU, memory, network, GPU and disk readings for the stats widgets |
