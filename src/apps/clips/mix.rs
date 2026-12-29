@@ -172,7 +172,7 @@ impl Clips {
             let made = std::fs::create_dir_all(&dir)
                 .map_err(|e| e.to_string())
                 .and_then(|_| {
-                    crate::clips::join(&[(src.clone(), 0.0)], &dst, 0.0, 1e7, &keep, &names).map_err(|e| e.message())
+                    crate::clips::join(&[(src.clone(), 0.0)], &dst, 0.0, 1e7, &keep, &names, &|_| {}).map_err(|e| e.message())
                 })
                 .map(|_| dst.clone());
             if made.is_err() {
