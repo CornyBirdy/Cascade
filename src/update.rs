@@ -429,7 +429,7 @@ pub fn spawn_install() {
             None,
             move || {
                 let (a, b) = *seen.lock().unwrap_or_else(|e| e.into_inner());
-                let frac = (b > 0).then(|| a as f32 / b as f32);
+                let frac = (b > 0).then_some(a as f32 / b as f32);
                 Some(crate::bgtasks::State {
                     title: format!("Downloading Cascade build {build}"),
                     note: String::new(),

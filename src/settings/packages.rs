@@ -677,7 +677,7 @@ impl Settings {
             Some(self.hwnd),
             move || {
                 let (a, b) = *seen.lock().unwrap_or_else(|e| e.into_inner());
-                let frac = (b > 0).then(|| a as f32 / b as f32);
+                let frac = (b > 0).then_some(a as f32 / b as f32);
                 (a > 0).then(|| crate::bgtasks::State { title: title.clone(), note: String::new(), frac })
             },
             None,
