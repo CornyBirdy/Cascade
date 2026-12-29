@@ -5495,7 +5495,10 @@ impl App {
     /// screens, changed.
     fn apply_edges(&mut self, force: bool) {
         let c = &self.cfg;
-        let key = format!("{}|{}|{}|{}", c.mouse_match, c.mouse_align, c.screen_inches, c.drag_match);
+        let key = format!(
+            "{}|{}|{}|{}|{}",
+            c.mouse_match, c.mouse_align, c.screen_inches, c.drag_match, c.wallpaper_match
+        );
         if force || key != self.edge_key {
             self.edge_key = key;
             mouseedge::configure(&self.cfg);

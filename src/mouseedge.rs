@@ -14,9 +14,11 @@
 //! else.
 //!
 //! The same picture of how the screens really sit is used while a window is
-//! dragged between them (`layout`, see `dragmatch`).
+//! dragged between them (`layout`, see `dragmatch`), and for one wallpaper
+//! across them all (`wallpaper_layout`, see `wallpaper`).
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -33,7 +35,7 @@ use crate::config::Config;
 /// How deep the strip reaches into a screen, in pixels.
 const STRIP: i32 = 24;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) struct Screen {
     pub rect: RECT,
     /// Pixels per millimetre.
@@ -232,9 +234,14 @@ impl State {
             "bottom" => Align::End,
             _ => Align::Auto,
         };
+        let before = wallpaper_layout();
         if let Ok(mut l) = LAYOUT.lock() {
-            *l = (cfg.drag_match && self.screens.len() > 1)
-                .then(|| Layout { screens: self.screens.clone(), align: forced });
+            *l = (self.screens.len() > 1).then(|| Layout { screens: self.screens.clone(), align: forced });
+        }
+        DRAGS.store(cfg.drag_match, Ordering::Release);
+        WALLPAPER.store(cfg.wallpaper_match, Ordering::Release);
+        if wallpaper_layout() != before {
+            crate::shellmode::reload_wallpaper();
         }
         if !cfg.mouse_match || self.screens.len() < 2 {
             return;
@@ -433,15 +440,30 @@ fn along(a: &Screen, b: &Screen, pos: f32, side_by_side: bool, align: Align) -> 
     b_lo as f32 + (mm + reference(b_lo, b_hi, b_ppm)) * b_ppm
 }
 
-/// How the screens really sit, for windows dragged between them. Only while
-/// `drag_match` is on and there's more than one screen.
+/// How the screens really sit, while there's more than one.
 static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
+/// Whether it's used for windows dragged between them (`drag_match`), and
+/// for the wallpaper (`wallpaper_match`).
+static DRAGS: AtomicBool = AtomicBool::new(false);
+static WALLPAPER: AtomicBool = AtomicBool::new(false);
 
+/// How the screens sit, for a window being dragged. None unless that's on.
 pub(crate) fn layout() -> Option<Layout> {
+    if !DRAGS.load(Ordering::Acquire) {
+        return None;
+    }
     LAYOUT.lock().ok().and_then(|l| l.clone())
 }
 
-#[derive(Clone, Debug)]
+/// How the screens sit, for the wallpaper. None unless that's on.
+pub(crate) fn wallpaper_layout() -> Option<Layout> {
+    if !WALLPAPER.load(Ordering::Acquire) {
+        return None;
+    }
+    LAYOUT.lock().ok().and_then(|l| l.clone())
+}
+
+#[derive(Clone, PartialEq, Debug)]
 pub(crate) struct Layout {
     pub screens: Vec<Screen>,
     pub align: Align,
@@ -503,6 +525,32 @@ impl Layout {
             right: px(x_on(r.right)),
             bottom: px(y_on(r.bottom)),
         })
+    }
+
+    /// Every screen's place on one flat surface, as they really sit, in the
+    /// first screen's pixels. None if one of them touches none of the others.
+    pub fn flat(&self) -> Option<Vec<RECT>> {
+        let n = self.screens.len();
+        let mut at: Vec<Option<RECT>> = vec![None; n];
+        *at.first_mut()? = Some(self.screens[0].rect);
+        // From each screen placed to the ones against it, till no more join.
+        for _ in 1..n {
+            for b in 0..n {
+                if at[b].is_some() {
+                    continue;
+                }
+                at[b] = (0..n).find_map(|a| {
+                    let there = at[a]?;
+                    // Its place in `a`'s pixels, then in the first one's.
+                    let r = self.carry(b, a, self.screens[b].rect)?;
+                    let (s, first) = (&self.screens[a], &self.screens[0]);
+                    let x = |x: i32| there.left + ((x - s.rect.left) as f32 * first.ppm_x / s.ppm_x).round() as i32;
+                    let y = |y: i32| there.top + ((y - s.rect.top) as f32 * first.ppm_y / s.ppm_y).round() as i32;
+                    Some(RECT { left: x(r.left), top: y(r.top), right: x(r.right), bottom: y(r.bottom) })
+                });
+            }
+        }
+        at.into_iter().collect()
     }
 
     /// Where a pointer at `from` headed for `to` comes out on the next
@@ -687,6 +735,22 @@ mod tests {
         // And back again.
         assert_eq!(l.carry(1, 0, on), Some(r));
         assert_eq!(l.carry(0, 0, r), None);
+    }
+
+    #[test]
+    fn screens_on_one_flat_surface() {
+        let (wide, tall) = pair();
+        let l = Layout { screens: vec![wide, tall], align: Align::Start };
+        // The tall one is 1080 x 1920 at 4 px/mm: 864 x 1536 in the wide one's 3.2.
+        let flat = l.flat().unwrap();
+        assert_eq!(flat, vec![wide.rect, RECT { left: 1920, top: 0, right: 2784, bottom: 1536 }]);
+        // Through the one between: the third touches only the second.
+        let third = screen(3000, 0, 1280, 1024, 6.4);
+        let l = Layout { screens: vec![wide, tall, third], align: Align::Start };
+        assert_eq!(l.flat().unwrap()[2], RECT { left: 2784, top: 0, right: 3424, bottom: 512 });
+        // One off on its own can't be placed.
+        let l = Layout { screens: vec![wide, screen(5000, 0, 800, 600, 4.0)], align: Align::Start };
+        assert_eq!(l.flat(), None);
     }
 
     #[test]

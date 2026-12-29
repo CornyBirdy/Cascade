@@ -1868,6 +1868,12 @@ fn rows(section: usize) -> Vec<Row> {
                 Text { secret: false },
             ),
             row(
+                "wallpaper_match",
+                "Match wallpaper across screens",
+                "One picture across every screen, at the same real size on each, carrying on from one to the next. Not for wallpaper apps (Wallpaper Engine): they draw their own.",
+                Toggle,
+            ),
+            row(
                 "drag_match",
                 "Match window size while dragging (work in progress)",
                 "A window dragged across two screens keeps one real size.",
@@ -2615,7 +2621,9 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::DEVICES, "tablet_lower_keys") => on("tablet") && get("tablet_lower") == "keys",
         (page::DEVICES, "tablet_upper_keys") => on("tablet") && get("tablet_upper") == "keys",
         (page::DEVICES, k) if k.starts_with("tablet_") => on("tablet"),
-        (page::DISPLAY, "mouse_align" | "screen_inches") => on("mouse_match") || on("drag_match"),
+        (page::DISPLAY, "mouse_align" | "screen_inches") => {
+            on("mouse_match") || on("drag_match") || on("wallpaper_match")
+        }
         // Weather.
         (6, "weather_location" | "fahrenheit" | "weather_click") => on("weather"),
         (6, "weather_url") => on("weather") && get("weather_click") == "custom",
@@ -2683,6 +2691,10 @@ fn live_desc(key: &str, get: &dyn Fn(&str) -> String) -> Option<(&'static str, b
         ),
         "shell_mode" if !on("dock") || !on("launcher") => (
             "Turn on Cascade's taskbar and Start menu first: as the shell, they are the only ones there are.",
+            true,
+        ),
+        "wallpaper_match" if !on("shell_active") => (
+            "Needs Cascade as the shell: until then Windows draws the wallpaper.",
             true,
         ),
         "drag_match" if !on("shell_active") || !on("snap_drag") => (

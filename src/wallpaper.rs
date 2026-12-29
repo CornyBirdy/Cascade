@@ -6,6 +6,10 @@
 //! of the picture last on screen (TranscodedWallpaper). It's decoded and
 //! fitted to each screen once, on a thread of its own, and painted from
 //! memory after that.
+//!
+//! With `wallpaper_match` on, it's one picture across every screen instead,
+//! at the same real size on each and carrying on from one to the next where
+//! they meet (`matched`). A wallpaper app's own window isn't Cascade's to draw.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -200,6 +204,48 @@ fn place(iw: u32, ih: u32, w: i32, h: i32, fit: Fit) -> (i32, i32, i32, i32) {
     (sw, sh, (w - sw) / 2, (h - sh) / 2)
 }
 
+/// The box round all of `list`.
+fn around(list: &[RECT]) -> Option<RECT> {
+    list.iter().copied().reduce(|a, r| RECT {
+        left: a.left.min(r.left),
+        top: a.top.min(r.top),
+        right: a.right.max(r.right),
+        bottom: a.bottom.max(r.bottom),
+    })
+}
+
+/// Where an `iw`x`ih` picture goes on each of `screens` (as `place`: its size
+/// there, and its corner from the screen's) for it to be one picture across
+/// them all at one real size. `flat` is where they really sit, on one surface
+/// (`mouseedge::Layout::flat`).
+fn matched(iw: u32, ih: u32, screens: &[RECT], flat: &[RECT], fit: Fit) -> Vec<(i32, i32, i32, i32)> {
+    let Some(all) = around(flat) else { return Vec::new() };
+    let (sw, sh, x, y) = place(iw, ih, all.right - all.left, all.bottom - all.top, fit);
+    screens
+        .iter()
+        .zip(flat)
+        .map(|(s, f)| {
+            // This screen's pixels to one of the surface's.
+            let kx = (s.right - s.left) as f64 / (f.right - f.left).max(1) as f64;
+            let ky = (s.bottom - s.top) as f64 / (f.bottom - f.top).max(1) as f64;
+            let px = |v: i32, k: f64| (v as f64 * k).round() as i32;
+            (px(sw, kx).max(1), px(sh, ky).max(1), px(all.left + x - f.left, kx), px(all.top + y - f.top, ky))
+        })
+        .collect()
+}
+
+/// `matched` for the screens there are now, in `all`'s order. None when it's
+/// off, or for a tiled picture, or while the screens are changing.
+fn matching(all: &[RECT], iw: u32, ih: u32, fit: Fit) -> Option<Vec<(i32, i32, i32, i32)>> {
+    let layout = crate::mouseedge::wallpaper_layout().filter(|_| fit != Fit::Tile)?;
+    let known: Vec<RECT> = layout.screens.iter().map(|s| s.rect).collect();
+    if !same_places(&known, all) {
+        return None;
+    }
+    let at = matched(iw, ih, &known, &layout.flat()?, fit);
+    all.iter().map(|r| known.iter().position(|k| k == r).and_then(|i| at.get(i).copied())).collect()
+}
+
 /// One screen's picture: where it goes in the desktop window, and the bitmap.
 struct Painted {
     at: RECT,
@@ -387,19 +433,10 @@ unsafe fn render(origin: (i32, i32)) -> (Vec<Painted>, bool) {
     let mut picture = file.as_deref().and_then(|p| Picture::open(p, fit == Fit::Tile));
     let mut good = picture.is_some() || file.is_none();
     // Span: one picture over the box round every screen.
-    let span = all.iter().fold(None::<RECT>, |acc, r| {
-        Some(match acc {
-            None => *r,
-            Some(a) => RECT {
-                left: a.left.min(r.left),
-                top: a.top.min(r.top),
-                right: a.right.max(r.right),
-                bottom: a.bottom.max(r.bottom),
-            },
-        })
-    });
+    let span = around(&all);
+    let one = picture.as_ref().and_then(|p| matching(&all, p.w, p.h, fit));
     let mut out = Vec::new();
-    for screen in all {
+    for (i, screen) in all.into_iter().enumerate() {
         let (w, h) = (screen.right - screen.left, screen.bottom - screen.top);
         if w <= 0 || h <= 0 {
             continue;
@@ -408,6 +445,10 @@ unsafe fn render(origin: (i32, i32)) -> (Vec<Painted>, bool) {
         pixels.fill(bg);
         if let Some(p) = picture.as_mut() {
             match fit {
+                _ if one.is_some() => {
+                    let at = one.as_ref().map_or_else(|| place(p.w, p.h, w, h, fit), |o| o[i]);
+                    good &= p.draw(pixels, w, h, at);
+                }
                 Fit::Tile => {
                     let (tw, th) = (p.w as i32, p.h as i32);
                     for ty in (0..h).step_by(th.max(1) as usize) {
@@ -574,6 +615,24 @@ mod tests {
         assert_eq!(place(800, 600, 1920, 1080, Fit::Center), (800, 600, 560, 240));
         // Bigger than the screen at its own size: cut off evenly.
         assert_eq!(place(4000, 2000, 1920, 1080, Fit::Center), (4000, 2000, -1040, -460));
+    }
+
+    #[test]
+    fn one_picture_across_screens_of_different_sizes() {
+        let r = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+        // A 1920x1080 screen and a 1080x1920 one a quarter sharper beside it.
+        let screens = [r(0, 0, 1920, 1080), r(1920, 0, 3000, 1920)];
+        let flat = [r(0, 0, 1920, 1080), r(1920, 0, 2784, 1536)];
+        // A 16:9 picture fills the 2784x1536 they cover together, by its width.
+        let at = matched(3840, 2160, &screens, &flat, Fit::Fill);
+        assert_eq!(at, vec![(2784, 1566, 0, -15), (3480, 1958, -2400, -19)]);
+        // The same bit of the picture is at the edge of both.
+        let edge = |(w, _, x, _): (i32, i32, i32, i32), px: i32| (px - x) as f64 / w as f64;
+        assert!((edge(at[0], 1920) - edge(at[1], 0)).abs() < 0.001);
+        // Whole, with the colour round it.
+        let at = matched(1000, 1000, &screens, &flat, Fit::Fit);
+        assert_eq!(at[0], (1536, 1536, 624, 0));
+        assert_eq!(at[1], (1920, 1920, -1620, 0));
     }
 
     #[test]
