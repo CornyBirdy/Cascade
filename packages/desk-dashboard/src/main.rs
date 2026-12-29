@@ -6,18 +6,26 @@
 //! - turns the phone's screen on and off with the PC (Cascade's `power`
 //!   lines: sleep, wake, shutdown, the monitors, locking),
 //! - serves the dashboard page on localhost and passes it to the phone over
-//!   USB (`server`), fed with what Cascade shares: what's playing, stats,
+//!   USB or Wi-Fi (`server`, `wifi_thread`), fed with what Cascade shares: what's playing, stats,
 //!   the weather and other packages' cards,
 //! - shows a card in the widgets panel to turn the screen on or off, open
 //!   the dashboard on the phone or change its layout.
 //!
-//! Run with `--on`, `--off` or `--edit` (its Start entries) it asks the
-//! copy running in the background to do that, through the same server.
+//! - shows a Bambu Lab printer's progress and camera (`printer`, `camera`),
+//!   and has deck buttons that save clips, take screenshots, mute the
+//!   microphone (Cascade's `controls`) or start a game (`games`).
+//!
+//! Run with `--on`, `--off` or `--edit` (its Start entries), or `--layout
+//! <name>` (show one of its layouts; `main` is the first), it asks the copy
+//! running in the background to do that, through the same server.
 
 #![windows_subsystem = "windows"]
 
 mod adb;
+mod camera;
+mod games;
 mod png;
+mod printer;
 mod server;
 
 use std::collections::HashMap;
@@ -35,6 +43,8 @@ use adb::Device;
 use server::{Cmd, Hub, Note};
 
 const DEFAULT_PORT: u16 = 8777;
+/// The port the phone's adbd listens on over Wi-Fi once set up over USB.
+const TCP_PORT: u16 = 5555;
 
 /// Everything the main loop hears.
 enum Ev {
@@ -46,6 +56,12 @@ enum Ev {
     /// The phone's screen: on, off, or couldn't tell.
     Screen(String, Option<bool>),
     CpuTemp(Option<f32>),
+    /// The printer, as the page shows it (`printer::summary`, or why not).
+    Printer(Value),
+    /// The games found (`games::scan`).
+    Games(Vec<games::Game>),
+    /// Cascade's word on the microphone (`mic muted` / `mic on`).
+    Mic(bool),
 }
 
 /// Jobs for the phone's thread (adb commands, one at a time).
@@ -65,11 +81,29 @@ enum Job {
     Query(String),
 }
 
+/// Jobs for the Wi-Fi thread (slow ones: connecting can take seconds).
+enum WifiJob {
+    /// This phone is on USB: note its Wi-Fi address, have adbd listen there
+    /// too (`adb tcpip`), and connect to it, so unplugging it changes nothing.
+    Wired(String),
+    /// No phone: look for it on Wi-Fi (its address, or mDNS). The wireless
+    /// ones adb has gone offline on, to drop first.
+    Look(Vec<String>),
+    /// The pairing code typed in Settings (Wireless debugging, Android 11 and later).
+    Pair(String),
+    /// Wi-Fi was turned off: let go of it (and of adbd's port, when on USB).
+    Forget(Option<String>),
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--on") => return ask_running(json!({"do": "screen", "on": true})),
         Some("--off") => return ask_running(json!({"do": "screen", "on": false})),
+        Some("--layout") => {
+            let name = args.get(1).map_or("main", String::as_str);
+            return ask_running(json!({"do": "use", "layout": name}));
+        }
         Some("--edit") => {
             if let Some(port) = running_port() {
                 open_url(&format!("http://localhost:{port}/?edit"));
@@ -87,6 +121,13 @@ struct App {
     hub: Arc<Hub>,
     port: u16,
     jobs: Sender<Job>,
+    wifi_jobs: Sender<WifiJob>,
+    /// A Look is under way, and when the last began.
+    wifi_busy: Arc<AtomicBool>,
+    wifi_at: Instant,
+    /// The phone that went last, and when (back soon, as when it moves
+    /// between USB and Wi-Fi, it isn't opened on the page again).
+    lost: Option<(String, Instant)>,
     /// The PC is on and awake (so the phone's screen should be too).
     pc_on: bool,
     devices: Vec<Device>,
@@ -108,6 +149,12 @@ struct App {
     adb_alive: Arc<AtomicBool>,
     /// The panel's card as last sent (so it's only sent on a change).
     sent: String,
+    /// The printer's thread, what it was last told, and the games found
+    /// (looked for again when a page opens, at most once a minute).
+    printer: Sender<printer::Want>,
+    printer_told: (Option<printer::Printer>, bool),
+    games: Vec<games::Game>,
+    games_at: Option<Instant>,
 }
 
 impl App {
@@ -142,9 +189,19 @@ impl App {
                 }
             }
         });
+        let wifi_busy = Arc::new(AtomicBool::new(false));
+        let (ptx, prx) = mpsc::channel();
+        let fwd = tx.clone();
+        printer::run(prx, 8883, move |v| {
+            let _ = fwd.send(Ev::Printer(v));
+        });
         let mut app = App {
             tx: tx.clone(),
             jobs: phone_thread(tx.clone()),
+            wifi_jobs: wifi_thread(wifi_busy.clone()),
+            wifi_busy,
+            wifi_at: Instant::now(),
+            lost: None,
             opts,
             hub: hub.clone(),
             port,
@@ -163,6 +220,10 @@ impl App {
             temp_at: Instant::now(),
             adb_alive: Arc::new(AtomicBool::new(false)),
             sent: String::new(),
+            printer: ptx,
+            printer_told: (None, false),
+            games: Vec::new(),
+            games_at: None,
         };
         if let Err(e) = server::start(hub) {
             kit::log(&format!("couldn't serve on port {port} ({e})"));
@@ -172,6 +233,9 @@ impl App {
         }
         app.hub.state.lock().unwrap().layout = app.layout.clone();
         app.watch_layout();
+        app.set_printer();
+        app.find_games();
+        kit::say("do mic-state");
         app.start_adb();
         app.send_card();
         for ev in early {
@@ -206,10 +270,17 @@ impl App {
         }
     }
 
+    fn wifi(&self) -> bool {
+        self.toggle("wifi", false)
+    }
+
     fn on(&mut self, ev: Ev) {
         match ev {
             Ev::Cascade(s) => self.on_cascade(s),
             Ev::Server(Note::Listening(n)) => {
+                if n > self.listening {
+                    self.find_games();
+                }
                 self.listening = n;
                 let showing = n > 0;
                 if showing != self.showing {
@@ -218,6 +289,7 @@ impl App {
                     if !showing {
                         self.cpu_temp = None;
                     }
+                    self.show_printer();
                 }
             }
             Ev::Server(Note::Cmd(c)) => self.on_cmd(c),
@@ -238,6 +310,29 @@ impl App {
                 }
             }
             Ev::CpuTemp(t) => self.cpu_temp = t,
+            Ev::Printer(mut v) => {
+                // The camera's word goes with it.
+                if let Some(o) = v.as_object_mut() {
+                    let cam = if !self.hub.camera.ready() {
+                        json!(if camera::find_ffmpeg(self.opt("ffmpeg")).is_none() { "ffmpeg" } else { "off" })
+                    } else {
+                        json!(self.hub.camera.problem.lock().unwrap().clone())
+                    };
+                    o.insert("camera".into(), cam);
+                }
+                self.hub.state.lock().unwrap().printer = v.clone();
+                self.hub.tell("printer", &v);
+            }
+            Ev::Games(list) => {
+                let v: Value = list.iter().map(games::Game::json).collect();
+                self.games = list;
+                self.hub.state.lock().unwrap().games = v.clone();
+                self.hub.tell("games", &v);
+            }
+            Ev::Mic(muted) => {
+                self.hub.state.lock().unwrap().mic = json!(muted);
+                self.hub.tell("mic", &json!(muted));
+            }
         }
     }
 
@@ -246,7 +341,24 @@ impl App {
             Said::Option(k, v) => {
                 let was = (self.opt("model").to_string(), self.port);
                 let adb = k == "adb" && self.opt("adb") != v.trim();
+                let wifi_was = self.wifi();
+                let printer = ["printer_ip", "printer_serial", "printer_code", "ffmpeg"].contains(&k.as_str());
+                let pair = (k == "pair" && !v.trim().is_empty()).then(|| v.trim().to_string());
                 self.opts.insert(k, v);
+                if let Some(code) = pair {
+                    let _ = self.wifi_jobs.send(WifiJob::Pair(code));
+                }
+                if printer {
+                    self.set_printer();
+                }
+                if wifi_was != self.wifi() {
+                    let wired = self.phone.as_ref().filter(|p| !p.wireless()).map(|p| p.serial.clone());
+                    let _ = self.wifi_jobs.send(match (self.wifi(), wired) {
+                        (true, Some(s)) => WifiJob::Wired(s),
+                        (true, None) => WifiJob::Look(Vec::new()),
+                        (false, wired) => WifiJob::Forget(wired),
+                    });
+                }
                 // Another adb.exe: try again with it.
                 if adb && !self.adb_alive.load(Ordering::Acquire) {
                     self.start_adb();
@@ -364,21 +476,82 @@ impl App {
             }
             Cmd::Screen(on) => self.screen_to(on),
             Cmd::Open => self.open_on_phone(),
-            Cmd::Layout(l) => {
-                let l = clean_layout(&l);
-                save_layout(&l);
-                self.layout = l.clone();
-                self.hub.state.lock().unwrap().layout = l.clone();
-                self.hub.tell("layout", &l);
-                self.watch_layout();
+            Cmd::Layout(l) => self.set_layout(clean_layout(&l)),
+            Cmd::Use(name) => {
+                // An unknown name changes nothing (a routine's old name, say).
+                let known = name.eq_ignore_ascii_case("main")
+                    || self.layout["layouts"].as_array().into_iter().flatten().any(|l| l["name"] == name.as_str());
+                if known {
+                    let mut l = self.layout.clone();
+                    l["using"] = json!(if name.eq_ignore_ascii_case("main") { "main" } else { name.as_str() });
+                    if l != self.layout {
+                        kit::log(&format!("showing layout {name}"));
+                        self.set_layout(l);
+                    }
+                }
             }
+            Cmd::Deck(what, game) => match what.as_str() {
+                "clip" | "shot" | "record" | "mark" | "mic" => kit::say(&format!("do {what}")),
+                "play-pause" | "next" | "previous" => kit::media(&what),
+                "game" => {
+                    // Only games found on this PC: the page names one, it doesn't say what to run.
+                    if let Some(g) = game.and_then(|k| self.games.iter().find(|g| g.key == k)) {
+                        kit::log(&format!("starting {}", g.name));
+                        games::launch(g);
+                    }
+                }
+                _ => {}
+            },
         }
+    }
+
+    /// A new layout: kept, shown, and its cards and printer looked after.
+    fn set_layout(&mut self, l: Value) {
+        save_layout(&l);
+        self.layout = l.clone();
+        self.hub.state.lock().unwrap().layout = l.clone();
+        self.hub.tell("layout", &l);
+        self.watch_layout();
+        self.show_printer();
+    }
+
+    /// The printer from the options, to its thread and the camera.
+    fn set_printer(&mut self) {
+        let p = printer::Printer::from(self.opt("printer_ip"), self.opt("printer_serial"), self.opt("printer_code"));
+        let ff = camera::find_ffmpeg(self.opt("ffmpeg"));
+        self.hub.camera.set_source(p.as_ref().zip(ff).map(|(p, f)| (p.camera_url(), f)));
+        if p != self.printer_told.0 {
+            self.printer_told.0 = p.clone();
+            let _ = self.printer.send(printer::Want::Printer(p));
+        }
+        self.show_printer();
+    }
+
+    /// The printer's connected only while a printer tile can be seen.
+    fn show_printer(&mut self) {
+        let on = self.showing && shown_tiles(&self.layout).iter().any(|t| t["kind"] == "printer");
+        if on != self.printer_told.1 {
+            self.printer_told.1 = on;
+            let _ = self.printer.send(printer::Want::Shown(on));
+        }
+    }
+
+    /// Looks for games again (on a thread), unless it did a minute ago.
+    fn find_games(&mut self) {
+        if self.games_at.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.games_at = Some(Instant::now());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Ev::Games(games::scan()));
+        });
     }
 
     /// Tells Cascade which other packages' cards the layout shows.
     fn watch_layout(&mut self) {
         let mut cards: Vec<String> = Vec::new();
-        for t in self.layout["tiles"].as_array().into_iter().flatten() {
+        for t in shown_tiles(&self.layout) {
             // A package's card, or one of Cascade's own panel cards
             // (`cascade.<kind>`, which Cascade makes only while watched).
             let card = match t["kind"].as_str() {
@@ -399,24 +572,40 @@ impl App {
     /// Picks the phone to use from adb's list, and prepares a new one.
     fn pick_phone(&mut self) {
         let model = self.opt("model").to_string();
-        let now = adb::pick(&self.devices, &model).filter(|d| d.ready()).cloned();
+        // The phone in use stays while it's there (on USB or Wi-Fi), else
+        // the first that fits, on USB before Wi-Fi.
+        let ready: Vec<Device> = self.devices.iter().filter(|d| d.ready()).cloned().collect();
+        let keep =
+            self.phone.as_ref().and_then(|p| ready.iter().find(|d| d.serial == p.serial && adb::matches(d, &model)));
+        let now = keep.or_else(|| adb::pick(&ready, &model)).cloned();
         let same = now.as_ref().map(|d| &d.serial) == self.phone.as_ref().map(|d| &d.serial);
         if !same {
+            if let Some(old) = &self.phone {
+                self.lost = Some((old.model.clone(), Instant::now()));
+            }
             self.prepared = false;
             self.screen = None;
             self.phone = now;
             match &self.phone {
-                Some(p) => kit::log(&format!("phone connected: {} ({})", p.name(), p.serial)),
+                Some(p) => {
+                    let how = if p.wireless() { "Wi-Fi" } else { "USB" };
+                    kit::log(&format!("phone connected over {how}: {} ({})", p.name(), p.serial));
+                    if self.wifi() && !p.wireless() {
+                        let _ = self.wifi_jobs.send(WifiJob::Wired(p.serial.clone()));
+                    }
+                }
                 None => kit::log("no phone"),
             }
         }
         if let (Some(p), false) = (&self.phone, self.prepared) {
             self.prepared = true;
+            let back =
+                self.lost.as_ref().is_some_and(|(m, at)| *m == p.model && at.elapsed() < Duration::from_secs(30));
             let _ = self.jobs.send(Job::Prepare {
                 serial: p.serial.clone(),
                 port: self.port,
                 wake: self.pc_on && self.toggle("follow", true),
-                open: self.toggle("open", true),
+                open: self.toggle("open", true) && !back,
             });
         }
         self.tell_phone();
@@ -457,14 +646,22 @@ impl App {
             return None;
         }
         if self.devices.iter().any(|d| d.state == "unauthorized") {
-            return Some("Unlock the phone and allow USB debugging for this PC.".into());
+            return Some("Unlock the phone and allow debugging for this PC.".into());
         }
-        if self.devices.iter().any(|d| d.state == "offline") {
+        if self.devices.iter().any(|d| d.state == "offline" && !d.wireless()) {
             return Some("The phone is offline to adb: unplug it and plug it in again.".into());
         }
         let model = self.opt("model");
-        if !self.devices.is_empty() && !model.is_empty() {
+        if self.devices.iter().any(|d| !d.wireless()) && !model.is_empty() {
             return Some(format!("No phone whose model starts with {model} (see Settings)."));
+        }
+        if self.wifi() {
+            return Some(if wifi_memo()["ip"].as_str().is_some_and(|ip| !ip.is_empty()) {
+                "Looking for the phone on Wi-Fi. If it restarted, plug it in once (or turn Wireless debugging on)."
+                    .into()
+            } else {
+                "Plug the phone in once to set up Wi-Fi, or pair it in Settings.".into()
+            });
         }
         Some("Plug the phone in with USB debugging on.".into())
     }
@@ -480,9 +677,10 @@ impl App {
                     None => "Connected".into(),
                 };
                 card.tone = if self.screen == Some(true) { "good".into() } else { String::new() };
+                let over = if p.wireless() { " \u{b7} Wi-Fi" } else { "" };
                 card.sub = match self.listening {
-                    0 => format!("{} \u{b7} dashboard not open", p.name()),
-                    _ => format!("{} \u{b7} showing the dashboard", p.name()),
+                    0 => format!("{}{over} \u{b7} dashboard not open", p.name()),
+                    _ => format!("{}{over} \u{b7} showing the dashboard", p.name()),
                 };
                 card.rows = vec![
                     if self.screen == Some(true) {
@@ -514,6 +712,23 @@ impl App {
     /// Once a second: LibreHardwareMonitor's CPU temperature while the
     /// dashboard is showing and it's asked for.
     fn tick(&mut self) {
+        // No phone with Wi-Fi on: look for it every 10 seconds.
+        if self.wifi()
+            && self.phone.is_none()
+            && self.adb_alive.load(Ordering::Acquire)
+            && self.adb_problem.is_none()
+            && self.wifi_at.elapsed() >= Duration::from_secs(10)
+            && !self.wifi_busy.swap(true, Ordering::AcqRel)
+        {
+            self.wifi_at = Instant::now();
+            let stale = self
+                .devices
+                .iter()
+                .filter(|d| d.wireless() && d.state == "offline")
+                .map(|d| d.serial.clone())
+                .collect();
+            let _ = self.wifi_jobs.send(WifiJob::Look(stale));
+        }
         if !(self.showing && self.toggle("lhm", false)) || self.temp_at.elapsed() < Duration::from_secs(2) {
             return;
         }
@@ -538,6 +753,11 @@ fn listen_cascade(tx: Sender<Ev>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
+            // Cascade's answer to `do mic` (kit doesn't know it).
+            if let Some(m) = line.trim().strip_prefix("mic ") {
+                let _ = tx.send(Ev::Mic(m.trim() == "muted"));
+                continue;
+            }
             if let Some(s) = kit::parse(&line) {
                 let quit = s == Said::Quit;
                 if tx.send(Ev::Cascade(s)).is_err() || quit {
@@ -587,6 +807,7 @@ fn adb_thread(tx: Sender<Ev>, given: String, alive: Arc<AtomicBool>) {
         };
         let mut said = false;
         loop {
+            adb::set_exe(&adb);
             if let Err(e) = adb::start_server(&adb) {
                 if !said {
                     kit::log(&format!("adb: {e}"));
@@ -649,6 +870,149 @@ fn phone_thread(tx: Sender<Ev>) -> Sender<Job> {
     jobs
 }
 
+/// What the Wi-Fi thread remembers (`wifi.json`): the phone's USB serial
+/// and Wi-Fi address from when it was last plugged in, and the last pairing
+/// code tried (so a code left in Settings isn't tried again at each start).
+fn wifi_memo() -> Value {
+    std::fs::read_to_string(adb::home().join("wifi.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(json!({}))
+}
+
+fn save_wifi_memo(v: &Value) {
+    let _ = std::fs::create_dir_all(adb::home());
+    let _ = std::fs::write(adb::home().join("wifi.json"), v.to_string());
+}
+
+/// The Wi-Fi thread: setting the phone up for Wi-Fi while it's on USB,
+/// finding it again on the network, and pairing (each can take seconds, so
+/// not on the phone's thread, which turns the screen on and off).
+fn wifi_thread(busy: Arc<AtomicBool>) -> Sender<WifiJob> {
+    let (jobs, rx): (Sender<WifiJob>, Receiver<WifiJob>) = mpsc::channel();
+    std::thread::spawn(move || {
+        for job in rx {
+            // adb.exe comes from adb's thread (maybe downloaded first).
+            let until = Instant::now() + Duration::from_secs(120);
+            while adb::exe().is_none() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let mut memo = wifi_memo();
+            let str_of = |m: &Value, k: &str| m[k].as_str().unwrap_or("").to_string();
+            match job {
+                WifiJob::Wired(serial) => {
+                    let Some(ip) = adb::wifi_ip(&serial) else {
+                        kit::log("wifi: the phone isn't on Wi-Fi");
+                        continue;
+                    };
+                    memo["serial"] = json!(serial);
+                    memo["ip"] = json!(ip);
+                    save_wifi_memo(&memo);
+                    if adb::tcp_port(&serial) != Some(TCP_PORT) {
+                        // adbd restarts: the phone leaves USB for a moment.
+                        if let Err(e) = adb::tcpip(&serial, TCP_PORT) {
+                            kit::log(&format!("wifi: adb tcpip: {e}"));
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    let addr = format!("{ip}:{TCP_PORT}");
+                    if adb::connect_to(&addr) {
+                        kit::log(&format!("wifi: ready at {addr}"));
+                    } else {
+                        kit::log(&format!("wifi: couldn't connect to {addr}"));
+                    }
+                }
+                WifiJob::Look(stale) => {
+                    for s in &stale {
+                        adb::disconnect(s);
+                    }
+                    let (serial, ip) = (str_of(&memo, "serial"), str_of(&memo, "ip"));
+                    let mut found = !ip.is_empty() && adb::connect_to(&format!("{ip}:{TCP_PORT}"));
+                    if !found {
+                        // mDNS: its adbd on the network (instance "adb-<serial>"),
+                        // or Wireless debugging (paired phones only answer).
+                        for (instance, service, addr) in adb::mdns() {
+                            let ours = !serial.is_empty() && instance.starts_with(&format!("adb-{serial}"));
+                            let tls = service.starts_with("_adb-tls-connect");
+                            if ((ours && service.starts_with("_adb._tcp")) || tls) && adb::connect_to(&addr) {
+                                if ours && !tls {
+                                    // A new address (DHCP): kept for next time.
+                                    memo["ip"] = json!(addr.rsplit_once(':').map_or("", |a| a.0));
+                                    save_wifi_memo(&memo);
+                                }
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if found {
+                        kit::log("wifi: found the phone");
+                    }
+                    busy.store(false, Ordering::Release);
+                }
+                WifiJob::Pair(text) => {
+                    if str_of(&memo, "code") == text {
+                        continue;
+                    }
+                    memo["code"] = json!(text);
+                    save_wifi_memo(&memo);
+                    let Some((addr, code)) = adb::parse_code(&text) else {
+                        kit::popup("problem", "Desk dashboard: type the 6-digit pairing code the phone shows.");
+                        continue;
+                    };
+                    // The phone offers pairing on mDNS while it shows the code.
+                    let serial = str_of(&memo, "serial");
+                    let mut addr = addr;
+                    for _ in 0..8 {
+                        if addr.is_some() {
+                            break;
+                        }
+                        let offers: Vec<_> =
+                            adb::mdns().into_iter().filter(|(_, s, _)| s.starts_with("_adb-tls-pairing")).collect();
+                        let best = offers
+                            .iter()
+                            .find(|(i, _, _)| !serial.is_empty() && i.contains(&serial))
+                            .or(offers.first());
+                        addr = best.map(|(_, _, a)| a.clone());
+                        if addr.is_none() {
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    }
+                    let Some(addr) = addr else {
+                        kit::popup(
+                            "problem",
+                            "Desk dashboard: no phone is waiting to pair. On the phone, open Wireless debugging > Pair device with pairing code, then type the new code.",
+                        );
+                        continue;
+                    };
+                    match adb::pair(&addr, &code) {
+                        Ok(()) => {
+                            kit::log(&format!("wifi: paired with {addr}"));
+                            kit::popup("done", "Desk dashboard: paired with the phone over Wi-Fi");
+                        }
+                        Err(e) => {
+                            kit::log(&format!("wifi: pairing with {addr}: {e}"));
+                            kit::popup("problem", &format!("Desk dashboard couldn't pair with the phone: {e}"));
+                        }
+                    }
+                }
+                WifiJob::Forget(wired) => {
+                    let ip = str_of(&memo, "ip");
+                    if !ip.is_empty() {
+                        adb::disconnect(&format!("{ip}:{TCP_PORT}"));
+                    }
+                    if let Some(s) = wired {
+                        // adbd back to USB only (it restarts).
+                        let _ = adb::run(&["-s", &s, "usb"], 10);
+                    }
+                }
+            }
+        }
+    });
+    jobs
+}
+
 fn default_layout() -> Value {
     json!({
         "orientation": "landscape",
@@ -664,7 +1028,15 @@ fn default_layout() -> Value {
 }
 
 /// The tiles the page draws itself (from `media`, `stats` and `weather`).
-const KINDS: &[&str] = &["clock", "media", "stats", "cpu", "gpu", "ram", "net", "weather", "card", "blank"];
+const KINDS: &[&str] =
+    &["clock", "media", "stats", "cpu", "gpu", "ram", "net", "weather", "card", "printer", "deck", "blank"];
+
+/// The tiles showing now: the main ones, or the layout `using` names.
+fn shown_tiles(l: &Value) -> Vec<Value> {
+    let using = l["using"].as_str().unwrap_or("main");
+    let other = l["layouts"].as_array().into_iter().flatten().find(|x| x["name"] == using);
+    other.unwrap_or(l)["tiles"].as_array().cloned().unwrap_or_default()
+}
 
 /// Cascade's own widgets panel cards, by their panel names: Cascade sends
 /// them as `cascade.<name>` cards.
@@ -685,7 +1057,7 @@ fn clean_opts(o: &Value) -> Option<Value> {
                     _ => false,
                 }
         })
-        .take(12)
+        .take(16)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     (!kept.is_empty()).then_some(Value::Object(kept))
@@ -701,30 +1073,46 @@ fn clean_layout(l: &Value) -> Value {
             d.to_string()
         }
     };
-    let tiles: Vec<Value> = l["tiles"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k) || BUILTIN.contains(&k)))
-        .take(24)
-        .map(|t| {
-            let n = |k: &str, max: u64| t[k].as_u64().unwrap_or(1).clamp(1, max);
-            let mut o = json!({"kind": t["kind"], "w": n("w", 4), "h": n("h", 4)});
-            if let Some(c) = t["card"].as_str().filter(|c| c.len() < 80) {
-                o["card"] = c.into();
-            }
-            if let Some(opts) = clean_opts(&t["opts"]) {
-                o["opts"] = opts;
-            }
-            o
-        })
-        .collect();
-    json!({
+    let tiles = |list: &Value| -> Vec<Value> {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|t| t["kind"].as_str().is_some_and(|k| KINDS.contains(&k) || BUILTIN.contains(&k)))
+            .take(24)
+            .map(|t| {
+                let n = |k: &str, max: u64| t[k].as_u64().unwrap_or(1).clamp(1, max);
+                let mut o = json!({"kind": t["kind"], "w": n("w", 4), "h": n("h", 4)});
+                if let Some(c) = t["card"].as_str().filter(|c| c.len() < 80) {
+                    o["card"] = c.into();
+                }
+                if let Some(opts) = clean_opts(&t["opts"]) {
+                    o["opts"] = opts;
+                }
+                o
+            })
+            .collect()
+    };
+    // Other layouts (for routines to switch to): named, not "main", each once.
+    let mut layouts: Vec<Value> = Vec::new();
+    for x in l["layouts"].as_array().into_iter().flatten().take(8) {
+        let Some(name) = x["name"].as_str().map(str::trim).filter(|n| !n.is_empty() && n.len() <= 32) else { continue };
+        if name.eq_ignore_ascii_case("main") || layouts.iter().any(|o| o["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))) {
+            continue;
+        }
+        layouts.push(json!({"name": name, "tiles": tiles(&x["tiles"])}));
+    }
+    let using = l["using"].as_str().filter(|u| layouts.iter().any(|x| x["name"] == *u)).unwrap_or("main");
+    let mut out = json!({
         "orientation": pick("orientation", &["landscape", "portrait"], "landscape"),
         "theme": pick("theme", &["dark", "black", "light"], "dark"),
         "clock24": l["clock24"].as_bool().unwrap_or(false),
-        "tiles": tiles,
-    })
+        "tiles": tiles(&l["tiles"]),
+    });
+    if !layouts.is_empty() {
+        out["layouts"] = layouts.into();
+        out["using"] = using.into();
+    }
+    out
 }
 
 fn layout_file() -> std::path::PathBuf {
@@ -741,7 +1129,11 @@ fn load_layout() -> Value {
 
 fn save_layout(l: &Value) {
     let _ = std::fs::create_dir_all(adb::home());
-    let _ = std::fs::write(layout_file(), serde_json::to_string_pretty(l).unwrap_or_default());
+    // Whole or not at all: Cascade's Settings reads it too.
+    let part = adb::home().join("layout.json.tmp");
+    if std::fs::write(&part, serde_json::to_string_pretty(l).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&part, layout_file());
+    }
 }
 
 /// Where the running copy serves, for the Start entries (`--on` and so on).
@@ -834,6 +1226,30 @@ mod tests {
         assert_eq!(l["tiles"][0]["h"], 1);
         assert_eq!(l["tiles"][1]["card"], "discord.voice");
         assert_eq!(clean_layout(&default_layout()), default_layout());
+    }
+
+    #[test]
+    fn layouts_for_routines() {
+        let l = clean_layout(&json!({
+            "tiles": [{"kind": "clock"}],
+            "layouts": [
+                {"name": "Gaming", "tiles": [{"kind": "deck", "opts": {"b1": 1}}, {"kind": "printer"}]},
+                {"name": "main", "tiles": []},
+                {"name": "gaming", "tiles": []},
+                {"name": "", "tiles": []},
+                {"name": "Night", "tiles": "nope"}
+            ],
+            "using": "Gaming"
+        }));
+        let names: Vec<&str> = l["layouts"].as_array().unwrap().iter().map(|x| x["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Gaming", "Night"]);
+        assert_eq!(l["using"], "Gaming");
+        assert_eq!(shown_tiles(&l).len(), 2);
+        assert_eq!(shown_tiles(&l)[0]["opts"]["b1"], 1);
+        // An unknown one shows the main tiles.
+        let l = clean_layout(&json!({"tiles": [{"kind": "clock"}], "using": "Gone"}));
+        assert!(l.get("using").is_none());
+        assert_eq!(shown_tiles(&l)[0]["kind"], "clock");
     }
 
     #[test]

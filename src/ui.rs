@@ -4090,6 +4090,24 @@ impl App {
                     Then::Nothing => {}
                     Then::Tell(pkg, line) => self.hosts.tell(&pkg, &line),
                     Then::Builtin(name, action) => self.builtin_press(&name, &action),
+                    Then::Control(c) => {
+                        use crate::capture::settings::Action;
+                        use crate::packages::share::Control;
+                        match c {
+                            Control::Clip => self.capture.on_hotkey(Action::Clip),
+                            Control::Shot => self.capture.on_hotkey(Action::Shot),
+                            Control::Record => self.capture.on_hotkey(Action::Record),
+                            Control::Mark => self.capture.on_hotkey(Action::Mark),
+                            Control::Mic | Control::MicState => {
+                                if let Some(muted) = crate::audio::mic_mute(c == Control::Mic) {
+                                    self.hosts.mic(muted);
+                                    if c == Control::Mic {
+                                        self.notify(if muted { "Microphone muted" } else { "Microphone on" }.into(), theme::accent(), false);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Then::Media(key) => {
                         let _ = self.media_tx.send(match key {
                             MediaKey::PlayPause => MediaCmd::PlayPause,
@@ -7295,6 +7313,7 @@ impl App {
         if self.widgets.open {
             self.widgets.dirty = true;
         }
+        sysmon::remember_gpus(&self.sysmon.gpus);
         self.hosts.stats(&self.sysmon);
         self.share_builtins();
     }

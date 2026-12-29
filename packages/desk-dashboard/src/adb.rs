@@ -10,8 +10,9 @@
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const SERVER: &str = "127.0.0.1:5037";
 const PLATFORM_TOOLS: &str = "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
@@ -30,6 +31,12 @@ pub struct Device {
 impl Device {
     pub fn ready(&self) -> bool {
         self.state == "device"
+    }
+
+    /// Over Wi-Fi: `192.168.1.20:5555` (`adb tcpip`, `adb connect`) or
+    /// `adb-R58R12ABCDE-x1Yz._adb-tls-connect._tcp` (Wireless debugging).
+    pub fn wireless(&self) -> bool {
+        self.serial.contains(':') || self.serial.contains("._adb-tls-connect")
     }
 
     /// "Galaxy A12"-ish: the model as Samsung writes it on the box (SM-A125F).
@@ -55,12 +62,55 @@ pub fn parse_devices(text: &str) -> Vec<Device> {
         .collect()
 }
 
-/// The device to use: the first whose model starts with `model` (case and
-/// `-`/`_` don't matter), or the first of all when `model` is empty.
-pub fn pick<'a>(list: &'a [Device], model: &str) -> Option<&'a Device> {
+/// Whether `d`'s model starts with `model` (case and `-`/`_` don't
+/// matter), or any is fine (`model` empty).
+pub fn matches(d: &Device, model: &str) -> bool {
     let norm = |s: &str| s.to_ascii_uppercase().replace('-', "_");
     let want = norm(model.trim());
-    list.iter().find(|d| want.is_empty() || norm(&d.model).starts_with(&want))
+    want.is_empty() || norm(&d.model).starts_with(&want)
+}
+
+/// The device to use: the first whose model matches, on USB before Wi-Fi
+/// (when the same phone is on both).
+pub fn pick<'a>(list: &'a [Device], model: &str) -> Option<&'a Device> {
+    let mut fits = list.iter().filter(|d| matches(d, model));
+    let first = fits.clone().next();
+    fits.find(|d| !d.wireless()).or(first)
+}
+
+/// What `adb mdns services` lists: (instance, service, address) for each,
+/// such as ("adb-R58R12ABCDE-x1Yz", "_adb-tls-pairing._tcp", "192.168.1.20:37099").
+pub fn parse_mdns(text: &str) -> Vec<(String, String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t').map(str::trim);
+            let (i, s, a) = (f.next()?, f.next()?, f.next()?);
+            (s.starts_with("_adb") && a.contains(':'))
+                .then(|| (i.to_string(), s.trim_end_matches('.').to_string(), a.to_string()))
+        })
+        .collect()
+}
+
+/// The phone's address on Wi-Fi, from `ip -f inet addr show wlan0`.
+pub fn parse_inet(text: &str) -> Option<String> {
+    let at = text.split("inet ").nth(1)?;
+    let ip = at.split(['/', ' ']).next()?.trim();
+    (ip.split('.').count() == 4 && ip.split('.').all(|n| n.parse::<u8>().is_ok())).then(|| ip.to_string())
+}
+
+/// A pairing code as typed: its six digits, and the phone's address when
+/// it was typed too ("192.168.1.20:37099 123456").
+pub fn parse_code(text: &str) -> Option<(Option<String>, String)> {
+    let mut addr = None;
+    let mut digits = String::new();
+    for w in text.split([' ', ',', ';', '\t']).filter(|w| !w.is_empty()) {
+        if w.contains(':') {
+            addr = Some(w.to_string());
+        } else {
+            digits.extend(w.chars().filter(char::is_ascii_digit));
+        }
+    }
+    (digits.len() == 6).then_some((addr, digits))
 }
 
 fn connect() -> std::io::Result<TcpStream> {
@@ -195,10 +245,21 @@ pub fn sleep(serial: &str) -> std::io::Result<()> {
 }
 
 /// What's done once each time the phone connects: the screen doesn't time
-/// out while it's on USB, and its localhost reaches the dashboard.
+/// out while it's plugged in (to the PC or a charger: over Wi-Fi it may be
+/// on a charger), and its localhost reaches the dashboard (over Wi-Fi too).
 pub fn prepare(serial: &str, port: u16) -> std::io::Result<()> {
-    shell(serial, "svc power stayon usb")?;
+    shell(serial, "svc power stayon true")?;
     reverse(serial, port)
+}
+
+/// The phone's address on its Wi-Fi, if it's on one.
+pub fn wifi_ip(serial: &str) -> Option<String> {
+    parse_inet(&shell(serial, "ip -f inet addr show wlan0").ok()?)
+}
+
+/// The port adbd listens on over the network (`adb tcpip`), if it does.
+pub fn tcp_port(serial: &str) -> Option<u16> {
+    shell(serial, "getprop service.adb.tcp.port").ok()?.trim().parse().ok().filter(|&p| p > 0)
 }
 
 /// Opens the dashboard in the phone's browser, in the same tab each time.
@@ -210,6 +271,85 @@ pub fn open_page(serial: &str, port: u16) -> std::io::Result<()> {
         ),
     )?;
     Ok(())
+}
+
+static EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// The adb.exe found (for the few things only it does: Wi-Fi).
+pub fn set_exe(p: &Path) {
+    *EXE.lock().unwrap() = Some(p.to_path_buf());
+}
+
+pub fn exe() -> Option<PathBuf> {
+    EXE.lock().unwrap().clone()
+}
+
+/// Runs adb.exe with `args` (as the adb command line would be typed) and
+/// returns what it printed, stopping it after `secs`.
+pub fn run(args: &[&str], secs: u64) -> Result<String, String> {
+    let adb = exe().ok_or("adb isn't ready yet")?;
+    let mut child = no_window(Command::new(adb).args(args))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("couldn't run adb ({e})"))?;
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("adb {} took too long", args.first().unwrap_or(&"")));
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut o) = child.stdout.take() {
+        let _ = o.read_to_string(&mut out);
+    }
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut out);
+    }
+    Ok(out.trim().to_string())
+}
+
+/// `adb connect addr`: true once connected (or it already was).
+pub fn connect_to(addr: &str) -> bool {
+    run(&["connect", addr], 12)
+        .is_ok_and(|out| out.contains("connected to") && !out.contains("failed") && !out.contains("cannot"))
+}
+
+pub fn disconnect(addr: &str) {
+    let _ = run(&["disconnect", addr], 5);
+}
+
+/// `adb pair addr code`: Ok, or why not in adb's words.
+pub fn pair(addr: &str, code: &str) -> Result<(), String> {
+    let out = run(&["pair", addr, code], 20)?;
+    if out.contains("Successfully paired") {
+        Ok(())
+    } else {
+        Err(out.lines().last().unwrap_or("adb couldn't pair").trim_start_matches("Failed: ").to_string())
+    }
+}
+
+/// Phones adb's server sees on the network (mDNS).
+pub fn mdns() -> Vec<(String, String, String)> {
+    run(&["mdns", "services"], 6).map(|t| parse_mdns(&t)).unwrap_or_default()
+}
+
+/// Makes adbd also listen on the network at `port` (it restarts, so the
+/// phone drops off USB for a moment). Lasts until the phone restarts.
+pub fn tcpip(serial: &str, port: u16) -> Result<(), String> {
+    let out = run(&["-s", serial, "tcpip", &port.to_string()], 10)?;
+    if out.contains("restarting") {
+        Ok(())
+    } else {
+        Err(out)
+    }
 }
 
 /// Where the package keeps what it needs (platform-tools, the layout).
@@ -302,6 +442,48 @@ mod tests {
         assert_eq!(pick(&list, "").map(|d| d.serial.as_str()), Some("R58R12ABCDE"));
         assert!(pick(&list, "Pixel").is_none());
         assert!(parse_devices("").is_empty());
+    }
+
+    #[test]
+    fn wifi_and_usb() {
+        let list = parse_devices(
+            "192.168.1.20:5555 device product:a12nsxx model:SM_A125F device:a12 transport_id:5\n\
+             adb-R58R12ABCDE-x1Yz._adb-tls-connect._tcp device product:a12nsxx model:SM_A125F transport_id:6\n\
+             R58R12ABCDE device usb:1-1 product:a12nsxx model:SM_A125F device:a12 transport_id:3\n",
+        );
+        assert!(list[0].wireless() && list[1].wireless() && !list[2].wireless());
+        // The same phone on both: USB first.
+        assert_eq!(pick(&list, "SM_A12").map(|d| d.serial.as_str()), Some("R58R12ABCDE"));
+        assert_eq!(pick(&list[..2], "SM_A12").map(|d| d.serial.as_str()), Some("192.168.1.20:5555"));
+    }
+
+    #[test]
+    fn reads_wifi_bits() {
+        let m = parse_mdns(
+            "List of discovered mdns services\n\
+             adb-R58R12ABCDE-x1Yz\t_adb-tls-connect._tcp\t192.168.1.20:41235\n\
+             adb-R58R12ABCDE-x1Yz\t_adb-tls-pairing._tcp.\t192.168.1.20:37099\n",
+        );
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[1], ("adb-R58R12ABCDE-x1Yz".into(), "_adb-tls-pairing._tcp".into(), "192.168.1.20:37099".into()));
+        assert_eq!(
+            parse_inet(
+                "3: wlan0: <BROADCAST,UP> mtu 1500\n    inet 192.168.1.20/24 brd 192.168.1.255 scope global wlan0\n"
+            ),
+            Some("192.168.1.20".into())
+        );
+        assert_eq!(parse_inet("Device \"wlan0\" does not exist."), None);
+        assert_eq!(parse_code("123456"), Some((None, "123456".into())));
+        assert_eq!(
+            parse_code("192.168.1.20:37099 123 456"),
+            Some((Some("192.168.1.20:37099".into()), "123456".into()))
+        );
+        assert_eq!(parse_code("12345"), None);
+        assert_eq!(
+            parse_code(" 192.168.1.20:37099  654321 "),
+            Some((Some("192.168.1.20:37099".into()), "654321".into()))
+        );
+        assert_eq!(parse_code(""), None);
     }
 
     #[test]

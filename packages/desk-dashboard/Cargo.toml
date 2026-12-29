@@ -1,6 +1,6 @@
 [package]
 name = "desk-dashboard"
-version = "1.0.0"
+version = "1.3.0"
 description = "An Android phone beside the PC as a dashboard fed by Cascade, its screen following the PC"
 edition.workspace = true
 license.workspace = true
@@ -9,3 +9,6 @@ publish.workspace = true
 [dependencies]
 kit.workspace = true
 serde_json.workspace = true
+# The printer's MQTT is TLS only (ring: no C toolchain beyond MSVC's).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+windows-sys = { workspace = true, features = ["Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

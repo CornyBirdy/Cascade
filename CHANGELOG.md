@@ -10,6 +10,36 @@ Settings > Cascade > What's new shows the latest.
 - **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
   - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
 
+## 2026-12-28
+
+**Added**
+- **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
+  - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
+  - The panel's card says when the phone is on Wi-Fi.
+- **3D printer on the Desk dashboard** (untested on Windows): a new tile shows a Bambu Lab printer on your network (a P2S, say): what it's printing, how far along and the time left, the layer, the nozzle, bed and chamber temperatures, and its **live camera** behind it all. In the Desk dashboard package's settings give it the printer's IP address, serial number and LAN access code (on the printer's screen under **Settings > Network**), and turn on **LAN Only Liveview** there for the camera. The camera needs FFmpeg (Cascade's own from **Start > Tools**, or one you have). The printer is only read, and the camera only runs, while the tile is on the phone's screen.
+- **Button deck** (untested on Windows): a tile of up to six buttons: save a clip, take a screenshot, start or stop a recording, add a bookmark, mute the microphone (the button goes red while it's muted, and the notch says so), play/pause, next, previous, or start one of your Steam or Epic games. Pick them in the tile's settings on the phone or in **Settings > Personalisation > Widgets**.
+- **More than one dashboard layout** (untested on Windows): the Dashboard sheet on the phone has **Layouts**, where you can add one (it starts as a copy), rename it or delete it. The one picked shows, and is the one you're editing, on the phone and in Settings. Cascade's routines can switch between them for you, such as a gaming layout while a game runs.
+- Packages can save a clip, take a screenshot, record, bookmark and mute the microphone through Cascade, with the new `controls` sharing event (shown on their card in **Settings > Cascade > Packages**).
+- Desk dashboard is version 1.3.0: update it in **Settings > Cascade > Packages** to get these.
+
+**Changed**
+- The Desk dashboard phone's screen now stays on while it's on any charger, not only on the PC's USB.
+
+## 2026-12-27
+
+**Added**
+- **Resize widgets on the Widgets page** (untested on Windows): in **Settings > Personalisation > Widgets**, drag the corner of a widgets panel card or a Desk dashboard tile to make it bigger or smaller. The picture shows its size and how the others move as you drag.
+- **The whole dashboard is set up there too**: **Sizes and look…**, which opened a page in your browser, is gone. By the phone you now pick lying down or standing up, dark, black or light, and a 12 or 24-hour clock. Clicking one of its tiles shows that tile's settings under the picture (graphs, which graphics card, rows shown and so on). Holding a tile on the phone still edits it there.
+
+**Changed**
+- **PC stats has its graphs everywhere** (untested on Windows): on the phone it only had bars, whatever its size. It now has a graph each for CPU, GPU, memory and network at every size (its **Graphs** setting brings the bars back). The small CPU, GPU, Memory and Network tiles have theirs too, and the Network graph also shows uploads. In the widgets panel, a PC stats card one row tall now has graphs under its figures. The picture on the Widgets page shows them where they'll be.
+- The Storage tile on the phone shows how full each drive is as a bar.
+- Desk dashboard is version 1.2.0 (1.1.0 brought the graphs): update it in **Settings > Cascade > Packages** to get the graphs on the phone.
+
+**Fixed**
+- Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
+- Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
+
 ## 2026-12-26
 
 **Added**

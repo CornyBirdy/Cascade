@@ -28,6 +28,23 @@ use crate::msg;
 
 pub const BANDS: usize = 5;
 
+// ------------------------------------------------------------ microphone --
+
+/// The default microphone's mute: `toggle` flips it first. The new state,
+/// or None with no microphone. (COM must be set up on this thread.)
+pub fn mic_mute(toggle: bool) -> Option<bool> {
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let ep: IAudioEndpointVolume = en.GetDefaultAudioEndpoint(eCapture, eConsole).ok()?.Activate(CLSCTX_ALL, None).ok()?;
+        let mut muted = ep.GetMute().ok()?.as_bool();
+        if toggle {
+            ep.SetMute(!muted, std::ptr::null()).ok()?;
+            muted = !muted;
+        }
+        Some(muted)
+    }
+}
+
 // ---------------------------------------------------------------- volume --
 
 #[implement(IAudioEndpointVolumeCallback)]
