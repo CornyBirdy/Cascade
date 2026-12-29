@@ -158,6 +158,7 @@ impl Video {
     /// Starts playing `path` from `at` seconds in `window` (a child of
     /// `owner`, which hears the engine's news), hearing sound track `listen`.
     pub fn open(owner: HWND, window: HWND, path: &Path, at: f64, listen: usize) -> Result<Video, String> {
+        let _at = super::stall::at("opening a player");
         let id = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         unsafe {
@@ -243,6 +244,7 @@ impl Video {
 
     /// The engine's news (`ENGINE_EVENT`'s wparam and lparam).
     pub fn event(&mut self, event: usize, id: isize) -> Said {
+        let _at = super::stall::at("the player's news");
         if id != self.id as isize {
             return Said::Nothing;
         }
@@ -261,7 +263,7 @@ impl Video {
                 }
                 self.at = 0.0;
                 if self.rate != 1.0 {
-                    let _ = me.SetPlaybackRate(self.rate as f64);
+                    engine_rate(&me, self.rate);
                 }
                 let _ = me.SetVolume(self.volume as f64);
                 let _ = me.SetMuted(self.muted);
@@ -312,6 +314,7 @@ impl Video {
 
     /// Where the player's at (seconds), if it knows.
     pub fn position(&self) -> Option<f64> {
+        let _at = super::stall::at("asking the player where it is");
         unsafe {
             match &self.kind {
                 Kind::Engine { ready: false, .. } => Some(self.at),
@@ -332,6 +335,7 @@ impl Video {
     }
 
     pub fn play(&mut self) {
+        let _at = super::stall::at("starting the player");
         self.playing = true;
         unsafe {
             match &self.kind {
@@ -347,6 +351,7 @@ impl Video {
     }
 
     pub fn pause(&mut self) {
+        let _at = super::stall::at("pausing the player");
         self.playing = false;
         unsafe {
             match &self.kind {
@@ -362,6 +367,7 @@ impl Video {
     }
 
     pub fn seek(&mut self, secs: f64) {
+        let _at = super::stall::at("moving the player");
         let secs = secs.max(0.0);
         unsafe {
             match &self.kind {
@@ -381,7 +387,7 @@ impl Video {
         unsafe {
             match &self.kind {
                 Kind::Engine { me, ready: true, .. } => {
-                    let _ = me.SetPlaybackRate(rate as f64);
+                    engine_rate(me, rate);
                 }
                 Kind::Engine { .. } => {}
                 Kind::Old(mf) => {
@@ -450,6 +456,7 @@ impl Video {
     /// left and left the rest unpainted, so whatever was there before (the
     /// gallery's cards) showed beside it.
     pub fn fit(&self) {
+        let _at = super::stall::at("the player drawing its picture at its size");
         unsafe {
             match &self.kind {
                 Kind::Engine { me, ready: true, .. } => {
@@ -493,6 +500,7 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        let _at = super::stall::at("shutting a player down");
         self.log_frames();
         unsafe {
             match &self.kind {
@@ -672,6 +680,13 @@ unsafe fn old_sound(item: &IMFPMediaItem, listen: usize) -> String {
     )
 }
 
+/// Has the engine play at `rate`, now and whenever it's told to play again:
+/// each `Play` after a pause goes back to its default speed.
+unsafe fn engine_rate(me: &IMFMediaEngine, rate: f32) {
+    let _ = me.SetDefaultPlaybackRate(rate as f64);
+    let _ = me.SetPlaybackRate(rate as f64);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +780,64 @@ mod tests {
             let _ = DestroyWindow(owner);
             let _ = std::fs::remove_file(&file);
             assert!(pictured && draws && !after, "events {events:?}, drawing {draws}, after {after}");
+        }
+    }
+
+    /// The speed picked stays through a pause, a seek, and the next file
+    /// opening (a timeline's next minute): what it says, and what it plays at.
+    #[test]
+    fn keeps_its_speed_when_it_plays_on() {
+        unsafe {
+            let file = crate::clips::tests::tracks_file("speed", 6);
+            let make = |parent: Option<HWND>, style| {
+                let class = windows::core::w!("STATIC");
+                CreateWindowExW(WINDOW_EX_STYLE(0), class, None, style, 0, 0, 320, 240, parent, None, None, None).unwrap()
+            };
+            let owner = make(None, WS_POPUP | WS_VISIBLE);
+            let window = make(Some(owner), WS_CHILD | WS_VISIBLE);
+            let mut v = Video::open(owner, window, &file, 0.5, 0).unwrap();
+            let run = |v: &mut Video, secs: f64, until: &dyn Fn(&Video) -> bool| {
+                let started = Instant::now();
+                while started.elapsed().as_secs_f64() < secs && !until(v) {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        if m.message == ENGINE_EVENT {
+                            let _ = v.event(m.wParam.0, m.lParam.0);
+                        }
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // How fast it says it plays, and how far it got in a second.
+            let mut said = Vec::new();
+            let mut look = |v: &mut Video, what: &'static str| {
+                run(v, 0.3, &|_| false);
+                let (from, at) = (v.position().unwrap_or(0.0), Instant::now());
+                run(v, 1.0, &|_| false);
+                let went = (v.position().unwrap_or(0.0) - from) / at.elapsed().as_secs_f64();
+                said.push((what, v.rate(), (went * 10.0).round() / 10.0));
+            };
+            // Asked for before it's open, as a timeline's next minute is.
+            v.set_rate(1.5);
+            run(&mut v, 20.0, &|v| v.pictured.is_some());
+            look(&mut v, "opened at it");
+            v.pause();
+            run(&mut v, 0.3, &|_| false);
+            v.play();
+            look(&mut v, "played on");
+            v.pause();
+            v.set_rate(0.5);
+            v.play();
+            look(&mut v, "changed while paused");
+            v.seek(1.0);
+            look(&mut v, "moved");
+            drop(v);
+            let _ = DestroyWindow(owner);
+            let _ = std::fs::remove_file(&file);
+            let want = [1.5, 1.5, 0.5, 0.5];
+            let right = |(s, w): (&(&str, f32, f64), f32)| (s.1 - w).abs() < 0.01 && (s.2 - w as f64).abs() <= 0.3;
+            assert!(said.iter().zip(want).all(right), "{said:?}, not {want:?}");
         }
     }
 

@@ -22,6 +22,7 @@ pub mod playback;
 pub mod player;
 pub mod recover;
 pub mod soundrec;
+mod stall;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -61,6 +62,9 @@ impl Ctx {
 /// for anything that moves. A Windows timer can't go that fast: it rounds a
 /// 16 ms wait up to two of its 15.6 ms steps, about 32 a second.
 pub const FRAME: u32 = 16;
+
+/// The longest messages are taken in one after another before a frame's due.
+const BURST: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mouse {
@@ -703,6 +707,7 @@ pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl F
         })
     });
     appwin::redraw(hwnd);
+    stall::watch(hwnd, title);
     pump(hwnd);
     // How smooth it was: a frame over 16 ms is one a 60 Hz screen missed.
     if let Some(host) = HOST.with(|h| h.borrow_mut().take()) {
@@ -774,20 +779,31 @@ fn pump(hwnd: HWND) {
                 if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
                     break;
                 }
+                let _at = stall::at("a message");
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
                 continue;
             }
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            // Only for so long: messages that keep coming mustn't stop the
+            // app moving on and being painted.
+            let since = Instant::now();
+            while since.elapsed() < BURST && PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_QUIT {
                     break 'run;
                 }
+                let _at = stall::at("a message");
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
-            step(hwnd);
+            {
+                let _at = stall::at("a tick");
+                step(hwnd);
+            }
             // Paint now, then wait for the screen's next refresh.
-            let _ = UpdateWindow(hwnd);
+            {
+                let _at = stall::at("painting");
+                let _ = UpdateWindow(hwnd);
+            }
             let t = Instant::now();
             let flushed = DwmFlush().is_ok();
             if !flushed || t.elapsed() < Duration::from_millis(1) {

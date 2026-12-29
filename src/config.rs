@@ -558,7 +558,9 @@ clips_cursor = false
 # Clips' Share > Export keeps its size limit here (clips_export_mb, in MB, 0
 # for none) and whether the export goes on the clipboard (clips_export_copy).
 # What its gallery shows is kept in clips_show (both,
-# clips or screenshots), and what they're grouped by in clips_group (none, game or time).
+# clips or screenshots), what they're grouped by in clips_group (none, game or time),
+# and their order in clips_sort (newest, oldest, name or largest). clips_eye is the eye
+# shown of a VR screenshot that has both (right or left).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).
@@ -1645,9 +1647,10 @@ pub fn log(line: &str) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let _ = std::fs::create_dir_all(dir());
     let path = dir().join("cascade.log");
-    // Keep it small: start over past 64 KB.
+    // Keep it small: start over past 64 KB, with the one before kept beside
+    // it (what went wrong is often asked about hours later).
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&path, dir().join("cascade.old.log"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{secs}] {line}");

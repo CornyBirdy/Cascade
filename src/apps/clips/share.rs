@@ -1,5 +1,5 @@
 //! Clips' Share panel: it slides in at the right of the viewer (the picture
-//! makes room) from the Share button by Edit, with what can be done to send
+//! makes room) from the Share button (a clip's header, the timeline's bar), with what can be done to send
 //! a clip somewhere: copy it (to paste in a chat or a folder), copy or save
 //! the frame showing (a screenshot), and export it as an MP4 to fit a size
 //! limit, such as Discord's 10 MB (see `crate::clipexport`).
