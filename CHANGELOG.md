@@ -85,6 +85,8 @@ Settings > Cascade > What's new shows the latest.
 **Fixed**
 - **Clips' playback speed** went back to 1x when you paused and played on, while the button still showed the speed you picked. It now stays until you change it.
 - **The pointer popping up when it crosses low down** between screens of different sizes (with **Match the pointer across screens** on). Coming from a sharper or taller screen, below the other one's last row of pixels, Windows brought the pointer in at the bottom, and Cascade matched the height from there instead of from where it really was. It now goes straight across. A pointer that had only been resting by the edge is no longer moved either.
+- **Windows no longer blink when they're minimised** (untested on a real PC): the window vanished for a moment, came back where it was, and only then went into its button. Windows only said it was minimised once the app was done with it (a tenth of a second for Unreal Editor). Cascade now hears of it as it goes, and has the picture of the window in front ready beforehand. A window that reaches behind the taskbar also stays behind it on the way in and out, where it used to jump over it.
+- **A maximised window comes back exactly where it was** (untested on a real PC): its picture landed 8 pixels down and to the right, so it doubled up and shifted as the window itself took over.
 - Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
 - Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
 - **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.
