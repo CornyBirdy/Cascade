@@ -5,8 +5,7 @@
 //! Windows destroys a window's children with it, whoever made them. So each
 //! time Cascade restarted (every update), closing its desktop took the
 //! wallpaper app's window down too, behind the app's back. Wallpaper Engine
-//! can carry on without one, still "playing", and never make another. So
-//! before a restart the windows are taken out of the desktop and parked
+//! can go on without one for a long time, still "playing". So before a restart the windows are taken out of the desktop and parked
 //! where nothing shows and nothing closes them (`park`), and the next
 //! Cascade puts them in its own desktop (`adopt`). The app keeps the window
 //! it had all along.
