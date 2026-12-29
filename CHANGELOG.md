@@ -122,6 +122,12 @@ Settings > Cascade > What's new shows the latest.
 - **F12 works as a Clips shortcut** (untested on Windows): setting **Take a screenshot** (or any other Clips shortcut) to F12 always said it was taken by another app, even with Steam's own F12 turned off. It was Windows: it keeps F12 and Shift+F12 for debuggers and refuses them to every app. Cascade now reads those two itself. Like any Clips shortcut, F12 then stops reaching other apps (a browser's developer tools, say) while it's set. It isn't seen over a program running as administrator; another key works there.
 - **Clips shortcuts work while you hold Shift, Ctrl or Alt in a game** (untested on Windows): Windows only matches a shortcut when exactly its own keys are held, so a screenshot on F8 did nothing while you held Shift to sprint or Ctrl to crouch. With a game or a fullscreen app in front, every Clips shortcut now works with those held too. A combination that is another Clips shortcut (F12 and Ctrl+F12, say) still does its own thing, and Alt+F4 still closes the game. In other apps nothing changes, so Ctrl+F8 and the like stay theirs.
 
+## 2026-12-29
+
+**Fixed**
+- **The mouse pointer lagged in game menus while Clips recorded** (untested on Windows): the way Clips took a game's picture makes Windows stop using the graphics card's own pointer and draw it into the picture instead, so it only moved as often as the game drew a frame. A game that's in front and fills its screen is now taken from the screen, which leaves the pointer alone. In a window, or behind another app, it's taken from its window as before. Things that show over a fullscreen game, such as Discord's overlay, can now be in the clip; Cascade's notch and its pop-ups are left out. Recording **Everything** does the same.
+- With two games open, the one on hold no longer keeps its capture running, which could slow the pointer in the other one.
+
 ## 2026-12-26
 
 **Added**

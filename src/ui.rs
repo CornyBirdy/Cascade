@@ -462,6 +462,8 @@ struct App {
     layer: Layer,
     /// The blur behind the lip (and the notch pulled down from it).
     notch_backdrop: Backdrop,
+    /// The notch is left out of screen captures now (see `sync_left_out`).
+    left_out: bool,
     notch_blur: bool,
     w: Spring,
     h: Spring,
@@ -1782,6 +1784,7 @@ impl App {
             refresh_hz: 60,
             layer: Layer::default(),
             notch_backdrop,
+            left_out: false,
             notch_blur: false,
             // Start small and flat so the notch grows in on launch.
             w: start_w,
@@ -3121,6 +3124,19 @@ impl App {
         self.rec_live() && !self.others_live() && self.clock_line.is_none()
     }
 
+    /// Over a fullscreen game being recorded, the notch is left out of
+    /// captures: the game's picture is taken from the screen then (see
+    /// `capture::helper::video`), and the notch isn't part of the game.
+    fn sync_left_out(&mut self) {
+        let game = self.cfg.clips.target != "everything";
+        let out = self.fullscreen && game && self.rec_live();
+        if out != self.left_out {
+            self.left_out = out;
+            crate::backdrop::leave_out(self.hwnd, out);
+            self.notch_backdrop.leave_out(out);
+        }
+    }
+
     /// How long the record key's recording has gone, as "1:05" or "1:02:03".
     fn rec_time(&self) -> Option<String> {
         let s = self.rec_since.filter(|_| self.capture.manual())?.elapsed().as_secs();
@@ -3226,6 +3242,7 @@ impl App {
 
     /// Re-derives the view and animation targets after any state change.
     fn retarget(&mut self) {
+        self.sync_left_out();
         // The Wi-Fi and Bluetooth lists close with the notch.
         if !self.expanded {
             if self.wifi_open || self.bt_open {
