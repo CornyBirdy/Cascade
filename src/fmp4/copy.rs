@@ -405,21 +405,6 @@ pub fn copy(
     Ok((base, secs))
 }
 
-/// Sound track `k`'s packets.
-#[cfg(test)]
-pub fn packets(path: &Path, k: usize) -> io::Result<Vec<Vec<u8>>> {
-    let (_, list) = tracks(path, 0.0)?.into_iter().filter(|t| &t.0.handler == b"soun").nth(k).ok_or_else(|| bad("no sound"))?;
-    let mut f = File::open(path)?;
-    list.iter()
-        .map(|s| {
-            let mut b = vec![0; s.size as usize];
-            f.seek(SeekFrom::Start(s.at))?;
-            f.read_exact(&mut b)?;
-            Ok(b)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

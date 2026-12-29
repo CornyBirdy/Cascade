@@ -1799,10 +1799,15 @@ impl Clips {
             let began = Instant::now();
             let done: Done = if let Some((s, pieces, marks)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
-                let joined = if places.values().all(|v| v == &[(0, 1.0)]) {
-                    // The Mix alone (later pieces can hold more tracks than the first).
-                    let mix_only: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
-                    crate::clips::join(&pieces, &dst, from, to, &mix_only, &[], &said)
+                // One track, the same in every piece and as loud as it is (the
+                // Mix, mostly): copied, with nothing to make again.
+                let mut each = places.values();
+                let first = each.next().and_then(|v| Some(v.first().filter(|t| v.len() == 1 && t.1 == 1.0)?.0));
+                let alone = first.filter(|&k| each.all(|v| v == &[(k, 1.0)]));
+                let joined = if let Some(alone) = alone {
+                    // (Later pieces can hold more tracks than the first.)
+                    let only: Vec<f32> = (0..64).map(|i| if i == alone { 1.0 } else { 0.0 }).collect();
+                    crate::clips::join(&pieces, &dst, from, to, &only, &[], &said)
                 } else {
                     let places = |p: &Path| places.get(p).cloned().unwrap_or_else(|| vec![(0, 1.0)]);
                     crate::clips::join_picking(&pieces, &dst, from, to, &places, &said)
