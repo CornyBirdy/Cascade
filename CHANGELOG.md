@@ -45,6 +45,12 @@ Settings > Cascade > What's new shows the latest.
 - Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
 - Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
 
+## 2026-12-28
+
+**Added**
+- **Phone alerts** (untested on Windows and with a real phone): a new package that shows your Android phone's notifications in the notch as they arrive, with the app's icon. Messages have a **Reply** box you type in right there, the notification's own buttons work (Mark as read, Mute...), and **Dismiss** takes it off the phone too. They're also in the widgets panel's Notifications list, and the package has a widget with the phone's battery and what's on it. It works with the free **KDE Connect** app over your own Wi-Fi: no account, no cloud and no Phone Link. To set it up, install **KDE Connect** from the Play Store and let it read notifications, then turn on **Phone alerts** in **Settings > Cascade > Packages > Get more packages** and press **Pair** when your phone shows up in the notch (both show the same code). Its settings can hide the message or the sender, and keep apps you name from popping up. Quiet hours hold them like any other notification.
+- **Packages can send notifications**, with an icon, buttons and a reply box (`notify`, in `docs/packages.md`).
+
 ## 2026-12-26
 
 **Added**

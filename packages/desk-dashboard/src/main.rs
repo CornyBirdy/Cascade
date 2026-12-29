@@ -437,7 +437,7 @@ impl App {
                 self.hub.state.lock().unwrap().cards.insert(id.clone(), card.clone());
                 self.hub.tell("card", &json!({"id": id, "card": card}));
             }
-            Said::Foreground(..) | Said::JobStop(_) | Said::JobOpen(_) | Said::Quit => {}
+            Said::Foreground(..) | Said::JobStop(_) | Said::JobOpen(_) | Said::Noted(..) | Said::Quit => {}
         }
     }
 

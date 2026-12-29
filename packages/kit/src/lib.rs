@@ -269,6 +269,62 @@ impl Jobs {
     }
 }
 
+/// A notification: it pops out of the notch and is listed with Windows' own
+/// in the widgets panel until it's dismissed or you take it back
+/// (`unnotify`). What's done with it comes back as `Said::Noted`.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Note {
+    /// Yours to choose. Sent again with the same id, it takes the old one's place.
+    pub id: String,
+    /// Who it's from, over the title.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// The full path of a PNG.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// It can be replied to: what the empty reply box says ("Reply to Sam").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reply: String,
+    /// Up to three buttons, by what they say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    /// Only listed, without popping up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
+    /// Pops up in Quiet hours too: only for something you're waiting for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
+}
+
+/// Shows a notification.
+pub fn notify(n: &Note) {
+    if let Ok(json) = serde_json::to_string(n) {
+        say(&format!("notify {json}"));
+    }
+}
+
+/// Takes a notification back.
+pub fn unnotify(id: &str) {
+    say(&format!("unnotify {id}"));
+}
+
+/// What was done with a notification of yours.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Did {
+    /// It was clicked (Cascade shows it again from the panel's list).
+    Open,
+    /// Dismissed: it's gone from Cascade already.
+    Dismiss,
+    /// Replied to.
+    Reply(String),
+    /// One of its buttons was clicked.
+    Action(String),
+}
+
 /// What Cascade has told the package.
 #[derive(Default, Debug)]
 pub struct Ctx {
@@ -327,6 +383,8 @@ pub enum Said {
     CardsList(String),
     /// Another package's card you `watch`: `<pkg>.<widget>` and its JSON.
     CardOf(String, String),
+    /// Something was done with a notification you sent (`notify`).
+    Noted(String, Did),
     Quit,
 }
 
@@ -394,6 +452,18 @@ pub fn parse(line: &str) -> Option<Said> {
     if let Some(rest) = line.strip_prefix("card-of ") {
         let (c, j) = rest.split_once('\t')?;
         return Some(Said::CardOf(c.trim().to_string(), j.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("noted ") {
+        let mut p = rest.splitn(3, '\t');
+        let (id, what, text) = (p.next()?, p.next()?, p.next().unwrap_or(""));
+        let did = match what.trim() {
+            "open" => Did::Open,
+            "dismiss" => Did::Dismiss,
+            "reply" if !text.trim().is_empty() => Did::Reply(text.to_string()),
+            "action" => Did::Action(text.to_string()),
+            _ => return None,
+        };
+        return Some(Said::Noted(id.to_string(), did));
     }
     None
 }
@@ -516,6 +586,7 @@ pub fn run<S: Service>(mut s: S) {
             | Ok(Said::Weather(_))
             | Ok(Said::CardsList(_))
             | Ok(Said::CardOf(..))
+            | Ok(Said::Noted(..))
             | Err(RecvTimeoutError::Timeout) => {}
         }
         if opts_dirty {
@@ -546,6 +617,20 @@ pub fn run<S: Service>(mut s: S) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications() {
+        let n = Note { id: "7".into(), title: "Sam".into(), reply: "Reply".into(), ..Default::default() };
+        assert_eq!(serde_json::to_string(&n).unwrap(), r#"{"id":"7","title":"Sam","reply":"Reply"}"#);
+        assert_eq!(parse("noted 7\topen"), Some(Said::Noted("7".into(), Did::Open)));
+        assert_eq!(parse("noted 7\treply\ton my way"), Some(Said::Noted("7".into(), Did::Reply("on my way".into()))));
+        assert_eq!(
+            parse("noted 7\taction\tMark as read"),
+            Some(Said::Noted("7".into(), Did::Action("Mark as read".into())))
+        );
+        assert_eq!(parse("noted 7\treply\t "), None);
+        assert_eq!(parse("noted 7\tsomething"), None);
+    }
 
     #[test]
     fn reads_cascades_lines() {

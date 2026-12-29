@@ -54,6 +54,7 @@ use crate::mixer::Mixer;
 use crate::mouseedge;
 use crate::msg;
 use crate::notifications::{self, NotifCmd};
+use crate::packages::notes::Did;
 use crate::pomodoro::{Pomodoro, QuickTimer};
 use crate::preview::{self, Preview};
 use crate::quickmenu::{self, QuickMenu};
@@ -400,6 +401,8 @@ const QUICK2_H: f32 = QUICK_BTN_H + 8.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// What packages said that the app hasn't heard yet (see `package_said`).
+    static SAID: RefCell<Vec<(String, crate::packages::host::Said)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on the app unless it is already borrowed further up the stack
@@ -409,6 +412,30 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         Ok(mut app) => app.as_mut().map(f),
         Err(_) => None,
     })
+}
+
+/// Hands the app what a package said, in order. While the app is busy (a
+/// menu or a question of its own is up) it's kept and tried again shortly:
+/// a message from the phone mustn't be lost to an open menu. None: try again.
+fn package_said(said: Option<(String, crate::packages::host::Said)>) {
+    let again = said.is_none();
+    let waiting = SAID.with(|q| {
+        let mut q = q.borrow_mut();
+        q.extend(said);
+        q.len()
+    });
+    let heard = with_app(|a| {
+        for (id, said) in SAID.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+            a.on_package_said(id, said);
+        }
+    });
+    // (One retry at a time, started by the first that had to wait.)
+    if heard.is_none() && (again || waiting == 1) {
+        crate::named("package retry", || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            msg::post(msg::PACKAGE_SAID, 0, 0);
+        });
+    }
 }
 
 struct App {
@@ -1214,9 +1241,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::PACKAGE_SAID => {
-            let b = Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said));
-            let (id, said) = *b;
-            with_app(move |a| a.on_package_said(id, said));
+            let said = (lp.0 != 0).then(|| *Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said)));
+            package_said(said);
             return LRESULT(0);
         }
         msg::NOTE => {
@@ -2680,7 +2706,7 @@ impl App {
         let k = self.dock.k();
         let (anchor, from) = self.pop_anchor(work);
         if let Some(b) = &mut self.banner {
-            b.show(n, anchor, k, from / k.max(0.1));
+            b.show(n, anchor, k, from / k.max(0.1), &self.gfx);
         }
     }
 
@@ -2711,6 +2737,7 @@ impl App {
 
     fn handle_banner(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let b = self.banner.as_mut()?;
+        let mut action = None;
         match m {
             WM_TIMER if wp.0 == crate::banner::TIMER_HIDE => b.on_timer(),
             WM_MOUSEMOVE => {
@@ -2720,18 +2747,92 @@ impl App {
             WM_MOUSELEAVE => b.on_leave(),
             WM_LBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
-                if let Some(crate::banner::Action::Open(n)) = b.on_click(x, y) {
-                    // As clicking Windows' own: the app opens and the notification goes.
-                    if !n.aumid.is_empty() {
-                        shell::open(&format!("shell:AppsFolder\\{}", n.aumid));
-                    }
-                    self.notifs.items.retain(|i| i.id != n.id);
-                    let _ = self.notif_tx.send(NotifCmd::Remove(n.id));
-                }
+                action = b.on_click(x, y, &self.gfx);
+            }
+            // The reply box on a package's notification has the keys.
+            WM_CHAR if b.replying() => b.on_char(wp.0 as u16),
+            WM_KEYDOWN if b.replying() => action = b.on_key(wp.0 as u16, &self.gfx),
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 && b.replying() => {
+                b.on_keys_lost();
+                return None;
             }
             _ => return None,
         }
+        match action {
+            Some(crate::banner::Action::Open(n)) => {
+                // As clicking Windows' own: the app opens and the notification goes.
+                if !n.aumid.is_empty() {
+                    shell::open(&format!("shell:AppsFolder\\{}", n.aumid));
+                }
+                self.notifs.items.retain(|i| i.id != n.id);
+                let _ = self.notif_tx.send(NotifCmd::Remove(n.id));
+            }
+            Some(crate::banner::Action::Did(n, did)) => {
+                if did == Did::Dismiss {
+                    notifications::remove_own(n.id);
+                    self.relist_notifs();
+                }
+                self.tell_note(&n, did);
+            }
+            None => {}
+        }
         Some(LRESULT(0))
+    }
+
+    // ---------------------------------------- packages' notifications --
+
+    /// A package sent a notification (see `packages::notes`): it's listed,
+    /// and pops up unless it's silent or it's Quiet hours.
+    fn on_note(&mut self, pkg: &str, note: crate::packages::notes::Note) {
+        let (silent, urgent) = (note.silent, note.urgent);
+        let n = notifications::add_note(pkg, note);
+        self.relist_notifs();
+        if silent {
+            return;
+        }
+        if self.quiet() && !urgent {
+            self.held_toasts.retain(|h| h.id != n.id);
+            self.held_toasts.push(n);
+            self.held_toasts.truncate(50);
+            self.arm_quiet();
+        } else {
+            self.show_banner(n);
+        }
+    }
+
+    /// Tells the package what was done with its notification.
+    fn tell_note(&mut self, n: &notifications::Notif, did: Did) {
+        if let Some(from) = &n.from {
+            self.hosts.tell(&from.pkg, &did.line(&from.note.id));
+        }
+    }
+
+    /// Notifications that are gone from the list leave the notch too.
+    fn notes_gone(&mut self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.held_toasts.retain(|n| !ids.contains(&n.id));
+        if let Some(b) = &mut self.banner {
+            for id in ids {
+                b.gone(*id, &self.gfx);
+            }
+        }
+        self.relist_notifs();
+    }
+
+    /// The notifications of packages that have stopped go with them.
+    fn drop_stopped_notes(&mut self) {
+        let hosts = &self.hosts;
+        let ids = notifications::drop_notes(|p| !hosts.running(p));
+        self.notes_gone(&ids);
+    }
+
+    /// Cascade's and packages' notifications changed: the panel's list shows them as they are.
+    fn relist_notifs(&mut self) {
+        self.notifs.items.retain(|n| !notifications::is_own(n.id));
+        notifications::merge_own(&mut self.notifs);
+        self.widgets.dirty = true;
     }
 
     /// Shell mode: the desktop was clicked and has the focus now. Nothing
@@ -4029,6 +4130,7 @@ impl App {
         if let_go {
             self.hosts.let_go();
             self.sweep_package_jobs();
+            self.drop_stopped_notes();
             if crate::packages::role_package("clips").is_some() {
                 self.capture.stop();
             }
@@ -4045,6 +4147,7 @@ impl App {
         self.hosts.set_panel(self.widgets.open, widgets::Widgets::package_cards_in(&self.cfg.widgets_panel));
         self.hosts.sync();
         self.sweep_package_jobs();
+        self.drop_stopped_notes();
     }
 
     /// Linked packages (Developer mode) to start again from their newest
@@ -4062,6 +4165,8 @@ impl App {
             let before = self.tasks.list().len();
             self.tasks.package_done(&id, None);
             self.tasks_changed(before);
+            let old = notifications::drop_notes(|p| p == id);
+            self.notes_gone(&old);
             let text = if self.hosts.restart(&id) {
                 format!("{name} reloaded")
             } else {
@@ -4080,11 +4185,25 @@ impl App {
             Said::Ended(n) => {
                 self.hosts.ended(&id, n);
                 self.sweep_package_jobs();
+                self.drop_stopped_notes();
                 return;
             }
             Said::Job(n, news) => {
                 if self.hosts.is_run(&id, n) {
                     self.on_package_job(&id, news);
+                }
+                return;
+            }
+            Said::Notify(note) => {
+                // (Not from one that's just been stopped.)
+                if self.hosts.running(&id) {
+                    self.on_note(&id, *note);
+                }
+                return;
+            }
+            Said::Unnotify(key) => {
+                if let Some(n) = notifications::remove_note(&id, &key) {
+                    self.notes_gone(&[n]);
                 }
                 return;
             }
@@ -7176,12 +7295,23 @@ impl App {
             }
             widgets::Action::ClearNotifications => {
                 self.notifs.items.clear();
-                notifications::clear_own();
+                let own = notifications::clear_own();
+                for n in &own {
+                    self.tell_note(n, Did::Dismiss);
+                }
+                self.notes_gone(&own.iter().map(|n| n.id).collect::<Vec<_>>());
                 let _ = self.notif_tx.send(NotifCmd::Clear);
             }
             widgets::Action::OpenNotification(id) => {
                 // Like clicking it in Windows' own list: open the app
-                // and the notification goes away.
+                // and the notification goes away. A package's comes back
+                // out of the notch, with its buttons, and stays.
+                if let Some(n) = self.notifs.items.iter().find(|n| n.id == id && n.from.is_some()).cloned() {
+                    self.widgets.hide();
+                    self.tell_note(&n, Did::Open);
+                    self.show_banner(n);
+                    return;
+                }
                 let aumid = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.aumid.clone());
                 let file = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.file.clone());
                 self.widgets.hide();
@@ -7213,6 +7343,13 @@ impl App {
                 }
             }
             widgets::Action::RemoveNotification(id) => {
+                if let Some(n) = self.notifs.items.iter().find(|n| n.id == id && n.from.is_some()).cloned() {
+                    self.tell_note(&n, Did::Dismiss);
+                    notifications::remove_own(id);
+                    self.notes_gone(&[id]);
+                    self.widgets.hovered_clear();
+                    return;
+                }
                 // Gone right away; the next read confirms it.
                 self.notifs.items.retain(|n| n.id != id);
                 self.widgets.hovered_clear();

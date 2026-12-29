@@ -24,6 +24,8 @@ Commands (what Cascade would do):
   click <widget> <action>    a row with that action was clicked
   stop [<job>]               the × on its job in the notch
   job [<job>]                its job's row was clicked
+  noted <id> <what> [<text>] something was done with a notification: open,
+                             dismiss, reply <text> or action <button>
   option <key> <value>       sets an option (kept in .cascade-dev.json)
   fg <exe path>              a window of that program came to the front
   say <line>                 sends a line as it is
@@ -290,6 +292,16 @@ impl Host {
                     _ => println!("A click on job {id} isn't for the package (\"open\": true)."),
                 }
             }
+            "noted" => {
+                let mut parts = rest.splitn(3, ' ');
+                match (parts.next().filter(|i| !i.is_empty()), parts.next(), parts.next()) {
+                    (Some(id), Some(what @ ("open" | "dismiss")), None) => self.say(&format!("noted {id}\t{what}")),
+                    (Some(id), Some(what @ ("reply" | "action")), Some(text)) => {
+                        self.say(&format!("noted {id}\t{what}\t{text}"))
+                    }
+                    _ => println!("noted <id> open | dismiss | reply <text> | action <button>"),
+                }
+            }
             "option" => {
                 let (k, v) = rest.split_once(' ').unwrap_or((rest, ""));
                 if !self.p.m.options.iter().any(|o| o.key == k) {
@@ -398,6 +410,18 @@ impl Host {
                 }
                 Err(e) => self.warn_once(format!("card {w}: its JSON doesn't read ({e}), so Cascade drops it")),
             }
+        } else if let Some(json) = line.strip_prefix("notify ") {
+            match serde_json::from_str::<Value>(json) {
+                Ok(note) => {
+                    for problem in note_problems(&note) {
+                        self.warn_once(problem);
+                    }
+                    println!("{}", note_text(&note));
+                }
+                Err(e) => self.warn_once(format!("a notify line's JSON doesn't read ({e}), so Cascade drops it")),
+            }
+        } else if let Some(id) = line.strip_prefix("unnotify ") {
+            println!("\x1b[36m[notification {id} taken back]\x1b[0m");
         } else if let Some(event) = ask_needs(line) {
             // A line asking for something of Cascade's (see docs/packages.md, "Sharing").
             println!("\x1b[35m[asks Cascade] {line}\x1b[0m");
@@ -632,6 +656,58 @@ fn ask_needs(line: &str) -> Option<&'static str> {
     })
 }
 
+/// A notification, as text.
+fn note_text(note: &Value) -> String {
+    let s = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or("");
+    let silent = if note.get("silent").and_then(Value::as_bool) == Some(true) { ", listed only" } else { "" };
+    let mut out = format!("\x1b[36m[notification {}{silent}] {}: {}", s("id"), s("app"), s("title"));
+    for line in s("text").lines() {
+        out.push_str(&format!("\n    {line}"));
+    }
+    let mut buttons = Vec::new();
+    if !s("reply").is_empty() {
+        buttons.push("Reply");
+    }
+    buttons.extend(note.get("actions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    buttons.push("Dismiss");
+    out.push_str(&format!("\n    [{}]\x1b[0m", buttons.join("] [")));
+    out
+}
+
+/// What's wrong with a notification, as Cascade would see it.
+fn note_problems(note: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(map) = note.as_object() else { return vec!["a notification is a JSON object".into()] };
+    for (k, v) in map {
+        let ok = match k.as_str() {
+            "id" | "app" | "title" | "text" | "icon" | "reply" => v.is_string(),
+            "actions" => v.as_array().is_some_and(|l| l.iter().all(Value::is_string)),
+            "silent" | "urgent" => v.is_boolean(),
+            _ => {
+                out.push(format!("a notification has no \"{k}\": Cascade ignores it"));
+                continue;
+            }
+        };
+        if !ok {
+            out.push(format!("a notification's \"{k}\" is the wrong kind of value, so Cascade drops it"));
+        }
+    }
+    let s = |k: &str| note.get(k).and_then(Value::as_str).unwrap_or("");
+    if s("id").is_empty() || s("id").chars().any(char::is_control) {
+        out.push("a notification needs an \"id\" (without tabs or new lines), or Cascade drops it".into());
+    }
+    if s("title").trim().is_empty() && s("text").trim().is_empty() {
+        out.push("a notification needs a \"title\" or \"text\", or Cascade drops it".into());
+    }
+    if note.get("actions").and_then(Value::as_array).is_some_and(|l| l.len() > 3) {
+        out.push("a notification shows three \"actions\" at most".into());
+    }
+    if !s("icon").is_empty() && (!Path::new(s("icon")).is_absolute() || !Path::new(s("icon")).is_file()) {
+        out.push(format!("a notification's icon is a PNG's full path; {} isn't there", s("icon")));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -670,6 +746,22 @@ mod tests {
             serde_json::from_str(r#"{"titel":"T","progress":42,"stop":"yes","url":"http://x.y"}"#).unwrap();
         let all = job_problems("a", &bad).join("\n");
         for bit in ["\"titel\"", "needs a title", "0.42, not 42", "\"stop\"", "https://"] {
+            assert!(all.contains(bit), "missing {bit} in {all}");
+        }
+    }
+
+    #[test]
+    fn finds_notification_problems() {
+        let good: Value =
+            serde_json::from_str(r#"{"id":"1","app":"Mail","title":"Hi","reply":"Reply","actions":["Archive"]}"#)
+                .unwrap();
+        assert!(note_problems(&good).is_empty());
+        assert!(note_text(&good).contains("[Reply] [Archive] [Dismiss]"));
+        let bad: Value =
+            serde_json::from_str(r#"{"body":"x","actions":["a","b","c","d"],"silent":"yes","icon":"icon.png"}"#)
+                .unwrap();
+        let all = note_problems(&bad).join("\n");
+        for bit in ["\"body\"", "an \"id\"", "a \"title\"", "three", "\"silent\"", "icon.png"] {
             assert!(all.contains(bit), "missing {bit} in {all}");
         }
     }

@@ -1,0 +1,20 @@
+[package]
+name = "phone-alerts"
+version = "1.0.0"
+description = "Your phone's notifications in Cascade's notch, from the KDE Connect app over your own network"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit.workspace = true
+serde_json.workspace = true
+# KDE Connect's links are TLS with a self-signed certificate at each end,
+# pinned when the phone is paired. No certificate authorities, no logging.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+ring = "0.17"
+socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_Dns", "Win32_System_DataExchange"] }

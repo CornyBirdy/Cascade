@@ -90,6 +90,8 @@ are ignored.
 | Cascade to you | `refresh [<widget>]` | Read again now (the refresh button, or new options) |
 | Cascade to you | `click <widget>\t<action>` | A row with an `action` was clicked |
 | Cascade to you | `job-stop <id>` / `job-open <id>` | The × on one of your jobs was pressed, or its row was clicked |
+| You to Cascade | `notify <json>`, `unnotify <id>` | A notification of yours, and taking it back (see "Notifications") |
+| Cascade to you | `noted <id>\t<what>` | What was done with one of them |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
 
 When you're off, you're not running: no process, thread, timer or hotkey.
@@ -174,6 +176,35 @@ cards-list: [{ "id": "discord.voice", "name": "Discord call", "icon": "E8BD", "d
 reads all of these (`Said::Power`, `Said::Media`, `Said::Art`, …) and has
 `kit::showing`, `kit::watch`, `kit::press`, `kit::media` and
 `kit::power_done`.
+
+### Notifications
+
+`notify <json>` puts a notification in the notch and in the widgets panel's
+Notifications list, where it stays until it's dismissed or you take it back
+with `unnotify <id>`:
+
+```json
+{ "id": "42", "app": "WhatsApp", "title": "Sam", "text": "On my way",
+  "icon": "C:\\Users\\you\\AppData\\Roaming\\Cascade\\hello\\whatsapp.png",
+  "reply": "Reply to Sam", "actions": ["Mark as read"], "silent": false, "urgent": false }
+```
+
+Only `id` and a `title` or `text` are needed. Sent again with the same `id`,
+it takes the old one's place. `icon` is the full path of a PNG on the PC.
+`reply` gives it a Reply button and is what the empty box says; `actions` are
+up to three more buttons; Dismiss is always there. `silent` lists it without
+popping up. In Quiet hours it waits, as Windows' do, unless it's `urgent`
+(which also keeps it up for 20 seconds): keep that for something the person
+is waiting for this moment, like a pairing code.
+
+What's done with it comes back as `noted <id>\t<what>`: `open` (it was
+clicked), `dismiss` (it's gone from Cascade already), `reply\t<text>` or
+`action\t<the button's text>`. After a reply or a button it stays in the list
+until you send `unnotify`. When your package stops, its notifications go.
+
+For something that just happened and needs no answer, use `popup` instead. In
+cascade-kit: `kit::notify(&Note { .. })`, `kit::unnotify(id)` and
+`Said::Noted(id, Did)` from `kit::listen()`.
 
 ### A minimal host package
 
@@ -298,6 +329,20 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
 | Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
+| Phone alerts | The phone (battery, its notifications) | Nothing (the free KDE Connect app on an Android phone, on the same network) |
+
+Phone alerts speaks KDE Connect's own protocol (version 8), written from the
+protocol and with none of KDE Connect's code, so the phone needs only the KDE
+Connect app and the PC only the package. It finds the phone with Windows' own
+mDNS search (`_kdeconnect._udp`) and always makes the connection itself, so
+Windows' firewall has nothing to ask. Everything after the first hello is
+encrypted (TLS), and once paired the phone's certificate is pinned: another
+device can't pass itself off as it. The PC's certificate and the paired phones
+are kept with `kit::seal`, the apps' icons in
+`%APPDATA%\Cascade\phone-alerts\icons`. It uses only the notification and
+battery parts of KDE Connect and says so when connecting, so the phone doesn't
+offer it anything else. Android hides sign-in codes from apps like KDE Connect
+since version 15, so those may come without the code.
 
 Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
 and passes it to the phone with `adb reverse` (over USB or Wi-Fi); the

@@ -8,6 +8,8 @@
 //! - `card <widget>\t<json>`: what one of its widgets panel cards shows (see `cards`).
 //! - `job <id>\t<json>` / `job-end <id>`: a long job it's doing, as a row in
 //!   the open notch, and that it's over (see `jobs`).
+//! - `notify <json>` and `unnotify <id>`: a notification, with buttons and a
+//!   reply box if it asks for them, and taking it back (see `notes`).
 //!
 //! To the package (its stdin):
 //! - `option <key>\t<value>`: each of its options (see `options`), first
@@ -21,6 +23,7 @@
 //! - `click <widget>\t<action>`: a row with an `action` was clicked.
 //! - `job-stop <id>` / `job-open <id>`: its job's × was pressed, or its row
 //!   clicked.
+//! - `noted <id>\t<what>`: what was done with one of its notifications.
 //! - `foreground <pid>\t<exe path>`: a window came to the front (only if
 //!   its `host.events` has "foreground").
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
@@ -60,6 +63,9 @@ pub enum Said {
     /// A long job of its own, as it is now or over (see `jobs`), and the run
     /// it's from.
     Job(u32, super::jobs::News),
+    /// A notification of its own, and one it takes back (see `notes`).
+    Notify(Box<super::notes::Note>),
+    Unnotify(String),
     /// It asked for something of Cascade's (see `share`), allowed by its `host.events`.
     Ask(Ask),
     /// Its process ended (the run's number, see `Run::n`).
@@ -83,6 +89,12 @@ pub enum Then {
 /// One line of a host package's output.
 pub fn parse(line: &str) -> Option<Said> {
     let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(json) = line.strip_prefix("notify ") {
+        return super::notes::Note::parse(json).map(|n| Said::Notify(Box::new(n)));
+    }
+    if let Some(id) = line.strip_prefix("unnotify ") {
+        return Some(Said::Unnotify(id.to_string()));
+    }
     let rest = line.strip_prefix("popup ")?;
     let (kind, rest) = rest.split_once(['\t', ' ']).unwrap_or((rest, ""));
     let mut parts = rest.split('\t');
@@ -627,6 +639,8 @@ mod tests {
             Some(Said::Popup { kind: "info".into(), text: "Still shown".into(), file: None })
         );
         assert_eq!(parse("popup info\t"), None);
+        assert!(matches!(parse(r#"notify {"id":"a b","title":"Hi"}"#), Some(Said::Notify(n)) if n.id == "a b"));
+        assert_eq!(parse("unnotify a b"), Some(Said::Unnotify("a b".into())));
         assert_eq!(parse("hello"), None);
     }
 }

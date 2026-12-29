@@ -133,6 +133,7 @@ Then type what Cascade would do:
 | `widgets a,b` | These widgets are on the panel |
 | `refresh [widget]` | The refresh button |
 | `click <widget> <action>` | A row with that action was clicked |
+| `noted <id> <what> [<text>]` | Something was done with a notification: `open`, `dismiss`, `reply <text>` or `action <button>` |
 | `option <key> <value>` | An option changed (kept in `.cascade-dev.json`, which git leaves out) |
 | `fg <exe path>` | A window of that program came to the front |
 | `say <line>` | Sends a line as it is |
@@ -195,6 +196,7 @@ kit = { package = "cascade-kit", git = "https://github.com/CornyBirdy/Cascade", 
 | `kit::Card`, `kit::Row` | A card and its rows; `Card::problem(text, setup)`, `Card::from_error(&e, "Service")` |
 | `kit::send`, `kit::popup`, `kit::log`, `kit::say` | Send a card, a notch pop-up, a log line, any line |
 | `kit::job`, `kit::job_end`, `kit::Jobs` | A long job as a row in the open notch, with a stop if it has one (`Service::job_stop`, `job_open`) |
+| `kit::notify`, `kit::unnotify`, `kit::Note` | A notification in the notch and the Notifications list, with buttons and a reply box; what's done with it is `Said::Noted` |
 | `kit::listen()` | Cascade's lines as `Said` values, for packages that don't use `run` |
 | `kit::http` | `get_json`, `post_json`, `request` over Windows' own WinHTTP (HTTPS only) |
 | `kit::seal` | Small secrets encrypted to the Windows account, deleted with the package |
