@@ -205,10 +205,9 @@ unsafe fn probe(path: &Path) -> windows::core::Result<Probe> {
                 p.fps = (n as f64 / d as f64).round().clamp(1.0, 240.0) as u32;
             }
             p.h264 = t.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|g| g == MFVideoFormat_H264);
-        } else if major == MFMediaType_Audio {
-            p.sound_streams.push(i);
         }
     }
+    p.sound_streams = crate::clips::layout(&reader).1;
     if p.w == 0 {
         return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "no picture in it"));
     }
@@ -349,7 +348,7 @@ unsafe fn reader(path: &Path, plan: &Plan, sound: Option<u32>) -> windows::core:
 
 /// The AAC stream's types (what's written, what's handed over) for 16-bit
 /// samples at `rate`, `channels` (1 or 2).
-unsafe fn aac_types(rate: u32, channels: u32, bps: u32) -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
+pub(crate) unsafe fn aac_types(rate: u32, channels: u32, bps: u32) -> windows::core::Result<(IMFMediaType, IMFMediaType)> {
     let out = MFCreateMediaType()?;
     out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;

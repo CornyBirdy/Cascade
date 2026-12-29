@@ -528,10 +528,11 @@ fn is_sound(v: windows::core::Result<PROPVARIANT>) -> Option<bool> {
 }
 
 /// Which streams are sound (picture first, then sound, when not told) and
-/// which of them to hear: track `listen`, or the first.
+/// which of them to hear: track `listen`, or the first. In the file's own
+/// order, which isn't always how Windows lists them (see `sound_order`).
 fn pick(n: u32, sound: impl Fn(u32) -> Option<bool>, listen: usize) -> (Vec<u32>, bool, usize) {
     let told: Vec<Option<bool>> = (0..n).map(&sound).collect();
-    let mut audio: Vec<u32> = (0..n).filter(|&i| told[i as usize] == Some(true)).collect();
+    let mut audio = crate::clips::sound_order(&told);
     let known = told.iter().any(|t| t.is_some());
     if !known && n > 1 {
         audio = (1..n).collect();
@@ -581,7 +582,50 @@ unsafe fn old_sound(item: &IMFPMediaItem, listen: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::pick;
+    use super::*;
+
+    /// The Media Engine hears the track asked for, whichever way it lists them.
+    #[test]
+    fn the_engine_hears_the_track_asked_for() {
+        unsafe {
+            let file = crate::clips::tests::tracks_file("engine", 4);
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let (me, _gpu) = engine(HWND::default(), window, 0, &file).unwrap();
+            let started = std::time::Instant::now();
+            while me.GetReadyState() < 1 && started.elapsed().as_secs() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let n = me.GetNumberOfStreams().unwrap_or(0);
+            let (audio, known, _) = pick(n, |i| is_sound(me.GetStreamAttribute(i, &MF_MT_MAJOR_TYPE)), 0);
+            let number = |i: u32, key| {
+                me.GetStreamAttribute(i, key).ok().and_then(|v| u32::try_from(&v).ok()).unwrap_or(0)
+            };
+            let forms: Vec<(u32, u32)> = audio
+                .iter()
+                .map(|&i| (number(i, &MF_MT_AUDIO_SAMPLES_PER_SECOND), number(i, &MF_MT_AUDIO_NUM_CHANNELS)))
+                .collect();
+            let state = me.GetReadyState();
+            let _ = me.Shutdown();
+            let _ = DestroyWindow(window);
+            let _ = std::fs::remove_file(&file);
+            let want: Vec<(u32, u32)> = (0..4).map(crate::clips::tests::track_form).collect();
+            assert_eq!(forms, want, "state {state}, {n} streams, sound at {audio:?} (known: {known})");
+        }
+    }
 
     #[test]
     fn picks_the_track_asked_for() {
@@ -589,6 +633,8 @@ mod tests {
         let told = |i: u32| Some(i > 0);
         assert_eq!(pick(4, told, 0), (vec![1, 2, 3], true, 0));
         assert_eq!(pick(4, told, 2), (vec![1, 2, 3], true, 2));
+        // The same, listed last first.
+        assert_eq!(pick(4, |i| Some(i < 3), 0), (vec![2, 1, 0], true, 0));
         // A track that isn't there: the first (the Mix).
         assert_eq!(pick(4, told, 7), (vec![1, 2, 3], true, 0));
         // Not told: the picture first, then the sound.

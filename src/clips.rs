@@ -518,65 +518,66 @@ fn join_with(
         let attrs = attrs.ok_or_else(|| fail("no attributes"))?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let sink = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs)?;
-        // Each stream of the first piece: where it goes in the copy (None: left
-        // out) and whether it's the picture. Kept ones go as they are in the
-        // file (no decoding, no encoding).
-        let mut map: Vec<(Option<u32>, bool)> = Vec::new();
-        // The Mix made again: its stream in the copy, and the streams it's made from.
+        // The first piece's picture and sound tracks (by their place): where
+        // each goes in the copy (None: left out). Kept ones go as they are in
+        // the file (no decoding, no encoding), the picture first.
+        let mut picture_out: Option<u32> = None;
+        let mut sound_out: Vec<Option<u32>> = Vec::new();
+        // The Mix made again: its stream in the copy, and the tracks it's made from.
         let mut mix_out: Option<u32> = None;
-        let mut mix_from: Vec<(u32, f32)> = Vec::new();
+        let mut mix_from: Vec<(usize, f32)> = Vec::new();
         {
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(first.0.as_os_str()), None)?;
-            let mut sound = 0usize;
-            for i in 0u32.. {
-                let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
-                let video = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Video);
-                let audio = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Audio);
-                let kept = !audio || (places.is_none() && gain(keep, sound) > 0.0);
-                if audio && remixing && sound == 0 {
+            let as_it_is = |i: u32| -> Result<u32> {
+                let t = reader.GetNativeMediaType(i, 0)?;
+                let o = sink.AddStream(&t)?;
+                sink.SetInputMediaType(o, &t, None)?;
+                Ok(o)
+            };
+            let (picture, sounds) = layout(&reader);
+            if let Some(i) = picture {
+                picture_out = Some(as_it_is(i)?);
+            }
+            for (k, &i) in sounds.iter().enumerate() {
+                if remixing && k == 0 {
                     let (out, input) = crate::capture::helper::clip::audio_types()?;
                     let o = sink.AddStream(&out)?;
                     sink.SetInputMediaType(o, &input, None)?;
                     mix_out = Some(o);
-                    map.push((None, false));
-                } else if kept {
-                    let o = sink.AddStream(&t)?;
-                    sink.SetInputMediaType(o, &t, None)?;
-                    map.push((Some(o), video));
-                    if audio && remixing {
-                        mix_from.push((i, gain(keep, sound)));
+                    sound_out.push(None);
+                } else if places.is_none() && gain(keep, k) > 0.0 {
+                    sound_out.push(Some(as_it_is(i)?));
+                    if remixing {
+                        mix_from.push((k, gain(keep, k)));
                     }
                 } else {
-                    map.push((None, video));
-                }
-                if audio {
-                    sound += 1;
+                    sound_out.push(None);
                 }
             }
         }
-        if map.iter().all(|m| m.0.is_none()) && mix_out.is_none() {
+        if picture_out.is_none() && sound_out.iter().all(|o| o.is_none()) && mix_out.is_none() {
             return Err(fail("no streams"));
         }
-        let has_video = map.iter().any(|m| m.0.is_some() && m.1);
+        let has_video = picture_out.is_some();
         sink.BeginWriting()?;
         let mut base: Option<i64> = None;
         let mut last = 0i64;
         for (n, (path, at)) in used.iter().enumerate() {
             let off = (at * 1e7) as i64;
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
-            // Only the streams copied (a later piece can hold more than the first).
+            // Only the streams copied: (its stream here, in the copy, the
+            // picture). Found in each piece: one can hold more tracks than
+            // the first, which moves the rest along.
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            let mut done = vec![true; map.len()];
-            for (i, (out, _)) in map.iter().enumerate() {
-                let stream = i as u32;
-                let Ok(t) = reader.GetNativeMediaType(stream, 0) else { break };
-                let on = out.is_some();
-                reader.SetStreamSelection(stream, on)?;
-                if on {
-                    reader.SetCurrentMediaType(stream, None, &t)?;
-                    done[i] = false;
-                }
+            let (picture, sounds) = layout(&reader);
+            let mut routes: Vec<(u32, u32, bool)> = Vec::new();
+            routes.extend(picture.zip(picture_out).map(|(i, o)| (i, o, true)));
+            routes.extend(sounds.iter().zip(&sound_out).filter_map(|(&i, o)| Some((i, (*o)?, false))));
+            for &(i, _, _) in &routes {
+                reader.SetStreamSelection(i, true)?;
+                reader.SetCurrentMediaType(i, None, &reader.GetNativeMediaType(i, 0)?)?;
             }
+            let mut done = vec![false; routes.len()];
             // The first piece from the keyframe at or before the start; the rest from their beginning.
             if n == 0 && start > off {
                 reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start - off))?;
@@ -592,9 +593,8 @@ fn join_with(
                     Some(&mut ts),
                     Some(&mut sample),
                 )?;
-                let i = idx as usize;
-                let Some(&(out, video)) = map.get(i) else { break };
-                let Some(out) = out else { continue };
+                let Some(i) = routes.iter().position(|r| r.0 == idx) else { break };
+                let (_, out, video) = routes[i];
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     done[i] = true;
                     continue;
@@ -623,7 +623,7 @@ fn join_with(
         if let Some(out) = mix_out {
             let pcm = match places {
                 Some(places) => mix_down(&used, &|p| picked_streams(p, &places(p)), b, last)?,
-                None => mix_down(&used, &|_| mix_from.clone(), b, last)?,
+                None => mix_down(&used, &|p| picked_streams(p, &mix_from), b, last)?,
             };
             write_pcm(&sink, out, &pcm)?;
         }
@@ -639,17 +639,41 @@ pub(crate) fn picked_streams(path: &Path, places: &[(usize, f32)]) -> Vec<(u32, 
     places.iter().filter_map(|&(k, g)| Some((*all.get(k)?, g))).collect()
 }
 
-/// Each sound track's stream number in `path` (empty if it can't be read).
+/// Each sound track's stream number in `path`, in the file's own order (empty if it can't be read).
 pub fn sound_streams(path: &Path) -> Vec<u32> {
-    let mut out = Vec::new();
     unsafe {
-        let Ok(reader) = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) else { return out };
-        for i in 0u32.. {
-            let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
-            if t.GetMajorType().is_ok_and(|m| m == MFMediaType_Audio) {
-                out.push(i);
-            }
-        }
+        MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).map(|r| layout(&r).1).unwrap_or_default()
+    }
+}
+
+/// A reader's streams: the picture's, and the sound tracks' in the file's own order.
+pub(crate) unsafe fn layout(reader: &IMFSourceReader) -> (Option<u32>, Vec<u32>) {
+    let mut sound = Vec::new();
+    for i in 0u32.. {
+        let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
+        let major = t.GetMajorType().unwrap_or_default();
+        sound.push(match major {
+            m if m == MFMediaType_Audio => Some(true),
+            m if m == MFMediaType_Video => Some(false),
+            _ => None,
+        });
+    }
+    let picture = sound.iter().position(|s| *s == Some(false)).map(|i| i as u32);
+    (picture, sound_order(&sound))
+}
+
+/// The sound streams in the order the file has its tracks, from what each
+/// stream Windows lists is (sound, the picture, or not known).
+///
+/// Windows lists an MP4's tracks last first, so the Mix comes after the apps
+/// and each name would land on another app's sound. The picture gives it
+/// away: every file here has it before its sound, so listed after the sound
+/// the list is backwards.
+pub(crate) fn sound_order(sound: &[Option<bool>]) -> Vec<u32> {
+    let mut out: Vec<u32> = (0..sound.len()).filter(|&i| sound[i] == Some(true)).map(|i| i as u32).collect();
+    let picture = sound.iter().position(|s| *s == Some(false));
+    if picture.zip(out.last()).is_some_and(|(p, &last)| p as u32 > last) {
+        out.reverse();
     }
     out
 }
@@ -1035,54 +1059,61 @@ pub fn trim_in_place(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What track `k` of `tracks_file`'s is made in: each its own, to tell them apart.
+    pub(crate) fn track_form(k: usize) -> (u32, u32) {
+        [(48_000, 2), (44_100, 2), (48_000, 1), (44_100, 1)][k % 4]
+    }
 
     /// A file as the recorder writes one (the picture, then the sound
     /// tracks): track `k` of `tracks` sounds only in second `2k`.
-    unsafe fn tracks_file(file: &Path, tracks: usize, picture: bool) -> Result<()> {
+    pub(crate) unsafe fn tracks_file(name: &str, tracks: usize) -> PathBuf {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        let file = std::env::temp_dir().join(format!("cascade-{name}-{}.mp4", std::process::id()));
+        write_tracks(&file, tracks).unwrap();
+        file
+    }
+
+    unsafe fn write_tracks(file: &Path, tracks: usize) -> Result<()> {
         let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
         let (w, h) = (320u32, 240u32);
-        let mut video = None;
-        if picture {
-            let kind = |sub: &GUID| -> Result<IMFMediaType> {
-                let t = MFCreateMediaType()?;
-                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                t.SetGUID(&MF_MT_SUBTYPE, sub)?;
-                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
-                t.SetUINT64(&MF_MT_FRAME_RATE, (10u64 << 32) | 1)?;
-                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-                Ok(t)
-            };
-            let out = kind(&MFVideoFormat_H264)?;
-            out.SetUINT32(&MF_MT_AVG_BITRATE, 400_000)?;
-            let v = sink.AddStream(&out)?;
-            sink.SetInputMediaType(v, &kind(&MFVideoFormat_NV12)?, None)?;
-            video = Some(v);
-        }
+        let kind = |sub: &GUID| -> Result<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, (10u64 << 32) | 1)?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+            Ok(t)
+        };
+        let out = kind(&MFVideoFormat_H264)?;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, 400_000)?;
+        let video = sink.AddStream(&out)?;
+        sink.SetInputMediaType(video, &kind(&MFVideoFormat_NV12)?, None)?;
         let mut outs = Vec::new();
-        for _ in 0..tracks {
-            let (out, input) = crate::capture::helper::clip::audio_types()?;
+        for k in 0..tracks {
+            let (rate, ch) = track_form(k);
+            let (out, input) = crate::clipexport::aac_types(rate, ch, 96_000)?;
             let o = sink.AddStream(&out)?;
             sink.SetInputMediaType(o, &input, None)?;
             outs.push(o);
         }
         sink.BeginWriting()?;
-        let rate = crate::capture::helper::RATE as usize;
         // A second of each at a time, as the recorder writes them.
         for sec in 0..tracks * 2 {
             let at = sec as i64 * 10_000_000;
-            if let Some(v) = video {
-                for n in 0..10 {
-                    let frame = vec![0x60u8; (w * h * 3 / 2) as usize];
-                    sink.WriteSample(v, &crate::recorder::sample(&frame, at + n * 1_000_000, 1_000_000)?)?;
-                }
+            for n in 0..10 {
+                let frame = vec![0x60u8; (w * h * 3 / 2) as usize];
+                sink.WriteSample(video, &crate::recorder::sample(&frame, at + n * 1_000_000, 1_000_000)?)?;
             }
             for (k, o) in outs.iter().enumerate() {
-                let pcm = (0..rate * 2).map(|i| {
-                    if sec == k * 2 { (((i / 2) as f32 * 0.06).sin() * 8000.0) as i16 } else { 0 }
-                });
+                let (rate, ch) = track_form(k);
+                let pcm = (0..rate * ch)
+                    .map(|i| if sec == k * 2 { (((i / ch) as f32 * 0.06).sin() * 8000.0) as i16 } else { 0 });
                 let bytes: Vec<u8> = pcm.flat_map(|v| v.to_le_bytes()).collect();
                 sink.WriteSample(*o, &crate::recorder::sample(&bytes, at, 10_000_000)?)?;
             }
@@ -1090,63 +1121,68 @@ mod tests {
         sink.Finalize()
     }
 
+    /// The second each of a file's tracks is first heard in, in the file's order.
+    fn first_heard(file: &Path) -> Vec<Option<usize>> {
+        sounding(file).unwrap().iter().map(|s| s.iter().position(|x| *x)).collect()
+    }
+
     #[test]
-    fn hears_which_tracks_sound_when() {
-        let mut said = String::new();
-        unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_MULTITHREADED,
-            );
-            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
-            for (tracks, picture) in [(2, false), (4, false), (2, true), (4, true)] {
-                let file = std::env::temp_dir().join(format!("cascade-tracks-{}.mp4", std::process::id()));
-                if let Err(e) = tracks_file(&file, tracks, picture) {
-                    said.push_str(&format!("\n{tracks} {picture}: not written: {e}"));
-                    continue;
-                }
-                let heard: Vec<Option<usize>> =
-                    sounding(&file).unwrap().iter().map(|s| s.iter().position(|x| *x)).collect();
-                said.push_str(&format!("\n{tracks} {picture}: first heard {heard:?}"));
-                let reader = MFCreateSourceReaderFromURL(&HSTRING::from(file.as_os_str()), None).unwrap();
-                let source: IMFMediaSource = {
-                    let mut p = std::ptr::null_mut();
-                    reader
-                        .GetServiceForStream(
-                            MF_SOURCE_READER_MEDIASOURCE.0 as u32,
-                            &GUID::zeroed(),
-                            &IMFMediaSource::IID,
-                            &mut p,
-                        )
-                        .unwrap();
-                    IMFMediaSource::from_raw(p)
-                };
-                let pd = source.CreatePresentationDescriptor().unwrap();
-                for i in 0..pd.GetStreamDescriptorCount().unwrap() {
-                    let (mut on, mut sd) = (Default::default(), None);
-                    pd.GetStreamDescriptorByIndex(i, &mut on, &mut sd).unwrap();
-                    let sd: IMFStreamDescriptor = sd.unwrap();
-                    let major = sd.GetMediaTypeHandler().unwrap().GetMajorType().unwrap();
-                    let kind = if major == MFMediaType_Audio { "sound" } else { "picture" };
-                    said.push_str(&format!(" [{i}: id {} {kind}]", sd.GetStreamIdentifier().unwrap()));
-                }
-                // The file's own order: each track's header (tkhd: version, flags, two times, id).
-                let bytes = std::fs::read(&file).unwrap();
-                let ids: Vec<u32> = bytes
-                    .windows(4)
-                    .enumerate()
-                    .filter(|(_, b)| *b == b"tkhd")
-                    .map(|(i, _)| {
-                        let at = if bytes[i + 4] == 1 { i + 24 } else { i + 16 };
-                        u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
-                    })
-                    .collect();
-                said.push_str(&format!(" tkhd {ids:?}"));
-                drop(reader);
-                let _ = std::fs::remove_file(&file);
-            }
+    fn tracks_are_read_in_the_order_they_were_written() {
+        let file = unsafe { tracks_file("tracks", 4) };
+        let heard = first_heard(&file);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(heard, [Some(0), Some(2), Some(4), Some(6)]);
+    }
+
+    /// The Mix made again without the second app: that app's sound is gone
+    /// from it, the others stay, and each kept track is still in its place.
+    #[test]
+    fn a_track_left_out_is_the_one_named() {
+        let names: Vec<String> = ["Mix", "Game", "Opera", "Discord"].map(String::from).to_vec();
+        let file = unsafe { tracks_file("left-out", 4) };
+        let dst = file.with_extension("out.mp4");
+        join(&[(file.clone(), 0.0)], &dst, 0.0, 8.0, &[1.0, 1.0, 0.0, 1.0], &names).unwrap();
+        let heard = sounding(&dst).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&dst);
+        assert_eq!(heard.len(), 3, "the Mix, Game and Discord");
+        let at = |k: usize, sec: usize| heard[k].get(sec).copied().unwrap_or(false);
+        assert!(at(0, 2) && !at(0, 4) && at(0, 6), "the Mix has Game and Discord, not Opera: {heard:?}");
+        assert!(at(1, 2) && !at(1, 6), "then Game: {heard:?}");
+        assert!(at(2, 6) && !at(2, 2), "then Discord: {heard:?}");
+    }
+
+    /// A timeline's pieces, the second with an app more than the first.
+    #[test]
+    fn pieces_with_different_tracks_join() {
+        let (a, b) = unsafe { (tracks_file("piece-a", 2), tracks_file("piece-b", 4)) };
+        let dst = a.with_extension("out.mp4");
+        let pieces = [(a.clone(), 0.0), (b.clone(), 4.0)];
+        // The first's app, then the second's last app alone.
+        let places = |p: &Path| if p == a { vec![(1, 1.0)] } else { vec![(3, 1.0)] };
+        let made = join_picking(&pieces, &dst, 0.0, 12.0, &places);
+        let heard = made.as_ref().ok().map(|_| sounding(&dst).unwrap());
+        for f in [&a, &b, &dst] {
+            let _ = std::fs::remove_file(f);
         }
-        panic!("{said}");
+        let (_, len) = made.unwrap();
+        let heard = heard.unwrap();
+        assert!((11.0..13.0).contains(&len), "{len} s long");
+        assert_eq!(heard.len(), 1);
+        let on: Vec<usize> = (0..heard[0].len()).filter(|&s| heard[0][s]).collect();
+        assert!(on.contains(&2) && on.contains(&10), "{on:?}");
+        assert!(!on.contains(&0) && !on.contains(&4) && !on.contains(&6) && !on.contains(&8), "{on:?}");
+    }
+
+    #[test]
+    fn orders_sound_by_where_the_picture_is() {
+        // As Windows lists an MP4: last first.
+        assert_eq!(sound_order(&[Some(true), Some(true), Some(true), Some(false)]), [2, 1, 0]);
+        // The file's own order.
+        assert_eq!(sound_order(&[Some(false), Some(true), Some(true)]), [1, 2]);
+        // No picture, or none known.
+        assert_eq!(sound_order(&[Some(true), Some(true)]), [0, 1]);
+        assert!(sound_order(&[Some(false), None]).is_empty());
     }
 
     #[test]
