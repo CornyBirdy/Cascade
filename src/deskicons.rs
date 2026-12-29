@@ -603,6 +603,12 @@ impl DeskIcons {
 
     /// A right-click: the shell menu for what's selected (selecting the icon
     /// first if it wasn't), or the desktop's menu.
+    /// What a right-click at `x`, `y` would show the menu for (none for the desktop's own).
+    pub fn menu_paths_at(&self, x: i32, y: i32) -> Option<Vec<String>> {
+        let i = self.hit(x, y)?;
+        Some(if self.sel[i] { self.selected_paths() } else { vec![self.items[i].path.clone()] })
+    }
+
     pub fn on_right(&mut self, x: i32, y: i32) -> Ask {
         match self.hit(x, y) {
             Some(i) => {
@@ -1470,40 +1476,147 @@ pub fn paste_into(owner: HWND, dir: &std::path::Path) {
 /// Shows the shell's own menu for the desktop items `paths` at the pointer, and does what's picked.
 ///
 /// The shell's side (its menu handler, the extensions programs add to it,
-/// and the command picked, which can be a long copy) runs on a thread of its
-/// own; only Cascade's drawing of the menu is on the window thread, so a
-/// slow extension never stalls the taskbar.
+/// and the command picked, which can be a long copy) runs off the window
+/// thread, so a slow extension never stalls the taskbar: on the process's
+/// menu thread, which keeps the shell's handlers warm between menus, or on
+/// a thread of its own while that one is busy with a menu already.
 pub fn item_menu(owner: HWND, paths: &[String]) {
-    let (owner, paths) = (owner.0 as isize, paths.to_vec());
-    crate::shell::off_thread(move || item_menu_(HWND(owner as *mut _), &paths));
+    let (owner, paths, clicked) = (owner.0 as isize, paths.to_vec(), Instant::now());
+    if let Err(MenuJob::Show(owner, paths, clicked)) = menu_job(MenuJob::Show(owner, paths, clicked)) {
+        crate::shell::off_thread(move || unsafe {
+            if let Some(p) = prepare(&paths) {
+                finish(HWND(owner as *mut _), p, clicked, "own thread");
+            }
+        });
+    }
+}
+
+/// The right button went down on `paths`: the shell's menu for them is
+/// read now, while the button's held, so it's ready to show on release.
+pub fn prefetch_menu(paths: Vec<String>) {
+    if !paths.is_empty() {
+        let _ = menu_job(MenuJob::Prefetch(paths));
+    }
 }
 
 /// Loads the shell's menu handlers (what programs add to a file's menu:
-/// 7-Zip, Defender, PowerToys...) before the first right-click needs them.
-/// Each Files window is a process of its own, so without this its first
-/// menu waited for every one of them to load. On a quiet thread of its own,
-/// once the window's up; the menus it makes are thrown away.
-pub fn warm_menus() {
-    crate::named("menu warm-up", || unsafe {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        std::thread::sleep(std::time::Duration::from_millis(800));
+/// 7-Zip, Defender, NVIDIA, PowerToys...) on the menu thread, `after` the
+/// window's come up, so the first right-click doesn't wait for them.
+pub fn warm_menus(after: std::time::Duration) {
+    crate::named("menu warm-up", move || {
+        std::thread::sleep(after);
+        let _ = menu_job(MenuJob::Warm);
+    });
+}
+
+/// What the menu thread is asked to do.
+enum MenuJob {
+    /// Read the menu for these items ahead of time (the right button's down).
+    Prefetch(Vec<String>),
+    /// Show the menu for these items (owner window, items, when the click came).
+    Show(isize, Vec<String>, Instant),
+    /// Load the shell's handlers.
+    Warm,
+}
+
+/// The process's menu thread: its id, the jobs waiting for it, and whether
+/// a menu is up (or about to be), when a second one goes elsewhere.
+struct MenuThread {
+    tid: u32,
+    jobs: std::collections::VecDeque<MenuJob>,
+    menu_up: bool,
+}
+static MENU_THREAD: std::sync::Mutex<Option<MenuThread>> = std::sync::Mutex::new(None);
+/// Posted to the menu thread: there's a job waiting.
+const MENU_JOB: u32 = WM_APP + 7;
+
+/// Hands `job` to the menu thread (started the first time); gives it back
+/// when the thread is busy showing a menu.
+fn menu_job(job: MenuJob) -> std::result::Result<(), MenuJob> {
+    let mut t = MENU_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if t.is_none() {
+        *t = start_menu_thread();
+    }
+    let Some(mt) = t.as_mut() else { return Err(job) };
+    if mt.menu_up {
+        return Err(job);
+    }
+    if matches!(job, MenuJob::Show(..)) {
+        mt.menu_up = true;
+    }
+    mt.jobs.push_back(job);
+    let tid = mt.tid;
+    drop(t);
+    unsafe {
+        let _ = PostThreadMessageW(tid, MENU_JOB, WPARAM(0), LPARAM(0));
+    }
+    Ok(())
+}
+
+fn start_menu_thread() -> Option<MenuThread> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::named("shell menus", move || unsafe {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        // OLE, not only COM: the clipboard and drag and drop need it.
         let _ = OleInitialize(None);
-        let started = Instant::now();
-        // An app (Cascade itself) and a folder (its own): between them, the
-        // handlers every file, every app and every folder gets.
-        let exe = std::env::current_exe().ok();
-        let dir = exe.as_ref().and_then(|e| e.parent().map(|d| d.to_path_buf()));
-        for p in [exe, dir].into_iter().flatten() {
-            let Some(cm) = context_menu(&[p.to_string_lossy().into_owned()]) else { continue };
-            if let Ok(menu) = CreatePopupMenu() {
-                let _ = cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_CANRENAME);
-                let _ = DestroyMenu(menu);
+        let mut m = MSG::default();
+        // The thread's message queue, before anyone posts to it.
+        let _ = PeekMessageW(&mut m, None, 0, 0, PM_NOREMOVE);
+        let _ = tx.send(GetCurrentThreadId());
+        let mut ready: Option<Prepared> = None;
+        // Windows a command leaves open on this thread (a Properties box,
+        // an extension's dialog) are kept going by this loop, as
+        // Explorer's threads do, and the next menu doesn't wait for them.
+        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+            if m.hwnd.is_invalid() && m.message == MENU_JOB {
+                loop {
+                    let job = MENU_THREAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|t| t.jobs.pop_front());
+                    let Some(job) = job else { break };
+                    run_menu_job(job, &mut ready);
+                }
+                continue;
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    });
+    let tid = rx.recv_timeout(std::time::Duration::from_secs(2)).ok()?;
+    Some(MenuThread { tid, jobs: Default::default(), menu_up: false })
+}
+
+unsafe fn run_menu_job(job: MenuJob, ready: &mut Option<Prepared>) {
+    match job {
+        MenuJob::Prefetch(paths) => {
+            if !ready.as_ref().is_some_and(|p| p.paths == paths && p.made.elapsed().as_secs() < 5) {
+                *ready = None;
+                *ready = prepare(&paths);
             }
         }
-        config::log(&format!("files: shell menu handlers loaded in {} ms", started.elapsed().as_millis()));
-        OleUninitialize();
-    });
+        MenuJob::Show(owner, paths, clicked) => {
+            let early = ready.take().filter(|p| p.paths == paths && p.made.elapsed().as_secs() < 5);
+            let (p, how) = match early {
+                Some(p) => (Some(p), "read on press"),
+                None => (prepare(&paths), "read on release"),
+            };
+            if let Some(p) = p {
+                finish(HWND(owner as *mut _), p, clicked, how);
+            }
+            if let Some(t) = MENU_THREAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                t.menu_up = false;
+            }
+        }
+        MenuJob::Warm => {
+            let started = Instant::now();
+            // An app (Cascade itself) and a folder (its own): between them,
+            // the handlers every file, every app and every folder gets.
+            let exe = std::env::current_exe().ok();
+            let dir = exe.as_ref().and_then(|e| e.parent().map(|d| d.to_path_buf()));
+            for p in [exe, dir].into_iter().flatten() {
+                let _ = prepare(&[p.to_string_lossy().into_owned()]);
+            }
+            config::log(&format!("menus: shell menu handlers loaded in {} ms", started.elapsed().as_millis()));
+        }
+    }
 }
 
 /// What the window thread, showing a shell menu, tells the menu's thread.
@@ -1515,32 +1628,52 @@ enum MenuAsk {
 }
 
 /// A menu waiting for the window thread to show it, and where to send the pick.
-type Asking = (Vec<crate::menu::Entry>, std::sync::mpsc::Sender<MenuAsk>);
+type Asking = (Vec<crate::menu::Entry>, std::sync::mpsc::Sender<MenuAsk>, Instant);
 static ASKING: std::sync::Mutex<Option<Asking>> = std::sync::Mutex::new(None);
 
 /// Has the window thread show `entries` at the pointer and waits for the
 /// pick, reading each submenu with `fill` as it's opened (the shell's menu
 /// handler lives on this thread, so its submenus are filled here).
-fn ask_ui(entries: Vec<crate::menu::Entry>, fill: &mut dyn FnMut(usize) -> Vec<crate::menu::Entry>) -> usize {
+fn ask_ui(
+    entries: Vec<crate::menu::Entry>,
+    clicked: Instant,
+    fill: &mut dyn FnMut(usize) -> Vec<crate::menu::Entry>,
+) -> usize {
     let (tx, rx) = std::sync::mpsc::channel();
-    *ASKING.lock().unwrap_or_else(|e| e.into_inner()) = Some((entries, tx));
+    *ASKING.lock().unwrap_or_else(|e| e.into_inner()) = Some((entries, tx, clicked));
     if !msg::post(msg::DESK_MENU_SHOW, 0, 0) {
         return 0;
     }
+    // Windows an earlier command left open on this thread (a Properties
+    // box) keep being handled while the menu is up.
+    let mut m = MSG::default();
     loop {
-        match rx.recv() {
+        match rx.try_recv() {
             Ok(MenuAsk::Fill(key, reply)) => {
                 let _ = reply.send(fill(key));
             }
             Ok(MenuAsk::Picked(id)) => return id,
-            Err(_) => return 0,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return 0,
+            Err(std::sync::mpsc::TryRecvError::Empty) => unsafe {
+                MsgWaitForMultipleObjects(None, false, 15, QS_ALLINPUT);
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    // The menu thread's own "job waiting" note: its jobs are
+                    // taken up once this menu's done.
+                    if m.hwnd.is_invalid() && m.message == MENU_JOB {
+                        continue;
+                    }
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            },
         }
     }
 }
 
 /// For `msg::DESK_MENU_SHOW`, on the window thread: shows the waiting menu.
 pub fn show_asked(owner: HWND) {
-    let Some((entries, tx)) = ASKING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let Some((entries, tx, clicked)) = ASKING.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    config::log(&format!("menus: menu up {} ms after the click", clicked.elapsed().as_millis()));
     let asks = tx.clone();
     let id = crate::menu::show_filled(owner, entries, crate::menu::Place::Cursor, move |key| {
         let (reply, got) = std::sync::mpsc::channel();
@@ -1579,27 +1712,67 @@ fn wait_for_sub(got: &std::sync::mpsc::Receiver<Vec<crate::menu::Entry>>) -> Vec
 /// The id of the Eject Cascade adds when the shell's menu has none.
 const EJECT_ID: usize = 0x7FFF_FFE8;
 
-fn item_menu_(owner: HWND, paths: &[String]) {
-    unsafe {
-        let started = Instant::now();
-        let Some(cm) = context_menu(paths) else { return };
-        let Ok(menu) = CreatePopupMenu() else { return };
-        const FIRST: u32 = 1;
-        let bound = started.elapsed();
-        if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, CMF_NORMAL | CMF_CANRENAME).is_err() {
-            let _ = DestroyMenu(menu);
-            return;
+/// The first id the shell's menu uses.
+const FIRST: u32 = 1;
+
+/// A shell menu read and waiting to be shown.
+struct Prepared {
+    paths: Vec<String>,
+    cm: IContextMenu,
+    menu: HMENU,
+    entries: Vec<crate::menu::Entry>,
+    /// Its submenus, not read yet: handle to place in their menu.
+    subs: std::collections::HashMap<usize, u32>,
+    made: Instant,
+    bind_ms: u128,
+    query_ms: u128,
+}
+
+impl std::ops::Drop for Prepared {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.menu);
         }
-        let queried = started.elapsed();
-        // Cascade's own menu, read from the shell's. Its submenus (Open
-        // with, Send to, and the extensions') are filled by the shell only
-        // when one is opened, as in Explorer: filling them all up front is
-        // what kept the menu from coming up for most of a second.
+    }
+}
+
+/// Reads the shell's menu for `paths`. Its submenus (Open with, Send to,
+/// and the extensions') are filled by the shell only when one is opened,
+/// as in Explorer.
+unsafe fn prepare(paths: &[String]) -> Option<Prepared> {
+    let started = Instant::now();
+    let cm = context_menu(paths)?;
+    let menu = CreatePopupMenu().ok()?;
+    let bound = started.elapsed();
+    if cm.QueryContextMenu(menu, 0, FIRST, 0x7FFF, CMF_NORMAL | CMF_CANRENAME).is_err() {
+        let _ = DestroyMenu(menu);
+        return None;
+    }
+    let queried = started.elapsed();
+    let mut subs = std::collections::HashMap::new();
+    let entries = crate::menu::from_hmenu_lazy(menu, &mut |sub, i| {
+        subs.insert(sub.0 as usize, i);
+    });
+    Some(Prepared {
+        paths: paths.to_vec(),
+        cm,
+        menu,
+        entries,
+        subs,
+        made: Instant::now(),
+        bind_ms: bound.as_millis(),
+        query_ms: (queried - bound).as_millis(),
+    })
+}
+
+/// Shows the menu `p` and does what's picked.
+unsafe fn finish(owner: HWND, p: Prepared, clicked: Instant, how: &str) {
+    {
+        let paths = &p.paths[..];
+        let cm = &p.cm;
         let cm2 = cm.cast::<IContextMenu2>().ok();
-        let mut subs: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
-        let entries = crate::menu::from_hmenu_lazy(menu, &mut |sub, i| {
-            subs.insert(sub.0 as usize, i);
-        });
+        let mut subs = p.subs.clone();
+        let entries = p.entries.clone();
         let mut texts = crate::menu::texts(&entries);
         let mut shown = crate::menu::compact(entries);
         crate::bulkrename::add_to_menu(&mut shown);
@@ -1624,13 +1797,17 @@ fn item_menu_(owner: HWND, paths: &[String]) {
             );
         }
         config::log(&format!(
-            "desktop: menu for {} item(s) ready in {} ms (handler {} ms, its menu {} ms)",
+            "menus: menu for {} item(s) ready {} ms after the click ({how}; handler {} ms, its menu {} ms; {})",
             paths.len(),
-            started.elapsed().as_millis(),
-            bound.as_millis(),
-            (queried - bound).as_millis(),
+            clicked.elapsed().as_millis(),
+            p.bind_ms,
+            p.query_ms,
+            paths.first().and_then(|f| std::path::Path::new(f).extension()).map_or_else(
+                || "no extension".to_string(),
+                |e| format!(".{}", e.to_string_lossy().to_lowercase())
+            ),
         ));
-        let id = ask_ui(shown, &mut |key| {
+        let id = ask_ui(shown, clicked, &mut |key| {
             let Some(&i) = subs.get(&key) else { return Vec::new() };
             let sub = HMENU(key as *mut _);
             let t = Instant::now();
@@ -1666,7 +1843,6 @@ fn item_menu_(owner: HWND, paths: &[String]) {
                 )
                 .is_ok();
         let is = |v: &[u8]| verb_ok && buf.starts_with(v);
-        let _ = DestroyMenu(menu);
         // Rename only works in a folder view: the desktop does it itself (F2).
         if is(b"rename\0") {
             msg::post(msg::DESK_RENAME, 0, 0);

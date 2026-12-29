@@ -4416,6 +4416,16 @@ impl State {
         self.rehover();
     }
 
+    /// The right button went down: the menu for what it's on starts being
+    /// read now, so it's ready when the button comes up.
+    fn prefetch_menu(&mut self, x: f32, y: f32) {
+        if let Some(Hit::Item(pos)) = self.hit(x, y) {
+            let i = self.t().order[pos];
+            let paths = if self.t().sel[i] { self.t().selected_paths() } else { vec![self.t().items[i].path.clone()] };
+            crate::deskicons::prefetch_menu(paths);
+        }
+    }
+
     fn on_right(&mut self, x: f32, y: f32) {
         match self.hit(x, y) {
             Some(Hit::Item(pos)) => {
@@ -5425,6 +5435,10 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 _ => {}
             });
         }
+        WM_RBUTTONDOWN => {
+            let (x, y) = appwin::mouse(hwnd, lp);
+            with(|s| s.prefetch_menu(x, y));
+        }
         WM_RBUTTONUP => {
             let (x, y) = appwin::mouse(hwnd, lp);
             with(|s| s.on_right(x, y));
@@ -5496,7 +5510,7 @@ pub fn run(start: Option<String>) {
     // Shell menus and their commands report back to this window (see `deskicons::item_menu`).
     msg::set_target(hwnd);
     // The extensions a file's menu carries, loaded before the first right-click.
-    crate::deskicons::warm_menus();
+    crate::deskicons::warm_menus(std::time::Duration::from_millis(800));
     // A file as the start: its folder opens, with the file picked out.
     let start = start.map(|s| s.trim().trim_matches('"').to_string());
     let start = match start {
