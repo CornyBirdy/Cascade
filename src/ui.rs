@@ -663,6 +663,9 @@ struct App {
     /// of the follow-up asks after a start are still to come.
     tray_announced: Option<Instant>,
     tray_syncs: u8,
+    /// When packages that follow the PC's power were last told it's going
+    /// to sleep (once from Cascade's own Sleep, again from Windows' notice).
+    sleep_told: Option<Instant>,
     /// When a click outside last closed the Start menu or tray flyout, so the
     /// same click on its button doesn't open it again.
     outside_close: Option<Instant>,
@@ -1924,6 +1927,7 @@ impl App {
             dock_held: false,
             win_closed_at: None,
             tray_announced: None,
+            sleep_told: None,
             tray_syncs: 0,
             message: String::new(),
             message_color: theme::accent(),
@@ -3702,7 +3706,7 @@ impl App {
                 }
                 // Packages that follow the PC's power (Desk dashboard's phone).
                 if wp.0 == PBT_APMSUSPEND {
-                    self.hosts.power("sleep", Some(Duration::from_millis(1500)));
+                    self.tell_sleep();
                 }
                 if wp.0 == PBT_APMRESUMESUSPEND || wp.0 == PBT_APMRESUMEAUTOMATIC {
                     self.hosts.power("wake", None);
@@ -5948,7 +5952,7 @@ impl App {
             }
             launcher::Action::Power(p) => {
                 self.launcher.hide();
-                shell::power(p);
+                self.power(p);
             }
         }
     }
@@ -8172,8 +8176,29 @@ impl App {
             // Straight to Windows: through `shell::open`, a shell: link goes to Files.
             Action::Run => shell::open_direct("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
             Action::Desktop => shell::win_combo(b'D' as u16),
-            Action::Power(p) => shell::power(p),
+            Action::Power(p) => self.power(p),
         }
+    }
+
+    /// Lock, sleep, sign out, restart or shut down. Packages that follow the
+    /// PC's power (the Desk dashboard's phone) hear of a sleep first: once
+    /// Windows starts sleeping it gives them little time.
+    fn power(&mut self, p: shell::Power) {
+        if p == shell::Power::Sleep {
+            self.tell_sleep();
+        }
+        shell::power(p);
+    }
+
+    /// Packages hear the PC is going to sleep, and are given a moment to act
+    /// (`power done`). Once: Cascade's own Sleep tells them, then Windows'
+    /// notice that it's sleeping comes too.
+    fn tell_sleep(&mut self) {
+        if self.sleep_told.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        self.sleep_told = Some(Instant::now());
+        self.hosts.power("sleep", Some(Duration::from_millis(1500)));
     }
 
     fn handle_quick(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {

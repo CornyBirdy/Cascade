@@ -45,6 +45,10 @@ pub enum Cmd {
     Deck(String, Option<String>),
     /// Show this layout ("main" or one of `layouts`).
     Use(String),
+    /// A tap on the phone's screen at this point (its pixels, as it's
+    /// turned now): the page asks for one to go full screen by itself, as a
+    /// browser only goes full screen after a touch.
+    Tap(u32, u32),
 }
 
 /// What the server tells the rest of the package.
@@ -236,6 +240,10 @@ pub fn parse_cmd(v: &Value) -> Option<Cmd> {
         "media" => Cmd::Media(str_of("key")?),
         "press" => Cmd::Press(str_of("card")?, str_of("action")?),
         "screen" => Cmd::Screen(v.get("on")?.as_bool()?),
+        "tap" => {
+            let at = |k: &str| v.get(k)?.as_f64().filter(|n| (1.0..10000.0).contains(n)).map(|n| n as u32);
+            Cmd::Tap(at("x")?, at("y")?)
+        }
         "open" => Cmd::Open,
         "layout" => Cmd::Layout(v.get("layout")?.clone()).filter_layout()?,
         "deck" => {
@@ -325,6 +333,9 @@ mod tests {
             Some(Cmd::Press("discord.voice".into(), "mute".into()))
         );
         assert_eq!(parse_cmd(&json!({"do": "screen", "on": false})), Some(Cmd::Screen(false)));
+        assert_eq!(parse_cmd(&json!({"do": "tap", "x": 800.4, "y": 360})), Some(Cmd::Tap(800, 360)));
+        assert_eq!(parse_cmd(&json!({"do": "tap", "x": -5, "y": 360})), None);
+        assert_eq!(parse_cmd(&json!({"do": "tap", "x": 800})), None);
         assert_eq!(parse_cmd(&json!({"do": "layout", "layout": []})), None);
         assert_eq!(parse_cmd(&json!({"do": "format c:"})), None);
         assert_eq!(parse_cmd(&json!({"do": "deck", "what": "clip"})), Some(Cmd::Deck("clip".into(), None)));

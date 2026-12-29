@@ -75,8 +75,10 @@ enum Job {
         open: bool,
     },
     On(String),
-    /// Off, then a word on `done` (Cascade waits for it before sleep).
-    Off(String, Option<Sender<()>>),
+    /// A touch at this point, for the page to go full screen.
+    Tap(String, u32, u32),
+    /// Off (a sleep or shutdown skips the line: `adb::sleep_now`).
+    Off(String),
     Open(String, u16),
     Query(String),
 }
@@ -158,6 +160,8 @@ struct App {
     prints: kit::Jobs,
     games: Vec<games::Game>,
     games_at: Option<Instant>,
+    /// The last tap sent for the page to go full screen.
+    tapped_at: Option<Instant>,
 }
 
 impl App {
@@ -229,6 +233,7 @@ impl App {
             prints: kit::Jobs::default(),
             games: Vec::new(),
             games_at: None,
+            tapped_at: None,
         };
         if let Err(e) = server::start(hub) {
             kit::log(&format!("couldn't serve on port {port} ({e})"));
@@ -457,11 +462,21 @@ impl App {
         if let Some(on) = to {
             self.pc_on = on;
             if matches!(what, "sleep" | "shutdown") {
-                // Cascade waits for this (up to 2 seconds) before Windows goes on.
+                // Cascade waits for this (up to 2 seconds) before Windows
+                // goes on, so it doesn't wait in line behind the phone's other
+                // adb jobs: a connection of its own, now.
                 if let Some(p) = &self.phone {
                     let (done, wait) = mpsc::channel();
-                    let _ = self.jobs.send(Job::Off(p.serial.clone(), Some(done)));
+                    let serial = p.serial.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = adb::sleep_now(&serial) {
+                            kit::log(&format!("adb: {e}"));
+                        }
+                        let _ = done.send(());
+                    });
                     let _ = wait.recv_timeout(Duration::from_millis(1300));
+                    self.screen = Some(false);
+                    self.tell_phone();
                 }
             } else {
                 self.screen_to(on);
@@ -486,6 +501,16 @@ impl App {
                 }
             }
             Cmd::Screen(on) => self.screen_to(on),
+            Cmd::Tap(x, y) => {
+                // At most one every 15 seconds: a browser that won't go full
+                // screen mustn't be tapped on and on.
+                if self.screen == Some(true) && !self.tapped_at.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+                    if let Some(p) = &self.phone {
+                        self.tapped_at = Some(Instant::now());
+                        let _ = self.jobs.send(Job::Tap(p.serial.clone(), x, y));
+                    }
+                }
+            }
             Cmd::Open => self.open_on_phone(),
             Cmd::Layout(l) => self.set_layout(clean_layout(&l)),
             Cmd::Use(name) => {
@@ -633,7 +658,7 @@ impl App {
 
     fn screen_to(&mut self, on: bool) {
         if let Some(p) = &self.phone {
-            let _ = self.jobs.send(if on { Job::On(p.serial.clone()) } else { Job::Off(p.serial.clone(), None) });
+            let _ = self.jobs.send(if on { Job::On(p.serial.clone()) } else { Job::Off(p.serial.clone()) });
         }
     }
 
@@ -867,13 +892,8 @@ fn phone_thread(tx: Sender<Ev>) -> Sender<Job> {
                     (serial, r)
                 }
                 Job::On(s) => (s, adb::wake(s)),
-                Job::Off(s, done) => {
-                    let r = adb::sleep(s);
-                    if let Some(d) = done {
-                        let _ = d.send(());
-                    }
-                    (s, r)
-                }
+                Job::Tap(s, x, y) => (s, adb::tap(s, *x, *y)),
+                Job::Off(s) => (s, adb::sleep(s)),
                 Job::Open(s, port) => (s, adb::reverse(s, *port).and_then(|_| adb::open_page(s, *port))),
                 Job::Query(s) => (s, Ok(())),
             };
