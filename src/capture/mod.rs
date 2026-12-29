@@ -59,9 +59,17 @@ fn hotkey_id(a: Action) -> i32 {
     }
 }
 
-/// What a WM_HOTKEY id is, if it's one of these.
-pub fn action_of(id: i32) -> Option<Action> {
-    [Action::Clip, Action::Record, Action::Mark, Action::This, Action::Shot].into_iter().find(|&a| hotkey_id(a) == id)
+/// The id of a shortcut pressed with `mods` held, more than it's made of (see `Watch::sync_held`).
+fn held_id(id: i32, mods: u32) -> i32 {
+    id + ((mods as i32) << 8)
+}
+
+/// What a WM_HOTKEY id is, if it's one of these, and whether it came with
+/// more modifiers held than the shortcut has.
+pub fn action_of(id: i32) -> Option<(Action, bool)> {
+    [Action::Clip, Action::Record, Action::Mark, Action::This, Action::Shot]
+        .into_iter()
+        .find_map(|a| (0..8).find(|&m| held_id(hotkey_id(a), m) == id).map(|m| (a, m != 0)))
 }
 
 /// What the helper said.
@@ -200,6 +208,8 @@ pub struct Watch {
     this_key: bool,
     /// The screenshot key is registered (whenever clips are on).
     shot_key: bool,
+    /// The shortcuts taken with more modifiers held, while a game is in front: (id, modifiers, key).
+    held_keys: Vec<(i32, u32, u32)>,
     /// Runs started, for `Running::id`.
     runs: u32,
     /// The app in front last told to a whole-screen helper.
@@ -241,6 +251,7 @@ impl Watch {
             failed: None,
             this_key: false,
             shot_key: false,
+            held_keys: Vec::new(),
             runs: 0,
             told: String::new(),
             problem: None,
@@ -769,11 +780,68 @@ impl Watch {
         crate::keyhook::drop_f12(id);
     }
 
+    /// A game (or anything fullscreen) is in front.
+    pub fn game_in_front(&self) -> bool {
+        let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+        }
+        if pid == 0 || pid == std::process::id() || is_shell(fg) {
+            return false;
+        }
+        [&self.running, &self.held].into_iter().flatten().any(|r| r.pid == pid)
+            || crate::shell::fullscreen_screen().is_some()
+            || crate::dock::process_path(pid)
+                .is_some_and(|p| self.games.lock().is_ok_and(|g| g.as_ref().is_some_and(|g| g.is_game(&p))))
+    }
+
+    /// While a game is in front, the shortcuts work with Shift, Ctrl or Alt
+    /// held too (sprinting, crouching): Windows wants a shortcut's modifiers
+    /// exactly, so each combination is taken as well (see `keys::with_held`).
+    /// Only then: elsewhere Ctrl+F8 and the like belong to the app in front.
+    /// Call when the window in front, the settings or what's recording change.
+    pub fn sync_held(&mut self) {
+        let mut want = Vec::new();
+        if self.settings.on && self.game_in_front() {
+            let mut ids = self.keys.clone();
+            ids.extend(self.this_key.then_some(THIS_ID));
+            ids.extend(self.shot_key.then_some(SHOT_ID));
+            let taken: Vec<(i32, (u32, u32))> = self
+                .settings
+                .keys()
+                .into_iter()
+                .filter(|(a, _)| ids.contains(&hotkey_id(*a)))
+                .filter_map(|(a, text)| Some((hotkey_id(a), keys::parse(text)?)))
+                .collect();
+            let combos: Vec<(u32, u32)> = taken.iter().map(|t| t.1).collect();
+            want = keys::with_held(&combos).into_iter().map(|(i, m, vk)| (held_id(taken[i].0, m), m, vk)).collect();
+        }
+        if want == self.held_keys {
+            return;
+        }
+        self.drop_held();
+        // (One another app has is left to it.)
+        for &(id, mods, vk) in &want {
+            self.take_key(id, mods, vk);
+        }
+        self.held_keys = want;
+    }
+
+    /// Lets go of the ones `sync_held` took: before a shortcut is taken, which
+    /// may be one of them (`sync_held` runs again after).
+    fn drop_held(&mut self) {
+        for (id, ..) in std::mem::take(&mut self.held_keys) {
+            self.drop_key(id);
+        }
+    }
+
     /// The shortcuts, taken only while a game records (so they're free otherwise).
     fn register_keys(&mut self) {
         if !self.keys.is_empty() {
             return;
         }
+        self.drop_held();
         let background = self.settings.background();
         for (a, text) in self.settings.keys() {
             // Recording by hand only: there's nothing kept to save as a clip.
@@ -808,6 +876,7 @@ impl Watch {
             self.drop_key(THIS_ID);
             return;
         }
+        self.drop_held();
         let text = self.settings.this_key.clone();
         let Some((mods, vk)) = keys::parse(&text) else { return };
         self.this_key = self.take_key(THIS_ID, mods, vk);
@@ -826,6 +895,7 @@ impl Watch {
             self.drop_key(SHOT_ID);
             return;
         }
+        self.drop_held();
         let text = self.settings.shot_key.clone();
         let Some((mods, vk)) = keys::parse(&text) else { return };
         self.shot_key = self.take_key(SHOT_ID, mods, vk);
@@ -951,13 +1021,16 @@ mod tests {
             parse("shot copied C:\\Clips\\Screenshots\\Game\\Game 1.png"),
             Some(Event::Shot { path: "C:\\Clips\\Screenshots\\Game\\Game 1.png".into(), copied: true })
         );
-        assert_eq!(action_of(SHOT_ID), Some(Action::Shot));
+        assert_eq!(action_of(SHOT_ID), Some((Action::Shot, false)));
+        assert_eq!(action_of(held_id(SHOT_ID, keys::SHIFT)), Some((Action::Shot, true)));
+        assert_eq!(action_of(held_id(HOTKEY_ID, 7)), Some((Action::Clip, true)));
+        assert_eq!(action_of(0x5C05), None);
         assert_eq!(parse("notice Drive full"), Some(Event::Notice("Drive full".into())));
         assert_eq!(
             parse("recorded 125 C:\\Clips\\Game\\Game Recording.mp4"),
             Some(Event::Recorded { secs: 125, path: "C:\\Clips\\Game\\Game Recording.mp4".into() })
         );
-        assert_eq!(action_of(RECORD_ID), Some(Action::Record));
+        assert_eq!(action_of(RECORD_ID), Some((Action::Record, false)));
         assert_eq!(action_of(1), None);
         assert_eq!(parse("hello"), None);
     }

@@ -8,6 +8,7 @@ Settings > Cascade > What's new shows the latest.
 
 **Fixed**
 - **F12 works as a Clips shortcut** (untested on Windows): setting **Take a screenshot** (or any other Clips shortcut) to F12 always said it was taken by another app, even with Steam's own F12 turned off. It was Windows: it keeps F12 and Shift+F12 for debuggers and refuses them to every app. Cascade now reads those two itself. Like any Clips shortcut, F12 then stops reaching other apps (a browser's developer tools, say) while it's set. It isn't seen over a program running as administrator; another key works there.
+- **Clips shortcuts work while you hold Shift, Ctrl or Alt in a game** (untested on Windows): Windows only matches a shortcut when exactly its own keys are held, so a screenshot on F8 did nothing while you held Shift to sprint or Ctrl to crouch. With a game or a fullscreen app in front, every Clips shortcut now works with those held too. A combination that is another Clips shortcut (F12 and Ctrl+F12, say) still does its own thing, and Alt+F4 still closes the game. In other apps nothing changes, so Ctrl+F8 and the like stay theirs.
 
 ## 2026-12-26
 

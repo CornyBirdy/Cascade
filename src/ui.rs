@@ -1857,6 +1857,7 @@ impl App {
         self.share_focus();
         self.clock_tick();
         self.capture.configure(&self.cfg.clips);
+        self.capture.sync_held();
         self.hosts.sync();
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
@@ -2207,6 +2208,8 @@ impl App {
         mouseedge::pause(self.fullscreen);
         mouseedge::raise();
         self.arm_stats();
+        // A game that filled the screen after it came to the front.
+        self.capture.sync_held();
     }
 
     /// With *Notch over fullscreen apps*, puts the notch (and its glass) on
@@ -2777,7 +2780,12 @@ impl App {
     /// A shortcut Cascade answers as the shell (see `shellmode::on_hotkey`).
     fn on_hotkey(&mut self, id: i32) {
         use shellmode::Hotkey;
-        if let Some(a) = crate::capture::action_of(id) {
+        if let Some((a, held)) = crate::capture::action_of(id) {
+            // With other keys held it's only for games (one may have just closed).
+            if held && !self.capture.game_in_front() {
+                self.capture.sync_held();
+                return;
+            }
             if a == crate::capture::settings::Action::This {
                 self.record_this_window();
             } else {
@@ -3820,6 +3828,7 @@ impl App {
     fn on_capture(&mut self, e: crate::capture::Event, game: String) {
         use crate::capture::Event;
         self.capture.on_event(&e);
+        self.capture.sync_held();
         if matches!(e, Event::Stopped(_) | Event::Recorded { .. }) {
             self.update_when_free();
         }
@@ -4926,6 +4935,7 @@ impl App {
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
             self.capture.on_foreground(hwnd);
+            self.capture.sync_held();
             self.update_when_free();
             let mut pid = 0u32;
             unsafe {
@@ -5313,6 +5323,7 @@ impl App {
         }
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
         self.capture.configure(&self.cfg.clips);
+        self.capture.sync_held();
         self.update_when_free();
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
