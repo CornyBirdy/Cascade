@@ -59,6 +59,7 @@ Settings > Cascade > What's new shows the latest.
 - **Clips' Sound list scrolls** (untested on Windows): at the usual window size only the first five or six apps fitted and the rest were cut off, so an app like Opera could seem to be missing. The mouse wheel now scrolls it, and a bar at its side shows there's more. On the Timeline tab, the apps making sound within 10 seconds of the playhead are at the top under **Playing here**, and the rest of the timeline's apps are below. The order holds still while the pointer is over the list.
 
 **Fixed**
+- **Clips' playback speed** went back to 1x when you paused and played on, while the button still showed the speed you picked. It now stays until you change it.
 - Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
 - Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
 - **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.

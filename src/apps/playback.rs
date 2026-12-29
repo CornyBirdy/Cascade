@@ -261,7 +261,7 @@ impl Video {
                 }
                 self.at = 0.0;
                 if self.rate != 1.0 {
-                    let _ = me.SetPlaybackRate(self.rate as f64);
+                    engine_rate(&me, self.rate);
                 }
                 let _ = me.SetVolume(self.volume as f64);
                 let _ = me.SetMuted(self.muted);
@@ -381,7 +381,7 @@ impl Video {
         unsafe {
             match &self.kind {
                 Kind::Engine { me, ready: true, .. } => {
-                    let _ = me.SetPlaybackRate(rate as f64);
+                    engine_rate(me, rate);
                 }
                 Kind::Engine { .. } => {}
                 Kind::Old(mf) => {
@@ -670,6 +670,13 @@ unsafe fn old_sound(item: &IMFPMediaItem, listen: usize) -> String {
         "{n} streams, sound at {audio:?}{}, track {at} asked, streams {on:?} on",
         if known { "" } else { " (guessed)" }
     )
+}
+
+/// Has the engine play at `rate`, now and whenever it's told to play again:
+/// each `Play` after a pause goes back to its default speed.
+unsafe fn engine_rate(me: &IMFMediaEngine, rate: f32) {
+    let _ = me.SetDefaultPlaybackRate(rate as f64);
+    let _ = me.SetPlaybackRate(rate as f64);
 }
 
 #[cfg(test)]
