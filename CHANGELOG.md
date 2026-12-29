@@ -82,6 +82,11 @@ Settings > Cascade > What's new shows the latest.
 **Changed**
 - **The auto ducker is lighter**: it opened every app's audio session again about 12 times a second, all day, whether or not anything was playing. It now keeps them open and only reads them, lists them again once a second, and looks less often while the app it listens to has nothing playing. Measured on the PC with ten audio sessions, its own CPU went from about 2.5% of a core to 0.5%, and it wakes about 70% less often. It reacts as fast as before; an app that only just started playing sound can take up to a second to be noticed.
 
+## 2026-12-27
+
+**Changed**
+- **A simpler Settings Home** (untested on Windows): the **Looks** gallery and **You might like** are gone, and the **Make it yours** shortcuts are plain cards with an icon and a name. Your saved looks and **Save my current look** stay; the built-in looks can still be picked from **First-run setup > Run setup**.
+
 ## 2026-12-26
 
 **Added**
