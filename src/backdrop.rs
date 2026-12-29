@@ -75,6 +75,13 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
 }
 
+/// Leaves a window out of screen captures (recordings and screenshots), or lets it in again.
+pub fn leave_out(hwnd: HWND, out: bool) {
+    unsafe {
+        let _ = SetWindowDisplayAffinity(hwnd, if out { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+    }
+}
+
 /// Registers the window class (once, from the UI thread).
 pub fn register(instance: HINSTANCE) {
     unsafe {
@@ -107,6 +114,8 @@ pub struct Backdrop {
     lens: Cell<Option<Lens>>,
     /// The layered window that ring is drawn in, made when first needed.
     ring: Cell<Option<HWND>>,
+    /// Left out of screen captures now (see `leave_out`).
+    out: Cell<bool>,
     /// Liquid Glass drawn on the GPU, if the theme asks for it (sizes at
     /// 100% scaling), its pane (made when first shown), whether it's what's
     /// on screen now, and whether it failed here (so DWM's blur is used).
@@ -152,6 +161,7 @@ impl Backdrop {
                 content: Cell::new(HWND::default()),
                 lens: Cell::new(None),
                 ring: Cell::new(None),
+                out: Cell::new(false),
                 glass: Cell::new(None),
                 pane: None,
                 glass_on: false,
@@ -212,6 +222,15 @@ impl Backdrop {
                 &corners as *const _ as *const _,
                 std::mem::size_of_val(&corners) as u32,
             );
+        }
+    }
+
+    /// Leaves the blur (and the ring) out of screen captures, or lets them in again.
+    /// The GPU glass is always left out.
+    pub fn leave_out(&self, out: bool) {
+        self.out.set(out);
+        for h in [Some(self.hwnd), self.ring.get()].into_iter().flatten() {
+            leave_out(h, out);
         }
     }
 
@@ -297,6 +316,9 @@ impl Backdrop {
         }
         .ok()?;
         self.ring.set(Some(h));
+        if self.out.get() {
+            leave_out(h, true);
+        }
         Some(h)
     }
 

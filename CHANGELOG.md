@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-29
+
+**Fixed**
+- **The mouse pointer lagged in game menus while Clips recorded** (untested on Windows): the way Clips took a game's picture makes Windows stop using the graphics card's own pointer and draw it into the picture instead, so it only moved as often as the game drew a frame. A game that's in front and fills its screen is now taken from the screen, which leaves the pointer alone. In a window, or behind another app, it's taken from its window as before. Things that show over a fullscreen game, such as Discord's overlay, can now be in the clip; Cascade's notch and its pop-ups are left out. Recording **Everything** does the same.
+- With two games open, the one on hold no longer keeps its capture running, which could slow the pointer in the other one.
+
 ## 2026-12-26
 
 **Added**
