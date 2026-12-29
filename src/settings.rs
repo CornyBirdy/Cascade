@@ -377,6 +377,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
         "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
         "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
+        "clips_two_games" => "two second game switch follow stay first front hold another",
         "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_shot_key" | "clips_shot_copy" => "screenshot screen shot capture picture image print screen prtsc hotkey shortcut clipboard",

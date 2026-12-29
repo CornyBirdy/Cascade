@@ -16,7 +16,11 @@
 //! for the new one; switching back lets the held one carry on, so its clip
 //! still has what came before. The two share the memory limit, only one is
 //! ever held (a third game ends the oldest), and a held one ends by itself
-//! after a while. The clip key always saves the game that was last in front.
+//! after a while. The clip key always saves the game being recorded.
+//!
+//! Or the recording stays put (`clips_two_games = first`, or Switch back
+//! pressed on the pop-up): another game coming to the front only gets a
+//! pop-up offering to switch to it.
 
 pub mod cue;
 pub mod games;
@@ -88,6 +92,9 @@ pub enum Event {
     Stopped(u32),
     /// The game on hold came back to the front and carries on; the one put on hold instead.
     Back { held: Option<String> },
+    /// Cascade's own: another game came to the front and the recording stayed
+    /// where it was (the pop-up's game); `Watch::switch` moves it.
+    Other,
     /// Cascade's own: the game list has been read, so the window in front
     /// can be looked at (a game already playing when Cascade started, such
     /// as after an update, records straight away instead of at the next alt-tab).
@@ -194,6 +201,10 @@ pub struct Watch {
     names: (String, String),
     /// A recording (the record key) is running.
     pub recording: bool,
+    /// Switch back was pressed: the recording stays on this game until it ends.
+    stay: bool,
+    /// The game offered a switch to (`Event::Other`): pid, window, name.
+    offer: Option<(u32, isize, String)>,
     /// The game that last failed to record, so a broken one isn't retried at every alt-tab.
     failed: Option<(u32, Instant)>,
     /// The "record this window" key is registered (whenever clips are on).
@@ -238,6 +249,8 @@ impl Watch {
             names: (String::new(), String::new()),
             keys: Vec::new(),
             recording: false,
+            stay: false,
+            offer: None,
             failed: None,
             this_key: false,
             shot_key: false,
@@ -287,6 +300,9 @@ impl Watch {
             self.set_shot_key(false);
         }
         self.set_shot_key(true);
+        if old.two_games != s.two_games {
+            (self.stay, self.offer) = (false, None);
+        }
         let loaded = self.games.lock().is_ok_and(|g| g.is_some());
         if old == *s && loaded {
             return;
@@ -304,6 +320,7 @@ impl Watch {
             shot_copy: s.shot_copy,
             export_mb: s.export_mb,
             export_copy: s.export_copy,
+            two_games: s.two_games.clone(),
             ..old.clone()
         } == *s;
         if !(lists_only && loaded) {
@@ -401,8 +418,10 @@ impl Watch {
         if self.recording {
             return;
         }
+        // Staying on the game recording: another one is only offered.
+        let stays = self.running.is_some() && self.stays();
         // The game on hold came back: it carries on, and the other goes on hold.
-        if self.held.as_ref().is_some_and(|r| r.pid == pid) {
+        if !stays && self.held.as_ref().is_some_and(|r| r.pid == pid) {
             self.swap();
             return;
         }
@@ -421,9 +440,57 @@ impl Watch {
         if !(is_game || fullscreen) || !unsafe { IsWindowVisible(hwnd) }.as_bool() || !is_big(hwnd) {
             return; // not a game: the one recording (if any) carries on
         }
+        if stays {
+            // Said once, not at every alt-tab.
+            if self.offer.as_ref().is_none_or(|o| o.0 != pid) {
+                let name = app_name(&path);
+                self.offer = Some((pid, hwnd.0 as isize, name.clone()));
+                post(Event::Other, &name);
+            }
+            return;
+        }
         // Another game came to the front: the one recording goes on hold.
         self.hold_running();
         self.start(pid, hwnd, &app_name(&path));
+    }
+
+    /// The recording stays on its game when another comes to the front.
+    pub fn stays(&self) -> bool {
+        self.stay || self.settings.two_games == "first"
+    }
+
+    /// Switch back, on the pop-up: the game on hold records again, and stays
+    /// recorded though the other is in front.
+    pub fn switch_back(&mut self) {
+        if self.recording || !self.held.as_mut().is_some_and(|r| matches!(r.child.try_wait(), Ok(None))) {
+            return;
+        }
+        self.stay = true;
+        // The one left isn't offered again straight away.
+        self.offer = self.running.as_ref().map(|r| (r.pid, 0, String::new()));
+        self.swap();
+    }
+
+    /// Switch, on the pop-up: the game offered is recorded instead.
+    pub fn switch(&mut self) {
+        let Some((pid, hwnd, name)) = self.offer.take() else { return };
+        let hwnd = HWND(hwnd as *mut _);
+        let mut now = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut now));
+        }
+        // (Gone since, or a recording by hand started: leave things be.)
+        if !self.settings.clipping() || self.recording || now != pid {
+            return;
+        }
+        self.stay = false;
+        if self.held.as_mut().is_some_and(|r| r.pid == pid && matches!(r.child.try_wait(), Ok(None))) {
+            self.swap();
+        } else {
+            self.hold_running();
+            self.failed = None;
+            self.start(pid, hwnd, &name);
+        }
     }
 
     /// The game recording goes on hold (and the one held before it ends: only one is kept).
@@ -476,6 +543,11 @@ impl Watch {
         self.recording && self.running.is_some()
     }
 
+    /// The game being recorded.
+    pub fn recording_game(&self) -> Option<&str> {
+        self.running.as_ref().map(|_| self.names.0.as_str())
+    }
+
     /// The game on hold, if one is (for pop-ups: which game a clip is of).
     pub fn held_game(&self) -> Option<&str> {
         self.held.as_ref().map(|_| self.names.1.as_str())
@@ -523,6 +595,7 @@ impl Watch {
         if self.running.as_mut().is_some_and(|r| r.pid == pid && matches!(r.child.try_wait(), Ok(None))) {
             return This::Already(name);
         }
+        (self.stay, self.offer) = (false, None);
         if self.held.as_ref().is_some_and(|r| r.pid == pid) && !self.recording {
             self.swap();
             return This::Started { name, add: None };
@@ -663,13 +736,23 @@ impl Watch {
         match e {
             // Only this run's end (a late one from the run before is old news).
             Event::Stopped(id) if self.running.as_ref().is_some_and(|r| r.id == *id) => {
+                let mut ended = 0;
                 if let Some(mut r) = self.running.take() {
                     let _ = r.child.wait();
+                    ended = r.pid;
                 }
                 self.recording = false;
                 if !self.everything() {
-                    // The game on hold, if it's the one in front now, carries on.
-                    if self.held.is_some() {
+                    let stayed = self.stays();
+                    (self.stay, self.offer) = (false, None);
+                    // The game on hold, if it's the one in front now, carries on;
+                    // so does one that was passed over while staying on this one
+                    // (not this one again, if its recorder just died).
+                    let mut front = 0u32;
+                    unsafe {
+                        GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), Some(&mut front));
+                    }
+                    if self.held.is_some() || (stayed && front != ended) {
                         self.look_again();
                     }
                     if self.running.is_none() {
@@ -738,6 +821,7 @@ impl Watch {
 
     /// Stops recording (turned off, or settings changed): the helpers are told, then ended.
     pub fn stop(&mut self) {
+        (self.stay, self.offer) = (false, None);
         if let Some(r) = self.held.take() {
             end(r);
         }

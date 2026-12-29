@@ -38,7 +38,7 @@ pub fn of(e: &Event) -> Option<Cue> {
         Event::Shot { .. } => Some(Cue::Shot),
         // Cascade's own word on why a key did nothing sounds like a problem.
         Event::Problem(_) | Event::Notice(_) => Some(Cue::Problem),
-        Event::Started { .. } | Event::Stopped(_) | Event::Back { .. } | Event::Listed => None,
+        Event::Started { .. } | Event::Stopped(_) | Event::Back { .. } | Event::Other | Event::Listed => None,
     }
 }
 
