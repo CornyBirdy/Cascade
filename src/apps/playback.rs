@@ -768,6 +768,64 @@ mod tests {
         }
     }
 
+    /// The speed picked stays through a pause, a seek, and the next file
+    /// opening (a timeline's next minute): what it says, and what it plays at.
+    #[test]
+    fn keeps_its_speed_when_it_plays_on() {
+        unsafe {
+            let file = crate::clips::tests::tracks_file("speed", 6);
+            let make = |parent: Option<HWND>, style| {
+                let class = windows::core::w!("STATIC");
+                CreateWindowExW(WINDOW_EX_STYLE(0), class, None, style, 0, 0, 320, 240, parent, None, None, None).unwrap()
+            };
+            let owner = make(None, WS_POPUP | WS_VISIBLE);
+            let window = make(Some(owner), WS_CHILD | WS_VISIBLE);
+            let mut v = Video::open(owner, window, &file, 0.5, 0).unwrap();
+            let run = |v: &mut Video, secs: f64, until: &dyn Fn(&Video) -> bool| {
+                let started = Instant::now();
+                while started.elapsed().as_secs_f64() < secs && !until(v) {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        if m.message == ENGINE_EVENT {
+                            let _ = v.event(m.wParam.0, m.lParam.0);
+                        }
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // How fast it says it plays, and how far it got in a second.
+            let mut said = Vec::new();
+            let mut look = |v: &mut Video, what: &'static str| {
+                run(v, 0.3, &|_| false);
+                let (from, at) = (v.position().unwrap_or(0.0), Instant::now());
+                run(v, 1.0, &|_| false);
+                let went = (v.position().unwrap_or(0.0) - from) / at.elapsed().as_secs_f64();
+                said.push((what, v.rate(), (went * 10.0).round() / 10.0));
+            };
+            // Asked for before it's open, as a timeline's next minute is.
+            v.set_rate(1.5);
+            run(&mut v, 20.0, &|v| v.pictured.is_some());
+            look(&mut v, "opened at it");
+            v.pause();
+            run(&mut v, 0.3, &|_| false);
+            v.play();
+            look(&mut v, "played on");
+            v.pause();
+            v.set_rate(0.5);
+            v.play();
+            look(&mut v, "changed while paused");
+            v.seek(1.0);
+            look(&mut v, "moved");
+            drop(v);
+            let _ = DestroyWindow(owner);
+            let _ = std::fs::remove_file(&file);
+            let want = [1.5, 1.5, 0.5, 0.5];
+            let right = |(s, w): (&(&str, f32, f64), f32)| (s.1 - w).abs() < 0.01 && (s.2 - w as f64).abs() <= 0.3;
+            assert!(said.iter().zip(want).all(right), "{said:?}, not {want:?}");
+        }
+    }
+
     #[test]
     fn picks_the_track_asked_for() {
         // A clip: the picture, then the Mix and two apps.
