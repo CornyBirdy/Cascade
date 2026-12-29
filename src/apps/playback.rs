@@ -15,6 +15,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, Interface, BSTR, HSTRING, PCWSTR};
@@ -546,7 +547,32 @@ unsafe fn engine(
 }
 
 /// A Direct3D 11 device for decoding, shared with the Media Engine.
+///
+/// One for every player: making one takes longer than opening a file does.
 unsafe fn gpu() -> windows::core::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
+    static GPU: Mutex<Option<Gpu>> = Mutex::new(None);
+    let mut made = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    // (Lost with its driver restarted or updated: a new one.)
+    if let Some(g) = made.as_ref().filter(|g| g.0.GetDeviceRemovedReason().is_ok()) {
+        return Ok((g.0.clone(), g.1.clone()));
+    }
+    let (device, manager) = new_gpu()?;
+    *made = Some(Gpu(device.clone(), manager.clone()));
+    Ok((device, manager))
+}
+
+/// The graphics card's device and Media Foundation's manager of it.
+struct Gpu(ID3D11Device, IMFDXGIDeviceManager);
+// Both are made to be used from any thread (the manager is how Media
+// Foundation's own threads share the device).
+unsafe impl Send for Gpu {}
+
+/// Gets the graphics card ready for the first player (call it on a thread).
+pub fn warm() {
+    let _ = unsafe { gpu() };
+}
+
+unsafe fn new_gpu() -> windows::core::Result<(ID3D11Device, IMFDXGIDeviceManager)> {
     let mut device = None;
     D3D11CreateDevice(
         None,

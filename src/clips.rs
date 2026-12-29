@@ -132,17 +132,6 @@ pub fn list(root: &Path) -> Vec<Clip> {
     out
 }
 
-/// The games that have clips, in the order of their newest clip.
-pub fn games(clips: &[Clip]) -> Vec<String> {
-    let mut g: Vec<String> = Vec::new();
-    for c in clips {
-        if !c.game.is_empty() && !g.contains(&c.game) {
-            g.push(c.game.clone());
-        }
-    }
-    g
-}
-
 /// The clips folder's folder of screenshots (a folder in it for each game)
 /// and of exports (copies made smaller to share, see `clipexport`).
 pub const SHOTS: &str = "Screenshots";
@@ -245,15 +234,31 @@ pub fn shots(root: &Path) -> Vec<Shot> {
     out
 }
 
-/// The games that have screenshots, in the order of their newest one.
-pub fn shot_games(shots: &[Shot]) -> Vec<String> {
-    let mut g: Vec<String> = Vec::new();
-    for s in shots {
-        if !s.game.is_empty() && !g.contains(&s.game) {
-            g.push(s.game.clone());
+/// One of the gallery's: a clip or a screenshot, by its place in its list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Clip(usize),
+    Shot(usize),
+}
+
+/// `clips` and `shots` (each the newest first) as one list, the newest first.
+pub fn newest_first(clips: &[Clip], shots: &[Shot]) -> Vec<Item> {
+    let mut out = Vec::with_capacity(clips.len() + shots.len());
+    let (mut c, mut s) = (0, 0);
+    while c < clips.len() || s < shots.len() {
+        let clip = match (clips.get(c), shots.get(s)) {
+            (Some(a), Some(b)) => a.modified >= b.modified,
+            (a, _) => a.is_some(),
+        };
+        if clip {
+            out.push(Item::Clip(c));
+            c += 1;
+        } else {
+            out.push(Item::Shot(s));
+            s += 1;
         }
     }
-    g
+    out
 }
 
 /// A picture file's pixels (BGRA) and size, as it is (COM must be started).
@@ -1124,6 +1129,24 @@ pub(crate) mod tests {
     /// The second each of a file's tracks is first heard in, in the file's order.
     fn first_heard(file: &Path) -> Vec<Option<usize>> {
         sounding(file).unwrap().iter().map(|s| s.iter().position(|x| *x)).collect()
+    }
+
+    #[test]
+    fn clips_and_screenshots_go_by_age_together() {
+        let at = |secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let clip = |secs| Clip {
+            path: PathBuf::new(),
+            game: String::new(),
+            side: Side::default(),
+            modified: at(secs),
+            bytes: 0,
+        };
+        let shot = |secs| Shot { path: PathBuf::new(), game: String::new(), modified: at(secs), bytes: 0 };
+        let (clips, shots) = ([clip(9), clip(5), clip(1)], [shot(7), shot(5), shot(3)]);
+        let (c, s) = (Item::Clip, Item::Shot);
+        assert_eq!(newest_first(&clips, &shots), [c(0), s(0), c(1), s(1), s(2), c(2)]);
+        assert_eq!(newest_first(&clips, &[]), [c(0), c(1), c(2)]);
+        assert_eq!(newest_first(&[], &shots), [s(0), s(1), s(2)]);
     }
 
     #[test]

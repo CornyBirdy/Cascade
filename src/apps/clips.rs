@@ -1,6 +1,6 @@
 //! Clips (`cascade.exe --clips [clip]`): the game clips and recordings that
-//! game capture saved (see `capture`), as a gallery of thumbnails a game at a
-//! time. A clip (or a timeline session) opens in a viewer: play it, move along
+//! game capture saved (see `capture`) and its screenshots (`shots`), as a
+//! gallery of thumbnails: both or either, all of them or a game's. A clip (or a timeline session) opens in a viewer: play it, move along
 //! its timeline (with the bookmarks set while playing on it), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
@@ -11,8 +11,7 @@
 //!
 //! Share (by Edit) slides a panel in at the right: copy the clip or the
 //! frame showing, save the frame as a screenshot, or export an MP4 that fits
-//! a size limit (`share`). The Screenshots tab shows the screenshots
-//! (`shots`).
+//! a size limit (`share`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +33,7 @@ mod shots;
 
 use super::playback::{self, Said, Video};
 use super::{App, Ctx, Kit, Look, Mouse, FRAME};
-use crate::clips::{Clip, Session, Shot, Side};
+use crate::clips::{Clip, Item, Session, Shot, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::spring::Spring;
 use crate::theme::Depth;
@@ -79,6 +78,8 @@ const VIDEO_CLICK: u32 = WM_APP + 6;
 const LOADED: u32 = WM_APP + 10;
 /// A cut finished (lparam: a boxed `Done`).
 const CUT_DONE: u32 = WM_APP + 11;
+/// The clips folder has been read (lparam: a `Read`).
+const READ_DONE: u32 = WM_APP + 18;
 /// Open the settings (from `--clips --settings` while Clips is open; wparam:
 /// the row of `clipset::ROWS` to show, plus one, or 0).
 const OPEN_SETTINGS: u32 = WM_APP + 12;
@@ -118,8 +119,10 @@ const VOLUME: u32 = 26;
 const SPEED: u32 = 33;
 /// The gallery's Favourites chip.
 const FAV_CHIP: u32 = 98;
+/// What the gallery shows: both, clips or screenshots (`View::ALL`, by place).
+const VIEW: u32 = 90;
 const CHIP: u32 = 100;
-const CARD: u32 = 1000;
+const CARD: u32 = 10_000;
 /// The Timeline tab's row: jump to a game (by its place in `tl_games`), or to the latest moment.
 const JUMP: u32 = 5000;
 const LATEST: u32 = 4999;
@@ -138,6 +141,11 @@ const PICKED: u32 = 1 << 30;
 /// bookmark to pop up.
 const ENTER: f32 = 0.4;
 const FADE_IN: f32 = 0.25;
+/// How far in the cards already are when the gallery comes back (another tab,
+/// another game): a quick settle, not one after another from nothing.
+const BACK_FROM: f32 = 0.55;
+/// A player left behind goes after this long at the latest (see `Clips::leaving`).
+const LEFT: Duration = Duration::from_millis(1500);
 const POP: f32 = 0.35;
 /// Cards come in one after another, this far apart (the first dozen).
 const STAGGER: f32 = 0.03;
@@ -182,6 +190,8 @@ struct Anim {
     glow: HashMap<u32, Spring>,
     /// When each card (by its picture's path) comes in.
     born: HashMap<PathBuf, Instant>,
+    /// The gallery just came back: its cards settle in together, quickly.
+    quick: bool,
     /// When each thumbnail first had its picture.
     thumbs: HashMap<PathBuf, Instant>,
     /// The view coming in (0 to 1): the editor, or the gallery's empty page.
@@ -229,6 +239,7 @@ impl Anim {
             was_busy: false,
             glow: HashMap::new(),
             born: HashMap::new(),
+            quick: false,
             thumbs: HashMap::new(),
             scene: Spring::reveal(1.0),
             edit: Spring::reveal(0.0),
@@ -264,6 +275,13 @@ impl Anim {
     fn restart_scene(&mut self) {
         self.scene.snap(0.0);
         aim(&mut self.scene, 1.0, self.motion);
+    }
+
+    /// The gallery comes back, or shows others: its cards are there at once.
+    fn cards_back(&mut self) {
+        self.born.clear();
+        self.quick = true;
+        self.restart_scene();
     }
 
     /// The status line just changed: it comes in.
@@ -324,7 +342,6 @@ impl Anim {
         for s in self.glow.values_mut().chain(self.mixer_rows.values_mut()) {
             s.step(dt);
         }
-        self.born.retain(|_, t| *t + Duration::from_secs(60) > now);
         self.marks_pop.retain(|_, t| *t + Duration::from_secs_f32(POP) > now);
         self.busy()
     }
@@ -343,6 +360,8 @@ struct Card {
     marks: usize,
     /// Starred (a favourite).
     fav: bool,
+    /// A screenshot (told apart from the clips beside it).
+    shot: bool,
 }
 
 /// A clip's thumbnail (premultiplied BGRA, `THUMB_PX` square) and length.
@@ -410,6 +429,35 @@ fn game_colour(k: usize) -> Color {
     HUES[k % HUES.len()]
 }
 
+/// What the gallery shows (`clips_show`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    Both,
+    Clips,
+    Shots,
+}
+
+impl View {
+    /// As they're offered: the setting's word, and the label and icon.
+    const ALL: [(View, &'static str, &'static str, Option<u32>); 3] = [
+        (View::Both, "both", "Both", None),
+        (View::Clips, "clips", "Clips", Some(0xE714)),
+        (View::Shots, "screenshots", "Screenshots", Some(0xE722)),
+    ];
+
+    fn of(word: &str) -> View {
+        Self::ALL.iter().find(|v| v.1 == word).map_or(View::Both, |v| v.0)
+    }
+}
+
+/// The clips folder as read on a thread (see `Clips::refresh`).
+struct Read {
+    /// Which reading this was: only the last one asked for counts.
+    turn: u32,
+    clips: Vec<Clip>,
+    shots: Vec<Shot>,
+}
+
 struct Clips {
     hwnd: HWND,
     video: HWND,
@@ -419,6 +467,13 @@ struct Clips {
     filter: Option<String>,
     /// Only the clips starred (the Favourites chip).
     favs_only: bool,
+    /// Clips, screenshots or both.
+    view: View,
+    /// The cards as last drawn, by their files: what a click on one means,
+    /// whatever has been read since.
+    drawn: Vec<PathBuf>,
+    /// How many times the folder's been asked to be read (see `Read`).
+    reads: u32,
     scroll: f32,
     max_scroll: f32,
     loaded: Loaded,
@@ -437,6 +492,16 @@ struct Clips {
     /// window that one's in: the two windows take turns.
     held: Option<Video>,
     spare: HWND,
+    /// Players left behind for the gallery, hidden and silent, and since
+    /// when. Shutting one down takes a while: it waits until the gallery is
+    /// there, so it doesn't hold it up.
+    leaving: Vec<Video>,
+    /// Scratch files they were playing (see `mix`), to delete with them.
+    left_files: Vec<PathBuf>,
+    left: Instant,
+    /// The Timeline tab was just opened: where to play from, once the tab is
+    /// on the screen (starting the player takes a while), and whether it is.
+    start_at: Option<(f64, bool)>,
     pos: f64,
     len: f64,
     playing: bool,
@@ -449,7 +514,7 @@ struct Clips {
     status: Option<(String, Instant)>,
     /// The shortcuts, for the empty gallery's hint.
     keys: (String, String),
-    /// The gallery shows the timeline's sessions rather than clips.
+    /// The Timeline tab is the one picked, rather than the gallery.
     timeline_tab: bool,
     sessions: Vec<(PathBuf, Session)>,
     /// The Timeline tab's timeline, open in the viewer: the last part of
@@ -499,11 +564,10 @@ struct Clips {
     /// The Share panel (see `share`), and the Sound mixer (see `mixer`).
     share: share::Share,
     mixer: mixer::Mixer,
-    /// The Screenshots tab, its screenshots, and the one open big (see `shots`).
-    shots_tab: bool,
+    /// The screenshots, and the one open big (see `shots`).
     shots: Vec<Shot>,
     shot: Option<shots::ShotView>,
-    /// The screenshot key, for the empty Screenshots tab's hint.
+    /// The screenshot key, for the empty gallery's hint.
     shot_key: String,
     /// Clipping is on (`clips_capture`): off, the empty gallery says so.
     clipping: bool,
@@ -578,6 +642,26 @@ fn has_stamp(name: &str) -> bool {
         .any(|w| w.iter().zip(shape).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == s }))
 }
 
+/// A card's title: the game, or the name (a file renamed keeps its name).
+fn card_title(game: &str, name: String) -> String {
+    if game.is_empty() || !has_stamp(&name) {
+        name
+    } else {
+        game.to_string()
+    }
+}
+
+/// How many the gallery shows, in words: only the kinds there are.
+fn counted(clips: usize, shots: usize, only_shots: bool) -> String {
+    let some = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+    match (clips, shots) {
+        (0, 0) if only_shots => some(0, "screenshot"),
+        (_, 0) => some(clips, "clip"),
+        (0, _) => some(shots, "screenshot"),
+        _ => format!("{}, {}", some(clips, "clip"), some(shots, "screenshot")),
+    }
+}
+
 fn when(t: std::time::SystemTime) -> String {
     let unix = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0) as u64;
     crate::filesio::date_text(unix + 116_444_736_000_000_000)
@@ -623,9 +707,37 @@ fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color)
 }
 
 impl Clips {
+    /// Reads the clips folder again, on a thread (every clip's side file is
+    /// opened: with hundreds of clips that's long enough to be felt). What's
+    /// shown stays until it's read.
     fn refresh(&mut self) {
-        self.clips = crate::clips::list(&self.root);
-        self.shots = crate::clips::shots(&self.root);
+        self.reads = self.reads.wrapping_add(1);
+        let (turn, root, hwnd) = (self.reads, self.root.clone(), self.hwnd.0 as isize);
+        crate::named("clips read", move || {
+            let read = Read { turn, clips: crate::clips::list(&root), shots: crate::clips::shots(&root) };
+            let ptr = Box::into_raw(Box::new(read));
+            unsafe {
+                let to = Some(HWND(hwnd as *mut _));
+                if PostMessageW(to, READ_DONE, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        });
+    }
+
+    /// The same, here and now (the window's first look, another folder).
+    fn refresh_now(&mut self) {
+        self.reads = self.reads.wrapping_add(1);
+        let (clips, shots) = (crate::clips::list(&self.root), crate::clips::shots(&self.root));
+        self.read_done(Read { turn: self.reads, clips, shots });
+    }
+
+    fn read_done(&mut self, read: Read) {
+        if read.turn != self.reads {
+            return; // another reading is on its way
+        }
+        self.clips = read.clips;
+        self.shots = read.shots;
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
             self.filter = None;
         }
@@ -634,10 +746,9 @@ impl Clips {
         }
         // Thumbnails and lengths for the ones not asked for yet, on a thread.
         let want: Vec<PathBuf> = self
-            .clips
-            .iter()
-            .map(|c| c.path.clone())
-            .chain(self.shots.iter().map(|s| s.path.clone()))
+            .items(View::Both)
+            .into_iter()
+            .map(|i| self.path_of(i).clone())
             .filter(|p| !self.asked.contains(p))
             .collect();
         if want.is_empty() {
@@ -664,6 +775,8 @@ impl Clips {
         if self.open.is_some() {
             self.close_editor();
         }
+        // The settings stop the gallery's clock: nothing's left for later.
+        self.let_leave();
         match &mut self.settings {
             Some(s) => s.go_to(key),
             None => self.settings = Some(super::clipset::View::new(self.hwnd, key)),
@@ -691,18 +804,13 @@ impl Clips {
         if root != self.root {
             self.root = root;
             self.filter = None;
+            self.refresh_now();
+        } else {
+            self.refresh();
         }
-        self.refresh();
         if self.timeline_tab && self.open.is_none() {
             self.open_timeline(None);
         }
-    }
-
-    fn shown(&self) -> Vec<usize> {
-        (0..self.clips.len())
-            .filter(|&i| self.filter.as_ref().is_none_or(|g| &self.clips[i].game == g))
-            .filter(|&i| !self.favs_only || self.clips[i].side.favorite)
-            .collect()
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -715,8 +823,26 @@ impl Clips {
     fn reset_view(&mut self) {
         self.scroll = 0.0;
         self.anim.scroll.snap(0.0);
-        self.anim.born.clear();
-        self.anim.restart_scene();
+        self.anim.cards_back();
+    }
+
+    /// Shows both, clips or screenshots, and remembers it. The game picked
+    /// stays, if there's anything of it.
+    fn show(&mut self, view: View) {
+        if view == self.view {
+            return;
+        }
+        self.view = view;
+        if view == View::Shots {
+            self.favs_only = false;
+        }
+        if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
+            self.filter = None;
+        }
+        self.reset_view();
+        if let Some(v) = View::ALL.iter().find(|v| v.0 == view) {
+            crate::config::Config::set("clips_show", v.1);
+        }
     }
 
     /// Stars the clip open (a favourite), or takes its star away; kept in its side file.
@@ -849,6 +975,31 @@ impl Clips {
         // Let go of at once (dropping it shuts it down), so the file's free.
         self.player = None;
         self.let_go_held();
+        self.let_leave();
+        self.start_at = None;
+        self.playing = false;
+    }
+
+    /// The players left behind go, and the scratch files they held open.
+    fn let_leave(&mut self) {
+        self.leaving.clear();
+        for f in self.left_files.drain(..) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    /// Back to the gallery: the player stops at once, and is shut down a
+    /// moment later (see `leaving`).
+    fn leave(&mut self) {
+        self.let_leave();
+        self.leaving.extend(self.player.take().into_iter().chain(self.held.take()));
+        for v in &mut self.leaving {
+            v.pause();
+            v.set_sound(0.0, true);
+        }
+        self.left_files.extend(self.remakes.made.drain().map(|(_, f)| f));
+        self.left = Instant::now();
+        self.start_at = None;
         self.playing = false;
     }
 
@@ -887,6 +1038,9 @@ impl Clips {
 
     /// Plays from `at` (seconds along the whole, across pieces).
     fn load(&mut self, at: f64) {
+        // Its windows are about to be used again.
+        self.let_leave();
+        self.start_at = None;
         self.hold();
         let Some(clip) = &self.open else { return };
         let Some(i) =
@@ -1076,8 +1230,13 @@ impl Clips {
             self.sel.1 = self.sel.1.map(|e| e.min(len));
             self.anim.track_fresh = true;
         }
-        let was = self.playing || fresh;
+        let was = self.playing || self.start_at.is_some();
         self.pos = start;
+        if fresh {
+            // The tab first, then its player (see `tick`).
+            self.start_at = Some((start, false));
+            return;
+        }
         self.load(start);
         if !was && self.playing {
             self.toggle();
@@ -1103,8 +1262,14 @@ impl Clips {
     }
 
     fn close_editor(&mut self) {
+        self.leave();
         self.forget_mix();
-        self.unload();
+        // The clip as it is now, for its card (the folder is read again behind it).
+        if let Some(open) = self.open.as_ref().filter(|_| self.tl.is_none()) {
+            if let Some(c) = self.clips.iter_mut().find(|c| c.path == open.path) {
+                c.clone_from(open);
+            }
+        }
         self.share.open = false;
         self.share.typing = None;
         self.anim.share.snap(0.0);
@@ -1124,9 +1289,7 @@ impl Clips {
         unsafe {
             let _ = SetWindowTextW(self.hwnd, w!("Clips"));
         }
-        // The gallery comes back: its cards come in again.
-        self.anim.born.clear();
-        self.anim.restart_scene();
+        self.anim.cards_back();
         self.place();
         self.refresh();
     }
@@ -1241,7 +1404,7 @@ impl Clips {
         let i = self.pieces.iter().rposition(|(_, st)| *st <= s + 0.001).unwrap_or(0);
         // Another piece of a timeline: that one, played or paused as this was.
         if i != self.piece || self.player.is_none() {
-            let was = self.playing;
+            let was = self.playing || self.start_at.is_some();
             self.load(s);
             if !was {
                 self.toggle();
@@ -1579,6 +1742,9 @@ impl Clips {
         self.unload();
         match crate::clips::rename(&clip.path, &name) {
             Ok(to) => {
+                if let Some(c) = self.clips.iter_mut().find(|c| c.path == clip.path) {
+                    c.path.clone_from(&to);
+                }
                 if let Some(c) = &mut self.open {
                     c.path = to;
                 }
@@ -1615,44 +1781,81 @@ impl Clips {
         self.close_editor();
     }
 
-    /// What the gallery shows now, one entry a card: clips (of the game
-    /// picked, by place in `clips`).
-    fn cards(&self) -> Vec<usize> {
-        if self.shots_tab {
-            self.shown_shots()
-        } else {
-            self.shown()
+    /// The files behind the gallery, clips and screenshots together, the newest first.
+    fn items(&self, view: View) -> Vec<Item> {
+        let clips = if view == View::Shots { 0 } else { self.clips.len() };
+        let shots = if view == View::Clips { 0 } else { self.shots.len() };
+        crate::clips::newest_first(&self.clips[..clips], &self.shots[..shots])
+    }
+
+    fn path_of(&self, i: Item) -> &PathBuf {
+        match i {
+            Item::Clip(i) => &self.clips[i].path,
+            Item::Shot(i) => &self.shots[i].path,
         }
     }
 
-    /// The games over the gallery: those with clips, or (Screenshots) with screenshots.
+    fn game_of(&self, i: Item) -> &String {
+        match i {
+            Item::Clip(i) => &self.clips[i].game,
+            Item::Shot(i) => &self.shots[i].game,
+        }
+    }
+
+    /// What the gallery shows now, one entry a card: clips, screenshots or
+    /// both (`view`), of the game picked, or the favourites.
+    fn cards(&self) -> Vec<Item> {
+        let mut items = self.items(self.view);
+        items.retain(|&i| self.filter.as_ref().is_none_or(|g| self.game_of(i) == g));
+        if self.favs_only {
+            // (Only clips can be starred.)
+            items.retain(|&i| matches!(i, Item::Clip(c) if self.clips[c].side.favorite));
+        }
+        items
+    }
+
+    /// The games over the gallery: those with anything in what it shows, the
+    /// one with the newest first.
     fn chip_games(&self) -> Vec<String> {
-        if self.shots_tab {
-            crate::clips::shot_games(&self.shots)
-        } else {
-            crate::clips::games(&self.clips)
+        let mut games: Vec<String> = Vec::new();
+        for i in self.items(self.view) {
+            let g = self.game_of(i);
+            if !g.is_empty() && !games.contains(g) {
+                games.push(g.clone());
+            }
         }
+        games
     }
 
-    /// Card `i` of `cards`, made only for the cards in view (its lines are
-    /// worked out each frame it's drawn).
-    fn card(&self, i: usize) -> Card {
-        if self.shots_tab {
-            return self.shot_card(i);
-        }
+    /// The card for `item`, the `n`th shown, made only for the cards in view
+    /// (its lines are worked out each frame it's drawn).
+    fn card(&self, n: usize, item: Item) -> Card {
+        let id = CARD + n as u32;
+        let i = match item {
+            Item::Clip(i) => i,
+            Item::Shot(i) => return self.shot_card(id, i),
+        };
         let c = &self.clips[i];
-        // The game, then when and how big (a clip renamed keeps its name).
-        let name = c.name();
-        let title = if c.game.is_empty() || !has_stamp(&name) { name } else { c.game.clone() };
         Card {
-            id: CARD + i as u32,
+            id,
             thumb: c.path.clone(),
-            title,
+            title: card_title(&c.game, c.name()),
             line: format!("{} \u{00B7} {}", when(c.modified), crate::appwin::size_text(c.bytes)),
             secs: None,
             recording: c.is_recording(),
             marks: c.side.bookmarks.len(),
             fav: c.side.favorite,
+            shot: false,
+        }
+    }
+
+    /// A card was clicked: the clip in the viewer, or the screenshot big.
+    fn open_card(&mut self, n: usize) {
+        let Some(path) = self.drawn.get(n) else { return };
+        if let Some(c) = self.clips.iter().find(|c| &c.path == path).cloned() {
+            self.edit(c);
+        } else if let Some(s) = self.shots.iter().find(|s| &s.path == path).cloned() {
+            self.open_shot(s);
         }
     }
 
@@ -1708,7 +1911,7 @@ impl Clips {
     }
 
     /// The header: the title, how many and how big (or what the timeline
-    /// shows), the Clips and Timeline tabs, the folder, Refresh and the settings.
+    /// shows), the Gallery and Timeline tabs, the folder, Refresh and the settings.
     fn draw_header(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
         let st = super::style();
         p.text("Clips", &f.title, 24.0, 10.0, 300.0, 30.0, Align::Left, st.ink(0.95));
@@ -1743,33 +1946,26 @@ impl Clips {
             } else {
                 format!("Keeps the last {} you play", crate::capture::settings::show_secs(secs))
             }
-        } else if self.shots_tab {
-            let shown = self.shown_shots();
-            let bytes: u64 = shown.iter().map(|&i| self.shots[i].bytes).sum();
-            let count = match shown.len() {
-                1 => "1 screenshot".to_string(),
-                n => format!("{n} screenshots"),
-            };
-            format!("{count} \u{00B7} {}", crate::appwin::size_text(bytes))
         } else {
-            let shown = self.shown();
-            let bytes: u64 = shown.iter().map(|&i| self.clips[i].bytes).sum();
-            let count = match shown.len() {
-                1 => "1 clip".to_string(),
-                n => format!("{n} clips"),
-            };
-            format!("{count} \u{00B7} {}", crate::appwin::size_text(bytes))
+            let (mut clips, mut shots, mut bytes) = (0, 0, 0u64);
+            for i in self.cards() {
+                match i {
+                    Item::Clip(i) => (clips, bytes) = (clips + 1, bytes + self.clips[i].bytes),
+                    Item::Shot(i) => (shots, bytes) = (shots + 1, bytes + self.shots[i].bytes),
+                }
+            }
+            format!("{} \u{00B7} {}", counted(clips, shots, self.view == View::Shots), crate::appwin::size_text(bytes))
         };
         p.text(&sub, &f.small, 24.0, 38.0, (tabs - 40.0).max(120.0), 18.0, Align::Left, st.ink(0.6));
     }
 
-    /// Clips, Timeline and Screenshots as Windows 11 draws tabs: the label (and its
+    /// Gallery and Timeline as Windows 11 draws tabs: the label (and its
     /// icon), lit under the pointer, the one picked in full ink with the
     /// accent's short bar under it, which slides (and stretches) to the
     /// other when it's picked. Ends at `right`; returns where they start.
     fn draw_tabs(&mut self, p: &Painter, f: &Fonts, kit: &mut Kit, right: f32) -> f32 {
         let st = super::style();
-        let tabs = [("Clips", 0xE714, TAB_CLIPS), ("Timeline", 0xE81C, TAB_TIMELINE), ("Screenshots", 0xE722, shots::TAB_SHOTS)];
+        let tabs = [("Gallery", 0xE8B9, TAB_CLIPS), ("Timeline", 0xE81C, TAB_TIMELINE)];
         let widths: Vec<f32> = tabs.iter().map(|(l, _, _)| p.measure(l, &f.body) + 16.0 + 8.0 + 32.0).collect();
         let total = widths.iter().sum::<f32>() + 4.0;
         let (y, h) = (14.0, 36.0);
@@ -1778,11 +1974,7 @@ impl Clips {
         let mut bar = left;
         for (k, (label, icon, id)) in tabs.into_iter().enumerate() {
             let tw = widths[k];
-            let on = match id {
-                TAB_TIMELINE => self.timeline_tab,
-                shots::TAB_SHOTS => self.shots_tab,
-                _ => !self.timeline_tab && !self.shots_tab,
-            };
+            let on = (id == TAB_TIMELINE) == self.timeline_tab;
             let (hot, down) = kit.lit(id);
             let hv = self.anim.glow(id, hot as u32 as f32).min(1.0);
             let onv = self.anim.glow(PICKED | id, on as u32 as f32).min(1.0);
@@ -1819,6 +2011,10 @@ impl Clips {
     /// The Timeline tab: the header, the games to jump to, then the
     /// timeline in the viewer (the picture, and the panel with Edit).
     fn draw_timeline_view(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
+        // On the screen: its player can start (see `tick`).
+        if let Some((_, drawn)) = &mut self.start_at {
+            *drawn = true;
+        }
         self.draw_header(p, f, w, kit);
         let e = self.anim.scene.value.clamp(0.0, 1.0);
         p.faded(e, 0.0, TOP - 4.0, w, CHIPS, || {
@@ -1867,15 +2063,27 @@ impl Clips {
         self.draw_header(p, f, w, kit);
         let y = TOP;
         if !self.timeline_tab {
+            // Both, clips or screenshots, at the right.
+            let icons = w >= 1000.0;
+            let wide = |v: &(View, &str, &str, Option<u32>)| {
+                p.measure(v.2, &f.body) + 28.0 + if icons && v.3.is_some() { 22.0 } else { 0.0 }
+            };
+            let mut vx = w - 24.0 - View::ALL.iter().map(wide).sum::<f32>() - 2.0 * 4.0;
+            let end = vx - 16.0;
+            for (k, v) in View::ALL.iter().enumerate() {
+                let (vw, on) = (wide(v), self.view == v.0);
+                self.choice(p, f, kit, vx, y, vw, 30.0, v.2, v.3.filter(|_| icons), on, VIEW + k as u32, None);
+                vx += vw + 4.0;
+            }
             // The games, to show one at a time.
             let games = self.chip_games();
             let mut x = 24.0;
             let all =
                 std::iter::once(("All".to_string(), None)).chain(games.iter().map(|g| (g.clone(), Some(g.clone()))));
-            let favs = !self.shots_tab && self.clips.iter().any(|c| c.side.favorite);
+            let favs = self.view != View::Shots && self.clips.iter().any(|c| c.side.favorite);
             for (j, (label, game)) in all.enumerate() {
                 let cw = p.measure(&label, &f.body) + 28.0;
-                if x + cw > w - 24.0 {
+                if x + cw > end {
                     break;
                 }
                 let on = self.filter == game && !self.favs_only;
@@ -1884,7 +2092,7 @@ impl Clips {
                 // Favourites, after All.
                 if j == 0 && favs {
                     let fw = p.measure("Favourites", &f.body) + 28.0 + 22.0;
-                    if x + fw <= w - 24.0 {
+                    if x + fw <= end {
                         self.choice(p, f, kit, x, y, fw, 30.0, "Favourites", Some(0xE735), self.favs_only, FAV_CHIP, None);
                         x += fw + 8.0;
                     }
@@ -1897,7 +2105,8 @@ impl Clips {
         let (sx, sy, sw, sh) = sheet(w, h);
         st.sheet(p, sx, sy, sw, sh);
         if cards.is_empty() || self.timeline_tab {
-            let (icon, title, msg) = if !self.clipping && !self.shots_tab && (self.timeline_tab || self.clips.is_empty()) {
+            let no_clips = self.view != View::Shots && self.clips.is_empty();
+            let (icon, title, msg) = if !self.clipping && (self.timeline_tab || no_clips) {
                 (
                     0xE714,
                     "Clipping is off".to_string(),
@@ -1919,28 +2128,24 @@ impl Clips {
                         "Turn on Keep a timeline on disk in Clips' settings (the gear), and the last hour you play is kept here.".to_string(),
                     )
                 }
-            } else if self.shots_tab && self.shots.is_empty() {
-                (
-                    0xE722,
-                    "No screenshots yet".to_string(),
-                    format!(
-                        "In a game, {} saves a screenshot. Watching a clip, Share saves the frame showing.",
-                        self.shot_key
-                    ),
-                )
-            } else if self.shots_tab {
-                (0xE722, "No screenshots of this game".to_string(), String::new())
-            } else if self.clips.is_empty() {
-                (
-                    0xE714,
-                    "No clips yet".to_string(),
-                    format!(
-                        "In a game, {} saves the last moments and {} starts a recording.",
-                        self.keys.0, self.keys.1
-                    ),
-                )
             } else {
-                (0xE714, "No clips of this game".to_string(), String::new())
+                let shots = format!(
+                    "In a game, {} saves a screenshot. Watching a clip, Share saves the frame showing.",
+                    self.shot_key
+                );
+                let clips = format!(
+                    "In a game, {} saves the last moments and {} starts a recording.",
+                    self.keys.0, self.keys.1
+                );
+                match self.view {
+                    View::Shots => (0xE722, "No screenshots yet".to_string(), shots),
+                    View::Clips => (0xE714, "No clips yet".to_string(), clips),
+                    View::Both => (
+                        0xE714,
+                        "No clips or screenshots yet".to_string(),
+                        format!("{} {} saves a screenshot.", clips, self.shot_key),
+                    ),
+                }
             };
             let e = self.anim.scene.value;
             p.faded(e, sx, sy, sw, sh, || {
@@ -1975,18 +2180,22 @@ impl Clips {
         let now = Instant::now();
         // Cards seen for the first time come in one after another.
         let mut fresh = 0u32;
-        for (n, &ci) in cards.iter().enumerate() {
+        let quick = std::mem::take(&mut self.anim.quick);
+        for (n, &item) in cards.iter().enumerate() {
             let (col, row) = (n % cols, n / cols);
             let cx = 24.0 + col as f32 * (cw + GAP);
             let cy = y0 + 4.0 + row as f32 * (ch + GAP) - self.scroll;
             if cy + ch < y0 || cy > h {
                 continue;
             }
-            let card = self.card(ci);
+            let card = self.card(n, item);
             let (hot, down) = kit.lit(card.id);
             let hv = self.anim.glow(card.id, hot as u32 as f32).min(1.0);
             let pv = self.anim.glow(PRESSED | card.id, down as u32 as f32).min(1.0);
             let born = *self.anim.born.entry(card.thumb.clone()).or_insert_with(|| {
+                if quick {
+                    return now.checked_sub(Duration::from_secs_f32(ENTER * BACK_FROM)).unwrap_or(now);
+                }
                 let at = now + Duration::from_secs_f32(STAGGER * fresh.min(12) as f32);
                 fresh += 1;
                 at
@@ -2040,7 +2249,8 @@ impl Clips {
                             p.unclip();
                         }
                         None => {
-                            glyph(p, f, 0xE714, tx + tw / 2.0 - 14.0, ty + tth / 2.0 - 14.0, 28.0, Color::white(0.4))
+                            let icon = if card.shot { 0xE722 } else { 0xE714 };
+                            glyph(p, f, icon, tx + tw / 2.0 - 14.0, ty + tth / 2.0 - 14.0, 28.0, Color::white(0.4))
                         }
                     }
                     // Its length, a recording's dot and its bookmarks, on the picture.
@@ -2071,6 +2281,11 @@ impl Clips {
                     }
                     if card.marks > 0 {
                         badge(bx, &card.marks.to_string(), Some(Color(1.0, 0.76, 0.2, 1.0)));
+                    }
+                    // A screenshot's camera, where a clip has its length.
+                    if card.shot {
+                        p.rrect(tx + tw - 36.0, ty + tth - 28.0, 30.0, 22.0, 6.0, Color(0.0, 0.0, 0.0, 0.62));
+                        glyph(p, f, 0xE722, tx + tw - 28.0, ty + tth - 24.0, 14.0, Color::white(0.95));
                     }
                     // A favourite's star, at the top left of the picture.
                     if card.fav {
@@ -2120,6 +2335,7 @@ impl Clips {
         }
         drop(loaded);
         p.unclip();
+        self.drawn = cards.iter().map(|&i| self.path_of(i).clone()).collect();
     }
 
     fn draw_editor(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
@@ -2606,18 +2822,19 @@ impl App for Clips {
                 Some(_) => self.finish_rename(),
                 None => self.renaming = self.open.as_ref().map(|c| c.name()),
             },
-            TAB_CLIPS | TAB_TIMELINE | shots::TAB_SHOTS => {
+            TAB_CLIPS | TAB_TIMELINE => {
                 let to_timeline = id == TAB_TIMELINE;
-                let to_shots = id == shots::TAB_SHOTS;
-                if to_timeline != self.timeline_tab || to_shots != self.shots_tab {
+                if to_timeline != self.timeline_tab {
+                    // What's known already is shown at once; the folder is
+                    // read again behind it.
                     self.timeline_tab = to_timeline;
-                    self.shots_tab = to_shots;
+                    self.shot = None;
                     if self.open.is_some() {
                         self.close_editor();
+                    } else {
+                        self.refresh();
                     }
-                    self.shot = None;
                     self.reset_view();
-                    self.refresh();
                 }
                 // The Timeline tab is the timeline itself: the last part played, in the viewer.
                 if to_timeline && self.tl.is_none() {
@@ -2637,15 +2854,9 @@ impl App for Clips {
                 }
             }
             id if (JUMP..JUMP + 1000).contains(&id) => self.jump_game((id - JUMP) as usize),
-            id if id >= CARD && self.shots_tab => {
-                if let Some(s) = self.shots.get((id - CARD) as usize).cloned() {
-                    self.open_shot(s);
-                }
-            }
-            id if id >= CARD => {
-                if let Some(c) = self.clips.get((id - CARD) as usize).cloned() {
-                    self.edit(c);
-                }
+            id if id >= CARD => self.open_card((id - CARD) as usize),
+            id if (VIEW..VIEW + View::ALL.len() as u32).contains(&id) => {
+                self.show(View::ALL[(id - VIEW) as usize].0);
             }
             FAV_CHIP => {
                 self.filter = None;
@@ -2855,7 +3066,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.held.is_some() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() {
             // An export's progress.
@@ -2891,6 +3102,14 @@ impl App for Clips {
         // The new picture's there: the one before it goes.
         if self.held.is_some() && !self.opening() {
             self.let_go_held();
+        }
+        // The gallery's there: the players left behind go.
+        if !self.leaving.is_empty() && (!moving || self.left.elapsed() >= LEFT) {
+            self.let_leave();
+        }
+        // The Timeline tab's there: it starts to play.
+        if let Some((at, true)) = self.start_at {
+            self.load(at);
         }
         // The picture catches up with a drag along the timeline.
         if let Some(t) = self.scrub {
@@ -3061,6 +3280,10 @@ impl App for Clips {
                     }
                 }
             }
+            READ_DONE => {
+                let read = unsafe { Box::from_raw(lp.0 as *mut Read) };
+                self.read_done(*read);
+            }
             CUT_DONE => {
                 let done = unsafe { Box::from_raw(lp.0 as *mut Done) };
                 self.cut_done(*done);
@@ -3175,10 +3398,17 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             video: video(),
             spare: video(),
             held: None,
+            leaving: Vec::new(),
+            left_files: Vec::new(),
+            left: Instant::now(),
+            start_at: None,
             root: s.folder(),
             clips: Vec::new(),
             filter: None,
             favs_only: false,
+            view: View::of(&s.show),
+            drawn: Vec::new(),
+            reads: 0,
             scroll: 0.0,
             max_scroll: 0.0,
             loaded: Arc::new(Mutex::new(HashMap::new())),
@@ -3224,20 +3454,20 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             settings: None,
             share: share::Share::new(&s),
             mixer: mixer::Mixer::default(),
-            shots_tab: false,
             shots: Vec::new(),
             shot: None,
             shot_key: s.shot_key.clone(),
             clipping: s.capture,
         };
         mix::sweep();
-        app.refresh();
+        app.refresh_now();
+        // The first clip (or the Timeline tab) doesn't wait for the graphics card.
+        crate::named("clips gpu", playback::warm);
         if let Some(key) = settings {
             app.open_settings(key.as_deref());
         }
-        // A screenshot (the notch's pop-up): the Screenshots tab, with it open.
+        // A screenshot (the notch's pop-up): open big, over the gallery.
         if let Some(shot) = file.as_deref().and_then(|f| Shot::of(Path::new(f))) {
-            app.shots_tab = true;
             app.open_shot(shot);
             return Box::new(app);
         }
@@ -3263,4 +3493,28 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
         }
         Box::new(app)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_only_the_kinds_there_are() {
+        assert_eq!(counted(1, 2, false), "1 clip, 2 screenshots");
+        assert_eq!(counted(3, 0, false), "3 clips");
+        assert_eq!(counted(0, 1, true), "1 screenshot");
+        assert_eq!(counted(0, 0, false), "0 clips");
+        assert_eq!(counted(0, 0, true), "0 screenshots");
+    }
+
+    #[test]
+    fn what_the_gallery_shows_is_remembered_by_a_word_the_settings_know() {
+        for (view, word, ..) in View::ALL {
+            let mut s = crate::capture::settings::Settings::default();
+            s.set("clips_show", word);
+            assert_eq!(View::of(&s.show), view);
+        }
+        assert_eq!(View::of("something else"), View::Both);
+    }
 }
