@@ -1658,7 +1658,82 @@ pub(crate) mod tests {
         let t = std::time::Instant::now();
         std::fs::copy(&dst, made.with_extension("c.mp4")).unwrap();
         out += &format!("TIME plain copy {:?}\n", t.elapsed());
+        // Where the sound's time goes.
+        let places = |_: &Path| vec![(1usize, 1.0f32), (2, 0.5)];
+        let t = std::time::Instant::now();
+        let pcm = mix_down(&used, &places, 0, 3_000_000_000).unwrap();
+        out += &format!("TIME decoding alone {:?}\n", t.elapsed());
+        let one = |n: usize| Stretch { path: pieces[n].0.clone(), places: places(&pieces[n].0), off: 0, from: 0, to: 100_000_000, last: true };
+        let t = std::time::Instant::now();
+        for n in 0..10 {
+            unsafe { one(n).mix().unwrap() };
+        }
+        out += &format!("TIME ten pieces on one thread {:?}\n", t.elapsed());
+        let t = std::time::Instant::now();
+        for p in &pieces[..10] {
+            picked_streams(&p.0, &[(1, 1.0)]);
+        }
+        out += &format!("TIME ten pieces' streams {:?}\n", t.elapsed());
+        let t = std::time::Instant::now();
+        unsafe {
+            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(dst.with_extension("m4a").as_os_str()), None, None).unwrap();
+            let (o, i) = crate::capture::helper::clip::audio_types().unwrap();
+            let n = sink.AddStream(&o).unwrap();
+            sink.SetInputMediaType(n, &i, None).unwrap();
+            sink.BeginWriting().unwrap();
+            write_pcm(&sink, n, &pcm, 0).unwrap();
+            sink.Finalize().unwrap();
+        }
+        out += &format!("TIME encoding alone {:?}\n", t.elapsed());
+        // Windows' decoder fed by hand.
+        let t = std::time::Instant::now();
+        let mut frames = 0;
+        for p in &pieces[..10] {
+            for k in [1usize, 2] {
+                frames += unsafe { by_hand(&p.0, k) }.unwrap();
+            }
+        }
+        out += &format!("TIME ten pieces by hand {:?}, {frames} frames\n", t.elapsed());
         let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
+    }
+
+    unsafe fn by_hand(path: &Path, k: usize) -> Result<usize> {
+        use windows::Win32::System::Com::*;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        let (_, sounds) = layout(&reader);
+        let kind = reader.GetNativeMediaType(sounds[k], 0)?;
+        drop(reader);
+        let dec: IMFTransform = CoCreateInstance(&GUID::from_u128(0x32d186a7_218f_4c75_8876_dd77273a8999), None, CLSCTX_INPROC_SERVER)?;
+        dec.SetInputType(0, &kind, 0)?;
+        let mut n = 0;
+        loop {
+            let o = dec.GetOutputAvailableType(0, n)?;
+            if o.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_PCM {
+                dec.SetOutputType(0, &o, 0)?;
+                break;
+            }
+            n += 1;
+        }
+        let size = dec.GetOutputStreamInfo(0)?.cbSize.max(1 << 16);
+        let mut frames = 0;
+        for packet in crate::fmp4::copy::packets(path, k).unwrap() {
+            let s = crate::recorder::sample(&packet, 0, 0)?;
+            dec.ProcessInput(0, &s, 0)?;
+            loop {
+                let out = MFCreateSample()?;
+                let buf = MFCreateMemoryBuffer(size)?;
+                out.AddBuffer(&buf)?;
+                let mut o = [MFT_OUTPUT_DATA_BUFFER { pSample: std::mem::ManuallyDrop::new(Some(out)), ..Default::default() }];
+                let mut st = 0;
+                let r = dec.ProcessOutput(0, &mut o, &mut st);
+                std::mem::ManuallyDrop::drop(&mut o[0].pSample);
+                if r.is_err() {
+                    break;
+                }
+                frames += buf.GetCurrentLength()? as usize / 4;
+            }
+        }
+        Ok(frames)
     }
 
     #[test]
