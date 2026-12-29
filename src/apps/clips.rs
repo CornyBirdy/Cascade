@@ -13,9 +13,16 @@
 //! frame showing, save the frame as a screenshot, or export an MP4 that fits
 //! a size limit (`share`). The Screenshots tab shows the screenshots
 //! (`shots`).
+//!
+//! The same editor opens a screen recording (`cascade.exe --edit-recording
+//! <file>`, from the pop-up after one) in a window of its own (`Clips::solo`):
+//! no gallery behind it, always editing, and without what belongs to game
+//! clips (bookmarks, favourites, the Sound mixer, the side file). Its parts
+//! start exactly where they're picked (see `clipexport::Job::exact`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -402,6 +409,8 @@ fn game_colour(k: usize) -> Color {
 struct Clips {
     hwnd: HWND,
     video: HWND,
+    /// Editing one screen recording, in a window of its own (no gallery).
+    solo: bool,
     root: PathBuf,
     clips: Vec<Clip>,
     /// The game picked over the gallery (None: all).
@@ -428,6 +437,12 @@ struct Clips {
     /// The name being typed (Rename).
     renaming: Option<String>,
     busy: bool,
+    /// How far along a recording's cut is (an f32's bits, 0 to 1): one that's
+    /// encoded again takes a while.
+    cut_progress: Arc<AtomicU32>,
+    /// A recording's being trimmed in place: nothing opens it meanwhile (the
+    /// trimmed one couldn't take its place).
+    trimming: bool,
     status: Option<(String, Instant)>,
     /// The shortcuts, for the empty gallery's hint.
     keys: (String, String),
@@ -605,7 +620,36 @@ fn glyph(p: &Painter, f: &Fonts, code: u32, x: f32, y: f32, size: f32, c: Color)
 }
 
 impl Clips {
+    /// What's open, in words.
+    fn noun(&self) -> &'static str {
+        if self.solo {
+            "recording"
+        } else {
+            "clip"
+        }
+    }
+
+    /// A recording's part is still being saved (it says so): the file has to
+    /// stay as it is until then.
+    fn still_saving(&mut self) -> bool {
+        let wait = self.solo && self.busy;
+        if wait {
+            self.say("Wait for it to finish saving first");
+        }
+        wait
+    }
+
+    fn close_window(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
     fn refresh(&mut self) {
+        // A recording has no gallery to read.
+        if self.solo {
+            return;
+        }
         self.clips = crate::clips::list(&self.root);
         self.shots = crate::clips::shots(&self.root);
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
@@ -704,7 +748,7 @@ impl Clips {
     /// Stars the clip open (a favourite), or takes its star away; kept in its side file.
     fn toggle_favorite(&mut self) {
         let Some(clip) = &mut self.open else { return };
-        if self.tl.is_some() {
+        if self.tl.is_some() || self.solo {
             return;
         }
         clip.side.favorite = !clip.side.favorite;
@@ -722,17 +766,18 @@ impl Clips {
         self.anim.track_fresh = true;
         self.anim.marks_seen.clear();
         self.hover_h = None;
-        // Each one opens to watch at normal speed; Edit brings in the tools.
+        // Each one opens to watch at normal speed; Edit brings in the tools
+        // (a recording is only ever opened to edit it).
         self.speed = 1.0;
         self.speed_check = None;
-        self.editing = false;
-        self.anim.edit.snap(0.0);
+        self.editing = self.solo;
+        self.anim.edit.snap(self.solo as u32 as f32);
         self.share_opened();
     }
 
     /// Into editing (the part picked, the sound tracks, saving) or back to watching.
     fn set_editing(&mut self, on: bool) {
-        if self.open.is_none() || self.editing == on {
+        if self.open.is_none() || self.editing == on || self.solo {
             return;
         }
         self.editing = on;
@@ -803,6 +848,9 @@ impl Clips {
     /// Plays from `at` (seconds along the whole, across pieces).
     fn load(&mut self, at: f64) {
         self.unload();
+        if self.trimming {
+            return;
+        }
         let Some(clip) = &self.open else { return };
         let Some(i) =
             self.pieces.iter().rposition(|(_, s)| *s <= at + 0.001).or((!self.pieces.is_empty()).then_some(0))
@@ -814,6 +862,8 @@ impl Clips {
         let at = (at - start).max(0.0);
         let title = if self.tl.is_some() {
             "Timeline \u{2014} Clips".to_string()
+        } else if self.solo {
+            format!("{} \u{2014} Edit recording", clip.name())
         } else {
             format!("{} \u{2014} Clips", clip.name())
         };
@@ -1018,6 +1068,11 @@ impl Clips {
     }
 
     fn close_editor(&mut self) {
+        // Nothing behind a recording to go back to.
+        if self.solo {
+            self.close_window();
+            return;
+        }
         self.forget_mix();
         self.unload();
         self.share.open = false;
@@ -1306,6 +1361,10 @@ impl Clips {
     }
 
     fn add_mark(&mut self) {
+        // Bookmarks live in a clip's side file; a recording has none.
+        if self.solo {
+            return;
+        }
         let t = (self.pos * 10.0).round() / 10.0;
         let Some(clip) = &mut self.open else { return };
         let b = &mut clip.side.bookmarks;
@@ -1352,6 +1411,10 @@ impl Clips {
         }
         if self.busy || to - from < 1.0 {
             self.say("Pick at least a second to keep");
+            return;
+        }
+        if self.solo {
+            self.cut_recording(clip.path, from, to, in_place);
             return;
         }
         // The whole clip again is only worth it with some of its sound left out.
@@ -1442,8 +1505,69 @@ impl Clips {
         });
     }
 
+    /// Saves the part picked of a screen recording, from exactly where it was
+    /// picked: beside it, or in its place (the original goes to the Recycle Bin).
+    fn cut_recording(&mut self, path: PathBuf, from: f64, to: f64, in_place: bool) {
+        if from <= 0.05 && to >= self.len - 0.05 {
+            self.say("That's the whole recording: move the start or end first");
+            return;
+        }
+        if in_place && self.share.running.is_some() {
+            self.say("Wait for the export to finish first");
+            return;
+        }
+        self.busy = true;
+        if in_place {
+            self.unload();
+            self.trimming = true;
+        }
+        self.say(if in_place { "Trimming\u{2026}" } else { "Saving\u{2026}" });
+        self.cut_progress.store(0, Ordering::Release);
+        let (hwnd, progress) = (self.hwnd.0 as isize, self.cut_progress.clone());
+        crate::named("recording cut", move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            let owner = HWND(hwnd as *mut _);
+            let dst = crate::clips::beside(&path, if in_place { "(cutting)" } else { "cut" });
+            let job = crate::clipexport::Job {
+                pieces: vec![(path.clone(), 0.0)],
+                from,
+                to,
+                sound: vec![(0, 1.0)],
+                by_piece: Vec::new(),
+                limit: None,
+                exact: true,
+                audio_only: false,
+                dst: dst.clone(),
+            };
+            let said = |f: f32| progress.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+            let done: Done = crate::clipexport::run(&job, &said, &Default::default()).and_then(|_| {
+                let len = crate::clips::duration(&dst).unwrap_or(to - from);
+                if !in_place {
+                    return Ok((dst, len, false));
+                }
+                crate::clips::take_place(owner, &path, &dst).map_err(|e| e.message())?;
+                Ok((path, len, true))
+            });
+            if let Err(e) = &done {
+                crate::config::log(&format!("recording: couldn't save the part picked ({e})"));
+            }
+            let ptr = Box::into_raw(Box::new(done));
+            unsafe {
+                if PostMessageW(Some(owner), CUT_DONE, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        });
+    }
+
     fn cut_done(&mut self, done: Done) {
         self.busy = false;
+        self.trimming = false;
         match done {
             Ok((path, len, in_place)) => {
                 self.asked.remove(&path);
@@ -1456,6 +1580,9 @@ impl Clips {
                         c.side = Side::load(&path).unwrap_or_default();
                     }
                     self.vols = self.open.as_ref().map(|c| c.side.volumes.clone()).unwrap_or_default();
+                    if let (Some(c), Ok(m)) = (&mut self.open, std::fs::metadata(&path)) {
+                        c.bytes = m.len();
+                    }
                     self.len = len;
                     self.zoom = None;
                     self.sel = (0.0, None);
@@ -1471,13 +1598,16 @@ impl Clips {
                 if self.player.is_none() {
                     self.load(self.pos);
                 }
-                self.say(format!("Couldn't cut the clip ({e})"));
+                self.say(format!("Couldn't cut the {} ({e})", self.noun()));
             }
         }
     }
 
     fn finish_rename(&mut self) {
         let Some(name) = self.renaming.take() else { return };
+        if self.still_saving() {
+            return;
+        }
         if self.share.running.is_some() {
             self.say("Wait for the export to finish first");
             return;
@@ -1495,8 +1625,10 @@ impl Clips {
                 }
                 self.say("Renamed");
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.say("A clip already has that name"),
-            Err(_) => self.say("Couldn't rename the clip"),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.say(format!("A {} already has that name", self.noun()))
+            }
+            Err(_) => self.say(format!("Couldn't rename the {}", self.noun())),
         }
         self.load(at);
     }
@@ -1507,6 +1639,9 @@ impl Clips {
             return;
         }
         let Some(clip) = self.open.clone() else { return };
+        if self.still_saving() {
+            return;
+        }
         if self.share.running.is_some() {
             self.say("Wait for the export to finish first");
             return;
@@ -1522,6 +1657,10 @@ impl Clips {
             // The gallery reads the folder again once it's gone.
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
         });
+        // A recording's window closes once it's gone (see LOADED).
+        if self.solo {
+            return;
+        }
         self.say(format!("\u{201C}{}\u{201D} moved to the Recycle Bin", clip.name()));
         self.close_editor();
     }
@@ -2056,15 +2195,20 @@ impl Clips {
         let st = super::style();
         let Some(clip) = self.open.clone() else { return };
         // The header: back, the name (or the box it's typed in), and what can be done to it.
-        kit.round(p, f, 32.0, 32.0, 16.0, 0xE72B, Look::Plain, BACK);
+        // (A recording has nothing to go back to, and no star.)
+        if !self.solo {
+            kit.round(p, f, 32.0, 32.0, 16.0, 0xE72B, Look::Plain, BACK);
+        }
         // Right of the name: the star (a favourite), then Share, by Rename.
         let share_right = w - 24.0 - 3.0 * 128.0 - 16.0 - 8.0;
         self.draw_share_button(p, f, share_right, kit);
         let star_x = share_right - 112.0 - 8.0 - 16.0;
-        let (star, look) = if clip.side.favorite { (0xE735, Look::Chosen) } else { (0xE734, Look::Plain) };
-        kit.round(p, f, star_x, 32.0, 16.0, star, look, FAVORITE);
-        let right = star_x - 16.0 - 8.0;
-        let nx = 60.0;
+        if !self.solo {
+            let (star, look) = if clip.side.favorite { (0xE735, Look::Chosen) } else { (0xE734, Look::Plain) };
+            kit.round(p, f, star_x, 32.0, 16.0, star, look, FAVORITE);
+        }
+        let right = if self.solo { share_right - 112.0 - 8.0 } else { star_x - 16.0 - 8.0 };
+        let nx = if self.solo { 24.0 } else { 60.0 };
         match &self.renaming {
             Some(name) => {
                 let bw = (right - nx - 12.0).max(120.0);
@@ -2077,7 +2221,9 @@ impl Clips {
             None => {
                 p.text(&clip.name(), &f.title, nx, 8.0, right - nx - 12.0, 30.0, Align::Left, st.ink(0.95));
                 let mut sub = clip.game.clone();
-                if self.editing {
+                if self.solo {
+                    sub = format!("{} \u{00B7} {}", when(clip.modified), crate::appwin::size_text(clip.bytes));
+                } else if self.editing {
                     sub = format!("{sub} \u{00B7} Editing");
                 }
                 if clip.is_recording() {
@@ -2322,6 +2468,9 @@ impl Clips {
             );
         }
         x += speed_w + WELL_GAP;
+        if self.solo {
+            return x;
+        }
         // Bookmarks: back, add (just the flag), forward.
         let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0;
         self.well(p, x, y, marks_w);
@@ -2351,9 +2500,14 @@ impl Clips {
     /// Editing: what just happened (the part picked is shown in the row
     /// below, beside its buttons), and Done.
     fn draw_edit_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
-        let done_x = w - SIDE - 112.0;
-        kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
-        let done_x = self.draw_sound_button(p, f, done_x, y, kit);
+        // A recording is always being edited, and has the one sound track.
+        let done_x = if self.solo {
+            w - SIDE
+        } else {
+            let done_x = w - SIDE - 112.0;
+            kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
+            self.draw_sound_button(p, f, done_x, y, kit)
+        };
         let (s, e) = (self.sel.0, self.sel_end());
         let idle = format!("{} picked", hms(e - s));
         self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
@@ -2371,6 +2525,10 @@ impl Clips {
             Some((s, t)) if t.elapsed().as_secs() < 6 || self.busy => (s.as_str(), 0.7),
             _ => (idle, ink),
         };
+        // A recording's cut that's encoded again says how far along it is.
+        let done = f32::from_bits(self.cut_progress.load(Ordering::Acquire));
+        let along = (self.solo && self.busy && done > 0.0).then(|| format!("{text} {}%", (done * 100.0).round() as u32));
+        let text = along.as_deref().unwrap_or(text);
         let e = if self.status.is_some() { self.anim.say.value.clamp(0.0, 1.0) } else { 1.0 };
         p.faded(e, x, y, right - x, 32.0, || {
             p.text(text, &f.small, x + (1.0 - e) * 10.0, y, right - x - 12.0, 32.0, Align::Left, st.ink(ink));
@@ -2387,11 +2545,13 @@ impl Clips {
         let save_x = w - SIDE - save_w;
         self.well(p, save_x, y, save_w);
         let mut sx = save_x + 4.0;
+        let (trim, save) =
+            if self.solo { ("Trim this", "Save as new") } else { ("Cut this clip", "Save as new clip") };
         if self.tl.is_none() {
-            kit.button(p, f, sx, cy - 16.0, 136.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Plain, TRIM);
+            kit.button(p, f, sx, cy - 16.0, 136.0, 32.0, trim, Some(0xE8C6), Look::Plain, TRIM);
             sx += 138.0;
         }
-        kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, "Save as new clip", Some(0xE74E), Look::Accent, SAVE_NEW);
+        kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, save, Some(0xE74E), Look::Accent, SAVE_NEW);
         let right = save_x - WELL_GAP;
         // The part, at the left: where it starts and ends, and how long it is.
         let (s, e) = (self.sel.0, self.sel_end());
@@ -2788,7 +2948,7 @@ impl App for Clips {
         if self.open.is_some() && ((self.panel_h() - panel).abs() > 0.01 || (self.share_w() - side).abs() > 0.01) {
             self.place();
         }
-        let exporting = self.share.running.is_some();
+        let exporting = self.share.running.is_some() || (self.solo && self.busy);
         if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 6) && !self.busy {
             self.status = None;
             return true;
@@ -2880,6 +3040,9 @@ impl App for Clips {
             VK_HOME if self.editing => self.seek(self.sel.0),
             VK_HOME => self.seek(0.0),
             VK_END => self.seek(self.len),
+            // A recording's editor has nothing to step back to: it closes.
+            VK_ESCAPE if self.solo => self.close_window(),
+            VK_BROWSER_BACK if self.solo => {}
             // Esc steps back: from editing to watching, then to the gallery.
             VK_ESCAPE | VK_BROWSER_BACK if self.editing => self.set_editing(false),
             // From the Timeline tab, back to the clips.
@@ -2952,6 +3115,15 @@ impl App for Clips {
                 }
             }
             VIDEO_CLICK => self.toggle(),
+            // A recording's delete ended: the window goes with it (or it's still there, and plays on).
+            LOADED if self.solo => {
+                if self.open.as_ref().is_some_and(|c| c.path.exists()) {
+                    self.load(self.pos);
+                    self.say("Couldn't delete the recording");
+                } else {
+                    self.close_window();
+                }
+            }
             LOADED => {
                 if wp.0 == 1 && self.open.is_none() {
                     self.refresh();
@@ -2982,6 +3154,10 @@ impl App for Clips {
     }
 
     fn closing(&mut self, _: &Ctx) -> bool {
+        // Closing would stop a recording's cut half way.
+        if self.still_saving() {
+            return false;
+        }
         // Text typed in the settings is kept.
         if let Some(s) = &mut self.settings {
             s.close();
@@ -3027,17 +3203,33 @@ pub fn run_settings(key: Option<String>) {
             return;
         }
     }
-    start(None, Some(key));
+    start(None, Some(key), false);
 }
 
 /// `cascade.exe --clips [clip]`: the gallery, or a clip in the editor.
 pub fn run(file: Option<String>) {
-    start(file, None);
+    start(file, None, false);
 }
 
-/// The gallery (a clip open in the editor, or the settings open at a setting).
-fn start(file: Option<String>, settings: Option<Option<String>>) {
-    super::run(w!("CascadeClips"), "Clips", "Cascade.Clips", 1180, 780, |ctx| unsafe {
+/// `cascade.exe --edit-recording <file>`: a screen recording in the editor,
+/// in a window of its own (Snip's, not Clips').
+pub fn run_recording(file: String) {
+    if !Path::new(&file).is_file() {
+        crate::config::log(&format!("recording: nothing to edit at {file}"));
+        return;
+    }
+    start(Some(file), None, true);
+}
+
+/// The gallery (a clip open in the editor, or the settings open at a
+/// setting), or (`solo`) the screen recording `file` alone in the editor.
+fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
+    let (class, title, aumid) = if solo {
+        (w!("CascadeRecordingEditor"), "Edit recording", "Cascade.Snip")
+    } else {
+        (w!("CascadeClips"), "Clips", "Cascade.Clips")
+    };
+    super::run(class, title, aumid, 1180, 780, |ctx| unsafe {
         let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -3067,7 +3259,12 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
         let mut app = Clips {
             hwnd: ctx.hwnd,
             video,
-            root: s.folder(),
+            solo,
+            // A recording's exports go in a folder beside it.
+            root: match file.as_deref().and_then(|f| Path::new(f).parent()) {
+                Some(dir) if solo => dir.to_path_buf(),
+                _ => s.folder(),
+            },
             clips: Vec::new(),
             filter: None,
             favs_only: false,
@@ -3086,6 +3283,8 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             drag: None,
             renaming: None,
             busy: false,
+            cut_progress: Default::default(),
+            trimming: false,
             status: None,
             keys: (s.key.clone(), s.record_key.clone()),
             timeline_tab: false,
@@ -3121,7 +3320,10 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             shot_key: s.shot_key.clone(),
             clipping: s.capture,
         };
-        mix::sweep();
+        if !solo {
+            // (Clips may be open too: its scratch files aren't a recording's to clear.)
+            mix::sweep();
+        }
         app.refresh();
         if let Some(key) = settings {
             app.open_settings(key.as_deref());

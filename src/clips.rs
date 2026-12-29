@@ -942,6 +942,13 @@ pub fn trim_in_place(
             return Err(e);
         }
     };
+    take_place(owner, path, &tmp)?;
+    Ok(len)
+}
+
+/// `tmp` takes `path`'s place (their side files too, where they have them);
+/// the original goes to the Recycle Bin, so it can be had back.
+pub fn take_place(owner: windows::Win32::Foundation::HWND, path: &Path, tmp: &Path) -> Result<()> {
     // The original (and its side file) to the Recycle Bin, then the cut in its place.
     let old: Vec<String> = [path.to_path_buf(), Side::path_for(path)]
         .iter()
@@ -959,9 +966,9 @@ pub fn trim_in_place(
             "the original couldn't go to the Recycle Bin; the cut is beside it",
         ));
     }
-    std::fs::rename(&tmp, path).map_err(|_| windows::core::Error::new(E_FAIL, "couldn't put the cut in its place"))?;
-    let _ = std::fs::rename(Side::path_for(&tmp), Side::path_for(path));
-    Ok(len)
+    std::fs::rename(tmp, path).map_err(|_| windows::core::Error::new(E_FAIL, "couldn't put the cut in its place"))?;
+    let _ = std::fs::rename(Side::path_for(tmp), Side::path_for(path));
+    Ok(())
 }
 
 #[cfg(test)]
