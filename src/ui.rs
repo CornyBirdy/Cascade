@@ -7269,7 +7269,6 @@ impl App {
 
     /// Icon, level bar and percentage for volume or brightness.
     fn draw_level_row(&self, p: &Painter, x: f32, cy: f32, w: f32, kind: Option<PeekKind>, alpha: f32) {
-        let fonts = &self.gfx.fonts;
         let white = Color::white(0.95 * alpha);
         let (value, dim, shown) = match kind {
             Some(PeekKind::Brightness) => {
@@ -7299,7 +7298,6 @@ impl App {
     /// The tab bar along the bottom of the open notch: a track with a tab
     /// (icon and name) per mode, and a highlight that slides to the open one.
     fn draw_tabs(&self, p: &Painter) {
-        let fonts = &self.gfx.fonts;
         let alpha = self.tabs_fade.value.clamp(0.0, 1.0);
         if alpha < 0.01 {
             return;
@@ -7780,10 +7778,10 @@ impl App {
                     p.rrect(mx + 2.0, y + 4.0, WIFI_MORE_W - 6.0, 42.0, 12.0, Color::white(0.10 * alpha));
                 }
                 let (cx, cy, c) = (mx + WIFI_MORE_W / 2.0 - 1.0, y + TILE_H / 2.0, Color::white(0.75 * alpha));
-                if !glyph(p, fonts, 0xE76C, cx, cy, c) {
+                fluent(p, fonts, 0xE76C, cx, cy, 16.0, c, || {
                     p.line(cx - 2.5, cy - 5.0, cx + 2.5, cy, c, 1.6);
                     p.line(cx + 2.5, cy, cx - 2.5, cy + 5.0, c, 1.6);
-                }
+                });
             }
         }
         // Quick toggles: airplane mode, night light, hotspot, Do Not Disturb, auto ducker.
@@ -8564,7 +8562,8 @@ fn device_glyph(p: &Painter, f: &Fonts, cx: f32, cy: f32, kind: bt::Kind, c: Col
         bt::Kind::Phone => 0xE8EA,
         bt::Kind::Other => 0xE702,
     };
-    if glyph(p, f, code, cx, cy, c) {
+    if f.icons.is_some() {
+        fluent(p, f, code, cx, cy, 16.0, c, || {});
         return;
     }
     match kind {
