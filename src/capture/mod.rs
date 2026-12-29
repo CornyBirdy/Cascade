@@ -753,12 +753,27 @@ impl Watch {
         self.unregister_keys();
     }
 
+    /// Takes a shortcut from every app: WM_HOTKEY with `id` when it's pressed.
+    /// False if another app has it.
+    fn take_key(&self, id: i32, mods: u32, vk: u32) -> bool {
+        const NO_REPEAT: u32 = 0x4000;
+        unsafe { RegisterHotKey(Some(self.main), id, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok()
+            || keys::reserved_f12(mods, vk).is_some_and(|shift| crate::keyhook::take_f12(shift, id))
+    }
+
+    /// Lets go of a shortcut taken with `take_key`.
+    fn drop_key(&self, id: i32) {
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.main), id);
+        }
+        crate::keyhook::drop_f12(id);
+    }
+
     /// The shortcuts, taken only while a game records (so they're free otherwise).
     fn register_keys(&mut self) {
         if !self.keys.is_empty() {
             return;
         }
-        const NO_REPEAT: u32 = 0x4000;
         let background = self.settings.background();
         for (a, text) in self.settings.keys() {
             // Recording by hand only: there's nothing kept to save as a clip.
@@ -768,7 +783,7 @@ impl Watch {
             }
             let Some((mods, vk)) = keys::parse(text) else { continue };
             let id = hotkey_id(a);
-            if unsafe { RegisterHotKey(Some(self.main), id, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok() {
+            if self.take_key(id, mods, vk) {
                 self.keys.push(id);
             } else {
                 let what = match a {
@@ -790,16 +805,12 @@ impl Watch {
         }
         if !on {
             self.this_key = false;
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.main), THIS_ID);
-            }
+            self.drop_key(THIS_ID);
             return;
         }
         let text = self.settings.this_key.clone();
         let Some((mods, vk)) = keys::parse(&text) else { return };
-        const NO_REPEAT: u32 = 0x4000;
-        self.this_key =
-            unsafe { RegisterHotKey(Some(self.main), THIS_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
+        self.this_key = self.take_key(THIS_ID, mods, vk);
         if !self.this_key {
             msg::note(format!("{text} is taken by another app, so it can't start recording a window"));
         }
@@ -812,16 +823,12 @@ impl Watch {
         }
         if !on {
             self.shot_key = false;
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.main), SHOT_ID);
-            }
+            self.drop_key(SHOT_ID);
             return;
         }
         let text = self.settings.shot_key.clone();
         let Some((mods, vk)) = keys::parse(&text) else { return };
-        const NO_REPEAT: u32 = 0x4000;
-        self.shot_key =
-            unsafe { RegisterHotKey(Some(self.main), SHOT_ID, HOT_KEY_MODIFIERS(mods | NO_REPEAT), vk) }.is_ok();
+        self.shot_key = self.take_key(SHOT_ID, mods, vk);
         if !self.shot_key {
             msg::note(format!("{text} is taken by another app, so it can't take screenshots"));
         }
@@ -829,9 +836,7 @@ impl Watch {
 
     fn unregister_keys(&mut self) {
         for id in std::mem::take(&mut self.keys) {
-            unsafe {
-                let _ = UnregisterHotKey(Some(self.main), id);
-            }
+            self.drop_key(id);
         }
     }
 }

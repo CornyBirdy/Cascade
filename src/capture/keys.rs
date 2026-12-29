@@ -25,6 +25,13 @@ pub fn parse(text: &str) -> Option<(u32, u32)> {
     (mods != 0 || !plain).then_some((mods, key))
 }
 
+/// F12 on its own or with Shift: Windows keeps those two for debuggers and
+/// won't register them for any app, so Cascade's keyboard hook takes them.
+/// Some(whether Shift is in it) for one of them.
+pub fn reserved_f12(mods: u32, vk: u32) -> Option<bool> {
+    (vk == 0x7B && mods & !SHIFT == 0).then_some(mods & SHIFT != 0)
+}
+
 /// Named keys: (the name shown, virtual key, other spellings read).
 const NAMED: &[(&str, u32, &[&str])] = &[
     ("Home", 0x24, &[]),
@@ -101,6 +108,16 @@ mod tests {
         assert_eq!(parse("S"), None);
         assert_eq!(parse("Alt+Nope"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn knows_the_f12s_windows_keeps() {
+        let f12 = |t: &str| parse(t).and_then(|(m, k)| reserved_f12(m, k));
+        assert_eq!(f12("F12"), Some(false));
+        assert_eq!(f12("Shift+F12"), Some(true));
+        assert_eq!(f12("Ctrl+F12"), None);
+        assert_eq!(f12("Alt+F12"), None);
+        assert_eq!(f12("F11"), None);
     }
 
     #[test]

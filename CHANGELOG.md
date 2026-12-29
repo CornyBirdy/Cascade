@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-29
+
+**Fixed**
+- **F12 works as a Clips shortcut** (untested on Windows): setting **Take a screenshot** (or any other Clips shortcut) to F12 always said it was taken by another app, even with Steam's own F12 turned off. It was Windows: it keeps F12 and Shift+F12 for debuggers and refuses them to every app. Cascade now reads those two itself. Like any Clips shortcut, F12 then stops reaching other apps (a browser's developer tools, say) while it's set. It isn't seen over a program running as administrator; another key works there.
+
 ## 2026-12-26
 
 **Added**
