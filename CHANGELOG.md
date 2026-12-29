@@ -55,6 +55,8 @@ Settings > Cascade > What's new shows the latest.
 
 **Changed**
 - **Pointer shadow** and Windows' pointer schemes moved from the Mouse page to the new Mouse pointer page.
+- **Shortcut boxes take the keys you press** (untested on Windows): in Settings (tablet and pen buttons) and in Clips' shortcuts, click a box and press the combination instead of typing it. **Esc** cancels and **Backspace** clears. Win, Alt, F10 and Cascade's own hotkeys are caught too.
+- **Press a tablet button to pick it** (untested on Windows): on the Tablet buttons page, pressing a button on the tablet scrolls to its row and waits for the keys, without running its current shortcut.
 - **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
   - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
   - **Zipping and extracting** from the right-click menu, with an × to cancel. Cascade only falls back to Windows' progress box when the notch is turned off.
@@ -91,6 +93,7 @@ Settings > Cascade > What's new shows the latest.
 - **The Desk dashboard's phone now goes dark when the PC sleeps** (untested on Windows): Sleep from Cascade's Start or power menu never told the dashboard, because Cascade waited inside Windows' sleep call where it couldn't hear that the PC was going to sleep. It now tells packages first, and the phone's screen goes off on a connection of its own that doesn't wait behind anything, finishing on the phone even once the PC is asleep.
 - **The dashboard goes full screen by itself** (untested on Windows): no tap needed, when it opens or when the phone's screen comes back on. If you've installed it on the phone as an app (in Chrome's menu, **Add to home screen** or **Install app**), the PC opens that app in place of a browser tab. Desk dashboard is version 1.5.0: update it in **Settings > Cascade > Packages**.
 - **Desk dashboard's Open button** in Settings > Cascade > Packages now opens the dashboard's editor in the PC's browser. Before, it only turned the phone's screen on, so it looked like nothing happened. Update the package (1.4.1) to get it.
+- **Tablet buttons** (untested on Windows): pressing the same button twice in a row counts both times and no longer leaves its keys held down, the lower buttons on a 10moon T605 now work, and `ctrl z` typed with a space is read.
 - Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
 - Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
 - **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.
