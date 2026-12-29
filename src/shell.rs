@@ -680,10 +680,15 @@ pub enum MenuCmd {
     Restart,
     FullRestart,
     Quit,
+    /// Turn this scene on or off (see `scenes`).
+    Scene(u32),
 }
 
 pub struct MenuState {
     pub update_label: String,
+    /// What was right-clicked has settings of its own (a notch button, say):
+    /// their name, and Settings… opens them.
+    pub settings_of: Option<&'static str>,
     pub notch: bool,
     pub dock: bool,
     pub dock_autohide: bool,
@@ -695,6 +700,8 @@ pub struct MenuState {
     pub flyout_hidden: bool,
     /// Cascade is the shell (see `shellmode`): Quit hands over to Explorer.
     pub shell: bool,
+    /// The scenes: id, name, on.
+    pub scenes: Vec<(u32, String, bool)>,
 }
 
 fn check(on: bool) -> MENU_ITEM_FLAGS {
@@ -748,6 +755,8 @@ fn track(hwnd: HWND, menu: HMENU) -> usize {
 }
 
 pub fn show_menu(hwnd: HWND, state: MenuState) -> MenuCmd {
+    /// The scenes' items, from this id.
+    const SCENES: usize = 100;
     const IDS: [MenuCmd; 16] = [
         MenuCmd::None,
         MenuCmd::Notch,
@@ -770,8 +779,22 @@ pub fn show_menu(hwnd: HWND, state: MenuState) -> MenuCmd {
         let Ok(menu) = CreatePopupMenu() else { return MenuCmd::None };
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Cascade"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, 11, w!("Settings\u{2026}"));
+        let settings = match state.settings_of {
+            Some(name) => format!("{name} settings\u{2026}"),
+            None => "Settings\u{2026}".to_string(),
+        };
+        let _ = AppendMenuW(menu, MF_STRING, 11, &HSTRING::from(settings));
         let _ = AppendMenuW(menu, MF_STRING, 12, w!("Open Start menu"));
+        if !state.scenes.is_empty() {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (i, (_, name, on)) in state.scenes.iter().enumerate() {
+                    let name = HSTRING::from(name.replace('&', "&&"));
+                    let _ = AppendMenuW(sub, check(*on), SCENES + i, &name);
+                }
+                // The menu owns it from here.
+                let _ = AppendMenuW(menu, MF_STRING | MF_POPUP, sub.0 as usize, w!("Scenes"));
+            }
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, check(state.notch), 1, w!("Show notch"));
         let _ = AppendMenuW(menu, check(state.dock), 2, w!("Show taskbar"));
@@ -801,7 +824,11 @@ pub fn show_menu(hwnd: HWND, state: MenuState) -> MenuCmd {
         let _ = AppendMenuW(menu, MF_STRING, 15, w!("Full restart (force)"));
         let quit = if state.shell { w!("Quit to Explorer") } else { w!("Quit Cascade") };
         let _ = AppendMenuW(menu, MF_STRING, 9, quit);
-        IDS.get(track(hwnd, menu)).copied().unwrap_or(MenuCmd::None)
+        let id = track(hwnd, menu);
+        if let Some((scene, ..)) = id.checked_sub(SCENES).and_then(|i| state.scenes.get(i)) {
+            return MenuCmd::Scene(*scene);
+        }
+        IDS.get(id).copied().unwrap_or(MenuCmd::None)
     }
 }
 

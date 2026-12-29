@@ -54,6 +54,7 @@ use crate::mixer::Mixer;
 use crate::mouseedge;
 use crate::msg;
 use crate::notifications::{self, NotifCmd};
+use crate::packages::notes::Did;
 use crate::pomodoro::{Pomodoro, QuickTimer};
 use crate::preview::{self, Preview};
 use crate::quickmenu::{self, QuickMenu};
@@ -287,13 +288,16 @@ enum CapKind {
     RecordStart,
     /// A bookmark was added.
     Marked,
-    /// Clips being imported from Steam or Medal (see `clipimport`).
-    Import,
     /// A screenshot was saved (the screenshot key).
     Shot,
     /// A downloaded update waits for a recording to end; its chip, Update
     /// anyway, restarts into it now (see `App::update_anyway`).
     Update,
+    /// Two games: the one in front is recording now; its chip goes back to
+    /// the one before and stays there.
+    SwitchBack,
+    /// Two games: the recording stayed put; its chip moves it to the new one.
+    Switch,
 }
 
 struct CapNote {
@@ -372,6 +376,9 @@ enum Hot {
     Quick(usize),
     /// The second row (see `winset::quick::ROW`): each opens a small menu.
     Quick2(usize),
+    /// A background job over the tabs (see `bgtasks`): its window, and its Stop.
+    Task(usize),
+    TaskStop(usize),
 }
 
 /// Controls' row of quick toggles: (label, the Windows setting it flips; see `winset`).
@@ -399,6 +406,8 @@ const QUICK2_H: f32 = QUICK_BTN_H + 8.0;
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// What packages said that the app hasn't heard yet (see `package_said`).
+    static SAID: RefCell<Vec<(String, crate::packages::host::Said)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `f` on the app unless it is already borrowed further up the stack
@@ -408,6 +417,30 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         Ok(mut app) => app.as_mut().map(f),
         Err(_) => None,
     })
+}
+
+/// Hands the app what a package said, in order. While the app is busy (a
+/// menu or a question of its own is up) it's kept and tried again shortly:
+/// a message from the phone mustn't be lost to an open menu. None: try again.
+fn package_said(said: Option<(String, crate::packages::host::Said)>) {
+    let again = said.is_none();
+    let waiting = SAID.with(|q| {
+        let mut q = q.borrow_mut();
+        q.extend(said);
+        q.len()
+    });
+    let heard = with_app(|a| {
+        for (id, said) in SAID.with(|q| std::mem::take(&mut *q.borrow_mut())) {
+            a.on_package_said(id, said);
+        }
+    });
+    // (One retry at a time, started by the first that had to wait.)
+    if heard.is_none() && (again || waiting == 1) {
+        crate::named("package retry", || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            msg::post(msg::PACKAGE_SAID, 0, 0);
+        });
+    }
 }
 
 struct App {
@@ -429,6 +462,8 @@ struct App {
     layer: Layer,
     /// The blur behind the lip (and the notch pulled down from it).
     notch_backdrop: Backdrop,
+    /// The notch is left out of screen captures now (see `sync_left_out`).
+    left_out: bool,
     notch_blur: bool,
     w: Spring,
     h: Spring,
@@ -653,8 +688,12 @@ struct App {
     /// whether that pop-up may show over a fullscreen game (or with the notch off).
     capture: crate::capture::Watch,
     cap_note: Option<CapNote>,
+    /// Long jobs in the background, shown in the open notch.
+    tasks: crate::bgtasks::Tasks,
     /// Host packages running now (see `packages::host`).
     hosts: crate::packages::host::Hosts,
+    /// The scenes that are on (see `scenes`).
+    scenes: crate::scenes::Live,
     /// What packages' widgets panel cards show, as they last sent it.
     pkg_cards: crate::packages::cards::Store,
     /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
@@ -866,7 +905,8 @@ unsafe extern "system" fn own_move_event(
 }
 
 enum RightClick {
-    General,
+    /// Cascade's own menu, and the setting behind what was clicked, if any.
+    General(Option<SettingAt>),
     App { id: String, name: String, pinned: bool, windows: usize },
     LauncherApp {
         target: String,
@@ -877,11 +917,52 @@ enum RightClick {
     Nothing,
 }
 
+/// A setting something in the notch stands for.
+#[derive(Clone, Copy)]
+struct SettingAt {
+    /// How the menu names it ("Auto duck settings\u{2026}").
+    name: &'static str,
+    /// The page to open if `key` isn't listed on one.
+    page: usize,
+    /// The setting to show and light up.
+    key: &'static str,
+}
+
+/// Where a notch button's or slider's settings are.
+fn setting_of(hot: Hot) -> Option<SettingAt> {
+    use crate::settings::tree;
+    let at = |name, page, key| Some(SettingAt { name, page, key });
+    match hot {
+        Hot::Wifi | Hot::WifiMore => at("Wi-Fi", tree::NETWORK, "win_wifi"),
+        Hot::Bluetooth | Hot::BtMore => at("Bluetooth", tree::BLUETOOTH, "win_bt"),
+        Hot::Notifications => at("Notification", tree::NOTIFICATIONS, "win_toasts"),
+        Hot::Quick(i) => match QUICK.get(i)? {
+            (name, key @ "win_airplane") => at(name, tree::NETWORK, key),
+            (name, key @ "win_night") => at(name, tree::DISPLAY, key),
+            (name, key @ "win_dnd") => at(name, tree::NOTIFICATIONS, key),
+            (name, key @ "ducker") => at(name, tree::SOUND, key),
+            _ => None,
+        },
+        Hot::Quick2(i) => match crate::winset::quick::ROW.get(i)?.1 {
+            "vpn" => at("VPN", tree::NETWORK, "win_vpn"),
+            "project" => at("Display", tree::DISPLAY, ""),
+            "access" => at("Accessibility", tree::ACCESS, ""),
+            _ => None,
+        },
+        Hot::VolumeBar | Hot::Output | Hot::OutputItem(_) => at("Sound", tree::SOUND, "win_output"),
+        Hot::AppMute(_) | Hot::AppBar(_) => at("Sound", tree::SOUND, "win_mixer"),
+        Hot::BrightnessBar => at("Brightness", tree::DISPLAY, "win_brightness"),
+        Hot::Battery => at("Battery", tree::POWER, "win_battery"),
+        _ => None,
+    }
+}
+
 fn right_click(hwnd: HWND) {
     let Some(target) = with_app(|a| a.right_click_target(hwnd)) else { return };
     match target {
-        RightClick::General => {
-            let Some(state) = with_app(|a| a.menu_state()) else { return };
+        RightClick::General(setting) => {
+            let Some(mut state) = with_app(|a| a.menu_state()) else { return };
+            state.settings_of = setting.map(|s| s.name);
             let cmd = shell::show_menu(hwnd, state);
             if cmd == MenuCmd::Quit {
                 // Shell mode: Explorer takes over once Cascade has gone.
@@ -897,7 +978,10 @@ fn right_click(hwnd: HWND) {
                 if cmd == MenuCmd::FullRestart && !shell::spawn_full_restart() {
                     config::log("full restart: couldn't start the command that does it");
                 }
-                with_app(|a| a.on_menu(cmd));
+                with_app(|a| match setting {
+                    Some(s) if cmd == MenuCmd::Settings => a.open_setting(s.page, s.key),
+                    _ => a.on_menu(cmd),
+                });
             }
         }
         RightClick::App { id, name, pinned, windows } => {
@@ -1018,10 +1102,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if let Some(r) = crate::run::on_copydata(cds) {
                 return r;
             }
-            // The Import clips window's progress and results (see `clipimport::note`).
+            // The Import clips window's results (see `clipimport::note`).
             if let Some((kind, text, path, ms)) = crate::clipimport::read_note(cds) {
                 with_app(|a| a.on_import_note(kind, text, path, ms));
                 return LRESULT(1);
+            }
+            // A background job's news (see `bgtasks`): the answer can ask it to stop.
+            if let Some(line) = crate::bgtasks::read_line(cds) {
+                return LRESULT(with_app(|a| a.on_task(&line)).unwrap_or(0) as isize);
             }
             if cds.dwData == crate::run::COPY_PIN {
                 let path = crate::run::copied_text(cds);
@@ -1109,6 +1197,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     // Taken out of Start: off Pinned too.
                     if let Some(path) = crate::startlinks::pick_remove(owner) {
                         with_app(|a| a.dock.set_pinned(&path, false));
+                    }
+                } else if key == crate::settings::SCENE_PICK {
+                    // A menu on the Scenes page: what's picked goes on the scene being edited.
+                    let apps = with_app(|a| a.launcher.app_list()).unwrap_or_default();
+                    if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
+                        with_app(move |a| a.scene_picked(scene));
                     }
                 } else {
                     crate::winset::action(key, owner);
@@ -1206,10 +1300,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(move |a| a.on_clock_msg(what));
             return LRESULT(0);
         }
+        msg::SCENES => {
+            match wp.0 {
+                crate::scenes::FACTS => {
+                    let facts = *Box::from_raw(lp.0 as *mut crate::scenes::Facts);
+                    if with_app(|a| a.scenes_saw(&facts)).is_none() {
+                        crate::scenes::watch::missed(&facts);
+                    }
+                }
+                crate::scenes::EDITED => {
+                    with_app(|a| a.scenes_edited());
+                }
+                crate::scenes::PICKED => {
+                    let scene = *Box::from_raw(lp.0 as *mut crate::scenes::Scene);
+                    with_app(move |a| a.scene_picked(scene));
+                }
+                what => {
+                    let id = lp.0 as u32;
+                    with_app(move |a| a.scene_turn(id, what));
+                }
+            }
+            return LRESULT(0);
+        }
         msg::PACKAGE_SAID => {
-            let b = Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said));
-            let (id, said) = *b;
-            with_app(move |a| a.on_package_said(id, said));
+            let said = (lp.0 != 0).then(|| *Box::from_raw(lp.0 as *mut (String, crate::packages::host::Said)));
+            package_said(said);
             return LRESULT(0);
         }
         msg::NOTE => {
@@ -1669,6 +1784,7 @@ impl App {
             refresh_hz: 60,
             layer: Layer::default(),
             notch_backdrop,
+            left_out: false,
             notch_blur: false,
             // Start small and flat so the notch grows in on launch.
             w: start_w,
@@ -1799,7 +1915,9 @@ impl App {
             device: None,
             capture: crate::capture::Watch::new(hwnd),
             cap_note: None,
+            tasks: Default::default(),
             hosts: Default::default(),
+            scenes: Default::default(),
             pkg_cards: Default::default(),
             pkg_from: None,
             cap_peek: false,
@@ -1857,7 +1975,9 @@ impl App {
         self.share_focus();
         self.clock_tick();
         self.capture.configure(&self.cfg.clips);
+        self.capture.sync_held();
         self.hosts.sync();
+        self.scenes_start();
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -2207,6 +2327,8 @@ impl App {
         mouseedge::pause(self.fullscreen);
         mouseedge::raise();
         self.arm_stats();
+        // A game that filled the screen after it came to the front.
+        self.capture.sync_held();
     }
 
     /// With *Notch over fullscreen apps*, puts the notch (and its glass) on
@@ -2375,6 +2497,8 @@ impl App {
         self.deskicons = Some(d);
         crate::deskicons::watch();
         crate::deskicons::spawn_load();
+        // The shell's menu handlers, loaded before the desktop's first right-click.
+        crate::deskicons::warm_menus(std::time::Duration::from_secs(5));
     }
 
     /// A menu the desktop asked for, shown once its handler has returned (it waits for a pick).
@@ -2425,6 +2549,12 @@ impl App {
             WM_CAPTURECHANGED => {
                 let (x, y) = (i32::MIN, i32::MIN);
                 d.on_release(x, y, false, false);
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = lparam_xy(lp);
+                if let Some(paths) = d.menu_paths_at(x, y) {
+                    crate::deskicons::prefetch_menu(paths);
+                }
             }
             WM_RBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
@@ -2672,7 +2802,7 @@ impl App {
         let k = self.dock.k();
         let (anchor, from) = self.pop_anchor(work);
         if let Some(b) = &mut self.banner {
-            b.show(n, anchor, k, from / k.max(0.1));
+            b.show(n, anchor, k, from / k.max(0.1), &self.gfx);
         }
     }
 
@@ -2703,6 +2833,7 @@ impl App {
 
     fn handle_banner(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         let b = self.banner.as_mut()?;
+        let mut action = None;
         match m {
             WM_TIMER if wp.0 == crate::banner::TIMER_HIDE => b.on_timer(),
             WM_MOUSEMOVE => {
@@ -2712,18 +2843,92 @@ impl App {
             WM_MOUSELEAVE => b.on_leave(),
             WM_LBUTTONUP => {
                 let (x, y) = lparam_xy(lp);
-                if let Some(crate::banner::Action::Open(n)) = b.on_click(x, y) {
-                    // As clicking Windows' own: the app opens and the notification goes.
-                    if !n.aumid.is_empty() {
-                        shell::open(&format!("shell:AppsFolder\\{}", n.aumid));
-                    }
-                    self.notifs.items.retain(|i| i.id != n.id);
-                    let _ = self.notif_tx.send(NotifCmd::Remove(n.id));
-                }
+                action = b.on_click(x, y, &self.gfx);
+            }
+            // The reply box on a package's notification has the keys.
+            WM_CHAR if b.replying() => b.on_char(wp.0 as u16),
+            WM_KEYDOWN if b.replying() => action = b.on_key(wp.0 as u16, &self.gfx),
+            WM_ACTIVATE if wp.0 & 0xFFFF == 0 && b.replying() => {
+                b.on_keys_lost();
+                return None;
             }
             _ => return None,
         }
+        match action {
+            Some(crate::banner::Action::Open(n)) => {
+                // As clicking Windows' own: the app opens and the notification goes.
+                if !n.aumid.is_empty() {
+                    shell::open(&format!("shell:AppsFolder\\{}", n.aumid));
+                }
+                self.notifs.items.retain(|i| i.id != n.id);
+                let _ = self.notif_tx.send(NotifCmd::Remove(n.id));
+            }
+            Some(crate::banner::Action::Did(n, did)) => {
+                if did == Did::Dismiss {
+                    notifications::remove_own(n.id);
+                    self.relist_notifs();
+                }
+                self.tell_note(&n, did);
+            }
+            None => {}
+        }
         Some(LRESULT(0))
+    }
+
+    // ---------------------------------------- packages' notifications --
+
+    /// A package sent a notification (see `packages::notes`): it's listed,
+    /// and pops up unless it's silent or it's Quiet hours.
+    fn on_note(&mut self, pkg: &str, note: crate::packages::notes::Note) {
+        let (silent, urgent) = (note.silent, note.urgent);
+        let n = notifications::add_note(pkg, note);
+        self.relist_notifs();
+        if silent {
+            return;
+        }
+        if self.quiet() && !urgent {
+            self.held_toasts.retain(|h| h.id != n.id);
+            self.held_toasts.push(n);
+            self.held_toasts.truncate(50);
+            self.arm_quiet();
+        } else {
+            self.show_banner(n);
+        }
+    }
+
+    /// Tells the package what was done with its notification.
+    fn tell_note(&mut self, n: &notifications::Notif, did: Did) {
+        if let Some(from) = &n.from {
+            self.hosts.tell(&from.pkg, &did.line(&from.note.id));
+        }
+    }
+
+    /// Notifications that are gone from the list leave the notch too.
+    fn notes_gone(&mut self, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.held_toasts.retain(|n| !ids.contains(&n.id));
+        if let Some(b) = &mut self.banner {
+            for id in ids {
+                b.gone(*id, &self.gfx);
+            }
+        }
+        self.relist_notifs();
+    }
+
+    /// The notifications of packages that have stopped go with them.
+    fn drop_stopped_notes(&mut self) {
+        let hosts = &self.hosts;
+        let ids = notifications::drop_notes(|p| !hosts.running(p));
+        self.notes_gone(&ids);
+    }
+
+    /// Cascade's and packages' notifications changed: the panel's list shows them as they are.
+    fn relist_notifs(&mut self) {
+        self.notifs.items.retain(|n| !notifications::is_own(n.id));
+        notifications::merge_own(&mut self.notifs);
+        self.widgets.dirty = true;
     }
 
     /// Shell mode: the desktop was clicked and has the focus now. Nothing
@@ -2777,7 +2982,12 @@ impl App {
     /// A shortcut Cascade answers as the shell (see `shellmode::on_hotkey`).
     fn on_hotkey(&mut self, id: i32) {
         use shellmode::Hotkey;
-        if let Some(a) = crate::capture::action_of(id) {
+        if let Some((a, held)) = crate::capture::action_of(id) {
+            // With other keys held it's only for games (one may have just closed).
+            if held && !self.capture.game_in_front() {
+                self.capture.sync_held();
+                return;
+            }
             if a == crate::capture::settings::Action::This {
                 self.record_this_window();
             } else {
@@ -2914,6 +3124,19 @@ impl App {
         self.rec_live() && !self.others_live() && self.clock_line.is_none()
     }
 
+    /// Over a fullscreen game being recorded, the notch is left out of
+    /// captures: the game's picture is taken from the screen then (see
+    /// `capture::helper::video`), and the notch isn't part of the game.
+    fn sync_left_out(&mut self) {
+        let game = self.cfg.clips.target != "everything";
+        let out = self.fullscreen && game && self.rec_live();
+        if out != self.left_out {
+            self.left_out = out;
+            crate::backdrop::leave_out(self.hwnd, out);
+            self.notch_backdrop.leave_out(out);
+        }
+    }
+
     /// How long the record key's recording has gone, as "1:05" or "1:02:03".
     fn rec_time(&self) -> Option<String> {
         let s = self.rec_since.filter(|_| self.capture.manual())?.elapsed().as_secs();
@@ -2999,12 +3222,15 @@ impl App {
             }
             View::Peek => (iw + 110.0, ih + 12.0, (ih + 12.0) * 0.4),
             // Every tab is as wide, so the tab bar under them holds still.
-            View::Expanded => match self.mode {
-                Mode::Media if self.media.is_some() => (420.0, 148.0 + TAB_BAR, 30.0),
-                Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
-                Mode::Controls if self.wifi_open || self.bt_open => (420.0, self.list_h() + TAB_BAR, 30.0),
-                Mode::Controls => (420.0, CONTROLS_H + self.quick2_h() + TAB_BAR + self.mixer_h(), 30.0),
-            },
+            View::Expanded => {
+                let (h, r) = match self.mode {
+                    Mode::Media if self.media.is_some() => (148.0, 30.0),
+                    Mode::Media => (102.0, 28.0),
+                    Mode::Controls if self.wifi_open || self.bt_open => (self.list_h(), 30.0),
+                    Mode::Controls => (CONTROLS_H + self.quick2_h() + self.mixer_h(), 30.0),
+                };
+                (420.0, h + self.tasks_h() + TAB_BAR, r)
+            }
         };
         // A pop-up in the row is never shallower than the notch resting there.
         let h = match (view, self.row_depth()) {
@@ -3016,6 +3242,7 @@ impl App {
 
     /// Re-derives the view and animation targets after any state change.
     fn retarget(&mut self) {
+        self.sync_left_out();
         // The Wi-Fi and Bluetooth lists close with the notch.
         if !self.expanded {
             if self.wifi_open || self.bt_open {
@@ -3047,6 +3274,9 @@ impl App {
 
         let view = self.compute_view();
         if view != self.view {
+            if view == View::Expanded {
+                self.tasks.sweep();
+            }
             self.view = view;
             self.fade.snap(0.0);
             self.fade.set(1.0);
@@ -3432,10 +3662,15 @@ impl App {
             WM_WTSSESSION_CHANGE => {
                 if wp.0 == WTS_SESSION_LOCK {
                     crate::intro::on_lock();
+                    crate::scenes::watch::tell(|t| t.locked = true);
                     self.hosts.power("lock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK {
                     crate::intro::on_unlock();
+                    crate::scenes::watch::tell(|t| {
+                        t.locked = false;
+                        t.unlocked = Some(Instant::now());
+                    });
                     self.hosts.power("unlock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK || wp.0 == WTS_CONSOLE_CONNECT {
@@ -3720,6 +3955,7 @@ impl App {
             let _ = self.cal_tx.send(self.cal_url.clone());
             if self.cal_url.is_empty() {
                 self.events.clear();
+                self.scenes_calendar();
                 self.retarget();
                 self.arm_calendar();
             }
@@ -3731,6 +3967,7 @@ impl App {
             return; // read before the link was taken away
         }
         self.events = events;
+        self.scenes_calendar();
         self.widgets.dirty = true;
         self.retarget();
         self.arm_calendar();
@@ -3820,6 +4057,7 @@ impl App {
     fn on_capture(&mut self, e: crate::capture::Event, game: String) {
         use crate::capture::Event;
         self.capture.on_event(&e);
+        self.capture.sync_held();
         if matches!(e, Event::Stopped(_) | Event::Recorded { .. }) {
             self.update_when_free();
         }
@@ -3844,6 +4082,8 @@ impl App {
         }
         // Two games open: which one a clip is of, and which is on hold.
         let held = self.capture.held_game().map(str::to_string);
+        // A game was put on hold by itself: the pop-up can go back to it.
+        let offer_back = held.is_some() && !self.capture.stays();
         let of = |what: &str| match &held {
             Some(_) => format!("{what} of {game}"),
             None => what.to_string(),
@@ -3861,7 +4101,7 @@ impl App {
                     self.hold_line(format!("Recording {game}"));
                     return;
                 }
-                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+                two_games_note(text, offer_back)
             }
             Event::Started { .. } if popups == "all" && !self.cfg.clips.background() => {
                 let text = format!("{game} \u{2014} {} records", self.cfg.clips.record_key);
@@ -3884,7 +4124,16 @@ impl App {
                     self.hold_line(format!("Recording {game}"));
                     return;
                 }
-                CapNote { kind: CapKind::Recording, text, path: None, hot: false, ms: 2500 }
+                two_games_note(text, offer_back)
+            }
+            // Staying on one game, and another came to the front.
+            Event::Other if popups == "all" => {
+                if self.quiet() {
+                    return;
+                }
+                let Some(on) = self.capture.recording_game().map(str::to_string) else { return };
+                let text = format!("Still recording {on} \u{2014} {game} is open");
+                CapNote { kind: CapKind::Switch, text, path: None, hot: false, ms: 6000 }
             }
             Event::Recording => {
                 let text = format!("Recording \u{2014} {} again to stop", self.cfg.clips.record_key);
@@ -3973,7 +4222,7 @@ impl App {
         self.show_peek(PeekKind::Capture);
     }
 
-    /// The Import clips window says how it's going: shown as game capture's
+    /// The Import clips window says how it went: shown as game capture's
     /// pop-ups are (it was asked for, so Quiet hours don't hold it).
     fn on_import_note(
         &mut self,
@@ -3987,7 +4236,6 @@ impl App {
             return;
         }
         let kind = match kind {
-            Note::Busy => CapKind::Import,
             Note::Done => CapKind::Saved,
             Note::Problem => CapKind::Problem,
         };
@@ -4015,6 +4263,8 @@ impl App {
         crate::tools::refresh();
         if let_go {
             self.hosts.let_go();
+            self.sweep_package_jobs();
+            self.drop_stopped_notes();
             if crate::packages::role_package("clips").is_some() {
                 self.capture.stop();
             }
@@ -4030,6 +4280,8 @@ impl App {
         self.launcher.set_cards(&self.pkg_cards);
         self.hosts.set_panel(self.widgets.open, widgets::Widgets::package_cards_in(&self.cfg.widgets_panel));
         self.hosts.sync();
+        self.sweep_package_jobs();
+        self.drop_stopped_notes();
     }
 
     /// Linked packages (Developer mode) to start again from their newest
@@ -4044,6 +4296,11 @@ impl App {
             .map(|(_, p)| (p.m.id.clone(), p.m.name.clone()))
             .collect();
         for (id, name) in ids {
+            let before = self.tasks.list().len();
+            self.tasks.package_done(&id, None);
+            self.tasks_changed(before);
+            let old = notifications::drop_notes(|p| p == id);
+            self.notes_gone(&old);
             let text = if self.hosts.restart(&id) {
                 format!("{name} reloaded")
             } else {
@@ -4061,6 +4318,27 @@ impl App {
         let (kind, text, file) = match said {
             Said::Ended(n) => {
                 self.hosts.ended(&id, n);
+                self.sweep_package_jobs();
+                self.drop_stopped_notes();
+                return;
+            }
+            Said::Job(n, news) => {
+                if self.hosts.is_run(&id, n) {
+                    self.on_package_job(&id, news);
+                }
+                return;
+            }
+            Said::Notify(note) => {
+                // (Not from one that's just been stopped.)
+                if self.hosts.running(&id) {
+                    self.on_note(&id, *note);
+                }
+                return;
+            }
+            Said::Unnotify(key) => {
+                if let Some(n) = notifications::remove_note(&id, &key) {
+                    self.notes_gone(&[n]);
+                }
                 return;
             }
             Said::Card { widget, card } => {
@@ -4077,6 +4355,24 @@ impl App {
                     Then::Nothing => {}
                     Then::Tell(pkg, line) => self.hosts.tell(&pkg, &line),
                     Then::Builtin(name, action) => self.builtin_press(&name, &action),
+                    Then::Control(c) => {
+                        use crate::capture::settings::Action;
+                        use crate::packages::share::Control;
+                        match c {
+                            Control::Clip => self.capture.on_hotkey(Action::Clip),
+                            Control::Shot => self.capture.on_hotkey(Action::Shot),
+                            Control::Record => self.capture.on_hotkey(Action::Record),
+                            Control::Mark => self.capture.on_hotkey(Action::Mark),
+                            Control::Mic | Control::MicState => {
+                                if let Some(muted) = crate::audio::mic_mute(c == Control::Mic) {
+                                    self.hosts.mic(muted);
+                                    if c == Control::Mic {
+                                        self.notify(if muted { "Microphone muted" } else { "Microphone on" }.into(), theme::accent(), false);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Then::Media(key) => {
                         let _ = self.media_tx.send(match key {
                             MediaKey::PlayPause => MediaCmd::PlayPause,
@@ -4126,6 +4422,12 @@ impl App {
             self.update_anyway();
             return;
         }
+        // (The helper's answer brings the next pop-up.)
+        match n.kind {
+            CapKind::SwitchBack => return self.capture.switch_back(),
+            CapKind::Switch => return self.capture.switch(),
+            _ => {}
+        }
         // A package's pop-up: its file, else the package (Settings' Packages page for a problem).
         if let Some(id) = self.pkg_from.take() {
             match (&n.path, n.kind) {
@@ -4136,7 +4438,6 @@ impl App {
             return;
         }
         match (n.kind, &n.path) {
-            (CapKind::Import, _) => crate::clipimport::open_window(),
             (CapKind::Problem, Some(p)) if p.as_os_str() == "--clips-import" => crate::clipimport::open_window(),
             (CapKind::Saved | CapKind::Shot, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
             (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
@@ -4302,6 +4603,7 @@ impl App {
             self.visualizer.set_source(&m.source);
         }
         self.hosts.media(info.as_ref());
+        crate::scenes::watch::playing(info.as_ref().is_some_and(|m| m.playing));
         self.media = info;
         // A new song, its art, or play / pause on the music widget.
         self.dock.dirty = true;
@@ -4665,6 +4967,24 @@ impl App {
                 let (_, key) = crate::winset::quick::ROW[i];
                 crate::winset::quick::pick(key, self.hwnd);
             }
+            Hot::Task(i) => {
+                if let Some(t) = self.tasks.list().get(i).filter(|t| t.opens()).cloned() {
+                    if let Some((pkg, job)) = t.package.as_ref().filter(|_| t.open) {
+                        self.hosts.tell(pkg, &format!("job-open {job}"));
+                    } else if !t.link.is_empty() {
+                        crate::shell::open(&t.link);
+                    } else {
+                        dock::focus_window(HWND(t.window as *mut _));
+                    }
+                    self.expanded = false;
+                    self.hovered = None;
+                }
+            }
+            Hot::TaskStop(i) => {
+                if let Some((pkg, job)) = self.tasks.stop(i) {
+                    self.hosts.tell(&pkg, &format!("job-stop {job}"));
+                }
+            }
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
             // The Wi-Fi and Bluetooth lists' own (taken by `net_click`).
             Hot::WifiMore
@@ -4781,7 +5101,12 @@ impl App {
                     self.show_ring();
                 }
             }
-            TIMER_TICK => self.dirty = true,
+            TIMER_TICK => {
+                self.dirty = true;
+                if self.tasks.sweep() {
+                    self.retarget();
+                }
+            }
             TIMER_REC => self.dirty = true,
             TIMER_METER => self.listen_mixer(),
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
@@ -4926,6 +5251,7 @@ impl App {
         if event == EVENT_SYSTEM_FOREGROUND {
             crate::superdrag::foreground(hwnd);
             self.capture.on_foreground(hwnd);
+            self.capture.sync_held();
             self.update_when_free();
             let mut pid = 0u32;
             unsafe {
@@ -5217,10 +5543,24 @@ impl App {
             || self.screens.iter().any(|d| d.trigger == hwnd)
             || self.top_bar.as_ref().is_some_and(|t| t.trigger == hwnd);
         if hwnd == self.hwnd || on_dock.is_some() || on_trigger {
-            RightClick::General
+            RightClick::General(self.setting_under_pointer(hwnd))
         } else {
             RightClick::Nothing
         }
+    }
+
+    /// The setting behind the open notch's button or slider under the
+    /// pointer (taken now: the menu takes the pointer off it).
+    fn setting_under_pointer(&self, hwnd: HWND) -> Option<SettingAt> {
+        if hwnd != self.hwnd || !self.expanded {
+            return None;
+        }
+        let mut p = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(hwnd, &mut p);
+        }
+        setting_of(self.hit(p.x, p.y)?)
     }
 
     fn menu_state(&self) -> MenuState {
@@ -5234,6 +5574,7 @@ impl App {
         };
         MenuState {
             update_label,
+            settings_of: None,
             hide_taskbar_allowed: self.cfg.dock,
             notch: self.cfg.notch,
             dock: self.cfg.dock,
@@ -5243,6 +5584,7 @@ impl App {
             autostart_late: shell::autostart_late(),
             flyout_hidden: self.cfg.hide_windows_flyout,
             shell: shellmode::active(),
+            scenes: crate::scenes::menu(),
         }
     }
 
@@ -5293,6 +5635,7 @@ impl App {
             MenuCmd::Settings => self.open_settings(),
             MenuCmd::Launcher => self.toggle_launcher(),
             MenuCmd::Reload => self.reload_config(),
+            MenuCmd::Scene(id) => self.scene_turn(id, crate::scenes::FLIP),
             MenuCmd::None | MenuCmd::Quit | MenuCmd::Restart | MenuCmd::FullRestart => {}
         }
         if let Some(s) = &self.settings {
@@ -5313,6 +5656,7 @@ impl App {
         }
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
         self.capture.configure(&self.cfg.clips);
+        self.capture.sync_held();
         self.update_when_free();
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
@@ -6718,6 +7062,144 @@ impl App {
         self.widgets.dirty = true;
     }
 
+    // ------------------------------------------------------ scenes --
+
+    fn scenes_start(&mut self) {
+        // Restarted by itself (an update), not started with the PC?
+        let again = std::env::args().any(|a| a == "--updated");
+        self.scenes = crate::scenes::Live::load(again);
+        if !again {
+            crate::scenes::watch::tell(|t| t.started = Some(Instant::now()));
+        }
+        self.scenes_edited();
+    }
+
+    /// The watcher looked at what the scenes ask about.
+    fn scenes_saw(&mut self, facts: &crate::scenes::Facts) {
+        let list = crate::scenes::list();
+        self.scenes_do(|e, now, read| e.step(&list, facts, now, read));
+        if self.scenes.engine.waiting() {
+            crate::scenes::watch::again();
+        }
+    }
+
+    /// The scenes were changed in Settings (or read for the first time).
+    fn scenes_edited(&mut self) {
+        let list = crate::scenes::list();
+        self.scenes_do(|e, now, read| e.sync(&list, now, read));
+        crate::scenes::watch::follow(&list);
+    }
+
+    /// Turns scene `id` on or off by hand (`scenes::ON`, `OFF` or `FLIP`).
+    fn scene_turn(&mut self, id: u32, what: usize) {
+        let list = crate::scenes::list();
+        let Some(s) = list.iter().find(|s| s.id == id) else { return };
+        let on = match what {
+            crate::scenes::ON => true,
+            crate::scenes::OFF => false,
+            _ => !self.scenes.engine.is_on(id),
+        };
+        self.scenes_do(|e, now, read| e.turn(s, on, now, read));
+    }
+
+    /// Something was picked for the scene being edited in Settings.
+    fn scene_picked(&mut self, scene: crate::scenes::Scene) {
+        let cfg = &self.cfg;
+        if let Some(s) = self.settings.as_mut() {
+            s.scene_picked(scene, &|k: &str| setting_value(cfg, k));
+        }
+    }
+
+    /// The calendar's events, for scenes that go by them.
+    fn scenes_calendar(&self) {
+        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.end)).collect();
+        crate::scenes::watch::tell(|t| t.events = events);
+    }
+
+    /// Runs `f` on the scenes that are on, and does what it says.
+    fn scenes_do(
+        &mut self,
+        f: impl FnOnce(&mut crate::scenes::Engine, i64, crate::scenes::engine::Read) -> Vec<crate::scenes::engine::Op>,
+    ) {
+        use crate::scenes::engine::Op;
+        use crate::scenes::{act, model};
+        let mut live = std::mem::take(&mut self.scenes);
+        let ops = {
+            let cfg = &self.cfg;
+            let read = |slot: &str| -> Option<String> {
+                let v = act::value(slot).or_else(|| model::settable(slot).map(|k| setting_value(cfg, k)))?;
+                (!v.is_empty()).then_some(v)
+            };
+            f(&mut live.engine, crate::clockdata::now_ms() / 1000, &read)
+        };
+        live.keep();
+        self.scenes = live;
+        if ops.is_empty() {
+            return;
+        }
+        // Cascade's own settings go together, so they're read again once.
+        let mut own: Vec<(&'static str, String)> = Vec::new();
+        for op in ops {
+            match op {
+                Op::Set(slot, v) => {
+                    config::log(&format!("scenes: {slot} = {v}"));
+                    match model::settable(&slot) {
+                        Some(k) if k.starts_with("win_") => self.apply_change(Change::Set(k, v)),
+                        Some(k) => own.push((k, v)),
+                        None => act::set(&slot, &v),
+                    }
+                }
+                Op::Run(d) => self.scene_run(d),
+                Op::Say(name, on) => {
+                    config::log(&format!("scenes: {name} is {}", if on { "on" } else { "off" }));
+                    self.notify(format!("{name} is {}", if on { "on" } else { "off" }), theme::accent(), false);
+                }
+            }
+        }
+        if !own.is_empty() {
+            self.apply_change(Change::Many(own));
+        }
+        if let Some(s) = &self.settings {
+            s.invalidate();
+        }
+    }
+
+    /// Something a scene does once.
+    fn scene_run(&mut self, d: crate::scenes::model::Do) {
+        use crate::scenes::model::Do;
+        config::log(&format!("scenes: {}", d.short()));
+        match d {
+            Do::Open { what, .. } => shell::open(&what),
+            Do::Web { url } => {
+                let url = url.trim();
+                if !url.is_empty() {
+                    // Only as a web page, whatever was typed.
+                    let web = url.starts_with("https://") || url.starts_with("http://");
+                    shell::open(&if web { url.to_string() } else { format!("https://{url}") });
+                }
+            }
+            Do::Close { app, .. } => crate::scenes::act::close(&app),
+            Do::Media { play } => {
+                if self.media.is_some() && self.playing() != play {
+                    self.toggle_play();
+                }
+            }
+            Do::Focus { on } => {
+                if self.pomo.running() != on {
+                    self.pomo_toggle();
+                }
+            }
+            Do::Say { text } => {
+                if !text.trim().is_empty() {
+                    self.notify(text, theme::accent(), false);
+                }
+            }
+            Do::Pc { what } => crate::scenes::act::pc(what),
+            // Changes, not things done once (`Do::slots`).
+            Do::Set { .. } | Do::Output { .. } | Do::Wallpaper { .. } | Do::Layout { .. } | Do::Screen { .. } => {}
+        }
+    }
+
     /// The focus timer's play / pause (the notch's and the Timers card's).
     fn pomo_toggle(&mut self) {
         self.pomo.toggle();
@@ -6760,6 +7242,8 @@ impl App {
 
     /// The focus timer as it is now, written for Clock's Focus page.
     fn share_focus(&self) {
+        let on = self.pomo.running() && self.pomo.focus;
+        crate::scenes::watch::tell(|t| t.focus = on);
         let now = crate::clockdata::now_ms();
         let left = self.pomo.remaining().as_millis() as u64;
         crate::clockdata::write_focus(&crate::clockdata::Focus {
@@ -7111,12 +7595,23 @@ impl App {
             }
             widgets::Action::ClearNotifications => {
                 self.notifs.items.clear();
-                notifications::clear_own();
+                let own = notifications::clear_own();
+                for n in &own {
+                    self.tell_note(n, Did::Dismiss);
+                }
+                self.notes_gone(&own.iter().map(|n| n.id).collect::<Vec<_>>());
                 let _ = self.notif_tx.send(NotifCmd::Clear);
             }
             widgets::Action::OpenNotification(id) => {
                 // Like clicking it in Windows' own list: open the app
-                // and the notification goes away.
+                // and the notification goes away. A package's comes back
+                // out of the notch, with its buttons, and stays.
+                if let Some(n) = self.notifs.items.iter().find(|n| n.id == id && n.from.is_some()).cloned() {
+                    self.widgets.hide();
+                    self.tell_note(&n, Did::Open);
+                    self.show_banner(n);
+                    return;
+                }
                 let aumid = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.aumid.clone());
                 let file = self.notifs.items.iter().find(|n| n.id == id).map(|n| n.file.clone());
                 self.widgets.hide();
@@ -7148,6 +7643,13 @@ impl App {
                 }
             }
             widgets::Action::RemoveNotification(id) => {
+                if let Some(n) = self.notifs.items.iter().find(|n| n.id == id && n.from.is_some()).cloned() {
+                    self.tell_note(&n, Did::Dismiss);
+                    notifications::remove_own(id);
+                    self.notes_gone(&[id]);
+                    self.widgets.hovered_clear();
+                    return;
+                }
                 // Gone right away; the next read confirms it.
                 self.notifs.items.retain(|n| n.id != id);
                 self.widgets.hovered_clear();
@@ -7270,6 +7772,7 @@ impl App {
         if self.widgets.open {
             self.widgets.dirty = true;
         }
+        sysmon::remember_gpus(&self.sysmon.gpus);
         self.hosts.stats(&self.sysmon);
         self.share_builtins();
     }
@@ -8329,6 +8832,16 @@ impl App {
         for i in 0..MODES.len() {
             out.push((Hot::Tab(i), tx + i as f32 * seg, ty, seg, TAB_H));
         }
+        let top = th - TAB_BAR - self.tasks_h() + TASK_GAP;
+        for (i, t) in self.tasks.list().iter().take(TASKS).enumerate() {
+            let y = top + i as f32 * TASK_ROW;
+            if t.can_stop && !t.stopping {
+                out.push((Hot::TaskStop(i), tw - 18.0 - TASK_STOP, y, TASK_STOP + 4.0, TASK_ROW));
+            }
+            if t.opens() {
+                out.push((Hot::Task(i), 14.0, y, tw - 28.0, TASK_ROW));
+            }
+        }
         match self.mode {
             Mode::Media if self.media.is_some() => {
                 for (h, dx) in [(Hot::Previous, -60.0), (Hot::PlayPause, 0.0), (Hot::Next, 60.0)] {
@@ -8629,7 +9142,7 @@ impl App {
     /// A problem too long for one line of the clips pop-up gets two, so its
     /// reason can be read whole (the pop-up is as wide as it is either way).
     fn cap_two_lines(&self) -> bool {
-        let Some(n) = self.cap_note.as_ref().filter(|n| matches!(n.kind, CapKind::Problem | CapKind::Update)) else {
+        let Some(n) = self.cap_note.as_ref().filter(|n| matches!(n.kind, CapKind::Problem | CapKind::Update | CapKind::SwitchBack | CapKind::Switch)) else {
             return false;
         };
         let fonts = &self.gfx.fonts;
@@ -8645,7 +9158,9 @@ impl App {
         let cy = th / 2.0;
         let x = ox + 22.0;
         match n.kind {
-            CapKind::Recording => p.circle(x, cy, 6.0, Color(1.0, 0.27, 0.23, alpha)),
+            CapKind::Recording | CapKind::SwitchBack | CapKind::Switch => {
+                p.circle(x, cy, 6.0, Color(1.0, 0.27, 0.23, alpha))
+            }
             CapKind::Saved => {
                 let c = GREEN.alpha(alpha);
                 p.line(x - 6.0, cy, x - 2.0, cy + 4.5, c, 2.2);
@@ -8659,16 +9174,6 @@ impl App {
             CapKind::RecordStart => {
                 p.stroke_circle(x, cy, 8.0, Color(1.0, 0.27, 0.23, alpha), 1.6);
                 p.circle(x, cy, 4.5, Color(1.0, 0.27, 0.23, alpha));
-            }
-            // An arrow down into a tray: coming in.
-            CapKind::Import => {
-                let c = theme::accent().alpha(alpha);
-                fluent(p, &self.gfx.fonts, 0xE896, x, cy, 16.0, c, || {
-                    p.line(x, cy - 7.0, x, cy + 3.0, c, 1.8);
-                    p.line(x - 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
-                    p.line(x + 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
-                    p.line(x - 7.0, cy + 7.0, x + 7.0, cy + 7.0, c, 1.8);
-                });
             }
             // A package's own news: its glyph.
             CapKind::Marked if self.pkg_from.is_some() => {
@@ -8830,7 +9335,111 @@ impl App {
             Mode::Media => self.draw_home(p, alpha),
             Mode::Controls => self.draw_controls(p, alpha),
         }
+        self.draw_tasks(p);
         self.draw_tabs(p);
+    }
+
+    /// The room the background jobs take, over the tab bar.
+    fn tasks_h(&self) -> f32 {
+        match self.tasks.list().len() {
+            0 => 0.0,
+            n => TASK_GAP + n.min(TASKS) as f32 * TASK_ROW + if n > TASKS { TASK_MORE } else { 0.0 },
+        }
+    }
+
+    /// A background job's news (see `bgtasks`): what to answer it. Nothing
+    /// is drawn for it unless the notch is open.
+    fn on_task(&mut self, line: &str) -> usize {
+        let before = self.tasks.list().len();
+        let answer = self.tasks.hear(line);
+        self.tasks_changed(before);
+        answer
+    }
+
+    /// A package's job (see `packages::jobs`), as it is now or over.
+    fn on_package_job(&mut self, id: &str, news: crate::packages::jobs::News) {
+        use crate::packages::jobs::News;
+        let before = self.tasks.list().len();
+        match news {
+            News::Now(job, j) => {
+                let glyph = match crate::packages::get(id) {
+                    Some(p) if j.icon.is_empty() => p.glyph(),
+                    _ => crate::packages::glyph(&j.icon),
+                };
+                self.tasks.package_job(id, &job, j, glyph);
+            }
+            News::End(job) => self.tasks.package_done(id, Some(&job)),
+        }
+        self.tasks_changed(before);
+    }
+
+    /// Jobs of packages that stopped running go with them.
+    fn sweep_package_jobs(&mut self) {
+        let before = self.tasks.list().len();
+        self.tasks.keep_packages(|p| self.hosts.running(p));
+        self.tasks_changed(before);
+    }
+
+    /// The background jobs changed (there were `before` of them): the open
+    /// notch shows it.
+    fn tasks_changed(&mut self, before: usize) {
+        if self.view == View::Expanded {
+            if self.tasks.list().len() != before {
+                self.hovered = None;
+                self.retarget();
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// The background jobs (see `bgtasks`), over the tab bar on every tab:
+    /// what each is doing, how far it is, and a Stop if it has one.
+    fn draw_tasks(&self, p: &Painter) {
+        let alpha = self.tabs_fade.value.clamp(0.0, 1.0);
+        let n = self.tasks.list().len();
+        if n == 0 || alpha < 0.01 {
+            return;
+        }
+        let fonts = &self.gfx.fonts;
+        let (tw, th, _) = self.size_of(View::Expanded);
+        let ox = self.origin;
+        let top = th - TAB_BAR - self.tasks_h() + TASK_GAP;
+        let dim = Color::white(0.55 * alpha);
+        p.rrect(ox + 18.0, top - TASK_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
+        for (i, t) in self.tasks.list().iter().take(TASKS).enumerate() {
+            let y = top + i as f32 * TASK_ROW;
+            if self.hovered == Some(Hot::Task(i)) {
+                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, TASK_ROW - 2.0, 8.0, Color::white(0.07 * alpha));
+            }
+            let c = Color::white(0.8 * alpha);
+            let (gx, gy) = (ox + 29.0, y + TASK_ROW / 2.0);
+            fluent(p, fonts, t.glyph, gx, gy, 14.0, c, || p.stroke_circle(gx, gy, 5.5, c, 1.4));
+            let x0 = ox + 48.0;
+            let x1 = ox + tw - 22.0 - if t.can_stop { TASK_STOP } else { 0.0 };
+            let note = t.note();
+            let nw = if note.is_empty() { 0.0 } else { p.measure(&note, &fonts.small) + 4.0 };
+            p.text(&t.state.title, &fonts.label, x0, y + 4.0, x1 - x0 - nw - 8.0, 18.0, Align::Left, Color::white(0.95 * alpha));
+            p.text(&note, &fonts.small, x1 - nw, y + 4.0, nw, 18.0, Align::Right, dim);
+            // As the song's own bar is.
+            p.rrect(x0, y + 26.0, x1 - x0, 4.0, 2.0, Color::white(0.18 * alpha));
+            if let Some(f) = t.state.frac.filter(|&f| f > 0.0) {
+                p.rrect(x0, y + 26.0, ((x1 - x0) * f).max(4.0), 4.0, 2.0, Color::white(0.9 * alpha));
+            }
+            if t.can_stop && !t.stopping {
+                let hot = self.hovered == Some(Hot::TaskStop(i));
+                let (cx, s) = (ox + tw - 18.0 - TASK_STOP / 2.0 + 2.0, 3.6);
+                if hot {
+                    p.circle(cx, gy, 11.0, Color::white(0.12 * alpha));
+                }
+                let c = Color::white(if hot { 0.95 } else { 0.5 } * alpha);
+                p.line(cx - s, gy - s, cx + s, gy + s, c, 1.4);
+                p.line(cx - s, gy + s, cx + s, gy - s, c, 1.4);
+            }
+        }
+        if n > TASKS {
+            let y = top + TASKS as f32 * TASK_ROW;
+            p.text(&format!("and {} more", n - TASKS), &fonts.small, ox + 48.0, y, tw - 66.0, TASK_MORE, Align::Left, dim);
+        }
     }
 
     fn draw_media(&self, p: &Painter, alpha: f32) {
@@ -9259,6 +9868,14 @@ const MIX_ITEM_H: f32 = 26.0;
 const MIX_SLIDER_X: f32 = 160.0;
 const MIX_APPS: usize = 5;
 
+/// Background jobs over the tab bar (see `bgtasks`): the gap above them, a
+/// job's row, its Stop, the most shown at once, and "and 2 more" under them.
+const TASK_GAP: f32 = 10.0;
+const TASK_ROW: f32 = 38.0;
+const TASK_STOP: f32 = 26.0;
+const TASKS: usize = 3;
+const TASK_MORE: f32 = 18.0;
+
 /// Height of the open notch's tab bar, and the room it takes at the bottom.
 const TAB_H: f32 = 30.0;
 const TAB_BAR: f32 = TAB_H + 12.0 + 6.0;
@@ -9670,6 +10287,13 @@ fn wifi(p: &Painter, cx: f32, cy: f32, c: Color) {
 }
 
 /// Signal strength: four bars rising to the right, `n` of them lit.
+/// The "Recording <game>" pop-up, with Switch back (and longer to press it)
+/// when another game was just put on hold for this one.
+fn two_games_note(text: String, offer_back: bool) -> CapNote {
+    let (kind, ms) = if offer_back { (CapKind::SwitchBack, 6000) } else { (CapKind::Recording, 2500) };
+    CapNote { kind, text, path: None, hot: false, ms }
+}
+
 /// The chip a clips pop-up offers to click (the whole pop-up takes the click).
 fn cap_action(n: &CapNote) -> Option<&'static str> {
     match n.kind {
@@ -9677,6 +10301,8 @@ fn cap_action(n: &CapNote) -> Option<&'static str> {
         CapKind::Problem if n.path.as_ref().is_some_and(|p| p.as_os_str() == "--clips-import") => Some("Open"),
         CapKind::Problem => Some("Settings"),
         CapKind::Update => Some("Update anyway"),
+        CapKind::SwitchBack => Some("Switch back"),
+        CapKind::Switch => Some("Switch"),
         _ => None,
     }
 }
@@ -9806,5 +10432,24 @@ pub(crate) fn weather_icon(p: &Painter, cx: f32, cy: f32, s: f32, code: u32, day
             }
         }
         _ => cloud(p, cx, cy, s, cloud_c),
+    }
+}
+
+#[cfg(test)]
+mod setting_of_tests {
+    use super::*;
+
+    #[test]
+    fn every_notch_button_has_a_settings_page() {
+        let mut hots = vec![Hot::Wifi, Hot::Bluetooth, Hot::Notifications, Hot::VolumeBar, Hot::BrightnessBar];
+        hots.extend([Hot::Output, Hot::AppBar(0), Hot::Battery]);
+        hots.extend((0..QUICK.len()).map(Hot::Quick));
+        hots.extend((0..crate::winset::quick::ROW.len()).map(Hot::Quick2));
+        for hot in hots {
+            let at = setting_of(hot).expect("no settings for a button");
+            if !at.key.is_empty() {
+                assert!(crate::settings::tree::home_of(at.key).is_some(), "{} is on no page", at.key);
+            }
+        }
     }
 }

@@ -6,6 +6,10 @@
 //!   `done`, `recording`, `problem`. A `done` pop-up with a file opens it.
 //! - `log <text>`: a line in cascade.log.
 //! - `card <widget>\t<json>`: what one of its widgets panel cards shows (see `cards`).
+//! - `job <id>\t<json>` / `job-end <id>`: a long job it's doing, as a row in
+//!   the open notch, and that it's over (see `jobs`).
+//! - `notify <json>` and `unnotify <id>`: a notification, with buttons and a
+//!   reply box if it asks for them, and taking it back (see `notes`).
 //!
 //! To the package (its stdin):
 //! - `option <key>\t<value>`: each of its options (see `options`), first
@@ -17,6 +21,9 @@
 //!   runs for what you can't see), and send the cards again when it opens.
 //! - `refresh <widget>`: the card's refresh was clicked.
 //! - `click <widget>\t<action>`: a row with an `action` was clicked.
+//! - `job-stop <id>` / `job-open <id>`: its job's × was pressed, or its row
+//!   clicked.
+//! - `noted <id>\t<what>`: what was done with one of its notifications.
 //! - `foreground <pid>\t<exe path>`: a window came to the front (only if
 //!   its `host.events` has "foreground").
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
@@ -53,6 +60,12 @@ pub enum Said {
         widget: String,
         card: Box<super::cards::Card>,
     },
+    /// A long job of its own, as it is now or over (see `jobs`), and the run
+    /// it's from.
+    Job(u32, super::jobs::News),
+    /// A notification of its own, and one it takes back (see `notes`).
+    Notify(Box<super::notes::Note>),
+    Unnotify(String),
     /// It asked for something of Cascade's (see `share`), allowed by its `host.events`.
     Ask(Ask),
     /// Its process ended (the run's number, see `Run::n`).
@@ -69,11 +82,19 @@ pub enum Then {
     /// A press on one of Cascade's own cards (see `builtin`): its name and
     /// the row's action.
     Builtin(String, String),
+    /// Something of Cascade's own to do (`share::Control`).
+    Control(share::Control),
 }
 
 /// One line of a host package's output.
 pub fn parse(line: &str) -> Option<Said> {
     let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(json) = line.strip_prefix("notify ") {
+        return super::notes::Note::parse(json).map(|n| Said::Notify(Box::new(n)));
+    }
+    if let Some(id) = line.strip_prefix("unnotify ") {
+        return Some(Said::Unnotify(id.to_string()));
+    }
     let rest = line.strip_prefix("popup ")?;
     let (kind, rest) = rest.split_once(['\t', ' ']).unwrap_or((rest, ""));
     let mut parts = rest.split('\t');
@@ -235,6 +256,8 @@ impl Hosts {
                     crate::config::log(&format!("{tag}: {text}"));
                 } else if let Some((widget, card)) = super::cards::parse_line(&line) {
                     post(&tag, Said::Card { widget, card: Box::new(card) });
+                } else if let Some(job) = super::jobs::parse(&line) {
+                    post(&tag, Said::Job(n, job));
                 } else if let Some(s) = parse(&line) {
                     post(&tag, s);
                 } else if let Some(ask) = share::parse(&line).filter(|a| share::allowed(a, &events)) {
@@ -370,6 +393,15 @@ impl Hosts {
             }
             Ask::Media(key) => Then::Media(key),
             Ask::PowerDone => Then::Nothing,
+            Ask::Do(c) => Then::Control(c),
+        }
+    }
+
+    /// The microphone's mute, to the packages with `"controls"`.
+    pub fn mic(&mut self, muted: bool) {
+        let line = if muted { "mic muted" } else { "mic on" };
+        for r in self.running.iter_mut().filter(|r| r.has(share::CONTROLS)) {
+            r.say(line);
         }
     }
 
@@ -497,6 +529,15 @@ impl Hosts {
         }
     }
 
+    /// Whether package `id` is running, and whether that's its run `n`.
+    pub fn running(&self, id: &str) -> bool {
+        self.running.iter().any(|r| r.id == id)
+    }
+
+    pub fn is_run(&self, id: &str, n: u32) -> bool {
+        self.running.iter().any(|r| r.id == id && r.n == n)
+    }
+
     /// A line to package `id`, if it's running (a card's refresh or a row's click).
     pub fn tell(&mut self, id: &str, line: &str) {
         if let Some(r) = self.running.iter_mut().find(|r| r.id == id) {
@@ -598,6 +639,8 @@ mod tests {
             Some(Said::Popup { kind: "info".into(), text: "Still shown".into(), file: None })
         );
         assert_eq!(parse("popup info\t"), None);
+        assert!(matches!(parse(r#"notify {"id":"a b","title":"Hi"}"#), Some(Said::Notify(n)) if n.id == "a b"));
+        assert_eq!(parse("unnotify a b"), Some(Said::Unnotify("a b".into())));
         assert_eq!(parse("hello"), None);
     }
 }

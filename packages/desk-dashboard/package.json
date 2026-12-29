@@ -1,12 +1,12 @@
 {
   "id": "desk-dashboard",
   "name": "Desk dashboard",
-  "version": "1.0.0",
+  "version": "1.4.0",
   "publisher": "Cascade",
-  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB with adb: no app on the phone, no root.",
+  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, a Bambu Lab printer with its camera, a button deck, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB or Wi-Fi with adb: no app on the phone, no root.",
   "icon": "E8EA",
   "entry": "desk-dashboard.exe",
-  "host": { "args": [], "events": ["power", "media", "stats", "weather", "cards"] },
+  "host": { "args": [], "events": ["power", "media", "stats", "weather", "cards", "controls"] },
   "start": [
     { "name": "Phone screen on", "icon": "E7E8", "args": ["--on"] },
     { "name": "Phone screen off", "icon": "E708", "args": ["--off"] },
@@ -22,6 +22,19 @@
       "description": "Only a phone whose model starts with this is used, so other Android devices plugged in are left alone (a Galaxy A12 is SM_A12, as adb writes it). Empty: the first phone plugged in.",
       "kind": "text",
       "default": "SM_A12"
+    },
+    {
+      "key": "wifi",
+      "label": "Connect over Wi-Fi",
+      "description": "Plug the phone in once and it's set up for Wi-Fi, so it can be unplugged (keep it on a charger). After the phone restarts, plug it in once again, or pair it below. The phone and the PC must be on the same network.",
+      "kind": "toggle",
+      "default": "false"
+    },
+    {
+      "key": "pair",
+      "label": "Wi-Fi pairing code",
+      "description": "For no USB at all (Android 11 and later): on the phone, open Developer options > Wireless debugging, turn it on, tap Pair device with pairing code, and type the 6-digit code here. Pair once; after the phone restarts, turn Wireless debugging on again.",
+      "kind": "text"
     },
     {
       "key": "follow",
@@ -46,17 +59,48 @@
     },
     {
       "key": "open",
-      "label": "Open the dashboard when the phone is plugged in",
-      "description": "Opens it in the phone's browser each time the phone connects. Tap it once to go full screen, or add it to the home screen from the browser's menu.",
+      "label": "Open the dashboard when the phone connects",
+      "description": "Opens it in the phone's browser each time the phone connects (not when it only moves between USB and Wi-Fi). Tap it once to go full screen, or add it to the home screen from the browser's menu.",
       "kind": "toggle",
       "default": "true"
     },
     {
       "key": "port",
       "label": "Port",
-      "description": "The dashboard is served at http://localhost:<port> on this PC only, and passed to the phone over USB (adb reverse).",
+      "description": "The dashboard is served at http://localhost:<port> on this PC only, and passed to the phone over USB or Wi-Fi (adb reverse).",
       "kind": "text",
       "default": "8777"
+    },
+    {
+      "key": "printer_ip",
+      "label": "3D printer's IP address",
+      "description": "For the 3D printer widget: a Bambu Lab printer on this network, such as a P2S. On the printer's screen, open Settings > Network (WLAN) for its IP address. Giving it a fixed address in your router keeps it from changing.",
+      "kind": "text"
+    },
+    {
+      "key": "printer_serial",
+      "label": "3D printer's serial number",
+      "description": "On the printer's screen under Settings > Device (or on the sticker on the back, or in Bambu Studio's Device tab). Letters and numbers only.",
+      "kind": "text"
+    },
+    {
+      "key": "printer_code",
+      "label": "3D printer's access code",
+      "description": "The LAN access code, under Settings > Network (WLAN) on the printer's screen. For the camera, also turn on LAN Only Liveview there. Newer firmware may also need LAN Only Mode with Developer Mode on before other programs can read the printer.",
+      "kind": "secret"
+    },
+    {
+      "key": "prints",
+      "label": "Prints in the notch",
+      "description": "While something prints, open Cascade's notch to see how far it is and the time left. With the printer set up above, this keeps one quiet connection to it on your own network (never the internet), even with the dashboard closed. Off: it's only connected while the 3D printer widget is on show.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "ffmpeg",
+      "label": "ffmpeg.exe",
+      "description": "The printer's camera is turned into pictures the phone can show by FFmpeg. Leave empty: Cascade's own (Start > Tools) or one on your PATH. Or give the full path to an ffmpeg.exe.",
+      "kind": "text"
     },
     {
       "key": "lhm",

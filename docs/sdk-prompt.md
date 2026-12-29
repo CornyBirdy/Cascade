@@ -20,6 +20,9 @@ as long as it ends up as a Windows .exe that reads stdin and writes stdout.
   own look. The package never draws a card itself.
 - **Run in the background** while Cascade runs ("host"), hearing about
   windows coming to the front and putting pop-ups in the notch.
+- **Jobs in the notch**: something that takes a while (a download, a backup)
+  as a row with a progress bar in the open notch, with a stop button if you
+  want one.
 - **Start entries**: things to launch from Start's Tools and Start search.
 - **Folders** in the Files app's sidebar.
 - **Options** that Cascade asks the user for and keeps, such as an API key,
@@ -130,6 +133,10 @@ From the package (stdout):
 | --- | --- |
 | `card <widget>\t<json>` | What that widget's card shows now (JSON below). Send it again whenever it changes; the last one stands |
 | `popup <kind>\t<text>[\t<file>]` | A pop-up in the notch. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked |
+| `job <id>\t<json>` | A long job as a row in the open notch: `{"title": "Backing up Photos", "progress": 0.42, "note": "3 min left", "icon": "E896", "stop": true, "url": "https://…", "open": false}`. Only `title` is needed; `progress` is 0 to 1. Send it again as it moves on, with the same id |
+| `job-end <id>` | That job is over, however it ended. Its row stays until this |
+| `notify <json>` | A notification in the notch and the Notifications list: `{"id": "42", "app": "Mail", "title": "Sam", "text": "Hi", "icon": "<full path of a PNG>", "reply": "Reply to Sam", "actions": ["Archive"], "silent": false, "urgent": false}`. Only `id` and a `title` or `text` are needed. `reply` (what the empty box says) adds a reply box, `actions` up to three buttons; Dismiss is always there. The same `id` again replaces it. `silent`: listed only. `urgent`: shown in Quiet hours too, only for something the person is waiting for right now |
+| `unnotify <id>` | Takes it back |
 | `log <text>` | A line in Cascade's log (%APPDATA%\Cascade\cascade.log) |
 
 From Cascade (stdin):
@@ -141,6 +148,9 @@ From Cascade (stdin):
 | `panel open` / `panel closed` | The widgets panel opened or closed |
 | `refresh` / `refresh <widget>` | Read again now (the refresh button, or new options) |
 | `click <widget>\t<action>` | A card row with that `action` was clicked |
+| `job-stop <id>` | The × on that job (one with `"stop": true`) was pressed: stop it, then send `job-end` |
+| `job-open <id>` | That job's row was clicked (one with `"open": true`) |
+| `noted <id>\t<what>` | What was done with a notification: `open`, `dismiss`, `reply\t<text>` or `action\t<button>`. After a reply or a button it stays listed until `unnotify` |
 | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
 | `quit` | Stop now. After 5 seconds the package is ended |
 
@@ -290,7 +300,8 @@ The rest of kit:
 - `kit::Service`, also: `tick(&mut self, ctx) -> Vec<(String, Card)>`,
   called a few times a second whatever the panel's doing, for cards pushed
   as things happen; `options_changed(&mut self, ctx)` to forget what was
-  read with old options.
+  read with old options; `job_stop(&mut self, id, ctx)` and
+  `job_open(&mut self, id, ctx)` for a job's × and its row.
 - `kit::Ctx`: `opt(key) -> &str` (trimmed, "" when not set), `on(widget) ->
   bool` (it's on the panel), `open` (the panel's open), `opts`, `placed`.
 - `kit::Card { title, badge, value, delta, tone, sub, spark: Vec<f32>, rows:
@@ -299,11 +310,22 @@ The rest of kit:
   "Service name")`.
 - `kit::Row::new(text)` then `.under(sub)`, `.value(v)`, `.tone("good")`,
   `.icon("E8C7")`, `.url("https://...")`, `.action("name")`.
+- `kit::Job::new("Backing up Photos")` then `.progress(0.42)`, `.note("3 min
+  left")`, `.icon("E896")`, `.stoppable()`, `.url("https://...")`, `.opens()`;
+  `kit::job(id, &job)` shows it or how it is now, `kit::job_end(id)` takes it
+  away. `kit::Jobs::default()` then `.show(vec![(id, job)])` keeps the rows
+  the same as a list, sending only what changed.
 - `kit::send(widget, &card)`, `kit::popup(kind, text)`, `kit::log(text)`,
   `kit::say(raw_line)`.
+- `kit::notify(&Note { id, app, title, text, icon, reply, actions, silent,
+  urgent })` (Strings, `actions: Vec<String>`, two bools; `..Default::default()`
+  for the rest) and `kit::unnotify(id)`. What's done with it is `Said::Noted(id,
+  Did)`, `Did` being `Open`, `Dismiss`, `Reply(text)` or `Action(button)`, from
+  `kit::listen()` (not passed on by `run`).
 - `kit::listen() -> Receiver<Said>` for packages that don't use `run`: `Said`
   is `Option(key, value)`, `Widgets(Vec<String>)`, `Panel(open)`,
-  `Refresh(Option<widget>)`, `Click(widget, action)`, `Foreground(pid,
+  `Refresh(Option<widget>)`, `Click(widget, action)`, `JobStop(id)`,
+  `JobOpen(id)`, `Foreground(pid,
   exe_path)` or `Quit`. A closed stdin arrives as `Quit`. For example:
   `for said in kit::listen() { match said { kit::Said::Quit => break, _ => {} } }`
 - `kit::http`: `get_json(url, headers)`, `post_json(url, headers, body)`,

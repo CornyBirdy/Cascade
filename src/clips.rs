@@ -132,17 +132,6 @@ pub fn list(root: &Path) -> Vec<Clip> {
     out
 }
 
-/// The games that have clips, in the order of their newest clip.
-pub fn games(clips: &[Clip]) -> Vec<String> {
-    let mut g: Vec<String> = Vec::new();
-    for c in clips {
-        if !c.game.is_empty() && !g.contains(&c.game) {
-            g.push(c.game.clone());
-        }
-    }
-    g
-}
-
 /// The clips folder's folder of screenshots (a folder in it for each game)
 /// and of exports (copies made smaller to share, see `clipexport`).
 pub const SHOTS: &str = "Screenshots";
@@ -245,15 +234,68 @@ pub fn shots(root: &Path) -> Vec<Shot> {
     out
 }
 
-/// The games that have screenshots, in the order of their newest one.
-pub fn shot_games(shots: &[Shot]) -> Vec<String> {
-    let mut g: Vec<String> = Vec::new();
-    for s in shots {
-        if !s.game.is_empty() && !g.contains(&s.game) {
-            g.push(s.game.clone());
+/// One of the gallery's: a clip or a screenshot, by its place in its list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Item {
+    Clip(usize),
+    Shot(usize),
+}
+
+/// `clips` and `shots` (each the newest first) as one list, the newest first.
+pub fn newest_first(clips: &[Clip], shots: &[Shot]) -> Vec<Item> {
+    let mut out = Vec::with_capacity(clips.len() + shots.len());
+    let (mut c, mut s) = (0, 0);
+    while c < clips.len() || s < shots.len() {
+        let clip = match (clips.get(c), shots.get(s)) {
+            (Some(a), Some(b)) => a.modified >= b.modified,
+            (a, _) => a.is_some(),
+        };
+        if clip {
+            out.push(Item::Clip(c));
+            c += 1;
+        } else {
+            out.push(Item::Shot(s));
+            s += 1;
         }
     }
-    g
+    out
+}
+
+/// The day `t` was here (days since 1970-01-01).
+pub fn local_day(t: SystemTime) -> i64 {
+    let utc = t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    crate::calendar::to_local(utc).div_euclid(86_400)
+}
+
+/// The gallery's heading for something made on `day`, `today` being today
+/// (both days since 1970-01-01): closer together the nearer it is. Weeks
+/// start on Monday.
+pub fn time_frame(day: i64, today: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // (1970-01-01 was a Thursday.)
+    let monday = today - (today + 3).rem_euclid(7);
+    let ((y, m, _), (ty, tm, _)) = (crate::ics::civil_from_days(day), crate::ics::civil_from_days(today));
+    match day {
+        d if d >= today => "Today".into(),
+        d if d == today - 1 => "Yesterday".into(),
+        d if d >= monday => "Earlier this week".into(),
+        d if d >= monday - 7 => "Last week".into(),
+        _ if (y, m) == (ty, tm) => "Earlier this month".into(),
+        _ => format!("{} {y}", MONTHS[(m as usize + 11) % 12]),
+    }
 }
 
 /// A picture file's pixels (BGRA) and size, as it is (COM must be started).
@@ -518,65 +560,66 @@ fn join_with(
         let attrs = attrs.ok_or_else(|| fail("no attributes"))?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         let sink = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, &attrs)?;
-        // Each stream of the first piece: where it goes in the copy (None: left
-        // out) and whether it's the picture. Kept ones go as they are in the
-        // file (no decoding, no encoding).
-        let mut map: Vec<(Option<u32>, bool)> = Vec::new();
-        // The Mix made again: its stream in the copy, and the streams it's made from.
+        // The first piece's picture and sound tracks (by their place): where
+        // each goes in the copy (None: left out). Kept ones go as they are in
+        // the file (no decoding, no encoding), the picture first.
+        let mut picture_out: Option<u32> = None;
+        let mut sound_out: Vec<Option<u32>> = Vec::new();
+        // The Mix made again: its stream in the copy, and the tracks it's made from.
         let mut mix_out: Option<u32> = None;
-        let mut mix_from: Vec<(u32, f32)> = Vec::new();
+        let mut mix_from: Vec<(usize, f32)> = Vec::new();
         {
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(first.0.as_os_str()), None)?;
-            let mut sound = 0usize;
-            for i in 0u32.. {
-                let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
-                let video = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Video);
-                let audio = t.GetMajorType().is_ok_and(|m| m == MFMediaType_Audio);
-                let kept = !audio || (places.is_none() && gain(keep, sound) > 0.0);
-                if audio && remixing && sound == 0 {
+            let as_it_is = |i: u32| -> Result<u32> {
+                let t = reader.GetNativeMediaType(i, 0)?;
+                let o = sink.AddStream(&t)?;
+                sink.SetInputMediaType(o, &t, None)?;
+                Ok(o)
+            };
+            let (picture, sounds) = layout(&reader);
+            if let Some(i) = picture {
+                picture_out = Some(as_it_is(i)?);
+            }
+            for (k, &i) in sounds.iter().enumerate() {
+                if remixing && k == 0 {
                     let (out, input) = crate::capture::helper::clip::audio_types()?;
                     let o = sink.AddStream(&out)?;
                     sink.SetInputMediaType(o, &input, None)?;
                     mix_out = Some(o);
-                    map.push((None, false));
-                } else if kept {
-                    let o = sink.AddStream(&t)?;
-                    sink.SetInputMediaType(o, &t, None)?;
-                    map.push((Some(o), video));
-                    if audio && remixing {
-                        mix_from.push((i, gain(keep, sound)));
+                    sound_out.push(None);
+                } else if places.is_none() && gain(keep, k) > 0.0 {
+                    sound_out.push(Some(as_it_is(i)?));
+                    if remixing {
+                        mix_from.push((k, gain(keep, k)));
                     }
                 } else {
-                    map.push((None, video));
-                }
-                if audio {
-                    sound += 1;
+                    sound_out.push(None);
                 }
             }
         }
-        if map.iter().all(|m| m.0.is_none()) && mix_out.is_none() {
+        if picture_out.is_none() && sound_out.iter().all(|o| o.is_none()) && mix_out.is_none() {
             return Err(fail("no streams"));
         }
-        let has_video = map.iter().any(|m| m.0.is_some() && m.1);
+        let has_video = picture_out.is_some();
         sink.BeginWriting()?;
         let mut base: Option<i64> = None;
         let mut last = 0i64;
         for (n, (path, at)) in used.iter().enumerate() {
             let off = (at * 1e7) as i64;
             let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
-            // Only the streams copied (a later piece can hold more than the first).
+            // Only the streams copied: (its stream here, in the copy, the
+            // picture). Found in each piece: one can hold more tracks than
+            // the first, which moves the rest along.
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-            let mut done = vec![true; map.len()];
-            for (i, (out, _)) in map.iter().enumerate() {
-                let stream = i as u32;
-                let Ok(t) = reader.GetNativeMediaType(stream, 0) else { break };
-                let on = out.is_some();
-                reader.SetStreamSelection(stream, on)?;
-                if on {
-                    reader.SetCurrentMediaType(stream, None, &t)?;
-                    done[i] = false;
-                }
+            let (picture, sounds) = layout(&reader);
+            let mut routes: Vec<(u32, u32, bool)> = Vec::new();
+            routes.extend(picture.zip(picture_out).map(|(i, o)| (i, o, true)));
+            routes.extend(sounds.iter().zip(&sound_out).filter_map(|(&i, o)| Some((i, (*o)?, false))));
+            for &(i, _, _) in &routes {
+                reader.SetStreamSelection(i, true)?;
+                reader.SetCurrentMediaType(i, None, &reader.GetNativeMediaType(i, 0)?)?;
             }
+            let mut done = vec![false; routes.len()];
             // The first piece from the keyframe at or before the start; the rest from their beginning.
             if n == 0 && start > off {
                 reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(start - off))?;
@@ -592,9 +635,8 @@ fn join_with(
                     Some(&mut ts),
                     Some(&mut sample),
                 )?;
-                let i = idx as usize;
-                let Some(&(out, video)) = map.get(i) else { break };
-                let Some(out) = out else { continue };
+                let Some(i) = routes.iter().position(|r| r.0 == idx) else { break };
+                let (_, out, video) = routes[i];
                 if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                     done[i] = true;
                     continue;
@@ -623,7 +665,7 @@ fn join_with(
         if let Some(out) = mix_out {
             let pcm = match places {
                 Some(places) => mix_down(&used, &|p| picked_streams(p, &places(p)), b, last)?,
-                None => mix_down(&used, &|_| mix_from.clone(), b, last)?,
+                None => mix_down(&used, &|p| picked_streams(p, &mix_from), b, last)?,
             };
             write_pcm(&sink, out, &pcm)?;
         }
@@ -639,17 +681,41 @@ pub(crate) fn picked_streams(path: &Path, places: &[(usize, f32)]) -> Vec<(u32, 
     places.iter().filter_map(|&(k, g)| Some((*all.get(k)?, g))).collect()
 }
 
-/// Each sound track's stream number in `path` (empty if it can't be read).
+/// Each sound track's stream number in `path`, in the file's own order (empty if it can't be read).
 pub fn sound_streams(path: &Path) -> Vec<u32> {
-    let mut out = Vec::new();
     unsafe {
-        let Ok(reader) = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None) else { return out };
-        for i in 0u32.. {
-            let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
-            if t.GetMajorType().is_ok_and(|m| m == MFMediaType_Audio) {
-                out.push(i);
-            }
-        }
+        MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None).map(|r| layout(&r).1).unwrap_or_default()
+    }
+}
+
+/// A reader's streams: the picture's, and the sound tracks' in the file's own order.
+pub(crate) unsafe fn layout(reader: &IMFSourceReader) -> (Option<u32>, Vec<u32>) {
+    let mut sound = Vec::new();
+    for i in 0u32.. {
+        let Ok(t) = reader.GetNativeMediaType(i, 0) else { break };
+        let major = t.GetMajorType().unwrap_or_default();
+        sound.push(match major {
+            m if m == MFMediaType_Audio => Some(true),
+            m if m == MFMediaType_Video => Some(false),
+            _ => None,
+        });
+    }
+    let picture = sound.iter().position(|s| *s == Some(false)).map(|i| i as u32);
+    (picture, sound_order(&sound))
+}
+
+/// The sound streams in the order the file has its tracks, from what each
+/// stream Windows lists is (sound, the picture, or not known).
+///
+/// Windows lists an MP4's tracks last first, so the Mix comes after the apps
+/// and each name would land on another app's sound. The picture gives it
+/// away: every file here has it before its sound, so listed after the sound
+/// the list is backwards.
+pub(crate) fn sound_order(sound: &[Option<bool>]) -> Vec<u32> {
+    let mut out: Vec<u32> = (0..sound.len()).filter(|&i| sound[i] == Some(true)).map(|i| i as u32).collect();
+    let picture = sound.iter().position(|s| *s == Some(false));
+    if picture.zip(out.last()).is_some_and(|(p, &last)| p as u32 > last) {
+        out.reverse();
     }
     out
 }
@@ -773,6 +839,76 @@ pub(crate) unsafe fn mix_down(
         }
     }
     Ok(acc.into_iter().map(|v| v.clamp(-32768, 32767) as i16).collect())
+}
+
+/// How loud a sample has to be to count as sound (about -50 dB: under it is hiss).
+const AUDIBLE: u16 = 100;
+
+/// Which seconds of `path` each of its sound tracks makes a sound in: for
+/// each track in the file's order, true for each second it's heard in.
+pub fn sounding(path: &Path) -> Result<Vec<Vec<bool>>> {
+    use crate::capture::helper::RATE;
+    let streams = sound_streams(path);
+    let mut out: Vec<Vec<bool>> = vec![Vec::new(); streams.len()];
+    if streams.is_empty() {
+        return Ok(out);
+    }
+    unsafe {
+        let pcm = MFCreateMediaType()?;
+        pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        // Samples a second in each track (every channel counted).
+        let mut rates = Vec::new();
+        for &i in &streams {
+            reader.SetStreamSelection(i, true)?;
+            reader.SetCurrentMediaType(i, None, &pcm)?;
+            let t = reader.GetCurrentMediaType(i)?;
+            let ch = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).max(1);
+            let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(RATE).max(1);
+            rates.push(ch as i64 * rate as i64);
+        }
+        let mut done = vec![false; streams.len()];
+        while !done.iter().all(|d| *d) {
+            let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
+            let mut sample: Option<IMFSample> = None;
+            reader.ReadSample(
+                MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                0,
+                Some(&mut idx),
+                Some(&mut flags),
+                Some(&mut ts),
+                Some(&mut sample),
+            )?;
+            let Some(k) = streams.iter().position(|s| *s == idx) else { break };
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                done[k] = true;
+                continue;
+            }
+            let Some(s) = sample else { continue };
+            let buf = s.ConvertToContiguousBuffer()?;
+            let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+            buf.Lock(&mut at, None, Some(&mut len))?;
+            let data = std::slice::from_raw_parts(at as *const i16, len as usize / 2);
+            // A buffer is a fraction of a second: looked at whole seconds at a time all the same.
+            let begin = ts.max(0) as i128 * rates[k] as i128 / 10_000_000;
+            let mut from = 0usize;
+            while from < data.len() {
+                let sec = ((begin + from as i128) / rates[k] as i128) as usize;
+                let next = ((sec as i128 + 1) * rates[k] as i128 - begin) as usize;
+                let to = next.clamp(from + 1, data.len());
+                if out[k].len() <= sec {
+                    out[k].resize(sec + 1, false);
+                }
+                out[k][sec] |= data[from..to].iter().any(|v| v.unsigned_abs() > AUDIBLE);
+                from = to;
+            }
+            buf.Unlock()?;
+        }
+    }
+    Ok(out)
 }
 
 /// 48 kHz stereo samples into stream `out` of `sink` (which encodes them), a second at a time.
@@ -942,6 +1078,13 @@ pub fn trim_in_place(
             return Err(e);
         }
     };
+    take_place(owner, path, &tmp)?;
+    Ok(len)
+}
+
+/// `tmp` takes `path`'s place (their side files too, where they have them);
+/// the original goes to the Recycle Bin, so it can be had back.
+pub fn take_place(owner: windows::Win32::Foundation::HWND, path: &Path, tmp: &Path) -> Result<()> {
     // The original (and its side file) to the Recycle Bin, then the cut in its place.
     let old: Vec<String> = [path.to_path_buf(), Side::path_for(path)]
         .iter()
@@ -959,14 +1102,175 @@ pub fn trim_in_place(
             "the original couldn't go to the Recycle Bin; the cut is beside it",
         ));
     }
-    std::fs::rename(&tmp, path).map_err(|_| windows::core::Error::new(E_FAIL, "couldn't put the cut in its place"))?;
-    let _ = std::fs::rename(Side::path_for(&tmp), Side::path_for(path));
-    Ok(len)
+    std::fs::rename(tmp, path).map_err(|_| windows::core::Error::new(E_FAIL, "couldn't put the cut in its place"))?;
+    let _ = std::fs::rename(Side::path_for(tmp), Side::path_for(path));
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// What track `k` of `tracks_file`'s is made in: each its own, to tell them apart.
+    pub(crate) fn track_form(k: usize) -> (u32, u32) {
+        [(48_000, 2), (44_100, 2), (48_000, 1), (44_100, 1)][k % 4]
+    }
+
+    /// A file as the recorder writes one (the picture, then the sound
+    /// tracks): track `k` of `tracks` sounds only in second `2k`.
+    pub(crate) unsafe fn tracks_file(name: &str, tracks: usize) -> PathBuf {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        let file = std::env::temp_dir().join(format!("cascade-{name}-{}.mp4", std::process::id()));
+        write_tracks(&file, tracks).unwrap();
+        file
+    }
+
+    unsafe fn write_tracks(file: &Path, tracks: usize) -> Result<()> {
+        let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
+        let (w, h) = (320u32, 240u32);
+        let kind = |sub: &GUID| -> Result<IMFMediaType> {
+            let t = MFCreateMediaType()?;
+            t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+            t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+            t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+            t.SetUINT64(&MF_MT_FRAME_RATE, (10u64 << 32) | 1)?;
+            t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+            Ok(t)
+        };
+        let out = kind(&MFVideoFormat_H264)?;
+        out.SetUINT32(&MF_MT_AVG_BITRATE, 400_000)?;
+        let video = sink.AddStream(&out)?;
+        sink.SetInputMediaType(video, &kind(&MFVideoFormat_NV12)?, None)?;
+        let mut outs = Vec::new();
+        for k in 0..tracks {
+            let (rate, ch) = track_form(k);
+            let (out, input) = crate::clipexport::aac_types(rate, ch, 96_000)?;
+            let o = sink.AddStream(&out)?;
+            sink.SetInputMediaType(o, &input, None)?;
+            outs.push(o);
+        }
+        sink.BeginWriting()?;
+        // A second of each at a time, as the recorder writes them.
+        for sec in 0..tracks * 2 {
+            let at = sec as i64 * 10_000_000;
+            for n in 0..10 {
+                let frame = vec![0x60u8; (w * h * 3 / 2) as usize];
+                sink.WriteSample(video, &crate::recorder::sample(&frame, at + n * 1_000_000, 1_000_000)?)?;
+            }
+            for (k, o) in outs.iter().enumerate() {
+                let (rate, ch) = track_form(k);
+                let pcm = (0..rate * ch)
+                    .map(|i| if sec == k * 2 { (((i / ch) as f32 * 0.06).sin() * 8000.0) as i16 } else { 0 });
+                let bytes: Vec<u8> = pcm.flat_map(|v| v.to_le_bytes()).collect();
+                sink.WriteSample(*o, &crate::recorder::sample(&bytes, at, 10_000_000)?)?;
+            }
+        }
+        sink.Finalize()
+    }
+
+    /// The second each of a file's tracks is first heard in, in the file's order.
+    fn first_heard(file: &Path) -> Vec<Option<usize>> {
+        sounding(file).unwrap().iter().map(|s| s.iter().position(|x| *x)).collect()
+    }
+
+    #[test]
+    fn time_frames_widen_with_age() {
+        let day = |y, m, d| crate::ics::days_from_civil(y, m, d);
+        // A Tuesday.
+        let today = day(2026, 12, 29);
+        let frame = |d| time_frame(d, today);
+        assert_eq!(frame(today + 1), "Today");
+        assert_eq!(frame(today), "Today");
+        assert_eq!(frame(day(2026, 12, 28)), "Yesterday");
+        assert_eq!(frame(day(2026, 12, 27)), "Last week");
+        assert_eq!(frame(day(2026, 12, 21)), "Last week");
+        assert_eq!(frame(day(2026, 12, 20)), "Earlier this month");
+        assert_eq!(frame(day(2026, 11, 30)), "November 2026");
+        assert_eq!(frame(day(2025, 1, 1)), "January 2025");
+        // A Friday: Monday to Wednesday are this week's.
+        assert_eq!(time_frame(day(2027, 1, 4), day(2027, 1, 8)), "Earlier this week");
+        // The week goes on over the new year.
+        assert_eq!(time_frame(day(2026, 12, 28), day(2027, 1, 1)), "Earlier this week");
+    }
+
+    #[test]
+    fn clips_and_screenshots_go_by_age_together() {
+        let at = |secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let clip = |secs| Clip {
+            path: PathBuf::new(),
+            game: String::new(),
+            side: Side::default(),
+            modified: at(secs),
+            bytes: 0,
+        };
+        let shot = |secs| Shot { path: PathBuf::new(), game: String::new(), modified: at(secs), bytes: 0 };
+        let (clips, shots) = ([clip(9), clip(5), clip(1)], [shot(7), shot(5), shot(3)]);
+        let (c, s) = (Item::Clip, Item::Shot);
+        assert_eq!(newest_first(&clips, &shots), [c(0), s(0), c(1), s(1), s(2), c(2)]);
+        assert_eq!(newest_first(&clips, &[]), [c(0), c(1), c(2)]);
+        assert_eq!(newest_first(&[], &shots), [s(0), s(1), s(2)]);
+    }
+
+    #[test]
+    fn tracks_are_read_in_the_order_they_were_written() {
+        let file = unsafe { tracks_file("tracks", 4) };
+        let heard = first_heard(&file);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(heard, [Some(0), Some(2), Some(4), Some(6)]);
+    }
+
+    /// The Mix made again without the second app: that app's sound is gone
+    /// from it, the others stay, and each kept track is still in its place.
+    #[test]
+    fn a_track_left_out_is_the_one_named() {
+        let names: Vec<String> = ["Mix", "Game", "Opera", "Discord"].map(String::from).to_vec();
+        let file = unsafe { tracks_file("left-out", 4) };
+        let dst = file.with_extension("out.mp4");
+        join(&[(file.clone(), 0.0)], &dst, 0.0, 8.0, &[1.0, 1.0, 0.0, 1.0], &names).unwrap();
+        let heard = sounding(&dst).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&dst);
+        assert_eq!(heard.len(), 3, "the Mix, Game and Discord");
+        let at = |k: usize, sec: usize| heard[k].get(sec).copied().unwrap_or(false);
+        assert!(at(0, 2) && !at(0, 4) && at(0, 6), "the Mix has Game and Discord, not Opera: {heard:?}");
+        assert!(at(1, 2) && !at(1, 6), "then Game: {heard:?}");
+        assert!(at(2, 6) && !at(2, 2), "then Discord: {heard:?}");
+    }
+
+    /// A timeline's pieces, the second with an app more than the first.
+    #[test]
+    fn pieces_with_different_tracks_join() {
+        let (a, b) = unsafe { (tracks_file("piece-a", 2), tracks_file("piece-b", 4)) };
+        let dst = a.with_extension("out.mp4");
+        let pieces = [(a.clone(), 0.0), (b.clone(), 4.0)];
+        // The first's app, then the second's last app alone.
+        let places = |p: &Path| if p == a { vec![(1, 1.0)] } else { vec![(3, 1.0)] };
+        let made = join_picking(&pieces, &dst, 0.0, 12.0, &places);
+        let heard = made.as_ref().ok().map(|_| sounding(&dst).unwrap());
+        for f in [&a, &b, &dst] {
+            let _ = std::fs::remove_file(f);
+        }
+        let (_, len) = made.unwrap();
+        let heard = heard.unwrap();
+        assert!((11.0..13.0).contains(&len), "{len} s long");
+        assert_eq!(heard.len(), 1);
+        let on: Vec<usize> = (0..heard[0].len()).filter(|&s| heard[0][s]).collect();
+        assert!(on.contains(&2) && on.contains(&10), "{on:?}");
+        assert!(!on.contains(&0) && !on.contains(&4) && !on.contains(&6) && !on.contains(&8), "{on:?}");
+    }
+
+    #[test]
+    fn orders_sound_by_where_the_picture_is() {
+        // As Windows lists an MP4: last first.
+        assert_eq!(sound_order(&[Some(true), Some(true), Some(true), Some(false)]), [2, 1, 0]);
+        // The file's own order.
+        assert_eq!(sound_order(&[Some(false), Some(true), Some(true)]), [1, 2]);
+        // No picture, or none known.
+        assert_eq!(sound_order(&[Some(true), Some(true)]), [0, 1]);
+        assert!(sound_order(&[Some(false), None]).is_empty());
+    }
 
     #[test]
     fn side_files_read_old_and_new() {

@@ -156,6 +156,175 @@ pub fn popup(kind: &str, text: &str) {
     say(&format!("popup {kind}\t{}", text.replace(['\t', '\r', '\n'], " ")));
 }
 
+/// A long job of the package's (a download, a backup, a print), as a row in
+/// the open notch: there when you look, never popping up by itself.
+///
+/// ```
+/// # use kit::Job;
+/// let j = Job::new("Backing up Photos").progress(0.42).note("3 min left").stoppable();
+/// ```
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Job {
+    pub title: String,
+    /// Short, at the right. Empty: the percentage, if there's a progress.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// 0 to 1; None when it can't tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f32>,
+    /// A glyph of Windows' icon font, as hex. Empty: the package's own.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// It gets a ×: `Said::JobStop` (`Service::job_stop`) says it was pressed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stop: bool,
+    /// What a click opens (https only).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// A click is told to the package: `Said::JobOpen` (`Service::job_open`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub open: bool,
+}
+
+impl Job {
+    pub fn new(title: impl Into<String>) -> Job {
+        Job { title: title.into(), ..Default::default() }
+    }
+    pub fn note(mut self, s: impl Into<String>) -> Job {
+        self.note = s.into();
+        self
+    }
+    pub fn progress(mut self, p: f32) -> Job {
+        self.progress = p.is_finite().then(|| p.clamp(0.0, 1.0));
+        self
+    }
+    pub fn icon(mut self, s: &str) -> Job {
+        self.icon = s.to_string();
+        self
+    }
+    pub fn stoppable(mut self) -> Job {
+        self.stop = true;
+        self
+    }
+    pub fn url(mut self, s: impl Into<String>) -> Job {
+        self.url = s.into();
+        self
+    }
+    pub fn opens(mut self) -> Job {
+        self.open = true;
+        self
+    }
+}
+
+/// Shows job `id` in the open notch, or how it is now. Its row stays until
+/// `job_end` or the package stops running.
+pub fn job(id: &str, j: &Job) {
+    if let Ok(json) = serde_json::to_string(j) {
+        say(&format!("job {}\t{json}", clean_id(id)));
+    }
+}
+
+/// Job `id` is over (done, failed or stopped): its row goes.
+pub fn job_end(id: &str) {
+    say(&format!("job-end {}", clean_id(id)));
+}
+
+fn clean_id(id: &str) -> String {
+    id.replace(['\t', '\r', '\n'], " ")
+}
+
+/// Keeps the notch's rows the same as a list of what's running now, for a
+/// package that reads its jobs again and again: only what changed is sent.
+#[derive(Default)]
+pub struct Jobs {
+    shown: HashMap<String, Job>,
+}
+
+impl Jobs {
+    /// Exactly these jobs are running (ids and how they are).
+    pub fn show(&mut self, now: Vec<(String, Job)>) {
+        let (changed, over) = self.changes(now);
+        for id in over {
+            job_end(&id);
+        }
+        for id in changed {
+            job(&id, &self.shown[&id]);
+        }
+    }
+
+    /// The jobs that are new or changed, and the ones that are over.
+    fn changes(&mut self, now: Vec<(String, Job)>) -> (Vec<String>, Vec<String>) {
+        let over: Vec<String> = self.shown.keys().filter(|id| !now.iter().any(|(n, _)| n == *id)).cloned().collect();
+        for id in &over {
+            self.shown.remove(id);
+        }
+        let mut changed = Vec::new();
+        for (id, j) in now {
+            if self.shown.get(&id) != Some(&j) {
+                self.shown.insert(id.clone(), j);
+                changed.push(id);
+            }
+        }
+        (changed, over)
+    }
+}
+
+/// A notification: it pops out of the notch and is listed with Windows' own
+/// in the widgets panel until it's dismissed or you take it back
+/// (`unnotify`). What's done with it comes back as `Said::Noted`.
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
+pub struct Note {
+    /// Yours to choose. Sent again with the same id, it takes the old one's place.
+    pub id: String,
+    /// Who it's from, over the title.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub app: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// The full path of a PNG.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// It can be replied to: what the empty reply box says ("Reply to Sam").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reply: String,
+    /// Up to three buttons, by what they say.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<String>,
+    /// Only listed, without popping up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
+    /// Pops up in Quiet hours too: only for something you're waiting for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
+}
+
+/// Shows a notification.
+pub fn notify(n: &Note) {
+    if let Ok(json) = serde_json::to_string(n) {
+        say(&format!("notify {json}"));
+    }
+}
+
+/// Takes a notification back.
+pub fn unnotify(id: &str) {
+    say(&format!("unnotify {id}"));
+}
+
+/// What was done with a notification of yours.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Did {
+    /// It was clicked (Cascade shows it again from the panel's list).
+    Open,
+    /// Dismissed: it's gone from Cascade already.
+    Dismiss,
+    /// Replied to.
+    Reply(String),
+    /// One of its buttons was clicked.
+    Action(String),
+}
+
 /// What Cascade has told the package.
 #[derive(Default, Debug)]
 pub struct Ctx {
@@ -186,6 +355,10 @@ pub enum Said {
     /// Read again: one widget, or all of them.
     Refresh(Option<String>),
     Click(String, String),
+    /// The × on one of its jobs was pressed (its id): stop it, then `job_end`.
+    JobStop(String),
+    /// The row of a job with `open` was clicked.
+    JobOpen(String),
     /// A window came to the front: its process id and exe path (only with
     /// `"events": ["foreground"]` in the manifest's `host`).
     Foreground(u32, String),
@@ -210,6 +383,8 @@ pub enum Said {
     CardsList(String),
     /// Another package's card you `watch`: `<pkg>.<widget>` and its JSON.
     CardOf(String, String),
+    /// Something was done with a notification you sent (`notify`).
+    Noted(String, Did),
     Quit,
 }
 
@@ -243,6 +418,12 @@ pub fn parse(line: &str) -> Option<Said> {
         let (w, a) = rest.split_once('\t').unwrap_or((rest, ""));
         return Some(Said::Click(w.trim().to_string(), a.to_string()));
     }
+    if let Some(id) = line.strip_prefix("job-stop ") {
+        return Some(Said::JobStop(id.trim().to_string()));
+    }
+    if let Some(id) = line.strip_prefix("job-open ") {
+        return Some(Said::JobOpen(id.trim().to_string()));
+    }
     if let Some(rest) = line.strip_prefix("power ") {
         return Some(Said::Power(rest.trim().to_string()));
     }
@@ -271,6 +452,18 @@ pub fn parse(line: &str) -> Option<Said> {
     if let Some(rest) = line.strip_prefix("card-of ") {
         let (c, j) = rest.split_once('\t')?;
         return Some(Said::CardOf(c.trim().to_string(), j.to_string()));
+    }
+    if let Some(rest) = line.strip_prefix("noted ") {
+        let mut p = rest.splitn(3, '\t');
+        let (id, what, text) = (p.next()?, p.next()?, p.next().unwrap_or(""));
+        let did = match what.trim() {
+            "open" => Did::Open,
+            "dismiss" => Did::Dismiss,
+            "reply" if !text.trim().is_empty() => Did::Reply(text.to_string()),
+            "action" => Did::Action(text.to_string()),
+            _ => return None,
+        };
+        return Some(Said::Noted(id.to_string(), did));
     }
     None
 }
@@ -332,6 +525,10 @@ pub trait Service {
     fn click(&mut self, _widget: &str, _action: &str, _ctx: &Ctx) -> bool {
         false
     }
+    /// The × on its job `id` was pressed: stop it, then `job_end(id)`.
+    fn job_stop(&mut self, _id: &str, _ctx: &Ctx) {}
+    /// The row of its job `id` was clicked (a job with `open`).
+    fn job_open(&mut self, _id: &str, _ctx: &Ctx) {}
     /// Called often (a few times a second) whatever the panel's doing, for a
     /// service that pushes its cards as things happen: cards to send now.
     fn tick(&mut self, _ctx: &Ctx) -> Vec<(String, Card)> {
@@ -379,6 +576,8 @@ pub fn run<S: Service>(mut s: S) {
                     force.push(w);
                 }
             }
+            Ok(Said::JobStop(id)) => s.job_stop(&id, &ctx),
+            Ok(Said::JobOpen(id)) => s.job_open(&id, &ctx),
             Ok(Said::Foreground(..))
             | Ok(Said::Power(_))
             | Ok(Said::Media(_))
@@ -387,6 +586,7 @@ pub fn run<S: Service>(mut s: S) {
             | Ok(Said::Weather(_))
             | Ok(Said::CardsList(_))
             | Ok(Said::CardOf(..))
+            | Ok(Said::Noted(..))
             | Err(RecvTimeoutError::Timeout) => {}
         }
         if opts_dirty {
@@ -419,6 +619,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notifications() {
+        let n = Note { id: "7".into(), title: "Sam".into(), reply: "Reply".into(), ..Default::default() };
+        assert_eq!(serde_json::to_string(&n).unwrap(), r#"{"id":"7","title":"Sam","reply":"Reply"}"#);
+        assert_eq!(parse("noted 7\topen"), Some(Said::Noted("7".into(), Did::Open)));
+        assert_eq!(parse("noted 7\treply\ton my way"), Some(Said::Noted("7".into(), Did::Reply("on my way".into()))));
+        assert_eq!(
+            parse("noted 7\taction\tMark as read"),
+            Some(Said::Noted("7".into(), Did::Action("Mark as read".into())))
+        );
+        assert_eq!(parse("noted 7\treply\t "), None);
+        assert_eq!(parse("noted 7\tsomething"), None);
+    }
+
+    #[test]
     fn reads_cascades_lines() {
         assert_eq!(parse("option token\tabc\tdef"), Some(Said::Option("token".into(), "abc\tdef".into())));
         assert_eq!(parse("widgets prs,notifications"), Some(Said::Widgets(vec!["prs".into(), "notifications".into()])));
@@ -428,6 +642,8 @@ mod tests {
         assert_eq!(parse("refresh"), Some(Said::Refresh(None)));
         assert_eq!(parse("refresh prs"), Some(Said::Refresh(Some("prs".into()))));
         assert_eq!(parse("click prs\tgo"), Some(Said::Click("prs".into(), "go".into())));
+        assert_eq!(parse("job-stop 620"), Some(Said::JobStop("620".into())));
+        assert_eq!(parse("job-open 620"), Some(Said::JobOpen("620".into())));
         assert_eq!(parse("quit"), Some(Said::Quit));
         assert_eq!(parse("foreground 12\tC:\\x.exe"), Some(Said::Foreground(12, "C:\\x.exe".into())));
         assert_eq!(parse("hello"), None);
@@ -440,6 +656,21 @@ mod tests {
         assert_eq!(parse("art k1\tx\t3\tAAAA"), None);
         assert_eq!(parse("card-of discord.voice\t{}"), Some(Said::CardOf("discord.voice".into(), "{}".into())));
         assert_eq!(parse("cards-list []"), Some(Said::CardsList("[]".into())));
+    }
+
+    #[test]
+    fn jobs_send_only_what_changed() {
+        let a = Job::new("A").progress(0.5).stoppable();
+        assert_eq!(serde_json::to_string(&a).unwrap(), r#"{"title":"A","progress":0.5,"stop":true}"#);
+        assert_eq!(Job::new("A").progress(f32::NAN).progress, None);
+        let none = Vec::<String>::new();
+        let mut j = Jobs::default();
+        assert_eq!(j.changes(vec![("a".into(), a.clone())]), (vec!["a".into()], none.clone()));
+        assert_eq!(j.changes(vec![("a".into(), a.clone())]), (none.clone(), none.clone()));
+        let (b, a2) = (Job::new("B"), a.progress(0.6));
+        assert_eq!(j.changes(vec![("a".into(), a2), ("b".into(), b.clone())]), (vec!["a".into(), "b".into()], none.clone()));
+        assert_eq!(j.changes(vec![("b".into(), b)]), (none.clone(), vec!["a".into()]));
+        assert_eq!(j.changes(Vec::new()), (none, vec!["b".into()]));
     }
 
     #[test]

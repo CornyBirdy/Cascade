@@ -1,7 +1,16 @@
-//! The game's picture: Windows Graphics Capture on its window (nothing goes
-//! inside the game, so anti-cheat has nothing to object to), scaled and
+//! The game's picture: Desktop Duplication of the screen it covers, or Windows
+//! Graphics Capture on its window (nothing goes inside the game either way, so
+//! anti-cheat has nothing to object to), scaled and
 //! turned into NV12 by the card's video processor, and encoded there too
 //! (see `encode`). Frames stay on the graphics card the whole way.
+//!
+//! While any Windows Graphics Capture session is open, Windows stops using
+//! the graphics card's own mouse pointer and draws it into the picture
+//! instead. Over a game the screen refreshes with the game (at 60 Hz, say, on
+//! a 165 Hz screen with variable refresh), so the pointer then lags in its
+//! menus. Desktop Duplication leaves the pointer alone, so a game that's in
+//! front and covers its screen is taken from the screen (`Source::Dup`), and
+//! from its window (`Source::Wgc`) only the rest of the time.
 
 use std::sync::atomic::Ordering;
 
@@ -16,7 +25,8 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -28,6 +38,13 @@ use crate::config;
 
 /// NV12 textures handed to the encoder in turn (it may still be reading the last few).
 const SLOTS: usize = 8;
+/// How long a game has to be in front, covering its screen, before its picture is
+/// taken from the screen: what was over it (another app, an animation) is gone by then.
+const SETTLE: i64 = SECOND / 4;
+/// How long the screen may stay lost before the game's window is captured instead,
+/// and how long until the screen is tried again.
+const LOST: i64 = 3 * SECOND;
+const RETRY: i64 = 30 * SECOND;
 
 /// The screen a window is on, or (no window: the whole screen is recorded) the main one.
 unsafe fn screen_of(hwnd: HWND) -> HMONITOR {
@@ -58,6 +75,30 @@ unsafe fn adapter_for(hwnd: HWND) -> Option<(IDXGIAdapter1, u64, Option<IDXGIOut
         }
     }
     first
+}
+
+/// Whether window `w` covers all of screen `m`.
+fn covers(w: &RECT, m: &RECT) -> bool {
+    w.left <= m.left && w.top <= m.top && w.right >= m.right && w.bottom >= m.bottom
+}
+
+/// The screen `hwnd` covers while it's the window in front, so that the screen's
+/// picture is the game's. None when it's behind something, or in a window.
+unsafe fn full_screen(hwnd: HWND) -> Option<HMONITOR> {
+    if GetForegroundWindow() != hwnd {
+        return None;
+    }
+    let mut r = RECT::default();
+    GetWindowRect(hwnd, &mut r).ok()?;
+    let m = screen_of(hwnd);
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    (GetMonitorInfoW(m, &mut mi).as_bool() && covers(&r, &mi.rcMonitor)).then_some(m)
+}
+
+/// Screen `m`'s output on the card the device is on, if it's on that card.
+unsafe fn output_on(dxgi: &IDXGIDevice, m: HMONITOR) -> Option<IDXGIOutput1> {
+    let adapter = dxgi.GetAdapter().ok()?;
+    (0..).map_while(|i| adapter.EnumOutputs(i).ok()).find(|o| o.GetDesc().is_ok_and(|d| d.Monitor == m))?.cast().ok()
 }
 
 unsafe fn make_device(adapter: Option<&IDXGIAdapter1>) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -291,13 +332,15 @@ impl Drop for Capture {
     }
 }
 
-/// The main screen through Desktop Duplication: for when Windows Graphics
-/// Capture won't take the screen (on some PCs `CreateForMonitor` says
-/// "Could not capture the given monitor" for a screen that's there).
+/// A screen through Desktop Duplication: the main one when everything's
+/// recorded, or the one a game covers (see the top of this file).
 /// Windows doesn't draw the pointer into these frames: `pointer` does.
 struct Dup {
     output: IDXGIOutput1,
+    screen: HMONITOR,
     dup: Option<IDXGIOutputDuplication>,
+    /// Since when it's been lost, if it is.
+    lost: Option<i64>,
     /// The screen's top left on the desktop, for placing the pointer.
     origin: POINT,
     /// When to try again after the duplication was lost (a mode change, the secure desktop).
@@ -315,9 +358,15 @@ impl Dup {
     }
 
     unsafe fn new(device: &ID3D11Device, output: IDXGIOutput1) -> Result<Self> {
+        let desc = output.GetDesc()?;
+        // A turned screen's frames come unturned.
+        if !matches!(desc.Rotation, DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED) {
+            return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "the screen is turned"));
+        }
         let dup = Self::open(device, &output)?;
-        let r = output.GetDesc()?.DesktopCoordinates;
-        Ok(Self { output, dup: Some(dup), origin: POINT { x: r.left, y: r.top }, retry_at: 0 })
+        let r = desc.DesktopCoordinates;
+        let origin = POINT { x: r.left, y: r.top };
+        Ok(Self { output, screen: desc.Monitor, dup: Some(dup), lost: None, origin, retry_at: 0 })
     }
 }
 
@@ -325,6 +374,8 @@ impl Dup {
 enum Source {
     Wgc(Capture),
     Dup(Dup),
+    /// Nowhere for now (on hold, or the window can't be captured): the last picture stands.
+    Idle,
 }
 
 impl Source {
@@ -338,6 +389,7 @@ impl Source {
         take: &mut dyn FnMut(&ID3D11Texture2D, u32, u32) -> Result<()>,
     ) -> Result<bool> {
         match self {
+            Source::Idle => Ok(false),
             Source::Wgc(cap) => {
                 let mut newest = None;
                 while let Ok(f) = cap.pool.TryGetNextFrame() {
@@ -362,7 +414,10 @@ impl Source {
                         return Ok(false);
                     }
                     match Dup::open(device, &d.output) {
-                        Ok(dup) => d.dup = Some(dup),
+                        Ok(dup) => {
+                            d.dup = Some(dup);
+                            d.lost = None;
+                        }
                         Err(_) => {
                             d.retry_at = t + SECOND / 2;
                             return Ok(false);
@@ -376,6 +431,7 @@ impl Source {
                     if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
                         // Lost: start over soon.
                         d.dup = None;
+                        d.lost = Some(t);
                         d.retry_at = t + SECOND / 2;
                     }
                     return Ok(false);
@@ -499,29 +555,31 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
     let dxgi: IDXGIDevice = device.cast()?;
     let rt_device: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
 
-    let (mut src, (sw, sh)) = match (Capture::new(&rt_device, hwnd, s.cursor), output) {
-        (Ok(cap), _) => {
-            let size = (cap.size.Width as u32, cap.size.Height as u32);
-            (Source::Wgc(cap), size)
-        }
-        // The whole screen: Desktop Duplication, if Windows Graphics Capture won't.
-        (Err(e), Some(output)) if hwnd.0.is_null() => {
-            config::log(&format!(
-                "capture: Windows Graphics Capture refused the screen ({e}); using Desktop Duplication"
-            ));
-            let d = Dup::new(&device, output).inspect_err(|e2| {
-                config::log(&format!("capture: Desktop Duplication refused too ({e2})"));
-            })?;
+    // The whole screen: Desktop Duplication, or Windows Graphics Capture where that can't.
+    let screen = output.filter(|_| hwnd.0.is_null()).and_then(|o| {
+        Dup::new(&device, o)
+            .inspect_err(|e| {
+                config::log(&format!(
+                    "capture: Desktop Duplication refused the screen ({e}); using Windows Graphics Capture"
+                ));
+            })
+            .ok()
+    });
+    let (mut src, (sw, sh)) = match screen {
+        Some(d) => {
             let r = d.output.GetDesc()?.DesktopCoordinates;
             (Source::Dup(d), ((r.right - r.left) as u32, (r.bottom - r.top) as u32))
         }
-        (Err(e), _) => return Err(e),
+        None => {
+            let cap = Capture::new(&rt_device, hwnd, s.cursor)?;
+            let size = (cap.size.Width as u32, cap.size.Height as u32);
+            (Source::Wgc(cap), size)
+        }
     };
-    let dup = matches!(src, Source::Dup(_));
     let (ow, oh) = out_size(sw, sh, &s.resolution);
     let fps = s.fps.clamp(24, 144);
     let mut enc = Encoder::new(&device, luid, &s.codec, ow, oh, fps, |c| s.bitrate(ow, oh, c))?;
-    let how = if dup { "Desktop Duplication" } else { "Windows Graphics Capture" };
+    let how = if matches!(src, Source::Dup(_)) { "Desktop Duplication" } else { "Windows Graphics Capture" };
     config::log(&format!("capture: {} {}x{} at {fps} fps with {} ({how})", enc.format.codec, ow, oh, enc.name));
     let slots: Vec<ID3D11Texture2D> = (0..SLOTS)
         .map(|_| texture(&device, ow, oh, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET))
@@ -534,6 +592,12 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
     let mut got_first = false;
     let mut said = false;
     let mut last_frame = start;
+    // Since when the game has been in front covering its screen, when its screen or window may
+    // be tried (again), and whether taking it from the screen has been logged.
+    let mut front_since: Option<i64> = None;
+    let mut screen_at = start;
+    let mut window_at = start;
+    let mut logged = false;
 
     while !shared.stop.load(Ordering::Acquire) {
         enc.pump(&mut |p, f| {
@@ -550,6 +614,11 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
         })?;
         // On hold (another game in front): nothing new is taken, the clock stands still.
         if shared.held() {
+            // Not left open meanwhile: an open capture slows the pointer in the other game.
+            if !hwnd.0.is_null() && !matches!(src, Source::Idle) {
+                src = Source::Idle;
+                front_since = None;
+            }
             std::thread::sleep(std::time::Duration::from_millis(20));
             continue;
         }
@@ -560,11 +629,62 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
         }
         next = (t - start) / frame * frame + frame + start;
 
+        // A game: from the screen while it's in front and covers it, else from its window.
+        if !hwnd.0.is_null() {
+            let screen = full_screen(hwnd);
+            if screen.is_none() {
+                front_since = None;
+            }
+            if let Source::Dup(d) = &src {
+                let lost = d.lost.is_some_and(|l| t - l > LOST);
+                if lost {
+                    screen_at = t + RETRY;
+                }
+                if lost || screen != Some(d.screen) {
+                    src = Source::Idle;
+                    front_since = None;
+                    window_at = t;
+                }
+            }
+            if matches!(src, Source::Idle) && t >= window_at {
+                match Capture::new(&rt_device, hwnd, s.cursor) {
+                    Ok(cap) => src = Source::Wgc(cap),
+                    // Closing, or between two windows (followed below).
+                    Err(_) => window_at = t + SECOND / 2,
+                }
+            }
+            if let (Source::Wgc(_), Some(m)) = (&src, screen) {
+                if t - *front_since.get_or_insert(t) >= SETTLE && t >= screen_at {
+                    match output_on(&dxgi, m).map(|o| Dup::new(&device, o)) {
+                        Some(Ok(d)) => {
+                            src = Source::Dup(d);
+                            if !logged {
+                                logged = true;
+                                config::log("capture: the game covers its screen, so it's taken from there (the pointer stays smooth)");
+                            }
+                        }
+                        other => {
+                            screen_at = t + RETRY;
+                            if !logged {
+                                logged = true;
+                                let why = other
+                                    .and_then(|r| r.err())
+                                    .map_or("it's on another card".into(), |e| e.to_string());
+                                config::log(&format!(
+                                    "capture: the game's screen can't be taken ({why}); its window is, so the pointer may lag"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // The newest frame drawn since last time (if any), copied into the converter's input.
         let mut take = |tex: &ID3D11Texture2D, w: u32, h: u32| -> Result<()> {
             let (cw, ch) = (w.max(2) & !1, h.max(2) & !1);
             if conv.as_ref().is_none_or(|c| c.w != cw || c.h != ch) {
-                conv = Some(Convert::new(&device, &vctx, &slots, (cw, ch), (ow, oh), fps, dup && s.cursor)?);
+                conv = Some(Convert::new(&device, &vctx, &slots, (cw, ch), (ow, oh), fps, s.cursor)?);
             }
             if let Some(c) = &conv {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -605,7 +725,10 @@ unsafe fn record(shared: &Shared, mut hwnd: HWND) -> Result<()> {
         {
             if let Some(h) = main_window(shared.game_pid).filter(|h| *h != hwnd) {
                 hwnd = h;
+                // The old window's capture goes first.
+                drop(std::mem::replace(&mut src, Source::Idle));
                 src = Source::Wgc(Capture::new(&rt_device, hwnd, s.cursor)?);
+                front_since = None;
                 conv = None;
                 got_first = false;
                 continue;
@@ -695,6 +818,18 @@ unsafe fn shot(shared: &Shared, device: &ID3D11Device, context: &ID3D11DeviceCon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_its_screen() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let screen = r(1920, 0, 3840, 1080);
+        assert!(covers(&screen, &screen));
+        assert!(covers(&r(1912, -8, 3848, 1088), &screen));
+        // A window, one short of the taskbar, and one on the screen beside it.
+        assert!(!covers(&r(2000, 100, 3000, 900), &screen));
+        assert!(!covers(&r(1920, 0, 3840, 1040), &screen));
+        assert!(!covers(&r(0, 0, 1920, 1080), &screen));
+    }
 
     #[test]
     fn sizes() {

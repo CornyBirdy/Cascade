@@ -131,7 +131,12 @@ impl Clips {
     /// aren't this one or the next let go (each is a copy of a minute).
     pub(super) fn after_load(&mut self) {
         let near: Vec<PathBuf> = self.pieces.iter().skip(self.piece).take(2).map(|(p, _)| p.clone()).collect();
-        let far: Vec<PathBuf> = self.remakes.made.keys().filter(|k| !near.contains(k)).cloned().collect();
+        let far: Vec<PathBuf> = if self.held.is_some() {
+            // The one still up may be playing one: next time.
+            Vec::new()
+        } else {
+            self.remakes.made.keys().filter(|k| !near.contains(k)).cloned().collect()
+        };
         for k in far {
             if let Some(f) = self.remakes.made.remove(&k) {
                 let _ = std::fs::remove_file(f);

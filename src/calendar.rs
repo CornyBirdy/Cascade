@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+use windows::Win32::System::Time::{SystemTimeToTzSpecificLocalTime, TzSpecificLocalTimeToSystemTime};
 
 use crate::ics::{self, DAY};
 use crate::msg;
@@ -41,7 +41,7 @@ pub fn system_time(t: i64) -> SYSTEMTIME {
 }
 
 /// UTC seconds (on the same scale) to the local wall clock at that moment.
-fn to_local(utc: i64) -> i64 {
+pub fn to_local(utc: i64) -> i64 {
     let mut local = SYSTEMTIME::default();
     if unsafe { SystemTimeToTzSpecificLocalTime(None, &system_time(utc), &mut local) }.is_err() {
         return utc;
@@ -50,6 +50,18 @@ fn to_local(utc: i64) -> i64 {
         + local.wHour as i64 * 3600
         + local.wMinute as i64 * 60
         + local.wSecond as i64
+}
+
+/// The other way: a local wall clock time as UTC seconds.
+pub fn to_utc(local: i64) -> i64 {
+    let mut utc = SYSTEMTIME::default();
+    if unsafe { TzSpecificLocalTimeToSystemTime(None, &system_time(local), &mut utc) }.is_err() {
+        return local;
+    }
+    ics::days_from_civil(utc.wYear as i32, utc.wMonth as u32, utc.wDay as u32) * DAY
+        + utc.wHour as i64 * 3600
+        + utc.wMinute as i64 * 60
+        + utc.wSecond as i64
 }
 
 /// `webcal://` links are plain https.

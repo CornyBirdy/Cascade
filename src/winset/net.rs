@@ -586,7 +586,7 @@ pub fn pick_ssid(owner: HWND) {
 }
 
 /// The Wi-Fi networks Windows remembers.
-fn known() -> Vec<String> {
+pub(crate) fn known() -> Vec<String> {
     let mut out = Vec::new();
     unsafe {
         let Some((h, guid)) = wlan() else { return out };

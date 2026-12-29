@@ -11,9 +11,14 @@
 //!   `media`, `stats`, `weather`, `card`, `list`, `layout`, `phone` as they
 //!   change. While at least one page listens, the dashboard is showing.
 //! - `GET /art/<key>.png`: the album art.
+//! - `GET /printer/cam`: the printer's camera, as MJPEG (see `camera`).
 //! - `POST /do`: `{"do": "media", "key": "next"}`, `{"do": "press", "card":
 //!   "discord.voice", "action": "mute"}`, `{"do": "screen", "on": true}`,
-//!   `{"do": "open"}`, `{"do": "layout", "layout": {…}}`.
+//!   `{"do": "open"}`, `{"do": "layout", "layout": {…}}`, `{"do": "deck",
+//!   "what": "clip"}` (a deck button: clip, shot, record, mark, mic,
+//!   play-pause, next, previous, or game with `"game": "steam:570"`),
+//!   `{"do": "use", "layout": "Gaming"}` (show one of the layouts; "main"
+//!   is the first; Cascade's routines call this).
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,6 +28,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
+
+use crate::camera::Camera;
 
 const PAGE: &str = include_str!("dash.html");
 
@@ -34,6 +41,10 @@ pub enum Cmd {
     Screen(bool),
     Open,
     Layout(Value),
+    /// A deck button: what it does, and the game it starts.
+    Deck(String, Option<String>),
+    /// Show this layout ("main" or one of `layouts`).
+    Use(String),
 }
 
 /// What the server tells the rest of the package.
@@ -56,6 +67,11 @@ pub struct State {
     pub cards: BTreeMap<String, Value>,
     pub layout: Value,
     pub phone: Value,
+    pub printer: Value,
+    /// The games a deck button can start: `[{key, name}]`.
+    pub games: Value,
+    /// The microphone: true muted, false on, null not known.
+    pub mic: Value,
 }
 
 impl State {
@@ -63,6 +79,7 @@ impl State {
         json!({
             "media": self.media, "stats": self.stats, "weather": self.weather, "list": self.list,
             "cards": self.cards, "layout": self.layout, "phone": self.phone,
+            "printer": self.printer, "games": self.games, "mic": self.mic,
         })
     }
 }
@@ -73,11 +90,12 @@ pub struct Hub {
     clients: Mutex<Vec<Sender<String>>>,
     notes: Sender<Note>,
     port: u16,
+    pub camera: Arc<Camera>,
 }
 
 impl Hub {
     pub fn new(notes: Sender<Note>, port: u16) -> Arc<Hub> {
-        Arc::new(Hub { state: Mutex::default(), clients: Mutex::default(), notes, port })
+        Arc::new(Hub { state: Mutex::default(), clients: Mutex::default(), notes, port, camera: Arc::default() })
     }
 
     /// Changes the state and tells every page (`event` with `data`).
@@ -175,6 +193,7 @@ fn serve(hub: &Hub, mut s: TcpStream) -> std::io::Result<()> {
         }
         ("GET", "/icon.svg") => reply(&mut s, "200 OK", "image/svg+xml", ICON.as_bytes()),
         ("GET", "/events") => events(hub, s),
+        ("GET", "/printer/cam") => hub.camera.serve(s),
         ("GET", p) if p.starts_with("/art/") => {
             let key = p.trim_start_matches("/art/").trim_end_matches(".png");
             let png = hub.state.lock().unwrap().art.as_ref().filter(|(k, _)| k == key).map(|(_, png)| png.clone());
@@ -219,6 +238,19 @@ pub fn parse_cmd(v: &Value) -> Option<Cmd> {
         "screen" => Cmd::Screen(v.get("on")?.as_bool()?),
         "open" => Cmd::Open,
         "layout" => Cmd::Layout(v.get("layout")?.clone()).filter_layout()?,
+        "deck" => {
+            let what = str_of("what")?;
+            const DOES: &[&str] = &["clip", "shot", "record", "mark", "mic", "play-pause", "next", "previous", "game"];
+            if !DOES.contains(&what.as_str()) {
+                return None;
+            }
+            let game = str_of("game").filter(|g| g.len() <= 80);
+            if what == "game" && game.is_none() {
+                return None;
+            }
+            Cmd::Deck(what, game)
+        }
+        "use" => Cmd::Use(str_of("layout").filter(|n| !n.trim().is_empty() && n.len() <= 32)?),
         _ => return None,
     })
 }
@@ -295,5 +327,14 @@ mod tests {
         assert_eq!(parse_cmd(&json!({"do": "screen", "on": false})), Some(Cmd::Screen(false)));
         assert_eq!(parse_cmd(&json!({"do": "layout", "layout": []})), None);
         assert_eq!(parse_cmd(&json!({"do": "format c:"})), None);
+        assert_eq!(parse_cmd(&json!({"do": "deck", "what": "clip"})), Some(Cmd::Deck("clip".into(), None)));
+        assert_eq!(
+            parse_cmd(&json!({"do": "deck", "what": "game", "game": "steam:570"})),
+            Some(Cmd::Deck("game".into(), Some("steam:570".into())))
+        );
+        assert_eq!(parse_cmd(&json!({"do": "deck", "what": "game"})), None);
+        assert_eq!(parse_cmd(&json!({"do": "deck", "what": "calc.exe"})), None);
+        assert_eq!(parse_cmd(&json!({"do": "use", "layout": "Gaming"})), Some(Cmd::Use("Gaming".into())));
+        assert_eq!(parse_cmd(&json!({"do": "use", "layout": ""})), None);
     }
 }

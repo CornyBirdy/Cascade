@@ -670,7 +670,20 @@ impl Settings {
         ui.status = None;
         *ui.progress.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         let (progress, done) = (ui.progress.clone(), ui.done.clone());
+        // How far, for whoever opens the notch to see (once it's downloading).
+        let (seen, title) = (progress.clone(), label.trim_end_matches('\u{2026}').to_string());
+        let row = crate::bgtasks::follow(
+            packages::BOX,
+            Some(self.hwnd),
+            move || {
+                let (a, b) = *seen.lock().unwrap_or_else(|e| e.into_inner());
+                let frac = (b > 0).then_some(a as f32 / b as f32);
+                (a > 0).then(|| crate::bgtasks::State { title: title.clone(), note: String::new(), frac })
+            },
+            None,
+        );
         std::thread::spawn(move || {
+            let _row = row;
             let report = |a: u64, b: u64| *progress.lock().unwrap_or_else(|e| e.into_inner()) = (a, b);
             let r = job(&report);
             // Cascade hears of it even if Settings was closed meanwhile.

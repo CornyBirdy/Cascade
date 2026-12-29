@@ -1155,6 +1155,11 @@ impl Launcher {
         (s != SETTINGS_TARGET).then_some(s)
     }
 
+    /// Every app Start lists: (name, target).
+    pub fn app_list(&self) -> Vec<(String, String)> {
+        self.apps.iter().filter(|a| a.target != SETTINGS_TARGET).map(|a| (a.name.clone(), a.target.clone())).collect()
+    }
+
     /// The name of the app behind a target (see `app_target`).
     pub fn app_name(&self, t: Target) -> Option<String> {
         match t {

@@ -35,11 +35,15 @@ mod board;
 mod changelog;
 mod deskdash;
 mod packages;
+mod scenepick;
+mod scenes;
 mod wbpreview;
 mod widgetboard;
 mod winrows;
 
 use packages::PkgPart;
+pub use scenepick::{run as pick_for_scene, SCENE_PICK};
+use scenes::ScPart;
 
 /// The window's size when it opens (less on a small screen), and the least it goes to.
 const DEF_W: f32 = 1120.0;
@@ -211,10 +215,11 @@ enum Nav {
 
 /// The sidebar, in order: as Windows 11's Settings, a short list of
 /// categories, each opening a page of the pages under it (see `tree`).
-const NAV: [Nav; 9] = [
+const NAV: [Nav; 10] = [
     Nav::Page(tree::HOME),
     Nav::Page(tree::PERSONALISE),
     Nav::Page(tree::DESKTOP),
+    Nav::Page(tree::SCENES),
     Nav::Page(tree::SYSTEM),
     Nav::Page(tree::DEVICES),
     Nav::Page(tree::APPS),
@@ -372,6 +377,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
         "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
         "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
+        "clips_two_games" => "two second game switch follow stay first front hold another",
         "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
         "clips_shot_key" | "clips_shot_copy" => "screenshot screen shot capture picture image print screen prtsc hotkey shortcut clipboard",
@@ -379,6 +385,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
         "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",
         "clips_seconds" | "clips_limits" | "clips_ram_mb" => "clip length memory ram limit space calculator how long automatic advanced",
+        "pg_scenes" | "scenes" => "scene modes routines mode routine automation automations automate automatic shortcuts bixby tasker if then trigger condition when gaming bedtime focus schedule profile profiles",
         "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional make your own sdk developer mode ai prompt load folder",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
@@ -528,6 +535,12 @@ fn searchable(s: usize) -> Vec<Row> {
                 "Optional parts of Cascade, such as Clips.",
                 Ctl::Open(tree::PACKAGES),
             )),
+            Ctl::Scenes => out.push(row(
+                r.key,
+                "Make, change or turn on a scene",
+                "Modes and routines: when something happens, Cascade does what you picked.",
+                Ctl::Open(tree::SCENES),
+            )),
             Ctl::Widgets => out.push(row(
                 r.key,
                 "Add, move or remove widgets",
@@ -673,7 +686,7 @@ enum Ctl {
     Looks(bool),
     /// Cards with a picture and a switch (see `library::Card`).
     Cards(Shelf),
-    /// Pictures that open other pages: (label, page).
+    /// Shortcut cards that open other pages: (label, page).
     Links(&'static [(&'static str, usize)]),
     /// The page's part of Cascade drawn as it's set up now (true: with Start open).
     Preview(bool),
@@ -688,6 +701,8 @@ enum Ctl {
     /// Packages: install one, and every package as a card to turn on or
     /// off, open, update or remove (see `packages`).
     Packages,
+    /// Scenes: the list of them, and the editor (see `scenes`).
+    Scenes,
     /// Every widget and where it shows: a picture of the taskbar, the
     /// widgets panel and the desk dashboard to drag them onto from a bank
     /// (see `widgetboard`).
@@ -701,8 +716,6 @@ enum Shelf {
     Features,
     /// The animations.
     Motion,
-    /// A few features that are off, for Home.
-    Suggested,
     /// The extras first-run setup offers.
     Setup,
 }
@@ -737,7 +750,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets => 400.0,
+        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => 400.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -1137,6 +1150,8 @@ fn tile_glyph(item: &str) -> Option<char> {
         "notes" => 0xE70B,
         "clipboard" => 0xE77F,
         "notifications" => 0xEA8F,
+        "printer" => 0xE749,
+        "deck" => 0xE80A,
         _ => return None,
     };
     char::from_u32(code)
@@ -1718,16 +1733,13 @@ fn rows(section: usize) -> Vec<Row> {
         // Windows' settings added since (see `winrows`).
         8 => winrows::rows(),
         9 => vec![],
-        // The pages people go to most come first; the looks follow in one
-        // slim row (on Home, see `compact_looks`), not two rows of big cards.
+        // The pages people go to most, then only the looks you've saved: the
+        // built-in ones are offered by first-run setup.
         page::HOME => vec![
             heading("h_yours", "Make it yours"),
             row("home_links", "", "", Links(&[("Taskbar", tree::TASKBAR), ("Start menu", tree::START), ("Theme & colour", tree::THEME), ("Notch", tree::NOTCH), ("Motion", tree::MOTION), ("Features", tree::FEATURES)])),
-            row("looks", "Looks", "Whole setups to switch to. Point at one to see what it is; clicking asks which parts to take, and can be undone.", Looks(true)),
             row("my_looks", "Your looks", "Looks you've saved, and how things were before you last applied one. The bin on a look deletes it.", Looks(false)),
             row("look_save", "Save my current look", "Keep how Cascade looks now as a look of your own, to come back to.", Button("Save look")),
-            heading("h_suggested", "You might like"),
-            row("suggested", "", "", Cards(Shelf::Suggested)),
             row(
                 "setup_again",
                 "First-run setup",
@@ -2385,6 +2397,8 @@ fn rows(section: usize) -> Vec<Row> {
             row("open_folder", "Data folder", "Config, pinned apps and logs.", Button("Open")),
             // Packages (see `packages`): the whole page is this one row.
             row(packages::ROW, "", "", Packages),
+            // Scenes, the same (see `scenes`).
+            row(scenes::ROW, "", "", Scenes),
             row(
                 "defender_exclude",
                 "Stop Windows Security deleting Cascade",
@@ -2475,7 +2489,6 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::LOCK, "lock_clock_look" | "lock_try") => on("animations") && on("lock_animation"),
         (page::LOCK, "win_lockscreen_now") => get("lock_picture") == "wallpaper",
         (page::MOTION, "wobbly_strength" | "wobbly_friction") => on("animations") && on("wobbly"),
-        (page::HOME, "suggested" | "h_suggested") => !suggestions(get).is_empty(),
         // Your looks only once there's one (Save my current look, under it, makes one).
         (page::HOME, "my_looks") => library::all_looks().len() > library::LOOKS.len(),
         // Check first; Update now once there's something to update to.
@@ -2574,18 +2587,6 @@ fn visible_rows(section: usize, get: &dyn Fn(&str) -> String) -> Vec<Row> {
         out.pop();
     }
     out
-}
-
-/// Features that are off and could be on, for Home's suggestions (the first few).
-fn suggestions(get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
-    const PICKS: [&str; 7] =
-        ["super_drag", "shortcut_win_v", "ducker", "file_index", "shortcut_win_tab", "quickshare", "wobbly"];
-    PICKS
-        .iter()
-        .filter_map(|k| library::feature(k))
-        .filter(|c| !c.is_on(get) && shown(c.page, c.key, get))
-        .take(3)
-        .collect()
 }
 
 /// Descriptions that depend on other settings: what a row does with the
@@ -2763,6 +2764,8 @@ enum Hit {
     SetupNext,
     /// A button in the Bluetooth list: row, which.
     Dev(usize, DevPart),
+    /// Something on the Scenes page: row, which.
+    Scene(usize, ScPart),
     /// A button or switch on the Packages page: row, which.
     Pkg(usize, PkgPart),
 }
@@ -3044,6 +3047,9 @@ pub struct Settings {
     /// (from the row's corner), drawn and aimed at, so widgets slide aside
     /// when one is carried in or moved (see `widgetboard`).
     wb_slides: RefCell<widgetboard::Slides>,
+    /// The Desk dashboard tile whose settings show on the Widgets page: its
+    /// place and widget.
+    wb_tile: Option<(usize, String)>,
     /// What the pointer's holding down (drawn pressed).
     pressed: Option<Hit>,
     /// The PIN being typed for a Bluetooth pairing that asks for one.
@@ -3052,6 +3058,8 @@ pub struct Settings {
     bt_remove: Option<String>,
     /// The Packages page's state (see `packages`).
     pkg: RefCell<packages::PkgUi>,
+    /// The Scenes page's (see `scenes`).
+    sc: RefCell<scenes::ScUi>,
     /// Which way the open page came in: 0 up from below, 1 from the right,
     /// -1 from the left (setup's steps going forward and back).
     page_dir: f32,
@@ -3408,6 +3416,9 @@ impl Settings {
         if self.in_setup() || self.apply.is_some() {
             return false;
         }
+        if self.sc_back(get) {
+            return true;
+        }
         let up = if self.section == SEARCH { None } else { tree::parent(self.section) };
         let Some(up) = up else { return false };
         let came_from = tree::get(self.section).map(|g| g.key);
@@ -3425,6 +3436,7 @@ impl Settings {
 
     /// Opens page `section`: it slides in, and the sidebar shows it.
     fn go_to(&mut self, section: usize) {
+        self.sc_leave();
         if section != self.section {
             self.page_since = Instant::now();
             // Setup's steps come in from the side they're on.
@@ -3982,10 +3994,12 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 wb_slides: RefCell::default(),
+                wb_tile: None,
                 pressed: None,
                 bt_pin: String::new(),
                 bt_remove: None,
                 pkg: RefCell::default(),
+                sc: RefCell::default(),
                 page_dir: 0.0,
                 apply_since: Instant::now(),
                 apply_closing: None,
@@ -4315,7 +4329,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4460,6 +4474,7 @@ impl Settings {
                         | Ctl::Preview(_)
                         | Ctl::Devices
                         | Ctl::Packages
+                        | Ctl::Scenes
                         | Ctl::Widgets
                 ) {
                     return self.visual_row_h(r, get);
@@ -4511,12 +4526,21 @@ impl Settings {
         let rows = self.rows();
         for &(e, key, _) in &self.edits {
             unsafe {
-                let Some(i) = rows.iter().position(|r| r.key == key) else {
+                // (The Scenes page's row has two boxes.)
+                let row_key = if key == scenes::WORDS { scenes::ROW } else { key };
+                let Some(i) = rows.iter().position(|r| r.key == row_key) else {
                     let _ = ShowWindow(e, SW_HIDE);
                     continue;
                 };
                 let (x, y, w, h) = match rows[i].ctl {
                     Ctl::Packages => self.pkg_link_rect(i),
+                    Ctl::Scenes => match self.sc_box(i, key) {
+                        Some(r) => r,
+                        None => {
+                            let _ = ShowWindow(e, SW_HIDE);
+                            continue;
+                        }
+                    },
                     _ => self.ctl_rect(i, &rows[i].ctl),
                 };
                 let _ = SetWindowPos(
@@ -4574,7 +4598,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4599,6 +4623,7 @@ impl Settings {
 
     /// Creates the text boxes for the current section.
     pub fn sync_edits(&mut self, get: &dyn Fn(&str) -> String) {
+        self.sc_take_boxes();
         self.refit(get, crate::update::current());
         unsafe {
             for (h, _, _) in self.edits.drain(..) {
@@ -4607,18 +4632,25 @@ impl Settings {
             let instance = GetWindowLongPtrW(self.hwnd, GWLP_HINSTANCE);
             // One for every text row, shown or not, so a row coming back
             // finds its box; `place_edits` puts them on their rows.
-            for (i, r) in rows(self.section).iter().enumerate() {
-                // The Packages page's link box, kept out of the config (see `packages`).
-                let secret = match r.ctl {
-                    Ctl::Text { secret } => secret,
-                    Ctl::Packages => false,
-                    _ => continue,
-                };
+            let mut boxes: Vec<(&'static str, bool, String)> = Vec::new();
+            for r in rows(self.section) {
+                match r.ctl {
+                    Ctl::Text { secret } => boxes.push((r.key, secret, get(r.key))),
+                    // The Packages page's link box, and the Scenes page's name and
+                    // words: kept out of the config (see `packages` and `scenes`).
+                    Ctl::Packages => boxes.push((r.key, false, String::new())),
+                    Ctl::Scenes => {
+                        boxes.push((scenes::ROW, false, self.sc_name()));
+                        boxes.push((scenes::WORDS, false, String::new()));
+                    }
+                    _ => {}
+                }
+            }
+            for (i, (key, secret, loaded)) in boxes.into_iter().enumerate() {
                 let mut style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
                 if secret {
                     style |= WINDOW_STYLE(0x20); // ES_PASSWORD
                 }
-                let loaded = if matches!(r.ctl, Ctl::Packages) { String::new() } else { get(r.key) };
                 let Ok(e) = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     w!("EDIT"),
@@ -4637,10 +4669,10 @@ impl Settings {
                 };
                 SendMessageW(e, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
                 crate::editbox::adopt(e);
-                if matches!(r.ctl, Ctl::Packages) {
+                if key == packages::ROW {
                     Self::pkg_adopt_edit(e);
                 }
-                self.edits.push((e, r.key, loaded));
+                self.edits.push((e, key, loaded));
             }
         }
         self.place_edits();
@@ -4673,6 +4705,9 @@ impl Settings {
     /// A text box lost focus: returns its new value.
     pub fn commit_edit(&self, edit: HWND) -> Option<Change> {
         let (_, key, loaded) = self.edits.iter().find(|(h, key, _)| *h == edit && *key != packages::ROW)?;
+        if self.sc_commit(key) {
+            return None;
+        }
         let text = edit_text(edit).trim().to_string();
         if text == loaded.trim() {
             return None;
@@ -4682,6 +4717,7 @@ impl Settings {
 
     /// All text boxes' values (when the window closes).
     pub fn commit_all(&self) -> Vec<Change> {
+        self.sc_leave();
         self.edits.iter().filter_map(|(h, _, _)| self.commit_edit(*h)).collect()
     }
 
@@ -4741,6 +4777,7 @@ impl Settings {
                     | Ctl::Links(_)
                     | Ctl::Devices
                     | Ctl::Packages
+                    | Ctl::Scenes
                     | Ctl::Widgets
             ) {
                 if ly < TOP - 8.0 {
@@ -4962,7 +4999,8 @@ impl Settings {
             | Hit::SetupSkip
             | Hit::SetupNext
             | Hit::Dev(..)
-            | Hit::Pkg(..) => self.visual_down(hit, get),
+            | Hit::Pkg(..)
+            | Hit::Scene(..) => self.visual_down(hit, get),
             Hit::ApplyBox => None,
             Hit::Wb(i, part) => self.wb_down(i, part, x, y, get),
             Hit::Reset(i) => {
@@ -5967,6 +6005,7 @@ impl Settings {
             | Ctl::Preview(_)
             | Ctl::Devices
             | Ctl::Packages
+            | Ctl::Scenes
             | Ctl::Widgets => {}
         }
         let value = match self.drag {
@@ -5993,7 +6032,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Widgets)
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6115,6 +6154,9 @@ fn columns(w: f32, min: f32, most: usize) -> (usize, f32) {
     let cols = (((w + GRID_GAP) / (min + GRID_GAP)).floor() as usize).clamp(1, most.max(1));
     (cols, (w - GRID_GAP * (cols - 1) as f32) / cols as f32)
 }
+
+/// How tall a shortcut card is.
+const LINK_H: f32 = 56.0;
 
 /// How tall "Your looks" is with none saved.
 const LOOKS_EMPTY_H: f32 = 56.0;
@@ -6324,7 +6366,6 @@ impl Settings {
     fn shelf(&self, shelf: Shelf, get: &dyn Fn(&str) -> String) -> Vec<&'static library::Card> {
         match shelf {
             Shelf::Motion => library::MOTION.iter().collect(),
-            Shelf::Suggested => suggestions(get),
             Shelf::Setup => library::SETUP_FEATURES
                 .iter()
                 .filter_map(|k| library::feature(k))
@@ -6392,9 +6433,10 @@ impl Settings {
                 let (cols, cw) = columns(w, 116.0, p.options().len());
                 (cols, cw, cw * p.aspect() + 30.0)
             }
+            // Three across: the six on Home make two even rows.
             Ctl::Links(l) => {
-                let (cols, cw) = columns(w, 140.0, l.len());
-                (cols, cw, cw * 0.5 + 30.0)
+                let (cols, cw) = columns(w, 180.0, l.len().min(3));
+                (cols, cw, LINK_H)
             }
             Ctl::Looks(_) if self.compact_looks() => {
                 // Small: the picture and the name, all six in a row when there's room.
@@ -6454,6 +6496,7 @@ impl Settings {
                 return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
             }
             Ctl::Packages => return self.pkg_height(),
+            Ctl::Scenes => return self.sc_height(),
             Ctl::Widgets => return self.wb_height(get),
             _ => return 0.0,
         };
@@ -6481,6 +6524,7 @@ impl Settings {
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
             Ctl::Packages => self.pkg_hit(i, area, lx, ly, get),
+            Ctl::Scenes => self.sc_hit(i, area, lx, ly),
             Ctl::Widgets => self.wb_hit(i, area, lx, ly, get),
             Ctl::Devices => {
                 let rep = crate::bt::report();
@@ -6646,6 +6690,10 @@ impl Settings {
                 None
             }
             Hit::Pkg(_, part) => self.pkg_press(part, get),
+            Hit::Scene(i, part) => {
+                self.sc_press(i, part, get);
+                None
+            }
             Hit::ApplyPart(p) => {
                 if let Some(b) = &mut self.apply {
                     b.parts[p] = !b.parts[p];
@@ -6885,7 +6933,7 @@ impl Settings {
             return true;
         }
         // The Packages page while a job runs, a card is outlined or Remove waits.
-        if self.pkg_moving() {
+        if self.pkg_moving() || self.sc_moving() {
             return true;
         }
         if let Some(Hit::Pick(i, _)) = self.hovered {
@@ -6951,43 +6999,9 @@ impl Settings {
                     // Lifts a little under the pointer, and settles back when pressed.
                     let y = y - 2.0 * lit + if held { 2.0 } else { 0.0 };
                     self.card(p, x, y, w, h, 7.0, if held { lit * 0.4 } else { lit });
-                    let (px, py, pw, ph) = (x + 6.0, y + 6.0, w - 12.0, h - 36.0);
-                    let tone = k;
-                    let page = *page;
-                    self.thumb(p, hash_of((r.key, k, wall.is_some())), px, py, pw, ph, |q, pw, ph| {
-                        let (px, py) = (0.0, 0.0);
-                        match page {
-                            tree::TASKBAR => library::desk(
-                                q,
-                                px,
-                                py,
-                                pw,
-                                ph,
-                                get,
-                                &library::Desk { wall, windows: false, bar: 2.2, tone, ..library::Desk::default() },
-                            ),
-                            tree::START => library::desk(
-                                q,
-                                px,
-                                py,
-                                pw,
-                                ph,
-                                get,
-                                &library::Desk { wall, windows: false, start: true, tone, ..library::Desk::default() },
-                            ),
-                            tree::NOTCH => {
-                                library::wallpaper(q, px, py, pw, ph, wall, tone);
-                                library::notch(q, px, py, pw, ph, get, 2.2);
-                            }
-                            tree::MOTION => library::art(q, f, library::Art::Wobble, px, py, pw, ph, 0.3, get, wall),
-                            tree::FEATURES => library::art(q, f, library::Art::Drag, px, py, pw, ph, 0.0, get, wall),
-                            _ => {
-                                library::wallpaper(q, px, py, pw, ph, wall, tone);
-                                library::glass_panel(q, px + pw * 0.18, py + ph * 0.22, pw * 0.64, ph * 0.56, 8.0, get);
-                            }
-                        }
-                    });
-                    p.text(label, &f.body, x, y + h - 30.0, w, 26.0, Align::Center, Color::white(0.85 + 0.1 * lit));
+                    let c = Color::white(0.85 + 0.1 * lit);
+                    page_icon(p, f, *page, x + 28.0, y + h / 2.0, c);
+                    p.text(label, &f.body, x + OPEN_PAD, y, w - OPEN_PAD - 12.0, h, Align::Left, c);
                 }
             }
             Ctl::Looks(builtin) => {
@@ -7213,6 +7227,7 @@ impl Settings {
             }
             Ctl::Devices => self.paint_devices(p, f, i, area),
             Ctl::Packages => self.paint_packages(p, f, i, area, get),
+            Ctl::Scenes => self.paint_scenes(p, f, i, area),
             Ctl::Widgets => self.wb_paint(p, f, i, area, get),
             _ => {}
         }
@@ -7800,15 +7815,15 @@ mod tests {
     }
 
     #[test]
-    fn home_keeps_built_in_and_saved_looks_apart() {
+    fn home_shows_saved_looks_not_the_built_in_ones() {
         let home = rows(page::HOME);
-        assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true))));
+        assert!(!home.iter().any(|r| matches!(r.ctl, Ctl::Looks(true) | Ctl::Cards(_))));
         assert!(home.iter().any(|r| matches!(r.ctl, Ctl::Looks(false))));
         assert!(home.iter().any(|r| r.key == "setup_again"));
         // The pages come first, the looks after them, not at the top.
         let at = |k: &str| home.iter().position(|r| r.key == k).unwrap();
-        assert!(at("home_links") < at("looks") && at("looks") < at("my_looks"));
-        // Small looks: all six in one row across the widest page.
+        assert!(at("home_links") < at("my_looks"));
+        // Small looks: six in one row across the widest page.
         let (cols, w) = columns(MAX_CONTENT, LOOK_MIN, 6);
         assert_eq!(cols, library::LOOKS.len());
         assert!(look_pic_h(w) + LOOK_PAD + LOOK_NAME_H < 140.0);

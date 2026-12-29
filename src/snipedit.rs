@@ -4,7 +4,9 @@
 //! recognition, which works offline), copy, or save as PNG or JPEG. Undo
 //! and redo (Ctrl+Z, Ctrl+Y), Ctrl+C and Ctrl+S work as there. The snip
 //! was already saved in Screenshots; closing after changes asks whether to
-//! save them over it.
+//! save them over it. Changes not saved yet are kept as a draft, and the
+//! next editor offers them back in a strip over its status line (see
+//! `drafts`).
 //!
 //! Each editor is a window of its own on a thread of its own.
 
@@ -25,13 +27,18 @@ use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPA
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
+use crate::drafts::{self, Body, Keeper, Meta};
 
 const BAR: f32 = 56.0;
 const PAD: f32 = 20.0;
 /// The status line along the bottom.
 const FOOT: f32 = 30.0;
+/// The strip over it that offers unsaved work back, when there's any.
+const STRIP: f32 = 40.0;
 /// Hover fades.
 const ANIM: usize = 7;
+/// Looks whether the draft needs writing, every second.
+const DRAFT: usize = 8;
 /// The editor's own message: text recognised (a boxed `Result<String, String>`).
 const WM_TEXT: u32 = WM_APP + 1;
 
@@ -75,6 +82,11 @@ enum Button {
     /// A photo's editor: turn the picture a quarter, and save it as a copy.
     Rotate,
     SaveAs,
+    /// The strip's: bring unsaved work back, or put the strip away; and the
+    /// status line's, to bring the strip back.
+    Recover,
+    Dismiss,
+    Unsaved,
 }
 
 struct Editor {
@@ -96,6 +108,12 @@ struct Editor {
     photo: bool,
     /// Changed since it was last saved.
     dirty: bool,
+    /// The draft of what isn't saved, `saved`'s `drafts::stamp` for it, the
+    /// drafts other editors left behind, and whether the strip offers them.
+    draft: Keeper,
+    base: u64,
+    left: Vec<Meta>,
+    strip: bool,
     status: String,
     /// Direct2D, for the bar and the frame round the snip (taken while painting).
     gfx: Option<crate::gfx::Gfx>,
@@ -139,46 +157,6 @@ pub fn open_photo(pixels: Vec<u32>, w: i32, h: i32, path: PathBuf) {
 fn open_with(pixels: Vec<u32>, w: i32, h: i32, saved: Option<PathBuf>, photo: bool) {
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let Ok(module) = GetModuleHandleW(None) else { return };
-        let instance: HINSTANCE = module.into();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hIcon: crate::appicons::hicon("Cascade.Snip", 32).unwrap_or_default(),
-            lpszClassName: w!("CascadeSnipEditor"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        // Big enough for the snip, within most of the screen.
-        let work = crate::shell::work_area();
-        let (ww, wh) = (work.right - work.left, work.bottom - work.top);
-        let width = (w + 80).clamp(if photo { 1080 } else { 720 }, ww * 9 / 10);
-        let height = (h + 160).clamp(480, wh * 9 / 10);
-        let x = work.left + (ww - width) / 2;
-        let y = work.top + (wh - height) / 2;
-        let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("CascadeSnipEditor"),
-            if photo { w!("Edit photo \u{2014} Cascade") } else { w!("Snip \u{2014} Cascade") },
-            WS_OVERLAPPEDWINDOW,
-            x,
-            y,
-            width,
-            height,
-            None,
-            None,
-            Some(instance),
-            None,
-        ) else {
-            return;
-        };
-        // Its own taskbar button and icon, not Cascade's.
-        crate::appwin::identity(hwnd, "Cascade.Snip");
-        let image = Rc::new(Image { w, h, pixels });
-        let bitmap = bitmap_of(&image);
         let status = match &saved {
             Some(p) if photo => {
                 format!("Editing {}", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
@@ -186,41 +164,125 @@ fn open_with(pixels: Vec<u32>, w: i32, h: i32, saved: Option<PathBuf>, photo: bo
             Some(_) => "Copied, and saved in Screenshots".to_string(),
             None => "Copied".to_string(),
         };
-        EDITOR.with(|e| {
-            *e.borrow_mut() = Some(Editor {
-                hwnd,
-                image,
-                bitmap,
-                strokes: Vec::new(),
-                undo: Vec::new(),
-                redo: Vec::new(),
-                tool: Tool::Pen,
-                colour: 1,
-                size: 1,
-                drawing: None,
-                crop: None,
-                hot: None,
-                saved,
-                photo,
-                dirty: false,
-                status,
-                gfx: crate::gfx::Gfx::new().ok(),
-                glow: Vec::new(),
-                last: std::time::Instant::now(),
-            })
-        });
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).0 > 0 {
-            let _ = TranslateMessage(&m);
-            DispatchMessageW(&m);
+        run(Image { w, h, pixels }, saved, photo, None, status);
+    });
+}
+
+/// Which drafts are this kind of editor's.
+fn drafts_of(photo: bool) -> &'static str {
+    if photo {
+        drafts::PHOTO
+    } else {
+        drafts::SNIP
+    }
+}
+
+/// Brings a draft back in an editor of its own.
+fn recover(photo: bool, id: String) {
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut draft = Keeper::new(drafts_of(photo));
+        let Some(m) = draft.adopt(&id) else { return };
+        let Some((pixels, w, h)) = drafts::picture(drafts_of(photo), &m) else {
+            draft.put_back();
+            return;
+        };
+        // Saved over the file only if that's still as it was.
+        let saved = m.target();
+        let status = match m.name() {
+            Some(n) if saved.is_some() => format!("Recovered your changes to {n}: not saved yet"),
+            Some(n) => format!("Recovered. {n} has changed since, so this saves as a new picture"),
+            None => "Recovered: not saved yet".to_string(),
+        };
+        run(Image { w, h, pixels }, saved, photo, Some(draft), status);
+    });
+}
+
+/// An editor's window, on the calling thread, until it's closed. `draft` is
+/// the one it brings back, if it does.
+unsafe fn run(image: Image, saved: Option<PathBuf>, photo: bool, draft: Option<Keeper>, status: String) {
+    let Ok(module) = GetModuleHandleW(None) else { return };
+    let instance: HINSTANCE = module.into();
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(proc),
+        hInstance: instance,
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+        hIcon: crate::appicons::hicon("Cascade.Snip", 32).unwrap_or_default(),
+        lpszClassName: w!("CascadeSnipEditor"),
+        ..Default::default()
+    };
+    RegisterClassExW(&wc);
+    // Big enough for the snip, within most of the screen.
+    let work = crate::shell::work_area();
+    let (ww, wh) = (work.right - work.left, work.bottom - work.top);
+    let (w, h) = (image.w, image.h);
+    let width = (w + 80).clamp(if photo { 1080 } else { 720 }, ww * 9 / 10);
+    let height = (h + 160).clamp(480, wh * 9 / 10);
+    let x = work.left + (ww - width) / 2;
+    let y = work.top + (wh - height) / 2;
+    let Ok(hwnd) = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        w!("CascadeSnipEditor"),
+        if photo { w!("Edit photo \u{2014} Cascade") } else { w!("Snip \u{2014} Cascade") },
+        WS_OVERLAPPEDWINDOW,
+        x,
+        y,
+        width,
+        height,
+        None,
+        None,
+        Some(instance),
+        None,
+    ) else {
+        return;
+    };
+    // Its own taskbar button and icon, not Cascade's.
+    crate::appwin::identity(hwnd, "Cascade.Snip");
+    let image = Rc::new(image);
+    let bitmap = bitmap_of(&image);
+    let left = drafts::left(drafts_of(photo));
+    let strip = left.iter().any(|m| !m.seen);
+    EDITOR.with(|e| {
+        *e.borrow_mut() = Some(Editor {
+            hwnd,
+            image,
+            bitmap,
+            strokes: Vec::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            tool: Tool::Pen,
+            colour: 1,
+            size: 1,
+            drawing: None,
+            crop: None,
+            hot: None,
+            base: saved.as_ref().map_or(0, |p| drafts::stamp(p)),
+            saved,
+            photo,
+            dirty: draft.is_some(),
+            draft: draft.unwrap_or_else(|| Keeper::new(drafts_of(photo))),
+            left,
+            strip,
+            status,
+            gfx: crate::gfx::Gfx::new().ok(),
+            glow: Vec::new(),
+            last: std::time::Instant::now(),
+        })
+    });
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = SetForegroundWindow(hwnd);
+    SetTimer(Some(hwnd), DRAFT, 1000, None);
+    let mut m = MSG::default();
+    while GetMessageW(&mut m, None, 0, 0).0 > 0 {
+        let _ = TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    EDITOR.with(|e| {
+        if let Some(ed) = e.borrow_mut().take() {
+            let _ = DeleteObject(ed.bitmap.into());
         }
-        EDITOR.with(|e| {
-            if let Some(ed) = e.borrow_mut().take() {
-                let _ = DeleteObject(ed.bitmap.into());
-            }
-        });
     });
 }
 
@@ -286,7 +348,68 @@ impl Editor {
             out.push((b, rect(x, w), label));
             x += w + gap;
         }
+        // The strip's own buttons, at its right end, or the status line's.
+        let height = client.bottom as f32 / k;
+        let low = |x: f32, y: f32, w: f32, h: f32| RECT {
+            left: (x * k) as i32,
+            top: (y * k) as i32,
+            right: ((x + w) * k) as i32,
+            bottom: ((y + h) * k) as i32,
+        };
+        if self.strip {
+            let y = height - FOOT - STRIP + 6.0;
+            out.push((Button::Recover, low(width - PAD - 34.0 - 104.0, y, 100.0, 28.0), "Recover"));
+            out.push((Button::Dismiss, low(width - PAD - 30.0, y, 30.0, 28.0), ""));
+        } else if !self.left.is_empty() {
+            let y = height - FOOT + 3.0;
+            out.push((Button::Unsaved, low(width - PAD - 120.0 - 140.0, y, 136.0, FOOT - 6.0), "Unsaved edits"));
+        }
         out
+    }
+
+    /// The room the strip takes, over the status line.
+    fn strip_h(&self) -> f32 {
+        if self.strip {
+            STRIP
+        } else {
+            0.0
+        }
+    }
+
+    /// What the strip says: the newest one, and how many more there are.
+    fn offer(&self) -> String {
+        let Some(m) = self.left.first() else { return String::new() };
+        let kind = if self.photo { "photo" } else { "snip" };
+        let what = match m.name() {
+            Some(n) => format!("{n} has edits that weren't saved"),
+            None => format!("You have edits to a {kind} that weren't saved"),
+        };
+        let more = match self.left.len() {
+            1 => String::new(),
+            n => format!("  \u{b7}  and {} more", n - 1),
+        };
+        format!("{what}  \u{b7}  {}{more}", crate::panelinfo::ago(m.time()))
+    }
+
+    /// Writes the draft, if there are changes it doesn't have.
+    fn keep_draft(&mut self) {
+        if !self.draft.behind() {
+            return;
+        }
+        if !self.dirty {
+            self.draft.saved();
+            return;
+        }
+        let img = self.compose();
+        let size = format!("{} \u{d7} {} px", img.w, img.h);
+        let body = Body::Picture { px: img.pixels, w: img.w, h: img.h };
+        self.draft.keep(self.saved.as_ref(), self.base, size, body);
+    }
+
+    /// Something was drawn, cropped, turned or undone.
+    fn changed(&mut self) {
+        self.dirty = true;
+        self.draft.touch();
     }
 
     /// How lit `b` is (0 to 1).
@@ -319,7 +442,8 @@ impl Editor {
             let _ = GetClientRect(self.hwnd, &mut r);
         }
         let k = self.k();
-        let (aw, ah) = (r.right as f32 - 2.0 * PAD * k, r.bottom as f32 - (BAR + 2.0 * PAD + FOOT) * k);
+        let (aw, ah) =
+            (r.right as f32 - 2.0 * PAD * k, r.bottom as f32 - (BAR + 2.0 * PAD + FOOT + self.strip_h()) * k);
         let (iw, ih) = (self.image.w as f32, self.image.h as f32);
         let s = (aw / iw).min(ah / ih).clamp(0.05, 1.0);
         let x = (r.right as f32 - iw * s) / 2.0;
@@ -338,7 +462,7 @@ impl Editor {
             self.undo.remove(0);
         }
         self.redo.clear();
-        self.dirty = true;
+        self.changed();
     }
 
     fn set_image(&mut self, img: Rc<Image>) {
@@ -431,7 +555,7 @@ impl Editor {
         if let Some((img, strokes)) = self.undo.pop() {
             self.redo.push((self.image.clone(), std::mem::replace(&mut self.strokes, strokes)));
             self.set_image(img);
-            self.dirty = true;
+            self.changed();
         }
     }
 
@@ -439,7 +563,7 @@ impl Editor {
         if let Some((img, strokes)) = self.redo.pop() {
             self.undo.push((self.image.clone(), std::mem::replace(&mut self.strokes, strokes)));
             self.set_image(img);
-            self.dirty = true;
+            self.changed();
         }
     }
 }
@@ -495,6 +619,8 @@ fn glyph_of(b: Button) -> Option<u32> {
         Button::Save => 0xE74E,
         Button::SaveAs => 0xE792,
         Button::Rotate => 0xE7AD,
+        Button::Dismiss => 0xE711,
+        Button::Unsaved => 0xE81C,
         _ => return None,
     })
 }
@@ -528,6 +654,14 @@ fn paint_chrome(e: &Editor, gfx: &mut crate::gfx::Gfx, dc: HDC, client: RECT) {
         let unit = |r: RECT| {
             (r.left as f32 / k, r.top as f32 / k, (r.right - r.left) as f32 / k, (r.bottom - r.top) as f32 / k)
         };
+        // The strip that offers unsaved work back, over the status line.
+        if e.strip {
+            let sy = h - FOOT - STRIP;
+            p.rrect(PAD - 8.0, sy + 2.0, w - 2.0 * PAD + 16.0, STRIP - 4.0, 8.0, Color::white(0.055));
+            p.glyph_at(0xE81C, PAD + 10.0, sy + STRIP / 2.0, 16.0, accent);
+            let tw = w - 2.0 * PAD - 28.0 - 150.0;
+            p.text(&e.offer(), &f.body, PAD + 28.0, sy, tw, STRIP, Align::Left, Color::white(0.88));
+        }
         let buttons = e.buttons();
         for (i, (b, r, label)) in buttons.iter().enumerate() {
             let (x, y, bw, bh) = unit(*r);
@@ -565,6 +699,9 @@ fn paint_chrome(e: &Editor, gfx: &mut crate::gfx::Gfx, dc: HDC, client: RECT) {
                         p.rrect(x, y, bw, bh, 8.0, accent.alpha(a));
                         p.gradient_rrect(x, y, bw, bh, 8.0, &[(0.0, Color::white(0.16)), (1.0, Color::white(0.0))]);
                     } else if !dim {
+                        if *b == Button::Recover {
+                            p.rrect(x, y, bw, bh, 8.0, Color::white(0.09));
+                        }
                         p.rrect(x, y, bw, bh, 8.0, Color::white(0.08 * lit));
                     }
                     let ink = Color::white(if dim {
@@ -575,14 +712,14 @@ fn paint_chrome(e: &Editor, gfx: &mut crate::gfx::Gfx, dc: HDC, client: RECT) {
                         0.86 + 0.14 * lit
                     });
                     let tw = if label.is_empty() { 0.0 } else { p.measure(label, &f.body) + 8.0 };
-                    let total = 16.0 + tw;
-                    let gx = x + (bw - total) / 2.0;
+                    let icon = if glyph_of(*b).is_some() { 16.0 } else { -8.0 };
+                    let gx = x + (bw - icon - tw) / 2.0;
                     if let (Some(g), Some(font)) = (glyph_of(*b), &f.icons) {
                         let ch = char::from_u32(g).map(String::from).unwrap_or_default();
                         p.text(&ch, font, gx, y, 16.0, bh, Align::Center, ink);
                     }
                     if !label.is_empty() {
-                        p.text(label, &f.body, gx + 24.0, y, tw, bh, Align::Left, ink);
+                        p.text(label, &f.body, gx + icon + 8.0, y, tw, bh, Align::Left, ink);
                     }
                 }
             }
@@ -599,7 +736,7 @@ fn paint_chrome(e: &Editor, gfx: &mut crate::gfx::Gfx, dc: HDC, client: RECT) {
         let fy = h - FOOT;
         p.line(0.0, fy, w, fy, Color::white(0.05), 1.0);
         let dims = format!("{} \u{d7} {}", e.image.w, e.image.h);
-        p.text(&e.status, &f.small, PAD, fy, w - 2.0 * PAD - 120.0, FOOT, Align::Left, Color::white(0.6));
+        p.text(&e.status, &f.small, PAD, fy, w - 2.0 * PAD - 270.0, FOOT, Align::Left, Color::white(0.6));
         p.text(&dims, &f.small, w - PAD - 120.0, fy, 120.0, FOOT, Align::Right, Color::white(0.45));
     }
     let _ = gfx.end();
@@ -769,6 +906,26 @@ unsafe fn press(hwnd: HWND, b: Button) {
         Button::Rotate => {
             with(|e| e.rotate());
         }
+        Button::Recover => {
+            with(|e| {
+                if !e.left.is_empty() {
+                    recover(e.photo, e.left.remove(0).id);
+                }
+                e.strip = !e.left.is_empty();
+            });
+        }
+        Button::Dismiss => {
+            with(|e| {
+                drafts::dismiss(drafts_of(e.photo), &mut e.left);
+                e.strip = false;
+            });
+        }
+        Button::Unsaved => {
+            with(|e| {
+                e.left = drafts::left(drafts_of(e.photo));
+                e.strip = !e.left.is_empty();
+            });
+        }
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
@@ -797,7 +954,9 @@ unsafe fn save_over(hwnd: HWND) -> bool {
         };
         if ok {
             e.dirty = false;
+            e.base = drafts::stamp(&target);
             e.saved = Some(target);
+            e.draft.saved();
         }
     });
     ok
@@ -822,6 +981,7 @@ unsafe fn save_as(hwnd: HWND) {
             e.status = if ok { format!("Saved as {}", path.display()) } else { "Couldn't save it there".into() };
             if ok {
                 e.dirty = false;
+                e.draft.saved();
             }
         });
     }
@@ -890,10 +1050,32 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             let _ = InvalidateRect(Some(hwnd), None, false);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == DRAFT => {
+            // Not in the middle of a stroke.
+            with(|e| {
+                if e.drawing.is_none() && e.draft.due() {
+                    e.keep_draft();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => {
+            // Windows may end Cascade any moment now.
+            with(|e| {
+                e.keep_draft();
+                e.draft.finish();
+            });
+            LRESULT(1)
+        }
         WM_LBUTTONDOWN => {
             let p = point(lp);
-            // Marks start on the snip's side of the bar, never on the bar itself.
-            let on_bar = with(|e| p.y < (BAR * e.k()) as i32).unwrap_or(true);
+            // Marks start on the snip's side of the bars, never on the bars themselves.
+            let on_bar = with(|e| {
+                let mut r = RECT::default();
+                let _ = GetClientRect(hwnd, &mut r);
+                p.y < (BAR * e.k()) as i32 || p.y >= r.bottom - ((FOOT + e.strip_h()) * e.k()) as i32
+            })
+            .unwrap_or(true);
             if !on_bar {
                 SetCapture(hwnd);
                 with(|e| {
@@ -971,6 +1153,13 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_CLOSE => {
             // Changes since it was saved: keep them?
             let ask = with(|e| e.dirty).unwrap_or(false);
+            if ask {
+                // Safe on the disk before the question: it can wait there for hours.
+                with(|e| {
+                    e.keep_draft();
+                    e.draft.finish();
+                });
+            }
             if ask && with(|e| e.photo).unwrap_or(false) {
                 let r = MessageBoxW(
                     Some(hwnd),
@@ -998,11 +1187,16 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                         e.saved.clone().map(|p| crate::snip::save_image(&p, &img.pixels, img.w, img.h))
                     })
                     .flatten();
-                    if done.is_none() {
-                        save_as(hwnd);
+                    match done {
+                        Some(ok) => {
+                            with(|e| e.dirty = !ok);
+                        }
+                        None => save_as(hwnd),
                     }
                 }
             }
+            // Left unsaved on purpose, the draft stays behind; saved, it goes.
+            with(|e| if e.dirty { e.draft.let_go() } else { e.draft.saved() });
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
