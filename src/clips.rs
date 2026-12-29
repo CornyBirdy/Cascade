@@ -1632,6 +1632,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn timing_try() {
+        let made = unsafe { movie("time", 1280, 720, 60, 10, 3) };
+        let mb = made.metadata().unwrap().len() / 1_000_000;
+        let dst = made.with_extension("t.mp4");
+        let pieces: Vec<(PathBuf, f64)> = (0..30)
+            .map(|i| {
+                let f = made.with_extension(format!("{i}.mp4"));
+                std::fs::copy(&made, &f).unwrap();
+                (f, i as f64 * 10.0)
+            })
+            .collect();
+        let used: Vec<&(PathBuf, f64)> = pieces.iter().collect();
+        let mut out = format!("TIME {mb} MB a piece\n");
+        for round in 0..2 {
+            for (keep, remixing) in [([1.0, 0.0, 0.0], false), ([1.0, 1.0, 0.5], true)] {
+                let t = std::time::Instant::now();
+                let r = join_quick(&used, &dst, (0.0, 300.0), &keep, remixing, None, &|_| {}).is_ok();
+                out += &format!("TIME {round} remixing {remixing}: quick {r} {:?}", t.elapsed());
+                let t = std::time::Instant::now();
+                let r = join_slow(&used, &dst, (0, 3_000_000_000), &keep, remixing, None, &|_| {}).is_ok();
+                out += &format!(", windows {r} {:?}\n", t.elapsed());
+            }
+        }
+        let t = std::time::Instant::now();
+        std::fs::copy(&dst, made.with_extension("c.mp4")).unwrap();
+        out += &format!("TIME plain copy {:?}\n", t.elapsed());
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
+    }
+
+    #[test]
     fn orders_sound_by_where_the_picture_is() {
         // As Windows lists an MP4: last first.
         assert_eq!(sound_order(&[Some(true), Some(true), Some(true), Some(false)]), [2, 1, 0]);
