@@ -1038,47 +1038,115 @@ pub fn trim_in_place(
 mod tests {
     use super::*;
 
-    /// A file with two sound tracks, one silent and one that starts 3 s in.
+    /// A file as the recorder writes one (the picture, then the sound
+    /// tracks): track `k` of `tracks` sounds only in second `2k`.
+    unsafe fn tracks_file(file: &Path, tracks: usize, picture: bool) -> Result<()> {
+        let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
+        let (w, h) = (320u32, 240u32);
+        let mut video = None;
+        if picture {
+            let kind = |sub: &GUID| -> Result<IMFMediaType> {
+                let t = MFCreateMediaType()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, (10u64 << 32) | 1)?;
+                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+                Ok(t)
+            };
+            let out = kind(&MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, 400_000)?;
+            let v = sink.AddStream(&out)?;
+            sink.SetInputMediaType(v, &kind(&MFVideoFormat_NV12)?, None)?;
+            video = Some(v);
+        }
+        let mut outs = Vec::new();
+        for _ in 0..tracks {
+            let (out, input) = crate::capture::helper::clip::audio_types()?;
+            let o = sink.AddStream(&out)?;
+            sink.SetInputMediaType(o, &input, None)?;
+            outs.push(o);
+        }
+        sink.BeginWriting()?;
+        let rate = crate::capture::helper::RATE as usize;
+        // A second of each at a time, as the recorder writes them.
+        for sec in 0..tracks * 2 {
+            let at = sec as i64 * 10_000_000;
+            if let Some(v) = video {
+                for n in 0..10 {
+                    let frame = vec![0x60u8; (w * h * 3 / 2) as usize];
+                    sink.WriteSample(v, &crate::recorder::sample(&frame, at + n * 1_000_000, 1_000_000)?)?;
+                }
+            }
+            for (k, o) in outs.iter().enumerate() {
+                let pcm = (0..rate * 2).map(|i| {
+                    if sec == k * 2 { (((i / 2) as f32 * 0.06).sin() * 8000.0) as i16 } else { 0 }
+                });
+                let bytes: Vec<u8> = pcm.flat_map(|v| v.to_le_bytes()).collect();
+                sink.WriteSample(*o, &crate::recorder::sample(&bytes, at, 10_000_000)?)?;
+            }
+        }
+        sink.Finalize()
+    }
+
     #[test]
     fn hears_which_tracks_sound_when() {
-        let file = std::env::temp_dir().join(format!("cascade-sounding-{}.mp4", std::process::id()));
+        let mut said = String::new();
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_MULTITHREADED,
             );
             MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
-            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None).unwrap();
-            let mut outs = Vec::new();
-            for _ in 0..2 {
-                let (out, input) = crate::capture::helper::clip::audio_types().unwrap();
-                let o = sink.AddStream(&out).unwrap();
-                sink.SetInputMediaType(o, &input, None).unwrap();
-                outs.push(o);
-            }
-            sink.BeginWriting().unwrap();
-            let rate = crate::capture::helper::RATE as usize;
-            let quiet = vec![0i16; rate * 2 * 6];
-            let late: Vec<i16> = (0..rate * 2 * 6)
-                .map(|i| if i < rate * 2 * 3 { 0 } else { (((i / 2) as f32 * 0.06).sin() * 8000.0) as i16 })
-                .collect();
-            // A second of each at a time, as the recorder writes them.
-            for s in 0..6 {
-                for (o, pcm) in outs.iter().zip([&quiet, &late]) {
-                    let part: Vec<u8> =
-                        pcm[s * rate * 2..(s + 1) * rate * 2].iter().flat_map(|v| v.to_le_bytes()).collect();
-                    let sample = crate::recorder::sample(&part, s as i64 * 10_000_000, 10_000_000).unwrap();
-                    sink.WriteSample(*o, &sample).unwrap();
+            for (tracks, picture) in [(2, false), (4, false), (2, true), (4, true)] {
+                let file = std::env::temp_dir().join(format!("cascade-tracks-{}.mp4", std::process::id()));
+                if let Err(e) = tracks_file(&file, tracks, picture) {
+                    said.push_str(&format!("\n{tracks} {picture}: not written: {e}"));
+                    continue;
                 }
+                let heard: Vec<Option<usize>> =
+                    sounding(&file).unwrap().iter().map(|s| s.iter().position(|x| *x)).collect();
+                said.push_str(&format!("\n{tracks} {picture}: first heard {heard:?}"));
+                let reader = MFCreateSourceReaderFromURL(&HSTRING::from(file.as_os_str()), None).unwrap();
+                let source: IMFMediaSource = {
+                    let mut p = std::ptr::null_mut();
+                    reader
+                        .GetServiceForStream(
+                            MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+                            &GUID::zeroed(),
+                            &IMFMediaSource::IID,
+                            &mut p,
+                        )
+                        .unwrap();
+                    IMFMediaSource::from_raw(p)
+                };
+                let pd = source.CreatePresentationDescriptor().unwrap();
+                for i in 0..pd.GetStreamDescriptorCount().unwrap() {
+                    let (mut on, mut sd) = (Default::default(), None);
+                    pd.GetStreamDescriptorByIndex(i, &mut on, &mut sd).unwrap();
+                    let sd: IMFStreamDescriptor = sd.unwrap();
+                    let major = sd.GetMediaTypeHandler().unwrap().GetMajorType().unwrap();
+                    let kind = if major == MFMediaType_Audio { "sound" } else { "picture" };
+                    said.push_str(&format!(" [{i}: id {} {kind}]", sd.GetStreamIdentifier().unwrap()));
+                }
+                // The file's own order: each track's header (tkhd: version, flags, two times, id).
+                let bytes = std::fs::read(&file).unwrap();
+                let ids: Vec<u32> = bytes
+                    .windows(4)
+                    .enumerate()
+                    .filter(|(_, b)| *b == b"tkhd")
+                    .map(|(i, _)| {
+                        let at = if bytes[i + 4] == 1 { i + 24 } else { i + 16 };
+                        u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
+                    })
+                    .collect();
+                said.push_str(&format!(" tkhd {ids:?}"));
+                drop(reader);
+                let _ = std::fs::remove_file(&file);
             }
-            sink.Finalize().unwrap();
         }
-        let heard = sounding(&file);
-        let _ = std::fs::remove_file(&file);
-        let heard = heard.unwrap();
-        assert_eq!(heard.len(), 2);
-        assert!(heard[0].iter().all(|s| !s), "{heard:?}");
-        assert!(!heard[1][0] && !heard[1][1] && heard[1][4], "{heard:?}");
+        panic!("{said}");
     }
 
     #[test]
