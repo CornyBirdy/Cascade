@@ -554,7 +554,7 @@ unsafe extern "system" fn collect_windows(h: HWND, out: LPARAM) -> BOOL {
 }
 
 /// The reasons DWM has hidden window `h` (0 if it hasn't).
-fn cloaked_by(h: HWND) -> u32 {
+pub(crate) fn cloaked_by(h: HWND) -> u32 {
     let mut cloaked = 0u32;
     let ok = unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() };
     if ok {
@@ -620,7 +620,7 @@ pub fn process_path(pid: u32) -> Option<String> {
 /// The process behind window `h`. A Store app's frame belongs to
 /// ApplicationFrameHost, which hosts every Store app's frame, so that one
 /// answers with the app inside it instead.
-fn app_pid(h: HWND) -> Option<u32> {
+pub(crate) fn app_pid(h: HWND) -> Option<u32> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     if pid == 0 {

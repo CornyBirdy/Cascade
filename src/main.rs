@@ -94,6 +94,7 @@ mod recui;
 mod renamer;
 mod run;
 mod rx;
+mod scenes;
 mod settings;
 mod shell;
 mod shellmode;
@@ -250,6 +251,8 @@ pub mod msg {
     /// Clock (another process) changed clock.json, or wants the focus timer
     /// played, reset or skipped (wParam: one of `clockdata::POKE_*`).
     pub const CLOCK: u32 = WM_APP + 70;
+    /// Scenes (see `scenes`): wParam says what (`scenes::FACTS`...), lParam a boxed value or a scene's id.
+    pub const SCENES: u32 = WM_APP + 76;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -319,6 +322,10 @@ fn main() {
                 );
             }
         }
+        return;
+    }
+    if let Some(name) = after("--scene").flatten() {
+        scenes::from_command_line(&name);
         return;
     }
     if let Some(path) = after("--disk") {

@@ -51,6 +51,17 @@ Settings > Cascade > What's new shows the latest.
 - **Phone alerts** (untested on Windows and with a real phone): a new package that shows your Android phone's notifications in the notch as they arrive, with the app's icon. Messages have a **Reply** box you type in right there, the notification's own buttons work (Mark as read, Mute...), and **Dismiss** takes it off the phone too. They're also in the widgets panel's Notifications list, and the package has a widget with the phone's battery and what's on it. It works with the free **KDE Connect** app over your own Wi-Fi: no account, no cloud and no Phone Link. To set it up, install **KDE Connect** from the Play Store and let it read notifications, then turn on **Phone alerts** in **Settings > Cascade > Packages > Get more packages** and press **Pair** when your phone shows up in the notch (both show the same code). Its settings can hide the message or the sender, and keep apps you name from popping up. Quiet hours hold them like any other notification.
 - **Packages can send notifications**, with an icon, buttons and a reply box (`notify`, in `docs/packages.md`).
 
+## 2026-12-28
+
+**Added**
+- **Scenes** (untested on Windows): a new page in Settings, like the modes and routines on a phone. A scene has a **When** (what brings it on) and a **Do** (what it changes), and puts everything back when it ends.
+  - **When**: a time of day, a game or an app being open or in front, something being full screen, the microphone or camera being in use, music playing, the focus timer, a calendar event, being away from the PC, the PC being locked, a Wi-Fi network, a Bluetooth device, a sound output, a second screen, being plugged in or the battery running low. A scene can need all of them or any one. It can also run once at a set time, when you unlock, or when you sign in.
+  - **Do**: Do not disturb, volume, microphone, sound output, the auto ducker, brightness, night light, light or dark, HDR, the theme, taskbar auto-hide, the notch, animations, the wallpaper, power mode, Wi-Fi, Bluetooth, airplane mode and game clipping. It can also open or close an app, open a website, play or pause the music, start or stop the focus timer, show a message in the notch, and lock, sleep or turn off the screen.
+  - With the **Desk dashboard** package on, a scene can show one of its layouts (a gaming one while a game is open, say) or turn its screen on or off.
+  - Anything you change yourself while a scene is on stays as you left it. When two scenes change the same thing, the one that came on last wins.
+  - **Gaming**, **Bedtime**, **In a call**, **Focus**, **Movie** and **Battery low** are there to start from.
+  - Scenes can be turned on and off by hand on the page, from **Scenes** in Cascade's right-click menu, or with `cascade.exe --scene "<name>"` (for a shortcut or a button deck).
+
 ## 2026-12-26
 
 **Added**

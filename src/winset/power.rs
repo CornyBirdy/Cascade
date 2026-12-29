@@ -162,6 +162,27 @@ fn set_mode(i: usize) {
     config::log(&format!("power: mode {} (result {r})", MODES[i].0));
 }
 
+/// How the PC runs now, for Scenes to put back: a word of
+/// `scenes::model::POWER_MODES`, or "plan:" and the plan in use when that
+/// isn't Balanced (power modes only work on that one).
+pub(crate) fn now() -> Option<String> {
+    match active() {
+        Some(g) if g != BALANCED => Some(format!("plan:{:x}", g.to_u128())),
+        _ => mode().and_then(|i| crate::scenes::model::POWER_MODES.get(i)).map(|w| w.to_string()),
+    }
+}
+
+/// Sets what `now` gave.
+pub(crate) fn put(v: &str) {
+    if let Some(plan) = v.strip_prefix("plan:").and_then(|p| u128::from_str_radix(p, 16).ok()) {
+        let r = unsafe { PowerSetActiveScheme(None, Some(&GUID::from_u128(plan))) };
+        config::log(&format!("power: back to the plan before a scene (result {})", r.0));
+    } else if let Some(i) = crate::scenes::model::POWER_MODES.iter().position(|w| *w == v) {
+        set_mode(i);
+    }
+    super::changed();
+}
+
 pub fn label(key: &str) -> String {
     if key == "win_power_plan" {
         return active().map(|g| plan_name(&g)).unwrap_or_default();

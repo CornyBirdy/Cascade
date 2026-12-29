@@ -685,6 +685,8 @@ struct App {
     tasks: crate::bgtasks::Tasks,
     /// Host packages running now (see `packages::host`).
     hosts: crate::packages::host::Hosts,
+    /// The scenes that are on (see `scenes`).
+    scenes: crate::scenes::Live,
     /// What packages' widgets panel cards show, as they last sent it.
     pkg_cards: crate::packages::cards::Store,
     /// The package whose pop-up `cap_note` is, if it's a package's (see `on_package_said`).
@@ -1144,6 +1146,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(path) = crate::startlinks::pick_remove(owner) {
                         with_app(|a| a.dock.set_pinned(&path, false));
                     }
+                } else if key == crate::settings::SCENE_PICK {
+                    // A menu on the Scenes page: what's picked goes on the scene being edited.
+                    let apps = with_app(|a| a.launcher.app_list()).unwrap_or_default();
+                    if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
+                        with_app(move |a| a.scene_picked(scene));
+                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
@@ -1238,6 +1246,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
         msg::CLOCK => {
             let what = wp.0;
             with_app(move |a| a.on_clock_msg(what));
+            return LRESULT(0);
+        }
+        msg::SCENES => {
+            match wp.0 {
+                crate::scenes::FACTS => {
+                    let facts = *Box::from_raw(lp.0 as *mut crate::scenes::Facts);
+                    if with_app(|a| a.scenes_saw(&facts)).is_none() {
+                        crate::scenes::watch::missed(&facts);
+                    }
+                }
+                crate::scenes::EDITED => {
+                    with_app(|a| a.scenes_edited());
+                }
+                crate::scenes::PICKED => {
+                    let scene = *Box::from_raw(lp.0 as *mut crate::scenes::Scene);
+                    with_app(move |a| a.scene_picked(scene));
+                }
+                what => {
+                    let id = lp.0 as u32;
+                    with_app(move |a| a.scene_turn(id, what));
+                }
+            }
             return LRESULT(0);
         }
         msg::PACKAGE_SAID => {
@@ -1834,6 +1864,7 @@ impl App {
             cap_note: None,
             tasks: Default::default(),
             hosts: Default::default(),
+            scenes: Default::default(),
             pkg_cards: Default::default(),
             pkg_from: None,
             cap_peek: false,
@@ -1892,6 +1923,7 @@ impl App {
         self.clock_tick();
         self.capture.configure(&self.cfg.clips);
         self.hosts.sync();
+        self.scenes_start();
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
@@ -3547,10 +3579,15 @@ impl App {
             WM_WTSSESSION_CHANGE => {
                 if wp.0 == WTS_SESSION_LOCK {
                     crate::intro::on_lock();
+                    crate::scenes::watch::tell(|t| t.locked = true);
                     self.hosts.power("lock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK {
                     crate::intro::on_unlock();
+                    crate::scenes::watch::tell(|t| {
+                        t.locked = false;
+                        t.unlocked = Some(Instant::now());
+                    });
                     self.hosts.power("unlock", None);
                 }
                 if wp.0 == WTS_SESSION_UNLOCK || wp.0 == WTS_CONSOLE_CONNECT {
@@ -3835,6 +3872,7 @@ impl App {
             let _ = self.cal_tx.send(self.cal_url.clone());
             if self.cal_url.is_empty() {
                 self.events.clear();
+                self.scenes_calendar();
                 self.retarget();
                 self.arm_calendar();
             }
@@ -3846,6 +3884,7 @@ impl App {
             return; // read before the link was taken away
         }
         self.events = events;
+        self.scenes_calendar();
         self.widgets.dirty = true;
         self.retarget();
         self.arm_calendar();
@@ -4463,6 +4502,7 @@ impl App {
             self.visualizer.set_source(&m.source);
         }
         self.hosts.media(info.as_ref());
+        crate::scenes::watch::playing(info.as_ref().is_some_and(|m| m.playing));
         self.media = info;
         // A new song, its art, or play / pause on the music widget.
         self.dock.dirty = true;
@@ -5427,6 +5467,7 @@ impl App {
             autostart_late: shell::autostart_late(),
             flyout_hidden: self.cfg.hide_windows_flyout,
             shell: shellmode::active(),
+            scenes: crate::scenes::menu(),
         }
     }
 
@@ -5477,6 +5518,7 @@ impl App {
             MenuCmd::Settings => self.open_settings(),
             MenuCmd::Launcher => self.toggle_launcher(),
             MenuCmd::Reload => self.reload_config(),
+            MenuCmd::Scene(id) => self.scene_turn(id, crate::scenes::FLIP),
             MenuCmd::None | MenuCmd::Quit | MenuCmd::Restart | MenuCmd::FullRestart => {}
         }
         if let Some(s) = &self.settings {
@@ -6902,6 +6944,144 @@ impl App {
         self.widgets.dirty = true;
     }
 
+    // ------------------------------------------------------ scenes --
+
+    fn scenes_start(&mut self) {
+        // Restarted by itself (an update), not started with the PC?
+        let again = std::env::args().any(|a| a == "--updated");
+        self.scenes = crate::scenes::Live::load(again);
+        if !again {
+            crate::scenes::watch::tell(|t| t.started = Some(Instant::now()));
+        }
+        self.scenes_edited();
+    }
+
+    /// The watcher looked at what the scenes ask about.
+    fn scenes_saw(&mut self, facts: &crate::scenes::Facts) {
+        let list = crate::scenes::list();
+        self.scenes_do(|e, now, read| e.step(&list, facts, now, read));
+        if self.scenes.engine.waiting() {
+            crate::scenes::watch::again();
+        }
+    }
+
+    /// The scenes were changed in Settings (or read for the first time).
+    fn scenes_edited(&mut self) {
+        let list = crate::scenes::list();
+        self.scenes_do(|e, now, read| e.sync(&list, now, read));
+        crate::scenes::watch::follow(&list);
+    }
+
+    /// Turns scene `id` on or off by hand (`scenes::ON`, `OFF` or `FLIP`).
+    fn scene_turn(&mut self, id: u32, what: usize) {
+        let list = crate::scenes::list();
+        let Some(s) = list.iter().find(|s| s.id == id) else { return };
+        let on = match what {
+            crate::scenes::ON => true,
+            crate::scenes::OFF => false,
+            _ => !self.scenes.engine.is_on(id),
+        };
+        self.scenes_do(|e, now, read| e.turn(s, on, now, read));
+    }
+
+    /// Something was picked for the scene being edited in Settings.
+    fn scene_picked(&mut self, scene: crate::scenes::Scene) {
+        let cfg = &self.cfg;
+        if let Some(s) = self.settings.as_mut() {
+            s.scene_picked(scene, &|k: &str| setting_value(cfg, k));
+        }
+    }
+
+    /// The calendar's events, for scenes that go by them.
+    fn scenes_calendar(&self) {
+        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.end)).collect();
+        crate::scenes::watch::tell(|t| t.events = events);
+    }
+
+    /// Runs `f` on the scenes that are on, and does what it says.
+    fn scenes_do(
+        &mut self,
+        f: impl FnOnce(&mut crate::scenes::Engine, i64, crate::scenes::engine::Read) -> Vec<crate::scenes::engine::Op>,
+    ) {
+        use crate::scenes::engine::Op;
+        use crate::scenes::{act, model};
+        let mut live = std::mem::take(&mut self.scenes);
+        let ops = {
+            let cfg = &self.cfg;
+            let read = |slot: &str| -> Option<String> {
+                let v = act::value(slot).or_else(|| model::settable(slot).map(|k| setting_value(cfg, k)))?;
+                (!v.is_empty()).then_some(v)
+            };
+            f(&mut live.engine, crate::clockdata::now_ms() / 1000, &read)
+        };
+        live.keep();
+        self.scenes = live;
+        if ops.is_empty() {
+            return;
+        }
+        // Cascade's own settings go together, so they're read again once.
+        let mut own: Vec<(&'static str, String)> = Vec::new();
+        for op in ops {
+            match op {
+                Op::Set(slot, v) => {
+                    config::log(&format!("scenes: {slot} = {v}"));
+                    match model::settable(&slot) {
+                        Some(k) if k.starts_with("win_") => self.apply_change(Change::Set(k, v)),
+                        Some(k) => own.push((k, v)),
+                        None => act::set(&slot, &v),
+                    }
+                }
+                Op::Run(d) => self.scene_run(d),
+                Op::Say(name, on) => {
+                    config::log(&format!("scenes: {name} is {}", if on { "on" } else { "off" }));
+                    self.notify(format!("{name} is {}", if on { "on" } else { "off" }), theme::accent(), false);
+                }
+            }
+        }
+        if !own.is_empty() {
+            self.apply_change(Change::Many(own));
+        }
+        if let Some(s) = &self.settings {
+            s.invalidate();
+        }
+    }
+
+    /// Something a scene does once.
+    fn scene_run(&mut self, d: crate::scenes::model::Do) {
+        use crate::scenes::model::Do;
+        config::log(&format!("scenes: {}", d.short()));
+        match d {
+            Do::Open { what, .. } => shell::open(&what),
+            Do::Web { url } => {
+                let url = url.trim();
+                if !url.is_empty() {
+                    // Only as a web page, whatever was typed.
+                    let web = url.starts_with("https://") || url.starts_with("http://");
+                    shell::open(&if web { url.to_string() } else { format!("https://{url}") });
+                }
+            }
+            Do::Close { app, .. } => crate::scenes::act::close(&app),
+            Do::Media { play } => {
+                if self.media.is_some() && self.playing() != play {
+                    self.toggle_play();
+                }
+            }
+            Do::Focus { on } => {
+                if self.pomo.running() != on {
+                    self.pomo_toggle();
+                }
+            }
+            Do::Say { text } => {
+                if !text.trim().is_empty() {
+                    self.notify(text, theme::accent(), false);
+                }
+            }
+            Do::Pc { what } => crate::scenes::act::pc(what),
+            // Changes, not things done once (`Do::slots`).
+            Do::Set { .. } | Do::Output { .. } | Do::Wallpaper { .. } | Do::Layout { .. } | Do::Screen { .. } => {}
+        }
+    }
+
     /// The focus timer's play / pause (the notch's and the Timers card's).
     fn pomo_toggle(&mut self) {
         self.pomo.toggle();
@@ -6944,6 +7124,8 @@ impl App {
 
     /// The focus timer as it is now, written for Clock's Focus page.
     fn share_focus(&self) {
+        let on = self.pomo.running() && self.pomo.focus;
+        crate::scenes::watch::tell(|t| t.focus = on);
         let now = crate::clockdata::now_ms();
         let left = self.pomo.remaining().as_millis() as u64;
         crate::clockdata::write_focus(&crate::clockdata::Focus {
