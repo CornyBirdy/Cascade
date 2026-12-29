@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-30
+
+**Fixed**
+- **Tools' first-time downloads**: getting FFmpeg could fail with "github.com answered 404". Its builds have moved, and the new link falls back to the newest dated build while the usual one is being replaced. YouTube links also need **Deno** (about 45 MB) now, so Download video asks to fetch it with the others. The newest whisper.cpp release has no Windows files, so Transcribe takes the newest one that does, and the PDF tools' qpdf is picked the same way.
+- **Start no longer sticks open behind the Uninstall question**: pressing Win while Start's **Uninstall <app>?** box (or an app's right-click menu in Start) was up left Start frozen on screen until Cascade was restarted. Win now closes the question (as **No**: nothing is uninstalled) and the menu along with Start.
+
 ## 2026-12-29
 
 **Added**
