@@ -828,6 +828,14 @@ fn base_accent() -> (f32, f32, f32) {
     }
 }
 
+/// The accent colour as picked, 0xRRGGBB (for what isn't drawn on a dark panel).
+pub fn accent_rgb() -> u32 {
+    match ACCENT.load(Ordering::Relaxed) {
+        u32::MAX => SYSTEM_ACCENT.load(Ordering::Relaxed),
+        c => c,
+    }
+}
+
 /// The Windows accent colour now (for the settings page's sample of it).
 pub fn windows_accent() -> Color {
     let (r, g, b) = unpack(SYSTEM_ACCENT.load(Ordering::Relaxed));

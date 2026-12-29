@@ -13,6 +13,12 @@ Settings > Cascade > What's new shows the latest.
   - **Add your own**, at the top right, has what else was on the Packages page: installing from a link or a zip, the packages folder, the AI prompt, and Developer mode.
   - Searching Settings finds Cascade's own packages by name, installed or not.
   - Making a package? Say which tag it's under with `tag` in `package.json` (see `docs/packages.md`). Without one it's under Other.
+- **Your own mouse pointer** (untested on Windows by hand): **Settings > Personalisation > Mouse pointer** gives the pointer Cascade's look, in every app. Nothing changes until you pick one.
+  - Four shapes (**Rounded**, **Soft**, **Sharp** and **Dot**), each with all seventeen of Windows' pointers: the hand, the text one, the resize arrows, the busy ring and the rest.
+  - **Colour**: dark, light, the accent colour (it follows when that changes) or any colour of your own. **Finish**: solid, glass or outline. The **Edge** round it can be thin, normal or thick, and **Size** is there too. They're drawn at every size, so they stay sharp when they're big or the screen is scaled.
+  - **Cursor packs** you've downloaded: pick the .zip (or a file in the pack's folder) and Cascade works out which pointer is which. The files are copied, so the download can go.
+  - The whole set shows at the top of the page, over light and dark.
+  - It's Windows' own pointer setting underneath, so the pointers stay when Cascade isn't running. Pick **Windows** to get back the ones you had before.
 - **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
   - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
   - The panel's card says when the phone is on Wi-Fi.
@@ -47,6 +53,7 @@ Settings > Cascade > What's new shows the latest.
 - **A timeline down the side of Clips' gallery** (untested on Windows): with more than fits in the window, the right side shows the days and months your clips are from (or games or letters, going by how the gallery is grouped and sorted). Drag along it to fly through them, with the exact day beside the pointer, or click a name to go there.
 
 **Changed**
+- **Pointer shadow** and Windows' pointer schemes moved from the Mouse page to the new Mouse pointer page.
 - **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
   - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
   - **Zipping and extracting** from the right-click menu, with an × to cancel. Cascade only falls back to Windows' progress box when the notch is turned off.

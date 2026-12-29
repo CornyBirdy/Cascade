@@ -407,6 +407,11 @@ fn aliases(key: &str) -> &'static str {
         "win_mouse_vanish" => "mouse hide cursor typing",
         "win_mouse_snap" => "mouse snap default button dialog",
         "win_mouse_shadow" => "mouse cursor shadow",
+        "pg_pointer" | "cursor_look" | "cursor_colour_look" | "cursor_custom" | "cursor_finish" | "cursor_edge" => {
+            "mouse cursor custom cursors pointer scheme theme skin arrow hand black white colour color"
+        }
+        "win_cursor_size" | "win_acc_pointer" => "mouse cursor pointer size bigger larger",
+        "cursor_pack_pick" => "mouse custom cursors cursor scheme theme skin download import install cur ani inf zip",
         "win_kb_delay" | "win_kb_rate" => "keyboard key repeat typing speed",
         "win_kb_blink" => "keyboard caret text cursor blink",
         "win_kb_cues" => "keyboard accelerator underline alt",
@@ -524,7 +529,7 @@ fn searchable(s: usize) -> Vec<Row> {
     let mut out = Vec::new();
     for r in rows(s) {
         match r.ctl {
-            Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Looks(_) | Ctl::Links(_) => {}
+            Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Pointers | Ctl::Looks(_) | Ctl::Links(_) => {}
             // The Bluetooth list is found as a link to its page.
             Ctl::Devices => out.push(row(
                 r.key,
@@ -699,6 +704,8 @@ enum Ctl {
     Links(&'static [(&'static str, usize)]),
     /// The page's part of Cascade drawn as it's set up now (true: with Start open).
     Preview(bool),
+    /// Every mouse pointer as it's set up now, over light and dark (see `cursors`).
+    Pointers,
     /// The fold: the rows under it show only once it's clicked open.
     More,
     /// Opens another page (see `tree`): the whole card is the button, with
@@ -760,7 +767,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => 400.0,
+        Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => 400.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -1994,7 +2001,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_mouse_vanish", "Hide the pointer while typing", "It comes back when you move the mouse.", Toggle),
             row("win_mouse_snap", "Snap to the default button", "In dialog boxes the pointer jumps to the button you'd most likely press.", Toggle),
             row("win_mouse_shadow", "Pointer shadow", "A soft shadow under the pointer.", Toggle),
-            row("win_mouse_pointers", "Pointers", "The pointer scheme and its look (Windows' Mouse properties).", Button("Open")),
+            row("win_mouse_pointers", "Windows' pointer schemes", "Each pointer one at a time (Windows' Mouse properties).", Button("Open")),
             heading("h_keyboard", "Keyboard"),
             row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
             row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
@@ -2128,6 +2135,25 @@ fn rows(section: usize) -> Vec<Row> {
                 "Tint the taskbar, Start menu, panels and the lip with it, as Windows can.",
                 Toggle,
             ),
+            heading("h_cursor", "Mouse pointer"),
+            row("cursor_preview", "", "", Pointers),
+            row("cursor_look", "Shape", "Cascade's own pointers, used by every app. Windows puts back the ones you had.", Tiles(Picker::Pointer)),
+            row("cursor_colour_look", "Colour", "The accent colour follows Cascade's.", Tiles(Picker::PointerColour)),
+            row("cursor_custom", "Your colour", "", Button("Choose\u{2026}")),
+            row(
+                "cursor_finish",
+                "Finish",
+                "Glass lets what's under it show through; Outline is hollow.",
+                Choice(&[("solid", "Solid"), ("glass", "Glass"), ("outline", "Outline")]),
+            ),
+            row(
+                "cursor_edge",
+                "Edge",
+                "The line round it that keeps it in sight on any background.",
+                Choice(&[("thin", "Thin"), ("normal", "Normal"), ("thick", "Thick")]),
+            ),
+            row("win_cursor_size", "Size", "1 is Windows' usual size.", slider(1.0, 15.0, 1.0, Unit::Count)),
+            row("cursor_pack_pick", "Cursor pack", "Use pointers you've downloaded: a .zip, or a folder of .cur and .ani files.", Pick),
             heading("h_mode", "Light and dark"),
             row("win_dark_apps", "Dark mode for apps", "Apps that follow Windows' choice.", Toggle),
             row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
@@ -2504,6 +2530,12 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // Check first; Update now once there's something to update to.
         (0, "update_now") => on("update_available"),
         (0, "update_check_now") => !on("update_available"),
+        (page::LOOK, "cursor_colour_look" | "cursor_finish" | "cursor_edge") => {
+            !matches!(get("cursor_style").as_str(), "windows" | "pack")
+        }
+        (page::LOOK, "cursor_custom") => {
+            !matches!(get("cursor_style").as_str(), "windows" | "pack") && get("cursor_colour") == "custom"
+        }
         (page::LOOK, "refraction") => get("theme") == "liquid_glass",
         (page::KEYS, "alt_tab_look") => on("alt_tab"),
         // Explorer snaps windows when it's the shell; Cascade does when it is.
@@ -4344,7 +4376,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4486,7 +4518,7 @@ impl Settings {
                         | Ctl::Looks(_)
                         | Ctl::Cards(_)
                         | Ctl::Links(_)
-                        | Ctl::Preview(_)
+                        | Ctl::Preview(_) | Ctl::Pointers
                         | Ctl::Devices
                         | Ctl::Features
                         | Ctl::Packages
@@ -4625,7 +4657,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -6039,7 +6071,7 @@ impl Settings {
             | Ctl::Looks(_)
             | Ctl::Cards(_)
             | Ctl::Links(_)
-            | Ctl::Preview(_)
+            | Ctl::Preview(_) | Ctl::Pointers
             | Ctl::Devices
             | Ctl::Features
             | Ctl::Packages
@@ -6070,7 +6102,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets)
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6503,6 +6535,7 @@ impl Settings {
                 let w = self.ctl_w(&r.ctl);
                 return if start { (w * 0.34).clamp(150.0, 300.0) } else { (w * 0.28).clamp(130.0, 260.0) };
             }
+            Ctl::Pointers => return 2.0 * self.pointer_cell(),
             Ctl::Devices => {
                 let blocks = dev_blocks(&crate::bt::report());
                 return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
@@ -6519,6 +6552,11 @@ impl Settings {
             return if matches!(r.ctl, Ctl::Looks(_)) { LOOKS_EMPTY_H } else { 40.0 };
         }
         rows as f32 * (h + GRID_GAP) - GRID_GAP
+    }
+
+    /// The size of each pointer's cell in `Ctl::Pointers` (all of them in a row).
+    fn pointer_cell(&self) -> f32 {
+        (self.ctl_w(&Ctl::Pointers) / crate::cursors::draw::ROLES.len() as f32).max(20.0)
     }
 
     /// A new kind of row's whole height.
@@ -6969,6 +7007,21 @@ impl Settings {
                 });
                 p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color::white(0.10), 1.0);
                 p.text("Live preview", &f.small, x + 10.0, y + 8.0, 200.0, 16.0, Align::Left, Color::white(0.75));
+            }
+            Ctl::Pointers => {
+                let (x, y, w, h) = area;
+                let cell = self.pointer_cell();
+                self.thumb(p, hash_of(r.key), x, y, w, h, |q, tw, th| {
+                    q.rrect(0.0, 0.0, tw, th, 8.0, Color(0.13, 0.13, 0.14, 1.0));
+                    q.clip(0.0, 0.0, tw, th / 2.0);
+                    q.rrect(0.0, 0.0, tw, th, 8.0, Color(0.95, 0.95, 0.96, 1.0));
+                    q.unclip();
+                    for (k, role) in crate::cursors::draw::ROLES.into_iter().enumerate() {
+                        let x = (k as f32 + 0.5) * cell;
+                        library::pointer(q, role, &[(x, cell * 0.5), (x, cell * 1.5)], (cell - 6.0).min(36.0), get);
+                    }
+                });
+                p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.10), 1.0);
             }
             Ctl::Links(links) => {
                 let (cols, w, h) = self.grid(r, get);
