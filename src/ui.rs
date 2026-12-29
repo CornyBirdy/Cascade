@@ -1219,11 +1219,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| {
                 a.open_settings();
                 if wp.0 > 0 {
+                    let cfg = &a.cfg;
+                    let get = |k: &str| setting_value(cfg, k);
                     if let Some(s) = &mut a.settings {
                         s.show_section(wp.0 - 1);
-                        // On the Packages page, a package's card to light up (its place, plus one).
-                        if lp.0 > 0 && wp.0 - 1 == crate::settings::PACKAGES_PAGE {
-                            s.light_package(lp.0 as usize - 1);
+                        s.sync_edits(&get);
+                        // On the Features page, a package's row to light up (its place, plus one).
+                        if lp.0 > 0 && wp.0 - 1 == crate::settings::FEATURES_PAGE {
+                            s.light_package(lp.0 as usize - 1, &get);
                         }
                     }
                 }
@@ -1282,7 +1285,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::PACKAGES if wp.0 == crate::packages::install::OPTIONS => {
-            with_app(|a| a.hosts.resend_options());
+            with_app(|a| {
+                a.hosts.resend_options();
+                // (Set up on the Features page turns into Settings.)
+                if let Some(s) = &a.settings {
+                    s.invalidate();
+                }
+            });
             return LRESULT(0);
         }
         msg::PACKAGES if wp.0 == crate::packages::dev::RELOAD => {
@@ -4428,7 +4437,7 @@ impl App {
             CapKind::Switch => return self.capture.switch(),
             _ => {}
         }
-        // A package's pop-up: its file, else the package (Settings' Packages page for a problem).
+        // A package's pop-up: its file, else the package (Settings' Features page for a problem).
         if let Some(id) = self.pkg_from.take() {
             match (&n.path, n.kind) {
                 (Some(path), _) => crate::shell::open(&path.to_string_lossy()),
@@ -6225,6 +6234,11 @@ impl App {
                 if let Some(s) = self.settings.as_mut() {
                     s.search_changed(&|k: &str| setting_value(cfg, k));
                 }
+                return Some(LRESULT(0));
+            }
+            // Another text box changed as it was typed in.
+            WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0300 => {
+                s.box_typed(HWND(lp.0 as *mut _));
                 return Some(LRESULT(0));
             }
             WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0200 => s.commit_edit(HWND(lp.0 as *mut _)),

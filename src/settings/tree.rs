@@ -801,8 +801,8 @@ pub const PAGES: &[Page] = &[
         "#Performance",
         "priority",
     ]),
-    whole("pg_features", "Features", "Every extra, to switch on and off", 0xE734, "pg_cascade", page::FEATURES),
-    part("pg_packages", "Packages", "Optional parts of Cascade: install, update, turn on or off and remove", 0xE7B8, "pg_cascade", &[
+    whole("pg_features", "Features", "Everything Cascade can do: turn it on or off, install more, update and remove", 0xE734, "pg_cascade", page::FEATURES),
+    part("pg_packages", "Add your own", "Install a package from a link or a zip, or make one", 0xE7B8, "pg_features", &[
         "packages",
     ]),
     part("pg_updates", "Updates", "New builds of Cascade, and where they come from", 0xE895, "pg_cascade", &[

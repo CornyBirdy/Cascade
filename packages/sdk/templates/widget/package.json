@@ -5,6 +5,7 @@
   "publisher": "__PUBLISHER__",
   "description": "A card in the widgets panel.",
   "icon": "E8BD",
+  "tag": "Productivity",
   "entry": "__ID__.exe",
   "host": { "args": [] },
   "widgets": [

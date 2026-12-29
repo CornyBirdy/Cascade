@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Stripe sales today, your balance and the latest payments.",
   "icon": "E8C7",
+  "tag": "Money",
   "entry": "stripe.exe",
   "host": { "args": [] },
   "widgets": [

@@ -111,7 +111,7 @@ const fn head(key: &'static str, title: &'static str) -> Row {
 pub const ROWS: &[Row] = &[
     head("h_clips", "Recording"),
     // Clipping, a feature of the Clips package. The package's own switch
-    // (`clips`) is in Cascade's Settings > Packages, not here.
+    // (`clips`) is in Cascade's Settings > Features, not here.
     row(
         "clips_capture",
         "Clipping",
@@ -1735,7 +1735,7 @@ mod tests {
     #[test]
     fn every_setting_has_a_row() {
         // Every clips line of the config file is set here (nothing was lost moving them out of Settings).
-        // (`clips` itself is the package's switch, in Cascade's Settings > Packages.)
+        // (`clips` itself is the package's switch, in Cascade's Settings > Features.)
         for line in crate::config::DEFAULT.lines().filter(|l| l.starts_with("clips")) {
             let key = line.split_once('=').unwrap().0.trim();
             assert!(key == "clips" || has(key), "{key} has no row in Clips' settings");

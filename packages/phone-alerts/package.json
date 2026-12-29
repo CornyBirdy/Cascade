@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Your Android phone's notifications pop out of the notch as they arrive, with the app's icon, a reply box for messages and the notification's own buttons. Dismiss one here and it goes from the phone. Uses the free KDE Connect app on the phone, straight over your own Wi-Fi: no account, no cloud, no Phone Link.",
   "icon": "E8F2",
+  "tag": "Phone & chat",
   "entry": "phone-alerts.exe",
   "host": { "args": [], "events": ["power"] },
   "widgets": [

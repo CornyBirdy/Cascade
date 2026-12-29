@@ -19,6 +19,25 @@ pub const EVENTS: &[&str] = &["foreground", "power", "media", "stats", "weather"
 /// Option kinds (`options[].kind`); empty reads as `text`.
 pub const KINDS: &[&str] = &["text", "secret", "toggle", "choice"];
 
+/// What a package can be filed under in Settings' Features (`tag`), in the
+/// order they're listed. Cascade's own features use the same ones.
+pub const TAGS: &[&str] = &[
+    "Windows",
+    "Taskbar & Start",
+    "Notch",
+    "Productivity",
+    "Sound & devices",
+    "Gaming",
+    "Phone & chat",
+    "Developer",
+    "Money",
+];
+
+/// A tag's place in `TAGS`, however it's capitalised.
+pub fn tag(name: &str) -> Option<usize> {
+    TAGS.iter().position(|t| t.eq_ignore_ascii_case(name.trim()))
+}
+
 /// The biggest a widget can be made: cells across, down.
 pub const MAX_CELLS: [u8; 2] = [4, 9];
 
@@ -135,6 +154,9 @@ pub struct Manifest {
     /// A glyph of Windows' icon font, as hex ("E714").
     #[serde(default)]
     pub icon: String,
+    /// What it's filed under in Settings' Features: one of `TAGS` ("Other" without one).
+    #[serde(default)]
+    pub tag: String,
     /// The lowest Cascade build it works with (0: any).
     #[serde(default)]
     pub min_cascade: u32,
@@ -267,11 +289,19 @@ pub fn lint(m: &Manifest) -> Vec<String> {
         out.push(format!("version \"{}\" isn't like 1.2.3, so Update can't compare it with release tags", m.version));
     }
     if m.icon.is_empty() {
-        out.push("No icon: the Packages page shows a box (pick a glyph, such as \"E8BD\")".into());
+        out.push("No icon: Settings' Features shows a box (pick a glyph, such as \"E8BD\")".into());
     }
     glyph_at("icon", &m.icon, &mut out);
+    if tag(&m.tag).is_none() {
+        let list = TAGS.join(", ");
+        out.push(if m.tag.is_empty() {
+            format!("No tag: it's filed under Other in Settings' Features (pick one: {list})")
+        } else {
+            format!("tag \"{}\" isn't one of {list}, so it's filed under Other", m.tag)
+        });
+    }
     if m.description.trim().is_empty() {
-        out.push("No description: the Packages page has nothing to say about it".into());
+        out.push("No description: Settings' Features has nothing to say about it".into());
     }
     if !m.entry.to_ascii_lowercase().ends_with(".exe") {
         out.push(format!("entry \"{}\" isn't an .exe", m.entry));
@@ -373,20 +403,20 @@ mod tests {
     #[test]
     fn parses_and_lints() {
         let m = Manifest::parse(
-            r#"{"id":"hello","name":"Hello","version":"1.0.0","entry":"hello.exe","icon":"E8BD",
+            r#"{"id":"hello","name":"Hello","version":"1.0.0","entry":"hello.exe","icon":"E8BD","tag":"gaming",
             "description":"Hi","host":{},"source":{"github":"me/hello","asset":"hello.zip"}}"#,
         )
         .unwrap();
         assert!(lint(&m).is_empty(), "{:?}", lint(&m));
         let m = Manifest::parse(
-            r#"{"id":"x","name":"X","version":"one","entry":"x.bat","icon":"zz","role":"nope",
+            r#"{"id":"x","name":"X","version":"one","entry":"x.bat","icon":"zz","tag":"Toys","role":"nope",
             "host":{"events":["mouse"]},
             "widgets":[{"id":"a","name":"A","min":[5,1],"max":[2,1]}],
             "options":[{"key":"c","label":"C","kind":"choice","choices":[["a","A"]],"default":"b"}]}"#,
         )
         .unwrap();
         let w = lint(&m).join("\n");
-        for bit in ["version", "glyph", ".exe", "role", "mouse", "outside", "bigger", "default \"b\"", "No source"] {
+        for bit in ["version", "glyph", "Toys", ".exe", "role", "mouse", "outside", "bigger", "default \"b\"", "No source"] {
             assert!(w.contains(bit), "missing {bit} in {w}");
         }
     }

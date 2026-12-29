@@ -888,7 +888,7 @@ function fillPrinter(r, P) {
     r.pct.textContent = "Offline";
     r.pct.style.fontSize = "min(13cqh, 10cqw)";
     r.sub.textContent = !why ? "Waiting for the PC…" : why === "Not set up"
-      ? "Add its IP, serial number and access code in the Desk dashboard package's options (Settings > Cascade > Packages)" : why;
+      ? "Add its IP, serial number and access code in the Desk dashboard package's options (Settings > Cascade > Features)" : why;
     r.sub.classList.remove("ellip");
     r.bar.parentNode.style.visibility = "hidden";
     if (r.temps) r.temps.textContent = "";

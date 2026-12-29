@@ -5,6 +5,7 @@
   "publisher": "__PUBLISHER__",
   "description": "Runs in the background while Cascade does.",
   "icon": "E9F5",
+  "tag": "Windows",
   "entry": "__ID__.exe",
   "host": { "args": [], "events": ["foreground"] },
   "options": [
