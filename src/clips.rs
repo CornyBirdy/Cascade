@@ -261,6 +261,43 @@ pub fn newest_first(clips: &[Clip], shots: &[Shot]) -> Vec<Item> {
     out
 }
 
+/// The day `t` was here (days since 1970-01-01).
+pub fn local_day(t: SystemTime) -> i64 {
+    let utc = t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    crate::calendar::to_local(utc).div_euclid(86_400)
+}
+
+/// The gallery's heading for something made on `day`, `today` being today
+/// (both days since 1970-01-01): closer together the nearer it is. Weeks
+/// start on Monday.
+pub fn time_frame(day: i64, today: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    // (1970-01-01 was a Thursday.)
+    let monday = today - (today + 3).rem_euclid(7);
+    let ((y, m, _), (ty, tm, _)) = (crate::ics::civil_from_days(day), crate::ics::civil_from_days(today));
+    match day {
+        d if d >= today => "Today".into(),
+        d if d == today - 1 => "Yesterday".into(),
+        d if d >= monday => "Earlier this week".into(),
+        d if d >= monday - 7 => "Last week".into(),
+        _ if (y, m) == (ty, tm) => "Earlier this month".into(),
+        _ => format!("{} {y}", MONTHS[(m as usize + 11) % 12]),
+    }
+}
+
 /// A picture file's pixels (BGRA) and size, as it is (COM must be started).
 pub fn load_picture(path: &Path) -> Option<(Vec<u32>, u32, u32)> {
     use windows::Win32::Graphics::Imaging::*;
@@ -1129,6 +1166,26 @@ pub(crate) mod tests {
     /// The second each of a file's tracks is first heard in, in the file's order.
     fn first_heard(file: &Path) -> Vec<Option<usize>> {
         sounding(file).unwrap().iter().map(|s| s.iter().position(|x| *x)).collect()
+    }
+
+    #[test]
+    fn time_frames_widen_with_age() {
+        let day = |y, m, d| crate::ics::days_from_civil(y, m, d);
+        // A Tuesday.
+        let today = day(2026, 12, 29);
+        let frame = |d| time_frame(d, today);
+        assert_eq!(frame(today + 1), "Today");
+        assert_eq!(frame(today), "Today");
+        assert_eq!(frame(day(2026, 12, 28)), "Yesterday");
+        assert_eq!(frame(day(2026, 12, 27)), "Last week");
+        assert_eq!(frame(day(2026, 12, 21)), "Last week");
+        assert_eq!(frame(day(2026, 12, 20)), "Earlier this month");
+        assert_eq!(frame(day(2026, 11, 30)), "November 2026");
+        assert_eq!(frame(day(2025, 1, 1)), "January 2025");
+        // A Friday: Monday to Wednesday are this week's.
+        assert_eq!(time_frame(day(2027, 1, 4), day(2027, 1, 8)), "Earlier this week");
+        // The week goes on over the new year.
+        assert_eq!(time_frame(day(2026, 12, 28), day(2027, 1, 1)), "Earlier this week");
     }
 
     #[test]

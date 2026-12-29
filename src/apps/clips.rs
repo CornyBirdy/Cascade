@@ -1,6 +1,7 @@
 //! Clips (`cascade.exe --clips [clip]`): the game clips and recordings that
 //! game capture saved (see `capture`) and its screenshots (`shots`), as a
-//! gallery of thumbnails: both or either, all of them or a game's. A clip (or a timeline session) opens in a viewer: play it, move along
+//! gallery of thumbnails: both or either, all of them or a game's, grouped by
+//! game or time (`pick`). A clip (or a timeline session) opens in a viewer: play it, move along
 //! its timeline (with the bookmarks set while playing on it), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
@@ -28,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 mod mix;
 mod mixer;
+mod pick;
 mod share;
 mod shots;
 
@@ -75,7 +77,7 @@ const THUMB_PX: u32 = 384;
 const VIDEO_PAINT: u32 = WM_APP + 5;
 const VIDEO_CLICK: u32 = WM_APP + 6;
 /// A thumbnail (and length) arrived.
-const LOADED: u32 = WM_APP + 10;
+pub(super) const LOADED: u32 = WM_APP + 10;
 /// A cut finished (lparam: a boxed `Done`).
 const CUT_DONE: u32 = WM_APP + 11;
 /// The clips folder has been read (lparam: a `Read`).
@@ -121,7 +123,6 @@ const SPEED: u32 = 33;
 const FAV_CHIP: u32 = 98;
 /// What the gallery shows: both, clips or screenshots (`View::ALL`, by place).
 const VIEW: u32 = 90;
-const CHIP: u32 = 100;
 const CARD: u32 = 10_000;
 /// The Timeline tab's row: jump to a game (by its place in `tl_games`), or to the latest moment.
 const JUMP: u32 = 5000;
@@ -205,6 +206,9 @@ struct Anim {
     /// The Sound mixer's list: how far it's scrolled, and where each app's
     /// row is in it (they glide when the apps playing change), in pixels.
     mixer_scroll: Spring,
+    /// The gallery's drop-down coming in (1) or going (0), and its list's scroll.
+    menu: Spring,
+    menu_scroll: Spring,
     mixer_rows: HashMap<String, Spring>,
     /// The bar under the picked tab (its middle, in pixels), and whether
     /// it's yet to be drawn (it starts where it goes).
@@ -246,6 +250,8 @@ impl Anim {
             share: Spring::reveal(0.0),
             mixer: Spring::reveal(0.0),
             mixer_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
+            menu: Spring::reveal(0.0),
+            menu_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
             mixer_rows: HashMap::new(),
             tab_x: Spring::new(0.0, 520.0, 42.0).pixels(),
             tab_new: true,
@@ -309,7 +315,7 @@ impl Anim {
 
     fn busy(&self) -> bool {
         let springs =
-            [&self.scene, &self.edit, &self.share, &self.mixer, &self.mixer_scroll, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+            [&self.scene, &self.edit, &self.share, &self.mixer, &self.mixer_scroll, &self.menu, &self.menu_scroll, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
         springs.iter().any(|s| !s.settled())
             || self.glow.values().chain(self.mixer_rows.values()).any(|s| !s.settled())
             || self.timed()
@@ -329,6 +335,8 @@ impl Anim {
             &mut self.share,
             &mut self.mixer,
             &mut self.mixer_scroll,
+            &mut self.menu,
+            &mut self.menu_scroll,
             &mut self.tab_x,
             &mut self.scroll,
             &mut self.head,
@@ -467,6 +475,13 @@ struct Clips {
     filter: Option<String>,
     /// Only the clips starred (the Favourites chip).
     favs_only: bool,
+    /// What the cards are grouped by, the groups folded away (by heading),
+    /// and the drop-down that's open (see `pick`).
+    group: pick::GroupBy,
+    folded: HashSet<String>,
+    menu: Option<pick::Menu>,
+    /// Where the grouping's button is (its drop-down opens under it).
+    group_x: f32,
     /// Clips, screenshots or both.
     view: View,
     /// The cards as last drawn, by their files: what a click on one means,
@@ -777,6 +792,7 @@ impl Clips {
         }
         // The settings stop the gallery's clock: nothing's left for later.
         self.let_leave();
+        self.close_menu();
         match &mut self.settings {
             Some(s) => s.go_to(key),
             None => self.settings = Some(super::clipset::View::new(self.hwnd, key)),
@@ -1795,6 +1811,14 @@ impl Clips {
         }
     }
 
+    /// When it was made.
+    fn made(&self, i: Item) -> std::time::SystemTime {
+        match i {
+            Item::Clip(i) => self.clips[i].modified,
+            Item::Shot(i) => self.shots[i].modified,
+        }
+    }
+
     fn game_of(&self, i: Item) -> &String {
         match i {
             Item::Clip(i) => &self.clips[i].game,
@@ -2061,43 +2085,8 @@ impl Clips {
         let st = super::style();
         let cards = self.cards();
         self.draw_header(p, f, w, kit);
-        let y = TOP;
         if !self.timeline_tab {
-            // Both, clips or screenshots, at the right.
-            let icons = w >= 1000.0;
-            let wide = |v: &(View, &str, &str, Option<u32>)| {
-                p.measure(v.2, &f.body) + 28.0 + if icons && v.3.is_some() { 22.0 } else { 0.0 }
-            };
-            let mut vx = w - 24.0 - View::ALL.iter().map(wide).sum::<f32>() - 2.0 * 4.0;
-            let end = vx - 16.0;
-            for (k, v) in View::ALL.iter().enumerate() {
-                let (vw, on) = (wide(v), self.view == v.0);
-                self.choice(p, f, kit, vx, y, vw, 30.0, v.2, v.3.filter(|_| icons), on, VIEW + k as u32, None);
-                vx += vw + 4.0;
-            }
-            // The games, to show one at a time.
-            let games = self.chip_games();
-            let mut x = 24.0;
-            let all =
-                std::iter::once(("All".to_string(), None)).chain(games.iter().map(|g| (g.clone(), Some(g.clone()))));
-            let favs = self.view != View::Shots && self.clips.iter().any(|c| c.side.favorite);
-            for (j, (label, game)) in all.enumerate() {
-                let cw = p.measure(&label, &f.body) + 28.0;
-                if x + cw > end {
-                    break;
-                }
-                let on = self.filter == game && !self.favs_only;
-                self.choice(p, f, kit, x, y, cw, 30.0, &label, None, on, CHIP + j as u32, None);
-                x += cw + 8.0;
-                // Favourites, after All.
-                if j == 0 && favs {
-                    let fw = p.measure("Favourites", &f.body) + 28.0 + 22.0;
-                    if x + fw <= end {
-                        self.choice(p, f, kit, x, y, fw, 30.0, "Favourites", Some(0xE735), self.favs_only, FAV_CHIP, None);
-                        x += fw + 8.0;
-                    }
-                }
-            }
+            self.draw_row(p, f, w, kit);
         }
 
         let y0 = TOP + CHIPS;
@@ -2128,6 +2117,8 @@ impl Clips {
                         "Turn on Keep a timeline on disk in Clips' settings (the gear), and the last hour you play is kept here.".to_string(),
                     )
                 }
+            } else if self.favs_only {
+                (0xE734, "No favourites of this game".to_string(), "Star a clip (or press F watching it) to keep it here.".to_string())
             } else {
                 let shots = format!(
                     "In a game, {} saves a screenshot. Watching a clip, Share saves the frame showing.",
@@ -2163,8 +2154,22 @@ impl Clips {
         let cw = (inner - GAP * (cols - 1) as f32) / cols as f32;
         let th = cw * 9.0 / 16.0;
         let ch = th + 60.0;
-        let rows = cards.len().div_ceil(cols);
-        let total = rows as f32 * (ch + GAP);
+        // Under their headings, if they're grouped: where each card goes.
+        let groups = self.groups(cards);
+        let mut spots: Vec<(Item, usize, f32)> = Vec::new();
+        let mut heads: Vec<(usize, f32)> = Vec::new();
+        let mut total = 0.0;
+        for (k, g) in groups.iter().enumerate() {
+            if !g.title.is_empty() {
+                heads.push((k, total));
+                total += pick::HEAD;
+                if self.folded.contains(&g.title) {
+                    continue;
+                }
+            }
+            spots.extend(g.items.iter().enumerate().map(|(n, &i)| (i, n % cols, total + (n / cols) as f32 * (ch + GAP))));
+            total += g.items.len().div_ceil(cols) as f32 * (ch + GAP);
+        }
         self.max_scroll = (total - (sy + sh - y0 - 8.0)).max(0.0);
         if self.anim.scroll.target > self.max_scroll {
             aim(&mut self.anim.scroll, self.max_scroll, self.anim.motion);
@@ -2181,10 +2186,15 @@ impl Clips {
         // Cards seen for the first time come in one after another.
         let mut fresh = 0u32;
         let quick = std::mem::take(&mut self.anim.quick);
-        for (n, &item) in cards.iter().enumerate() {
-            let (col, row) = (n % cols, n / cols);
+        for &(k, at) in &heads {
+            let hy = y0 + 4.0 + at - self.scroll;
+            if hy + pick::HEAD >= y0 && hy <= h {
+                self.draw_heading(p, f, kit, k, &groups[k], hy, w, (y0, sy + sh));
+            }
+        }
+        for (n, &(item, col, at)) in spots.iter().enumerate() {
             let cx = 24.0 + col as f32 * (cw + GAP);
-            let cy = y0 + 4.0 + row as f32 * (ch + GAP) - self.scroll;
+            let cy = y0 + 4.0 + at - self.scroll;
             if cy + ch < y0 || cy > h {
                 continue;
             }
@@ -2335,7 +2345,7 @@ impl Clips {
         }
         drop(loaded);
         p.unclip();
-        self.drawn = cards.iter().map(|&i| self.path_of(i).clone()).collect();
+        self.drawn = spots.iter().map(|s| self.path_of(s.0).clone()).collect();
     }
 
     fn draw_editor(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
@@ -2748,6 +2758,9 @@ impl App for Clips {
                 self.draw_shot(p, f, w, h, kit);
             } else {
                 self.draw_gallery(p, f, w, h, kit);
+                if !self.timeline_tab {
+                    self.draw_menu(p, f, w, h, kit);
+                }
             }
             // What just happened rises from the bottom, and sinks away again.
             let live = self.status.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 6).map(|(s, _)| s.clone());
@@ -2789,6 +2802,10 @@ impl App for Clips {
         }
         if share::IDS.contains(&id) {
             self.share_press(id);
+            ctx.redraw();
+            return;
+        }
+        if self.menu_press(id) {
             ctx.redraw();
             return;
         }
@@ -2858,18 +2875,7 @@ impl App for Clips {
             id if (VIEW..VIEW + View::ALL.len() as u32).contains(&id) => {
                 self.show(View::ALL[(id - VIEW) as usize].0);
             }
-            FAV_CHIP => {
-                self.filter = None;
-                self.favs_only = true;
-                self.reset_view();
-            }
             FAVORITE => self.toggle_favorite(),
-            id if id >= CHIP => {
-                let j = (id - CHIP) as usize;
-                self.filter = if j == 0 { None } else { self.chip_games().get(j - 1).cloned() };
-                self.favs_only = false;
-                self.reset_view();
-            }
             _ => {}
         }
         ctx.redraw();
@@ -3025,6 +3031,9 @@ impl App for Clips {
         if self.shot.is_some() {
             return true;
         }
+        if self.menu_wheel(delta) {
+            return true;
+        }
         // The page glides to where the wheel sent it.
         let to = (self.anim.scroll.target - delta as f32 * 0.6).clamp(0.0, self.max_scroll);
         aim(&mut self.anim.scroll, to, self.anim.motion);
@@ -3103,6 +3112,7 @@ impl App for Clips {
         if self.held.is_some() && !self.opening() {
             self.let_go_held();
         }
+        self.menu_gone();
         // The gallery's there: the players left behind go.
         if !self.leaving.is_empty() && (!moving || self.left.elapsed() >= LEFT) {
             self.let_leave();
@@ -3177,6 +3187,10 @@ impl App for Clips {
             return true;
         }
         if self.open.is_none() {
+            if self.menu_key(vk) {
+                ctx.redraw();
+                return true;
+            }
             if key == VK_F5 {
                 self.refresh();
                 ctx.redraw();
@@ -3240,6 +3254,9 @@ impl App for Clips {
             return false;
         }
         if self.share_char(c) {
+            return true;
+        }
+        if self.open.is_none() && self.shot.is_none() && self.menu_char(c) {
             return true;
         }
         let Some(name) = &mut self.renaming else { return false };
@@ -3406,6 +3423,10 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             clips: Vec::new(),
             filter: None,
             favs_only: false,
+            group: pick::GroupBy::of(&s.group),
+            folded: HashSet::new(),
+            menu: None,
+            group_x: 24.0,
             view: View::of(&s.show),
             drawn: Vec::new(),
             reads: 0,

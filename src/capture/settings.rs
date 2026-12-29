@@ -34,6 +34,8 @@ pub struct Settings {
     /// `clips_show`: what Clips' gallery shows: both, clips or screenshots.
     /// Remembered there, not set in Clips' settings.
     pub show: String,
+    /// `clips_group`: what they're grouped by there: none, game or time.
+    pub group: String,
     /// `clips_export_copy`: an export goes on the clipboard once it's made.
     pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
@@ -111,6 +113,7 @@ impl Default for Settings {
             shot_copy: true,
             export_mb: 10,
             show: "both".into(),
+            group: "none".into(),
             export_copy: true,
             target: "games".into(),
             seconds: 60,
@@ -169,6 +172,7 @@ impl Settings {
             "clips_export_mb" => {
                 self.export_mb = n.map(|n| if n < 1.0 { 0 } else { (n as u32).clamp(MIN_EXPORT_MB, MAX_EXPORT_MB) }).unwrap_or(self.export_mb)
             }
+            "clips_group" => self.group = one_of(&["none", "game", "time"]).unwrap_or(self.group.clone()),
             "clips_show" => self.show = one_of(&["both", "clips", "screenshots"]).unwrap_or(self.show.clone()),
             "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
@@ -224,6 +228,7 @@ impl Settings {
             "clips_shot_key" => self.shot_key.clone(),
             "clips_shot_copy" => self.shot_copy.to_string(),
             "clips_export_mb" => self.export_mb.to_string(),
+            "clips_group" => self.group.clone(),
             "clips_show" => self.show.clone(),
             "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),

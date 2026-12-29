@@ -304,6 +304,7 @@ impl Watch {
             shot_copy: s.shot_copy,
             export_mb: s.export_mb,
             show: s.show.clone(),
+            group: s.group.clone(),
             export_copy: s.export_copy,
             ..old.clone()
         } == *s;

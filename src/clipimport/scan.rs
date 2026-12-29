@@ -10,6 +10,10 @@
 //! recording's. The background recording itself is `gamerecordings\video\bg_...`.
 //!
 //! Medal keeps ordinary MP4s, by default under `C:\Medal\Clips\<Game>\`.
+//!
+//! Screenshots are ordinary pictures: Steam's under
+//! `userdata\<account>\760\remote\<app>\screenshots`, Game Bar's in
+//! `Videos\Captures`, and any folder's.
 
 use std::path::{Path, PathBuf};
 
@@ -18,15 +22,20 @@ use std::path::{Path, PathBuf};
 pub enum Source {
     Steam,
     Medal,
+    /// Windows' Game Bar (its screenshots).
+    GameBar,
     /// A folder the user added.
     Folder,
 }
 
 impl Source {
+    pub const ALL: [Source; 4] = [Source::Steam, Source::Medal, Source::GameBar, Source::Folder];
+
     pub fn name(self) -> &'static str {
         match self {
             Source::Steam => "Steam",
             Source::Medal => "Medal",
+            Source::GameBar => "Game Bar",
             Source::Folder => "Folders",
         }
     }
@@ -35,7 +44,7 @@ impl Source {
 /// How a found clip becomes one of Cascade's.
 #[derive(Clone, Debug, PartialEq)]
 pub enum How {
-    /// An ordinary video: copied as it is.
+    /// An ordinary video or picture: copied as it is.
     Copy(PathBuf),
     /// Steam's DASH folders, joined (see `fmp4::join`): each folder and the
     /// part of it to keep (seconds of its own clock), and markers on the
@@ -49,6 +58,8 @@ pub struct Found {
     pub source: Source,
     /// A whole background recording rather than a clip.
     pub recording: bool,
+    /// A screenshot rather than a video.
+    pub shot: bool,
     /// The game, as far as the files say (`appid` fills it in later for Steam).
     pub game: String,
     pub appid: Option<u32>,
@@ -56,6 +67,8 @@ pub struct Found {
     pub title: Option<String>,
     /// When it was made (Unix seconds).
     pub when: i64,
+    /// `when` is the wall clock's (read off its name), not yet UTC.
+    pub local: bool,
     pub secs: Option<f64>,
     pub bytes: u64,
     pub how: How,
@@ -283,6 +296,8 @@ pub fn steam(rec: &Path) -> Vec<Found> {
         out.push(Found {
             source: Source::Steam,
             recording: false,
+            shot: false,
+            local: false,
             title: title.filter(|t| game_of_title(t).is_none()),
             game,
             appid,
@@ -326,6 +341,8 @@ pub fn steam(rec: &Path) -> Vec<Found> {
         out.push(Found {
             source: Source::Steam,
             recording: true,
+            shot: false,
+            local: false,
             game: String::new(),
             appid: parsed.map(|p| p.0),
             title: None,
@@ -385,6 +402,11 @@ pub fn vdf_values(text: &str, key: &str) -> Vec<String> {
 /// Medal's folders that aren't clips (its own docs name them).
 const NOT_CLIPS: [&str; 6] = ["editor", "edits", "projects", "screenshots", "thumbnails", "cache"];
 
+fn is_picture(p: &Path) -> bool {
+    // (The ones the gallery shows, see `clips::Shot`.)
+    p.extension().is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
 fn is_video(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mov"))
 }
@@ -426,6 +448,8 @@ pub fn videos(root: &Path, source: Source) -> Vec<Found> {
         out.push(Found {
             source,
             recording: false,
+            shot: false,
+            local: false,
             game,
             appid: None,
             title: Some(stem),
@@ -492,9 +516,184 @@ pub fn medal_folders(json: &str) -> Vec<PathBuf> {
     out
 }
 
+// ------------------------------------------------------- screenshots --
+
+/// A Steam screenshot's name, "20221005164632_1", or its copy's outside
+/// Steam, "1139280_20221005164632_1": the app, if it's there, and when (the
+/// wall clock's).
+pub fn steam_shot(stem: &str) -> Option<(Option<u32>, i64)> {
+    let mut p = stem.rsplitn(3, '_');
+    let n = p.next()?;
+    let at = p.next()?;
+    let app = match p.next() {
+        Some(a) => Some(a.parse().ok()?),
+        None => None,
+    };
+    if n.is_empty() || n.len() > 4 || !n.bytes().all(|b| b.is_ascii_digit()) || at.len() != 14 || !at.is_ascii() {
+        return None;
+    }
+    Some((app, utc_stamp(&at[..8], &at[8..])?))
+}
+
+/// What a capture's name says besides when it was taken ("cs2 Screenshot
+/// 2024.01.02 - 12.34.56.78" and "cs2 2_01_2024 12_34_56 PM" are cs2's):
+/// the game, if there's one, and whether there was a date at all.
+pub fn capture_name(stem: &str) -> (Option<String>, bool) {
+    let mut words: Vec<&str> = stem.split_whitespace().collect();
+    let mut dated = false;
+    while let Some(w) = words.last() {
+        let digits = w.bytes().filter(|b| b.is_ascii_digit()).count();
+        let only = w.chars().all(|c| c.is_ascii_digit() || "_-.:()".contains(c));
+        // (A game's own number, "Cooking Simulator 2", isn't a date, nor is
+        // the "(2)" of a second copy.)
+        let date = only && (digits >= 6 || (digits >= 3 && digits < w.len()));
+        let between = only && (digits == 0 || w.starts_with('('));
+        if !(date || between || w.eq_ignore_ascii_case("am") || w.eq_ignore_ascii_case("pm")) {
+            break;
+        }
+        dated |= date;
+        words.pop();
+    }
+    if words.last().is_some_and(|w| w.eq_ignore_ascii_case("screenshot")) {
+        words.pop();
+    }
+    (Some(words.join(" ")).filter(|s| dated && !s.is_empty()), dated)
+}
+
+/// The picture `p` as something to import (of `game`, if its folder says).
+fn picture(p: PathBuf, source: Source, game: Option<String>) -> Option<Found> {
+    let m = std::fs::metadata(&p).ok()?;
+    let stem = p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let changed =
+        m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+    let steam = steam_shot(&stem);
+    let (named, dated) = capture_name(&stem);
+    Some(Found {
+        source,
+        recording: false,
+        shot: true,
+        game: game.or(named).unwrap_or_default(),
+        appid: steam.and_then(|s| s.0),
+        // A name that's only a date is no name of its own.
+        title: (steam.is_none() && !dated).then_some(stem),
+        when: steam.map_or(changed, |s| s.1),
+        local: steam.is_some(),
+        secs: None,
+        bytes: m.len(),
+        key: format!("file:{}", p.to_string_lossy().to_lowercase()),
+        how: How::Copy(p),
+        thumb: None,
+    })
+}
+
+/// Every picture in `root` and its folders (one level down, each a game's).
+pub fn pictures(root: &Path, source: Source) -> Vec<Found> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let p = e.path();
+        let n = name_of(&p);
+        if n.starts_with('.') || n.eq_ignore_ascii_case("thumbnails") {
+            continue;
+        }
+        if p.is_dir() {
+            // (A folder called Screenshots says nothing about the game.)
+            let game = Some(n).filter(|n| !n.eq_ignore_ascii_case("screenshots"));
+            for f in std::fs::read_dir(&p).into_iter().flatten().flatten().map(|f| f.path()).filter(|f| is_picture(f)) {
+                out.extend(picture(f, source, game.clone()));
+            }
+        } else if is_picture(&p) {
+            out.extend(picture(p, source, None));
+        }
+    }
+    out
+}
+
+/// The names Steam keeps for games that aren't its own, by the folder their
+/// screenshots are in (`760\screenshots.vdf`, "shortcutnames").
+pub fn shortcut_names(vdf: &str) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let mut lines = vdf.lines().map(str::trim).skip_while(|l| !l.eq_ignore_ascii_case("\"shortcutnames\""));
+    lines.next();
+    for l in lines {
+        if l.starts_with('}') {
+            break;
+        }
+        let id = l.split('"').nth(1).unwrap_or("");
+        if let (false, Some(name)) = (id.is_empty(), vdf_value(l, id)) {
+            out.insert(id.to_string(), name);
+        }
+    }
+    out
+}
+
+/// Every screenshot of a Steam account (its folder in `userdata`).
+pub fn steam_shots(user: &Path) -> Vec<Found> {
+    let shots = user.join("760");
+    let names = shortcut_names(&std::fs::read_to_string(shots.join("screenshots.vdf")).unwrap_or_default());
+    let mut out = Vec::new();
+    for dir in subdirs(&shots.join("remote")) {
+        let id = name_of(&dir);
+        let Ok(n) = id.parse::<u64>() else { continue };
+        // A game that isn't Steam's own has a longer number, its app's in the top half.
+        let app = u32::try_from(n).unwrap_or((n >> 32) as u32);
+        for e in std::fs::read_dir(dir.join("screenshots")).into_iter().flatten().flatten() {
+            let p = e.path();
+            if let Some(mut f) = Some(p).filter(|p| is_picture(p)).and_then(|p| picture(p, Source::Steam, None)) {
+                f.game = names.get(&id).cloned().unwrap_or_default();
+                f.appid = Some(app);
+                out.push(f);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_screenshot_names() {
+        let at = utc_stamp("20221005", "164632").unwrap();
+        assert_eq!(steam_shot("20221005164632_1"), Some((None, at)));
+        assert_eq!(steam_shot("1139280_20221005164632_12"), Some((Some(1139280), at)));
+        assert_eq!(steam_shot("20221005164632"), None);
+        assert_eq!(steam_shot("my_20221005164632_1"), None);
+        assert_eq!(steam_shot("holiday_1"), None);
+
+        let of = |s: &str| capture_name(s);
+        let game = |s: &str| (Some(s.to_string()), true);
+        assert_eq!(of("cs2 Screenshot 2024.01.02 - 12.34.56.78"), game("cs2"));
+        assert_eq!(of("Cooking Simulator 2 29_12_2026 1_50_07 PM"), game("Cooking Simulator 2"));
+        assert_eq!(of("Lethal Company 2026-12-29 13-50-07"), game("Lethal Company"));
+        assert_eq!(of("Lethal Company 2026-12-29 13-50-07 (2)"), game("Lethal Company"));
+        assert_eq!(of("Screenshot 2026-12-29 135007"), (None, true));
+        assert_eq!(of("my base"), (None, false));
+        assert_eq!(of("my base (2)"), (None, false));
+        assert_eq!(of("Battlefield 1942 Screenshot 2024.01.02 - 12.34.56.78"), game("Battlefield 1942"));
+        assert_eq!(of("Cooking Simulator 2"), (None, false));
+    }
+
+    #[test]
+    fn finds_steams_screenshots() {
+        let user = std::env::temp_dir().join(format!("cascade-steam-shots-{}", std::process::id()));
+        let shots = |id: &str| user.join("760").join("remote").join(id).join("screenshots");
+        // 2789567361 is the number a game added by hand gets; its folder's is that in the top half.
+        let own = (2789567361u64 << 32 | 0x0200_0000).to_string();
+        for id in ["730", own.as_str()] {
+            std::fs::create_dir_all(shots(id).join("thumbnails")).unwrap();
+            for d in [shots(id), shots(id).join("thumbnails")] {
+                std::fs::write(d.join("20221005164632_1.jpg"), b"x").unwrap();
+            }
+        }
+        let vdf = format!("\"screenshots\"\n{{\n\t\"shortcutnames\"\n\t{{\n\t\t\"{own}\"\t\t\"The Long Drive\"\n\t}}\n}}\n");
+        std::fs::write(user.join("760").join("screenshots.vdf"), vdf).unwrap();
+        let mut found = steam_shots(&user);
+        let _ = std::fs::remove_dir_all(&user);
+        found.sort_by_key(|f| f.appid);
+        let said: Vec<_> = found.iter().map(|f| (f.appid, f.game.as_str(), f.shot, f.local)).collect();
+        assert_eq!(said, [(Some(730), "", true, true), (Some(2789567361), "The Long Drive", true, true)]);
+    }
 
     #[test]
     fn reads_steam_names() {
