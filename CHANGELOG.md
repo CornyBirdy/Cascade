@@ -6,17 +6,6 @@ Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-29
 
-**Changed**
-- **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
-  - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
-  - **Zipping and extracting** from the right-click menu, with an × to cancel. Cascade only falls back to Windows' progress box when the notch is turned off.
-  - **Quick Share**: once you accept, the card gets out of the way and the open notch shows how far it is. The card comes back when the files have arrived (or didn't). Sending has a row as well as its window, so you can minimise it.
-  - **Steam downloads** (Steam package 1.1.0): how far each one is and how fast. Click it for Steam's own downloads page. It's read from Steam's files on this PC, so nothing goes online; **Downloads in the notch** in the package's settings turns it off.
-  - **3D prints** (Desk dashboard package 1.4.0): what your Bambu Lab printer is printing, how far it is and the time left. It needs the printer set up in the package's settings, and then keeps one quiet connection to it on your own network, even with the dashboard closed. **Prints in the notch** turns it off.
-- **Packages can put their own jobs there** (untested on Windows): a package can show a long job in the open notch with how far it is, and a stop button if it has one. See "Jobs in the notch" in `docs/packages.md`; cascade-kit has `kit::job`, and `cascade-pkg dev` shows and checks them.
-
-## 2026-12-28
-
 **Added**
 - **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
   - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
@@ -25,35 +14,10 @@ Settings > Cascade > What's new shows the latest.
 - **Button deck** (untested on Windows): a tile of up to six buttons: save a clip, take a screenshot, start or stop a recording, add a bookmark, mute the microphone (the button goes red while it's muted, and the notch says so), play/pause, next, previous, or start one of your Steam or Epic games. Pick them in the tile's settings on the phone or in **Settings > Personalisation > Widgets**.
 - **More than one dashboard layout** (untested on Windows): the Dashboard sheet on the phone has **Layouts**, where you can add one (it starts as a copy), rename it or delete it. The one picked shows, and is the one you're editing, on the phone and in Settings. Cascade's routines can switch between them for you, such as a gaming layout while a game runs.
 - Packages can save a clip, take a screenshot, record, bookmark and mute the microphone through Cascade, with the new `controls` sharing event (shown on their card in **Settings > Cascade > Packages**).
-- Desk dashboard is version 1.3.0: update it in **Settings > Cascade > Packages** to get these.
-
-**Changed**
-- The Desk dashboard phone's screen now stays on while it's on any charger, not only on the PC's USB.
-
-## 2026-12-27
-
-**Added**
 - **Resize widgets on the Widgets page** (untested on Windows): in **Settings > Personalisation > Widgets**, drag the corner of a widgets panel card or a Desk dashboard tile to make it bigger or smaller. The picture shows its size and how the others move as you drag.
 - **The whole dashboard is set up there too**: **Sizes and look…**, which opened a page in your browser, is gone. By the phone you now pick lying down or standing up, dark, black or light, and a 12 or 24-hour clock. Clicking one of its tiles shows that tile's settings under the picture (graphs, which graphics card, rows shown and so on). Holding a tile on the phone still edits it there.
-
-**Changed**
-- **PC stats has its graphs everywhere** (untested on Windows): on the phone it only had bars, whatever its size. It now has a graph each for CPU, GPU, memory and network at every size (its **Graphs** setting brings the bars back). The small CPU, GPU, Memory and Network tiles have theirs too, and the Network graph also shows uploads. In the widgets panel, a PC stats card one row tall now has graphs under its figures. The picture on the Widgets page shows them where they'll be.
-- The Storage tile on the phone shows how full each drive is as a bar.
-- Desk dashboard is version 1.2.0 (1.1.0 brought the graphs): update it in **Settings > Cascade > Packages** to get the graphs on the phone.
-
-**Fixed**
-- Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
-- Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
-
-## 2026-12-28
-
-**Added**
 - **Phone alerts** (untested on Windows and with a real phone): a new package that shows your Android phone's notifications in the notch as they arrive, with the app's icon. Messages have a **Reply** box you type in right there, the notification's own buttons work (Mark as read, Mute...), and **Dismiss** takes it off the phone too. They're also in the widgets panel's Notifications list, and the package has a widget with the phone's battery and what's on it. It works with the free **KDE Connect** app over your own Wi-Fi: no account, no cloud and no Phone Link. To set it up, install **KDE Connect** from the Play Store and let it read notifications, then turn on **Phone alerts** in **Settings > Cascade > Packages > Get more packages** and press **Pair** when your phone shows up in the notch (both show the same code). Its settings can hide the message or the sender, and keep apps you name from popping up. Quiet hours hold them like any other notification.
 - **Packages can send notifications**, with an icon, buttons and a reply box (`notify`, in `docs/packages.md`).
-
-## 2026-12-28
-
-**Added**
 - **Scenes** (untested on Windows): a new page in Settings, like the modes and routines on a phone. A scene has a **When** (what brings it on) and a **Do** (what it changes), and puts everything back when it ends.
   - **When**: a time of day, a game or an app being open or in front, something being full screen, the microphone or camera being in use, music playing, the focus timer, a calendar event, being away from the PC, the PC being locked, a Wi-Fi network, a Bluetooth device, a sound output, a second screen, being plugged in or the battery running low. A scene can need all of them or any one. It can also run once at a set time, when you unlock, or when you sign in.
   - **Do**: Do not disturb, volume, microphone, sound output, the auto ducker, brightness, night light, light or dark, HDR, the theme, taskbar auto-hide, the notch, animations, the wallpaper, power mode, Wi-Fi, Bluetooth, airplane mode and game clipping. It can also open or close an app, open a website, play or pause the music, start or stop the focus timer, show a message in the notch, and lock, sleep or turn off the screen.
@@ -61,10 +25,6 @@ Settings > Cascade > What's new shows the latest.
   - Anything you change yourself while a scene is on stays as you left it. When two scenes change the same thing, the one that came on last wins.
   - **Gaming**, **Bedtime**, **In a call**, **Focus**, **Movie** and **Battery low** are there to start from.
   - Scenes can be turned on and off by hand on the page, from **Scenes** in Cascade's right-click menu, or with `cascade.exe --scene "<name>"` (for a shortcut or a button deck).
-
-## 2026-12-28
-
-**Added**
 - **Unsaved work can be brought back** (untested on Windows) in Notepad, Paint, the snip editor and the photo editor. While something isn't saved, a copy of it is kept on this PC a moment after each change, so a crash, a restart or a power cut no longer loses it.
   - The apps still open blank. If there's unsaved work from before, a slim strip above the status line says so (what it was, and how long ago) with **Recover**. It's part of the app's window, covers nothing, and stays until you dismiss it.
   - With more than one, **See them** lists them with their first line or a small picture, to recover or delete one at a time. After the strip is dismissed the list is still there, behind **Unsaved notes** (or pictures) on the status line.
@@ -72,69 +32,53 @@ Settings > Cascade > What's new shows the latest.
   - Changes to a file go back to that file, unless it has changed since: then they come back as a new one, so nothing newer is saved over.
   - The snip and photo editors offer theirs the next time one of them opens, newest first. Marks drawn before then are part of the picture.
 - **Sound Recorder** puts right a recording that was cut off by a crash or a power cut (the sound was in the file, but nothing would play it), and says so along the foot of its window.
-
-**Fixed**
-- **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.
-- **Paint**: closing with a pasted picture not put down yet, or after an undo since the last save, didn't ask to save.
-
-## 2026-12-29
-
-**Changed**
-- **The auto ducker is lighter**: it opened every app's audio session again about 12 times a second, all day, whether or not anything was playing. It now keeps them open and only reads them, lists them again once a second, and looks less often while the app it listens to has nothing playing. Measured on the PC with ten audio sessions, its own CPU went from about 2.5% of a core to 0.5%, and it wakes about 70% less often. It reacts as fast as before; an app that only just started playing sound can take up to a second to be noticed.
-
-## 2026-12-27
-
-**Changed**
-- **A simpler Settings Home** (untested on Windows): the **Looks** gallery and **You might like** are gone, and the **Make it yours** shortcuts are plain cards with an icon and a name. Your saved looks and **Save my current look** stay; the built-in looks can still be picked from **First-run setup > Run setup**.
-
-## 2026-12-27
-
-**Added**
 - **Edit a screen recording** (untested on Windows): the pop-up after a recording now has **Edit** beside Play. It opens the recording in the editor from Clips: drag the start and end on the timeline, then **Trim this** (the original goes to the Recycle Bin) or **Save as new** (kept beside it). Playback speeds, renaming and **Share** are there too: copy the video or a frame, or export it to fit a size limit such as Discord's 10 MB. It works with the Clips package turned off.
   - A trimmed recording starts exactly where you put the handle. A recording can only be copied from certain frames, so unless the start is on one, the part is encoded again at full quality, and the editor shows how far along it is. Trimming only the end is a straight copy.
-
-## 2026-12-27
-
-**Added**
 - **Choose which game Clips records with two open** (untested on Windows): **Clips > settings > With two games open** can **Follow the one in front** (as before, the default) or **Stay on the first**. When Clips moves to a second game the notch's pop-up has **Switch back**, which keeps recording the first one until it closes; when it stays on the first, the pop-up has **Switch**. The **Record this window** key also switches to the game in front.
-
-## 2026-12-29
-
-**Added**
 - **Import screenshots into Clips** (untested on Windows): Clips' settings > **Import clips and screenshots** now finds Steam's screenshots (games added to Steam by hand too), Game Bar's (Videos\Captures) and pictures in any folder you add, beside the clips it already found. Each row has a small picture, and **Both / Clips / Screenshots** at the right picks what's listed. Screenshots aren't ticked to start with, as there can be hundreds: pick Screenshots, then **Select new**. They're copied to their game's folder with the date they were taken, and show up in the Gallery straight away.
 - **Group Clips' gallery by game or by time** (untested on Windows): the **Group** button puts the cards under headings, a game each, or Today, Yesterday, Earlier this week, Last week, Earlier this month and then each month. Click a heading to fold it away. It's remembered for next time.
 - **Cancel in Clips' editing tools** (untested on Windows): on the Timeline tab after **Clip**, and in a clip after **Edit**, there's now a **Cancel** beside Save as new clip. It leaves without saving anything and puts the start and end back where they were. Sound volumes stay as you set them, since they belong to the clip or the timeline.
 
 **Changed**
+- **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
+  - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
+  - **Zipping and extracting** from the right-click menu, with an × to cancel. Cascade only falls back to Windows' progress box when the notch is turned off.
+  - **Quick Share**: once you accept, the card gets out of the way and the open notch shows how far it is. The card comes back when the files have arrived (or didn't). Sending has a row as well as its window, so you can minimise it.
+  - **Steam downloads** (Steam package 1.1.0): how far each one is and how fast. Click it for Steam's own downloads page. It's read from Steam's files on this PC, so nothing goes online; **Downloads in the notch** in the package's settings turns it off.
+  - **3D prints** (Desk dashboard package 1.4.0): what your Bambu Lab printer is printing, how far it is and the time left. It needs the printer set up in the package's settings, and then keeps one quiet connection to it on your own network, even with the dashboard closed. **Prints in the notch** turns it off.
+- **Packages can put their own jobs there** (untested on Windows): a package can show a long job in the open notch with how far it is, and a stop button if it has one. See "Jobs in the notch" in `docs/packages.md`; cascade-kit has `kit::job`, and `cascade-pkg dev` shows and checks them.
+- The Desk dashboard phone's screen now stays on while it's on any charger, not only on the PC's USB.
+- **PC stats has its graphs everywhere** (untested on Windows): on the phone it only had bars, whatever its size. It now has a graph each for CPU, GPU, memory and network at every size (its **Graphs** setting brings the bars back). The small CPU, GPU, Memory and Network tiles have theirs too, and the Network graph also shows uploads. In the widgets panel, a PC stats card one row tall now has graphs under its figures. The picture on the Widgets page shows them where they'll be.
+- The Storage tile on the phone shows how full each drive is as a bar.
+- Desk dashboard is version 1.4.0 and Steam 1.1.0: update them in **Settings > Cascade > Packages** to get what's new in them here.
+- **The auto ducker is lighter**: it opened every app's audio session again about 12 times a second, all day, whether or not anything was playing. It now keeps them open and only reads them, lists them again once a second, and looks less often while the app it listens to has nothing playing. Measured on the PC with ten audio sessions, its own CPU went from about 2.5% of a core to 0.5%, and it wakes about 70% less often. It reacts as fast as before; an app that only just started playing sound can take up to a second to be noticed.
+- **A simpler Settings Home** (untested on Windows): the **Looks** gallery and **You might like** are gone, and the **Make it yours** shortcuts are plain cards with an icon and a name. Your saved looks and **Save my current look** stay; the built-in looks can still be picked from **First-run setup > Run setup**.
 - **Clips' games are in a drop-down with a search box** (untested on Windows): the row of game buttons was cut off at the window's edge, so with more than seven or eight games the rest couldn't be picked. Open the drop-down (or press **Ctrl+F**) and type any part of a name; each game shows how many clips and screenshots it has. **Favourites** now works together with the game picked.
 - **Clips and screenshots share one tab** (untested on Windows): Clips now has two tabs, **Gallery** and **Timeline**. At the right of the Gallery's top row, pick **Both** (the newest first), **Clips** or **Screenshots**; it's remembered for next time. Screenshots have a small camera on their card, and are named after their game like the clips.
 - **Clips' tabs switch at once** (untested on Windows): each switch read every clip's details from the drive twice before anything changed on the screen, then brought the cards in one after another. The tab now opens with what's already known and the folder is read behind it, the cards are there straight away, and the video on the Timeline tab starts once the tab is showing. Later videos also open quicker, as they share one connection to the graphics card.
 - **Clips' Sound list scrolls** (untested on Windows): at the usual window size only the first five or six apps fitted and the rest were cut off, so an app like Opera could seem to be missing. The mouse wheel now scrolls it, and a bar at its side shows there's more. On the Timeline tab, the apps making sound within 10 seconds of the playhead are at the top under **Playing here**, and the rest of the timeline's apps are below. The order holds still while the pointer is over the list.
 
 **Fixed**
+- Graphs on the phone were drawn small in the middle of their space. They now fill it, and each graphics card has its own.
+- Changing the phone in Settings several times quickly could put the default widgets back in place of yours.
+- **Paint**: undoing after resizing or turning the canvas could garble the picture or crash Paint. Undo now brings the canvas's size back too.
+- **Paint**: closing with a pasted picture not put down yet, or after an undo since the last save, didn't ask to save.
 - Clips' cards faded in again after the gallery had been open for a minute.
 - **Dragging quickly along Clips' timeline flashed the clips page** (untested on Windows): each minute of the timeline is its own file, and the window it opened in showed what was there before until its first picture came. The last picture now stays up until the next one is ready, and a fast drag lets each one finish opening instead of starting over.
 - **Clips put app names on the wrong sound** (untested on Windows): Windows lists a video's sound tracks last first, so with several apps each name belonged to another app's track, and muting or turning one down in a saved, cut or exported clip could change a different app (and the Mix could be taken from the wrong track). Tracks are now matched the way they were recorded, including in clips you already have. A part saved from the timeline across the minute where a new app started could also come out broken; each minute's tracks are now found on their own.
-
-## 2026-12-29
-
-**Fixed**
 - **F12 works as a Clips shortcut** (untested on Windows): setting **Take a screenshot** (or any other Clips shortcut) to F12 always said it was taken by another app, even with Steam's own F12 turned off. It was Windows: it keeps F12 and Shift+F12 for debuggers and refuses them to every app. Cascade now reads those two itself. Like any Clips shortcut, F12 then stops reaching other apps (a browser's developer tools, say) while it's set. It isn't seen over a program running as administrator; another key works there.
 - **Clips shortcuts work while you hold Shift, Ctrl or Alt in a game** (untested on Windows): Windows only matches a shortcut when exactly its own keys are held, so a screenshot on F8 did nothing while you held Shift to sprint or Ctrl to crouch. With a game or a fullscreen app in front, every Clips shortcut now works with those held too. A combination that is another Clips shortcut (F12 and Ctrl+F12, say) still does its own thing, and Alt+F4 still closes the game. In other apps nothing changes, so Ctrl+F8 and the like stay theirs.
-
-## 2026-12-29
-
-**Fixed**
 - **The mouse pointer lagged in game menus while Clips recorded** (untested on Windows): the way Clips took a game's picture makes Windows stop using the graphics card's own pointer and draw it into the picture instead, so it only moved as often as the game drew a frame. A game that's in front and fills its screen is now taken from the screen, which leaves the pointer alone. In a window, or behind another app, it's taken from its window as before. Things that show over a fullscreen game, such as Discord's overlay, can now be in the clip; Cascade's notch and its pop-ups are left out. Recording **Everything** does the same.
 - With two games open, the one on hold no longer keeps its capture running, which could slow the pointer in the other one.
+- **Settings from a notch button** (untested on Windows): right-clicking a button or slider in the notch now offers that button's own settings (**Auto duck settings…**, **Wi-Fi settings…** and so on) and opens its page with the row lit up, instead of opening Settings at Home.
+- **The auto ducker no longer ducks Opera for its own music played back through Discord** (untested on Windows): with Discord picked, Opera still went down whenever its music got loud. Measuring every app's sound on the PC showed why: Discord itself was playing the same music, about 9 dB quieter and a tenth of a second late (watching your own stream in Discord with its sound on does this, for example), so to Windows it really was Discord making sound. The ducker now compares the app it listens to with every other app over the last 2 seconds, and while its sound just follows another app's (Opera's music coming back through Discord), it doesn't count. A friend talking over it doesn't follow the music, so that still ducks. When it lets an echo go, Cascade's log says which app it followed ("ducker: not counting discord's sound, it follows opera's"). The live level under **Counts as sound above** still shows everything Discord plays, echo included.
+- **Right-click menus come up sooner** (untested on Windows): measured on a real PC, the shell's menu took 0.6 to 0.8 s to read on every right-click, and most of that wasn't the add-ons (7-Zip, PowerToys, Defender and the rest take a few milliseconds each once loaded; NVIDIA's add-on for apps is the one slow one, about a third of a second on every .exe). Two things Cascade did made it worse: each menu was read on a brand-new thread, so the add-ons started cold every time, and reading only began once the button came back up. Now each Files window and the desktop keep one menu thread with the add-ons warm (loaded just after the window opens), and the menu starts being read the moment the right button goes down, so it's mostly ready by the time you let go. A Properties box left open no longer holds up the next menu either. `cascade.log` now says how long after the click each menu was ready and when it came up on screen, with the file type, so a slow add-on for one kind of file shows.
+- **Alt+Tab shows its switcher in games** (untested on Windows): in a fullscreen game (CS2), holding Alt and pressing Tab showed nothing and just jumped to the last app. Cascade left games to Windows' own Alt+Tab, but in shell mode there isn't one (Explorer draws it), so Windows flipped windows with no switcher on screen. While Cascade is the shell its own switcher now opens over games too. With Explorer as the shell, games still get Windows' own.
 
 ## 2026-12-26
 
 **Added**
 - **Pictures in the widget bank** (untested on Windows): each widget in **Settings > Personalisation > Widgets** now shows a small picture of what it looks like (music with its cover and buttons, the weather, PC stats graphs, the clock, the calendar and so on). Taskbar widgets show as their pill on a bit of taskbar.
-
-**Fixed**
-- **Settings from a notch button** (untested on Windows): right-clicking a button or slider in the notch now offers that button's own settings (**Auto duck settings…**, **Wi-Fi settings…** and so on) and opens its page with the row lit up, instead of opening Settings at Home.
 
 **Changed**
 - **Clips' Sound mixer** (untested on Windows): the **Sound** button now sits on the viewer's bar all the time (where Share was), watching or editing. It opens a panel beside the video with a volume slider and a mute button for each app's track (Game, Microphone, Discord...), in place of the list of ticks. What you set is what you hear and what's saved, cut and exported, and it's remembered: mute Discord on a clip, leave, come back, and it's still muted. The Timeline tab has its own settings, kept for the timeline (apps only have their own tracks in minutes recorded since the last update).
@@ -148,9 +92,6 @@ Settings > Cascade > What's new shows the latest.
 - **Sound meters in Cascade's own colours** (untested on Windows): the meters in the volume mixer and on the Auto ducker's slider are no longer Discord's amber and green. The mixer is white like the volume and brightness sliders above it, the ducker slider uses your accent colour, and the blue ring on the handle is gone. The live level still runs along the track as a darker shade.
 
 **Fixed**
-- **The auto ducker no longer ducks Opera for its own music played back through Discord** (untested on Windows): with Discord picked, Opera still went down whenever its music got loud. Measuring every app's sound on the PC showed why: Discord itself was playing the same music, about 9 dB quieter and a tenth of a second late (watching your own stream in Discord with its sound on does this, for example), so to Windows it really was Discord making sound. The ducker now compares the app it listens to with every other app over the last 2 seconds, and while its sound just follows another app's (Opera's music coming back through Discord), it doesn't count. A friend talking over it doesn't follow the music, so that still ducks. When it lets an echo go, Cascade's log says which app it followed ("ducker: not counting discord's sound, it follows opera's"). The live level under **Counts as sound above** still shows everything Discord plays, echo included.
-- **Right-click menus come up sooner** (untested on Windows): measured on a real PC, the shell's menu took 0.6 to 0.8 s to read on every right-click, and most of that wasn't the add-ons (7-Zip, PowerToys, Defender and the rest take a few milliseconds each once loaded; NVIDIA's add-on for apps is the one slow one, about a third of a second on every .exe). Two things Cascade did made it worse: each menu was read on a brand-new thread, so the add-ons started cold every time, and reading only began once the button came back up. Now each Files window and the desktop keep one menu thread with the add-ons warm (loaded just after the window opens), and the menu starts being read the moment the right button goes down, so it's mostly ready by the time you let go. A Properties box left open no longer holds up the next menu either. `cascade.log` now says how long after the click each menu was ready and when it came up on screen, with the file type, so a slow add-on for one kind of file shows.
-- **Alt+Tab shows its switcher in games** (untested on Windows): in a fullscreen game (CS2), holding Alt and pressing Tab showed nothing and just jumped to the last app. Cascade left games to Windows' own Alt+Tab, but in shell mode there isn't one (Explorer draws it), so Windows flipped windows with no switcher on screen. While Cascade is the shell its own switcher now opens over games too. With Explorer as the shell, games still get Windows' own.
 - The widgets panel's resize corner in edit mode could jump to the taskbar's side when the panel was nearly as tall as the screen (most often with the taskbar at the top). Dragging it then moved the whole panel away from the taskbar instead of resizing it. The corner now always stays on the side away from the taskbar.
 - **Clock** and **Empty space** had no icon in the widget bank and on the phone's picture.
 - **The auto ducker ignores short sounds on someone's open mic** (untested on Windows): in a Discord call, Opera went down every few seconds even when nobody was really talking. A measurement on the PC showed Discord was the only thing it heard, never Opera: a friend's open mic with a faint hiss and short bursts (a click, a laugh, one word) of under a second, each loud enough to count. The trigger app now has to make sound for a second before the others go down, so talking still ducks them and those bursts don't. The new **Ignore sounds shorter than** slider (Sound > Auto ducker, `ducker_attack`, 0.1 to 3 s) sets how long; turn it down if you want it to react quicker.
