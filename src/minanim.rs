@@ -674,7 +674,7 @@ unsafe fn overlay(r: RECT, instance: HINSTANCE) -> Option<HWND> {
 /// front, after a drag, and for every window open when Cascade starts.
 static INSETS: Mutex<Vec<(isize, [i32; 4])>> = Mutex::new(Vec::new());
 
-fn note_insets(window: HWND) {
+pub(crate) fn note_insets(window: HWND) {
     unsafe {
         if window.is_invalid()
             || IsIconic(window).as_bool()
@@ -730,15 +730,15 @@ unsafe extern "system" fn note_each(window: HWND, _: LPARAM) -> BOOL {
 /// its thumbnail shows there (`src`, all of it if None). `sure`: that's the
 /// window's visible part exactly, no see-through border in it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Fit {
-    src: Option<RECT>,
-    dst: RECT,
-    sure: bool,
+pub(crate) struct Fit {
+    pub src: Option<RECT>,
+    pub dst: RECT,
+    pub sure: bool,
 }
 
 /// The fit of a window whose place is `place` and whose thumbnail is
 /// `source` big.
-fn fit(window: HWND, place: RECT, source: SIZE) -> Fit {
+pub(crate) fn fit(window: HWND, place: RECT, source: SIZE) -> Fit {
     fit_with(place, source, insets(window))
 }
 

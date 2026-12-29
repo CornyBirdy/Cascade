@@ -1844,6 +1844,12 @@ fn rows(section: usize) -> Vec<Row> {
                 "Diagonal inches, left to right (27,24). Empty = read from the screens.",
                 Text { secret: false },
             ),
+            row(
+                "drag_match",
+                "Match window size while dragging (work in progress)",
+                "A window dragged across two screens keeps one real size.",
+                Toggle,
+            ),
             row("screens_info", "Detected", "", Note),
                 ],
         page::SOUND => vec![
@@ -2561,7 +2567,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::DEVICES, "tablet_lower_keys") => on("tablet") && get("tablet_lower") == "keys",
         (page::DEVICES, "tablet_upper_keys") => on("tablet") && get("tablet_upper") == "keys",
         (page::DEVICES, k) if k.starts_with("tablet_") => on("tablet"),
-        (page::DISPLAY, "mouse_align" | "screen_inches") => on("mouse_match"),
+        (page::DISPLAY, "mouse_align" | "screen_inches") => on("mouse_match") || on("drag_match"),
         // Weather.
         (6, "weather_location" | "fahrenheit" | "weather_click") => on("weather"),
         (6, "weather_url") => on("weather") && get("weather_click") == "custom",
@@ -2629,6 +2635,14 @@ fn live_desc(key: &str, get: &dyn Fn(&str) -> String) -> Option<(&'static str, b
         ),
         "shell_mode" if !on("dock") || !on("launcher") => (
             "Turn on Cascade's taskbar and Start menu first: as the shell, they are the only ones there are.",
+            true,
+        ),
+        "drag_match" if !on("shell_active") || !on("snap_drag") => (
+            "WORK IN PROGRESS: expect glitches. Needs Cascade as the shell, and Windows & shortcuts > Snap by dragging on.",
+            true,
+        ),
+        "drag_match" => (
+            "WORK IN PROGRESS: expect glitches. Both halves of a window look the same size while you drag it across screens. Once you let go it's back to normal.",
             true,
         ),
         "shortcut_win_n" if !on("dock") => (taskbar_off, true),

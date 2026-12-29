@@ -12,8 +12,12 @@
 //! along each shared edge. It lets every click through, and Windows only asks
 //! it a question when the pointer is inside it, so it costs nothing anywhere
 //! else.
+//!
+//! The same picture of how the screens really sit is used while a window is
+//! dragged between them (`layout`, see `dragmatch`).
 
 use std::cell::RefCell;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL};
@@ -21,6 +25,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_RAW_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetMouseMovePointsEx, GMMP_USE_DISPLAY_POINTS, MOUSEMOVEPOINT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::Config;
@@ -28,16 +33,16 @@ use crate::config::Config;
 /// How deep the strip reaches into a screen, in pixels.
 const STRIP: i32 = 24;
 
-#[derive(Clone, Copy)]
-struct Screen {
-    rect: RECT,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Screen {
+    pub rect: RECT,
     /// Pixels per millimetre.
-    ppm_x: f32,
-    ppm_y: f32,
+    pub ppm_x: f32,
+    pub ppm_y: f32,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Align {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Align {
     Auto,
     Start,
     Middle,
@@ -221,15 +226,19 @@ impl State {
         self.clear_strips();
         self.screens = read_screens(&parse_inches(&cfg.screen_inches));
         self.info = describe(&self.screens);
-        if !cfg.mouse_match || self.screens.len() < 2 {
-            return;
-        }
         let forced = match cfg.mouse_align.as_str() {
             "top" => Align::Start,
             "middle" => Align::Middle,
             "bottom" => Align::End,
             _ => Align::Auto,
         };
+        if let Ok(mut l) = LAYOUT.lock() {
+            *l = (cfg.drag_match && self.screens.len() > 1)
+                .then(|| Layout { screens: self.screens.clone(), align: forced });
+        }
+        if !cfg.mouse_match || self.screens.len() < 2 {
+            return;
+        }
         let screens = self.screens.clone();
         for (s, a) in screens.iter().enumerate() {
             for (d, b) in screens.iter().enumerate() {
@@ -296,7 +305,24 @@ impl State {
             return;
         }
         let (a, b) = (self.screens[strip.src], self.screens[strip.dst]);
-        let current = if strip.side_by_side { y } else { x };
+        let mut current = if strip.side_by_side { y } else { x };
+        match came_from(&recent_moves(x, y), a.rect, b.rect) {
+            Came::Inside => return,
+            Came::From(p) => {
+                // Beyond the end of this screen's edge, Windows brings the
+                // pointer in at that end however far beyond it was, so where
+                // it was before the jump is what counts.
+                let (was, lo, hi) = if strip.side_by_side {
+                    (p.y, b.rect.top, b.rect.bottom)
+                } else {
+                    (p.x, b.rect.left, b.rect.right)
+                };
+                if was < lo || was >= hi {
+                    current = was;
+                }
+            }
+            Came::Unknown => {}
+        }
         let target = remap(&a, &b, current, strip.side_by_side, strip.align);
         if (target - current).abs() < 2 {
             return;
@@ -307,8 +333,72 @@ impl State {
     }
 }
 
+/// The pointer's latest moves, newest first (where it was, and when in ms),
+/// from the one that brought it to (x, y). Windows keeps the last 64.
+/// Empty if it can't say.
+fn recent_moves(x: i32, y: i32) -> Vec<(POINT, u32)> {
+    let mut buf = [MOUSEMOVEPOINT::default(); 64];
+    let mut now = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut now) };
+    // The pointer may have moved on since Windows asked about (x, y).
+    for (x, y) in [(x, y), (now.x, now.y)] {
+        // Coordinates are 16 bits, left of or above the main screen too.
+        let from = MOUSEMOVEPOINT { x: x & 0xFFFF, y: y & 0xFFFF, ..Default::default() };
+        let size = std::mem::size_of::<MOUSEMOVEPOINT>() as u32;
+        let n = unsafe { GetMouseMovePointsEx(size, &from, &mut buf, GMMP_USE_DISPLAY_POINTS) };
+        if n > 0 {
+            let signed = |v: i32| v as u16 as i16 as i32;
+            return buf[..n as usize].iter().map(|m| (POINT { x: signed(m.x), y: signed(m.y) }, m.time)).collect();
+        }
+    }
+    Vec::new()
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Came {
+    /// Over the edge just now; this is the last place it was on the other screen.
+    From(POINT),
+    /// It was on this screen already (it had only been resting by the edge).
+    Inside,
+    Unknown,
+}
+
+/// How the pointer got onto screen `b` from `a`, from its latest moves
+/// (newest first).
+fn came_from(moves: &[(POINT, u32)], a: RECT, b: RECT) -> Came {
+    let Some(&(_, now)) = moves.first() else { return Came::Unknown };
+    match moves.iter().position(|(p, _)| !inside(b, *p)) {
+        // The newest isn't on this screen at all: not these moves.
+        Some(0) => Came::Unknown,
+        Some(i) if inside(a, moves[i].0) => {
+            // When it landed here: a while ago means it has been here since.
+            if now.wrapping_sub(moves[i - 1].1) > 200 {
+                Came::Inside
+            } else {
+                Came::From(moves[i].0)
+            }
+        }
+        Some(_) => Came::Unknown,
+        // Only this screen for as far back as Windows remembers, unless
+        // that's no time at all (a very fast mouse).
+        None if now.wrapping_sub(moves[moves.len() - 1].1) > 200 => Came::Inside,
+        None => Came::Unknown,
+    }
+}
+
+fn inside(r: RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
 /// Where `pos` (on screen `a`, along the edge) lands on screen `b`.
 fn remap(a: &Screen, b: &Screen, pos: i32, side_by_side: bool, align: Align) -> i32 {
+    let (lo, hi) = if side_by_side { (b.rect.top, b.rect.bottom) } else { (b.rect.left, b.rect.right) };
+    let out = along(a, b, pos as f32, side_by_side, align);
+    (out.round() as i32).clamp(lo, (hi - 1).max(lo))
+}
+
+/// `remap`, not kept to the screen: past its ends, where the screen would go on.
+fn along(a: &Screen, b: &Screen, pos: f32, side_by_side: bool, align: Align) -> f32 {
     // Along the edge: heights for side-by-side screens, widths for stacked ones.
     let span = |s: &Screen| {
         if side_by_side {
@@ -339,9 +429,109 @@ fn remap(a: &Screen, b: &Screen, pos: i32, side_by_side: bool, align: Align) -> 
         Align::Middle => (hi - lo) as f32 / ppm / 2.0,
         Align::End => (hi - lo) as f32 / ppm,
     };
-    let mm = (pos - a_lo) as f32 / a_ppm - reference(a_lo, a_hi, a_ppm);
-    let out = b_lo as f32 + (mm + reference(b_lo, b_hi, b_ppm)) * b_ppm;
-    (out.round() as i32).clamp(b_lo, (b_hi - 1).max(b_lo))
+    let mm = (pos - a_lo as f32) / a_ppm - reference(a_lo, a_hi, a_ppm);
+    b_lo as f32 + (mm + reference(b_lo, b_hi, b_ppm)) * b_ppm
+}
+
+/// How the screens really sit, for windows dragged between them. Only while
+/// `drag_match` is on and there's more than one screen.
+static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
+
+pub(crate) fn layout() -> Option<Layout> {
+    LAYOUT.lock().ok().and_then(|l| l.clone())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Layout {
+    pub screens: Vec<Screen>,
+    pub align: Align,
+}
+
+/// Which edge of one screen another sits against.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+impl Layout {
+    /// The screen the pointer at `p` is on.
+    pub fn at(&self, p: POINT) -> Option<usize> {
+        self.screens.iter().position(|s| inside(s.rect, p))
+    }
+
+    /// The edge of screen `a` that screen `b` sits against, if it does.
+    fn side(&self, a: usize, b: usize) -> Option<Side> {
+        if a == b {
+            return None;
+        }
+        let (a, b) = (self.screens[a].rect, self.screens[b].rect);
+        let near = |p: i32, q: i32| (p - q).abs() <= 1;
+        let beside = a.bottom.min(b.bottom) - a.top.max(b.top) > 8;
+        let stacked = a.right.min(b.right) - a.left.max(b.left) > 8;
+        match () {
+            _ if beside && near(a.right, b.left) => Some(Side::Right),
+            _ if beside && near(a.left, b.right) => Some(Side::Left),
+            _ if stacked && near(a.bottom, b.top) => Some(Side::Bottom),
+            _ if stacked && near(a.top, b.bottom) => Some(Side::Top),
+            _ => None,
+        }
+    }
+
+    /// Where `r`, in screen `a`'s pixels, would be in screen `b`'s if it ran
+    /// on across the edge between them at the same real size. None if the
+    /// two don't touch.
+    pub fn carry(&self, a: usize, b: usize, r: RECT) -> Option<RECT> {
+        let side = self.side(a, b)?;
+        let (sa, sb) = (&self.screens[a], &self.screens[b]);
+        let x_on = |x: i32| match side {
+            Side::Right => sb.rect.left as f32 + (x - sa.rect.right) as f32 * sb.ppm_x / sa.ppm_x,
+            Side::Left => sb.rect.right as f32 + (x - sa.rect.left) as f32 * sb.ppm_x / sa.ppm_x,
+            _ => along(sa, sb, x as f32, false, self.align),
+        };
+        let y_on = |y: i32| match side {
+            Side::Bottom => sb.rect.top as f32 + (y - sa.rect.bottom) as f32 * sb.ppm_y / sa.ppm_y,
+            Side::Top => sb.rect.bottom as f32 + (y - sa.rect.top) as f32 * sb.ppm_y / sa.ppm_y,
+            _ => along(sa, sb, y as f32, true, self.align),
+        };
+        let px = |v: f32| v.round() as i32;
+        Some(RECT {
+            left: px(x_on(r.left)),
+            top: px(y_on(r.top)),
+            right: px(x_on(r.right)),
+            bottom: px(y_on(r.bottom)),
+        })
+    }
+
+    /// Where a pointer at `from` headed for `to` comes out on the next
+    /// screen, at the same real height. None if it isn't leaving its screen
+    /// for another one.
+    pub fn cross(&self, from: POINT, to: POINT) -> Option<POINT> {
+        let a = self.at(from)?;
+        if inside(self.screens[a].rect, to) {
+            return None;
+        }
+        let r = self.screens[a].rect;
+        (0..self.screens.len()).find_map(|b| {
+            let out = match self.side(a, b)? {
+                Side::Right => to.x >= r.right,
+                Side::Left => to.x < r.left,
+                Side::Bottom => to.y >= r.bottom,
+                Side::Top => to.y < r.top,
+            };
+            let on = self.carry(a, b, RECT { left: to.x, top: to.y, right: to.x, bottom: to.y })?;
+            let p = POINT { x: on.left, y: on.top };
+            // Straight over the edge lands on its first pixel at least.
+            let s = self.screens[b].rect;
+            let p = match self.side(a, b)? {
+                Side::Right | Side::Left => POINT { x: p.x.clamp(s.left, s.right - 1), y: p.y },
+                Side::Bottom | Side::Top => POINT { x: p.x, y: p.y.clamp(s.top, s.bottom - 1) },
+            };
+            (out && inside(s, p)).then_some(p)
+        })
+    }
 }
 
 /// Re-reads the screens and rebuilds the edge strips for the settings.
@@ -421,6 +611,107 @@ mod tests {
         let a = screen(0, 0, 1920, 1080, 4.0);
         let b = screen(1920, 0, 1280, 720, 4.0);
         assert_eq!(remap(&a, &b, 1000, true, Align::Start), 719);
+    }
+
+    /// A 27" 1920x1080 screen with a 21.5" one standing on its end to its
+    /// right, lined up at the top (CornyBirdy's arrangement).
+    fn pair() -> (Screen, Screen) {
+        (screen(0, 0, 1920, 1080, 3.2), screen(1920, 0, 1080, 1920, 4.0))
+    }
+
+    fn at(x: i32, y: i32) -> POINT {
+        POINT { x, y }
+    }
+
+    #[test]
+    fn a_pointer_from_below_the_other_screens_end_keeps_its_height() {
+        let (wide, tall) = pair();
+        // At 1200 px down the tall screen, which is 960 px down the wide one.
+        // Windows brings it in at the wide one's last row.
+        let moves = [(at(1915, 1079), 1008), (at(1922, 1200), 1000), (at(1930, 1200), 992)];
+        assert_eq!(came_from(&moves, tall.rect, wide.rect), Came::From(at(1922, 1200)));
+        assert_eq!(remap(&tall, &wide, 1200, true, Align::Start), 960);
+        // What it did before: 1079 taken as the height, so it popped up.
+        assert_eq!(remap(&tall, &wide, 1079, true, Align::Start), 863);
+    }
+
+    #[test]
+    fn resting_by_the_edge_is_not_a_crossing() {
+        let (wide, tall) = pair();
+        // Landed a second ago, and only now moves again.
+        let moves = [(at(1910, 501), 2000), (at(1910, 500), 1000), (at(1922, 500), 992)];
+        assert_eq!(came_from(&moves, tall.rect, wide.rect), Came::Inside);
+        // Here as far back as Windows remembers.
+        assert_eq!(came_from(&moves[..2], tall.rect, wide.rect), Came::Inside);
+        // Nothing to go by.
+        assert_eq!(came_from(&[], tall.rect, wide.rect), Came::Unknown);
+        assert_eq!(came_from(&moves[..1], tall.rect, wide.rect), Came::Unknown);
+        assert_eq!(came_from(&moves[2..], tall.rect, wide.rect), Came::Unknown);
+    }
+
+    /// Windows really does say where the pointer has just been.
+    #[test]
+    fn windows_remembers_the_last_moves() {
+        use std::io::Write;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_MOVE};
+        let pointer = || {
+            let mut p = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut p) };
+            p
+        };
+        let step = || {
+            unsafe { mouse_event(MOUSEEVENTF_MOVE, 9, 7, 0, 0) };
+            std::thread::sleep(Duration::from_millis(40));
+            pointer()
+        };
+        let _ = unsafe { SetCursorPos(200, 200) };
+        let (first, second) = (step(), step());
+        if first == second || pointer() != second {
+            let _ = writeln!(std::io::stderr(), "pointer history: no pointer to move here, not checked");
+            return;
+        }
+        let moves = recent_moves(second.x, second.y);
+        let _ = writeln!(std::io::stderr(), "pointer history: {:?}", &moves[..moves.len().min(4)]);
+        assert_eq!(moves[0].0, second);
+        assert_eq!(moves[1].0, first);
+    }
+
+    #[test]
+    fn a_window_runs_on_at_the_same_real_size() {
+        let (wide, tall) = pair();
+        let l = Layout { screens: vec![wide, tall], align: Align::Start };
+        // 200 px over the edge of the wide screen: 250 on the sharper one.
+        let r = RECT { left: 1520, top: 400, right: 2120, bottom: 800 };
+        let on = l.carry(0, 1, r).unwrap();
+        assert_eq!(on, RECT { left: 1420, top: 500, right: 2170, bottom: 1000 });
+        // And back again.
+        assert_eq!(l.carry(1, 0, on), Some(r));
+        assert_eq!(l.carry(0, 0, r), None);
+    }
+
+    #[test]
+    fn a_dragged_pointer_crosses_at_its_real_height() {
+        let (wide, tall) = pair();
+        let l = Layout { screens: vec![wide, tall], align: Align::Start };
+        assert_eq!(l.cross(at(1919, 400), at(1924, 400)), Some(at(1925, 500)));
+        // From below the wide screen's last row in pixels, but beside it in the room.
+        assert_eq!(l.cross(at(1920, 1200), at(1916, 1200)), Some(at(1917, 960)));
+        // Past its real end there's no screen to go to.
+        assert_eq!(l.cross(at(1920, 1500), at(1916, 1500)), None);
+        // Not leaving.
+        assert_eq!(l.cross(at(500, 400), at(510, 400)), None);
+        assert_eq!(l.cross(at(500, 1079), at(500, 1085)), None);
+    }
+
+    #[test]
+    fn screens_above_each_other() {
+        let l = Layout {
+            screens: vec![screen(0, 0, 1920, 1080, 4.0), screen(0, -1440, 2560, 1440, 8.0)],
+            align: Align::Start,
+        };
+        assert_eq!(l.cross(at(500, 0), at(500, -3)), Some(at(1000, -6)));
+        let r = RECT { left: 100, top: -50, right: 300, bottom: 100 };
+        assert_eq!(l.carry(0, 1, r), Some(RECT { left: 200, top: -100, right: 600, bottom: 200 }));
     }
 
     #[test]
