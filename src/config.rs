@@ -54,6 +54,17 @@ notch_fullscreen = false
 # On battery (laptops), go easy on it: no visualizer bars, and
 # the PC's stats read less often. Back to normal once it's plugged in.
 battery_saver = false
+# The mouse pointer, everywhere in Windows: windows (its own), rounded, soft,
+# sharp or dot (Cascade's), or pack (a downloaded one, named in cursor_pack).
+cursor_style = windows
+# Cascade's pointers' colour: dark, light, accent (the accent colour) or custom
+# (cursor_custom). cursor_finish: solid, glass or outline. cursor_edge, the
+# line round them: thin, normal or thick.
+cursor_colour = dark
+cursor_custom = #8764B8
+cursor_finish = solid
+cursor_edge = normal
+cursor_pack =
 # Hold the Win key and drag a window by any part of it.
 super_drag = true
 # Every animation below at once (off: none of them, whatever they're set to).
@@ -615,6 +626,12 @@ pub struct Config {
     pub min_animation: bool,
     /// How windows go into their taskbar button: `windows` or `mac` (the genie).
     pub min_style: String,
+    pub cursor_style: String,
+    pub cursor_colour: String,
+    pub cursor_custom: String,
+    pub cursor_finish: String,
+    pub cursor_edge: String,
+    pub cursor_pack: String,
     /// How they come back out of it: `windows` or `mac`.
     pub restore_style: String,
     pub menu_animation: bool,
@@ -823,6 +840,12 @@ impl Default for Config {
             animations: true,
             min_animation: true,
             min_style: "windows".into(),
+            cursor_style: "windows".into(),
+            cursor_colour: "dark".into(),
+            cursor_custom: "#8764B8".into(),
+            cursor_finish: "solid".into(),
+            cursor_edge: "normal".into(),
+            cursor_pack: String::new(),
             restore_style: "windows".into(),
             menu_animation: true,
             files_animation: true,
@@ -1204,6 +1227,14 @@ impl Config {
                 "super_drag" => set_b(&mut c.super_drag),
                 "animations" => set_b(&mut c.animations),
                 "min_animation" => set_b(&mut c.min_animation),
+                "cursor_style" if matches!(v, "windows" | "pack") || crate::cursors::draw::Shape::parse(v).is_some() => {
+                    c.cursor_style = v.into()
+                }
+                "cursor_colour" if matches!(v, "dark" | "light" | "accent" | "custom") => c.cursor_colour = v.into(),
+                "cursor_custom" if crate::theme::parse_accent(v).is_some() => c.cursor_custom = v.into(),
+                "cursor_finish" if crate::cursors::draw::Finish::parse(v).is_some() => c.cursor_finish = v.into(),
+                "cursor_edge" if matches!(v, "thin" | "normal" | "thick") => c.cursor_edge = v.into(),
+                "cursor_pack" => c.cursor_pack = v.into(),
                 "min_style" if matches!(v, "windows" | "mac") => c.min_style = v.into(),
                 "restore_style" if matches!(v, "windows" | "mac") => c.restore_style = v.into(),
                 "menu_animation" => set_b(&mut c.menu_animation),
@@ -1452,6 +1483,12 @@ impl Config {
             "animations" => b(self.animations),
             "min_animation" => b(self.min_animation),
             "min_style" => self.min_style.clone(),
+            "cursor_style" => self.cursor_style.clone(),
+            "cursor_colour" => self.cursor_colour.clone(),
+            "cursor_custom" => self.cursor_custom.clone(),
+            "cursor_finish" => self.cursor_finish.clone(),
+            "cursor_edge" => self.cursor_edge.clone(),
+            "cursor_pack" => self.cursor_pack.clone(),
             "restore_style" => self.restore_style.clone(),
             "menu_animation" => b(self.menu_animation),
             "files_animation" => b(self.files_animation),

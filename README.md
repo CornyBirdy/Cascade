@@ -50,6 +50,8 @@ One look styles everything Cascade draws: the notch's lip, the taskbar, the Star
 | **Acrylic** (default) | Frosted dark glass with a fine edge, lit along the top, like Windows 11. Neutral grey: any colour in it is your accent's, if you want it. |
 | **Liquid Glass** | Apple's liquid glass: clear rather than frosted (what's behind is seen sharp, through a dark tint the Tint slider sets), a fine lit rim, a faint sheen, and an edge that bends what's around it like a lens, its colours split. |
 
+**The mouse pointer** can match (Settings > Personalisation > Mouse pointer, `cursor_style`): Cascade draws all seventeen of Windows' pointers in four shapes and any colour, solid, glass or outlined, or uses a cursor pack you've downloaded. They go on through Windows' own pointer setting, so every app has them; picking Windows puts back the ones you had.
+
 **Refraction** (Settings > Personalisation, `refraction`, Liquid Glass only): within 22 px of a pane's rim, what's around it is bent in by up to 35 px, falling off with the square of the distance from the rim, as the web recipe's displacement map does, with its colours split very slightly. Windows can't show what's under a pane to the pane itself, so Cascade reads the screen just outside each pane's edge and folds it in, in a click-through window between the blur and the pane: a few times a second, only the strips round the edge, only redrawn when what's there changed, less and less often while it keeps still, and never more than a few milliseconds at a time. Where a pane sits against the edge of the screen it fades out. Off, the edge is drawn as a band of light instead, which costs no more than Acrylic. Settings > Personalisation > Edge sets how far it bends.
 
 Everything about the look is on that one page:

@@ -26,6 +26,7 @@ mod clips;
 mod clockdata;
 mod clockhost;
 mod config;
+mod cursors;
 mod deskicons;
 mod deskosd;
 mod deskslide;

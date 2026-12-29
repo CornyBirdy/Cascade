@@ -69,7 +69,7 @@ const fn whole(
 pub const PAGES: &[Page] = &[
     whole("pg_home", "Home", "", 0xE80F, "", page::HOME),
     // Personalisation: how everything looks and moves.
-    list("pg_personalise", "Personalisation", "Theme, colour, glass, background, lock screen, motion and widgets", 0xE771, ""),
+    list("pg_personalise", "Personalisation", "Theme, colour, glass, background, mouse pointer, lock screen, motion and widgets", 0xE771, ""),
     part("pg_theme", "Theme & colour", "The theme, accent colour, and light or dark", 0xE790, "pg_personalise", &[
         "look_preview",
         "theme",
@@ -99,6 +99,19 @@ pub const PAGES: &[Page] = &[
     part("pg_background", "Background", "The desktop's picture and how it fits", 0xE8B9, "pg_personalise", &[
         "win_wallpaper",
         "win_wallpaper_fit",
+    ]),
+    part("pg_pointer", "Mouse pointer", "Its shape, colour, finish and size, and downloaded cursor packs", 0xE8B0, "pg_personalise", &[
+        "cursor_preview",
+        "cursor_look",
+        "cursor_colour_look",
+        "cursor_custom",
+        "cursor_finish",
+        "cursor_edge",
+        "win_cursor_size",
+        "win_mouse_shadow",
+        "#From elsewhere",
+        "cursor_pack_pick",
+        "win_mouse_pointers",
     ]),
     whole("pg_lock", "Lock screen", "Cascade's lock, its clock, and Windows' lock screen picture", 0xE72E, "pg_personalise", page::LOCK),
     part("pg_motion", "Motion", "Animations, minimising and restoring, wobbly windows", 0xE768, "pg_personalise", &[
@@ -615,8 +628,6 @@ pub const PAGES: &[Page] = &[
         "win_mouse_sonar",
         "win_mouse_vanish",
         "win_mouse_snap",
-        "win_mouse_shadow",
-        "win_mouse_pointers",
     ]),
     part("pg_touchpad", "Touchpad", "Taps, scrolling, gestures: Windows' own and Cascade's", 0xEFA5, "pg_devices", &[
         "win_tp_with_mouse",

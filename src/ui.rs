@@ -1589,6 +1589,7 @@ fn setting_value(cfg: &Config, key: &str) -> String {
         // Not a setting: whether a newer build was found (Settings shows Update now then).
         "update_available" => (update::available() > 0 || update::waiting() > 0).to_string(),
         "ducker_targets" if cfg.ducker_targets.trim().is_empty() => "Every other app".into(),
+        "cursor_pack_pick" => crate::cursors::pack_label(cfg),
         _ => cfg.get(key),
     }
 }
@@ -1981,6 +1982,7 @@ impl App {
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
+        crate::cursors::configure(&self.cfg);
         crate::superdrag::configure(self.cfg.super_drag);
         crate::minanim::configure(
             self.cfg.min_animation && self.cfg.animations,
@@ -3551,6 +3553,7 @@ impl App {
             }
             WM_DWMCOLORIZATIONCOLORCHANGED if hwnd == self.hwnd => {
                 theme::refresh_accent();
+                crate::cursors::configure(&self.cfg);
                 if theme::follows_accent() {
                     self.apply_dock();
                     self.restyle();
@@ -5676,6 +5679,7 @@ impl App {
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
         self.share_focus();
+        crate::cursors::configure(&self.cfg);
         crate::superdrag::configure(self.cfg.super_drag);
         crate::minanim::configure(
             self.cfg.min_animation && self.cfg.animations,
@@ -5995,7 +5999,7 @@ impl App {
             Change::Set(key, v) if key.starts_with("win_") => crate::winset::set(key, &v),
             // Run once this handler has returned: pickers and some buttons wait for an answer.
             Change::Action(key)
-                if key.starts_with("win_") || matches!(key, "update_branch" | "ducker_trigger" | "ducker_targets") =>
+                if key.starts_with("win_") || matches!(key, "update_branch" | "ducker_trigger" | "ducker_targets" | "cursor_pack_pick") =>
             {
                 crate::winset::queue(key)
             }
@@ -6075,6 +6079,17 @@ impl App {
                     if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
                         Config::set("accent", &format!("#{c:06X}"));
                         crate::winset::set("win_accent", &format!("#{c:06X}"));
+                        msg::post(msg::RELOAD, 0, 0);
+                    }
+                });
+            }
+            // The pointer's own colour, picked the same way.
+            Change::Action("cursor_custom") => {
+                let owner = self.settings.as_ref().map_or(0, |s| s.hwnd.0 as isize);
+                let start = theme::parse_accent(&self.cfg.cursor_custom).unwrap_or(0x0078D4);
+                std::thread::spawn(move || {
+                    if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
+                        Config::set("cursor_custom", &format!("#{c:06X}"));
                         msg::post(msg::RELOAD, 0, 0);
                     }
                 });

@@ -12,6 +12,7 @@ use std::rc::Rc;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::config::Config;
+use crate::cursors::draw::Role;
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::intromath;
 use crate::minmath;
@@ -489,6 +490,9 @@ pub enum Picker {
     LoginStyle,
     /// The clock on Cascade's lock.
     LockClock,
+    /// The mouse pointer's shape (see `cursors`), and its colour.
+    Pointer,
+    PointerColour,
 }
 
 pub type Opt = (&'static str, &'static [(&'static str, &'static str)]);
@@ -598,6 +602,19 @@ impl Picker {
                 ("Corner", &[("lock_clock", "corner")]),
                 ("No clock", &[("lock_clock", "off")]),
             ],
+            Picker::Pointer => &[
+                ("Windows", &[("cursor_style", "windows")]),
+                ("Rounded", &[("cursor_style", "rounded")]),
+                ("Soft", &[("cursor_style", "soft")]),
+                ("Sharp", &[("cursor_style", "sharp")]),
+                ("Dot", &[("cursor_style", "dot")]),
+            ],
+            Picker::PointerColour => &[
+                ("Dark", &[("cursor_colour", "dark")]),
+                ("Light", &[("cursor_colour", "light")]),
+                ("Accent", &[("cursor_colour", "accent")]),
+                ("Your own", &[("cursor_colour", "custom")]),
+            ],
         }
     }
 
@@ -677,6 +694,12 @@ impl Picker {
             Picker::LockClock => {
                 let clock = intromath::Clock::parse(&over("lock_clock"));
                 lock_scene(p, x, y, w, h, wall, 2, clock, 0.0);
+            }
+            Picker::Pointer | Picker::PointerColour => {
+                wallpaper(p, x, y, w, h, wall, 2);
+                let s = (h * 0.52).min(44.0);
+                pointer(p, Role::Arrow, &[(x + w * 0.33, y + h / 2.0)], s, &over);
+                pointer(p, Role::Hand, &[(x + w * 0.67, y + h / 2.0)], s, &over);
             }
         }
     }
@@ -1117,6 +1140,17 @@ pub fn wallpaper(p: &Painter, x: f32, y: f32, w: f32, h: f32, wall: Option<&ID2D
         &[(0.0, Color(r0, g0, b0, 1.0)), (1.0, Color(r1, g1, b1, 0.0))],
     ) {
         p.fill_rrect_with(x, y, w, h, 0.0, &b);
+    }
+}
+
+/// A mouse pointer as the settings `get` gives have it, in a box of `s` round each of `at`.
+pub fn pointer(p: &Painter, role: Role, at: &[(f32, f32)], s: f32, get: Get) {
+    // Drawn at the size it's shown, so it's as sharp as the real one.
+    let n = (s * p.scale()).round().max(1.0) as usize;
+    let Some(px) = crate::cursors::preview(role, n, get) else { return };
+    let Some(b) = p.bitmap(n as u32, n as u32, &px) else { return };
+    for (cx, cy) in at {
+        p.image_px(&b, cx - s / 2.0, cy - s / 2.0, 1.0);
     }
 }
 
@@ -2115,6 +2149,8 @@ mod tests {
             Picker::RestoreStyle,
             Picker::LoginStyle,
             Picker::LockClock,
+            Picker::Pointer,
+            Picker::PointerColour,
         ] {
             assert!(p.picked(&get).is_some(), "{p:?} has no option for the defaults");
         }
