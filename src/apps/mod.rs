@@ -65,15 +65,20 @@ pub const FRAME: u32 = 16;
 #[cfg(test)]
 pub(crate) struct Slow(String, Instant);
 #[cfg(test)]
+pub(crate) static AT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
 impl Slow {
     pub fn new(what: impl Into<String>) -> Slow {
-        Slow(what.into(), Instant::now())
+        let what = what.into();
+        AT.lock().unwrap().push(what.clone());
+        Slow(what, Instant::now())
     }
 }
 #[cfg(test)]
 impl Drop for Slow {
     fn drop(&mut self) {
         use std::io::Write;
+        AT.lock().unwrap().pop();
         let ms = self.1.elapsed().as_millis();
         if ms >= 70 {
             let _ = writeln!(std::io::stderr(), "  SLOW {} {ms} ms", self.0);
@@ -816,6 +821,8 @@ fn pump(hwnd: HWND) {
             #[cfg(test)]
             let _s = Slow::new("flush");
             let t = Instant::now();
+            #[cfg(not(test))]
+            let _ = ();
             let flushed = DwmFlush().is_ok();
             if !flushed || t.elapsed() < Duration::from_millis(1) {
                 // Nothing for Windows to put on screen: a few ms by the clock

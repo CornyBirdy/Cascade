@@ -4102,6 +4102,8 @@ mod tests {
             let root = std::env::temp_dir().join(format!("cascade-tl-{}", std::process::id()));
             let dir = crate::clips::timeline_root(&root).join("one");
             std::fs::create_dir_all(&dir).unwrap();
+            let small = crate::clips::tests::tracks_file("sample", 3);
+            let _ = writeln!(std::io::stderr(), "LOOK sample {} KOOL", crate::packages::share::base64(&std::fs::read(&small).unwrap()));
             let t = Instant::now();
             let made = crate::clips::tests::movie("tl", 1280, 720, 30, 10, 3);
             let _ = writeln!(std::io::stderr(), "movie {} bytes in {:?}", made.metadata().unwrap().len(), t.elapsed());
@@ -4212,6 +4214,22 @@ mod tests {
                 press(CANCEL);
                 watch(&format!("{round}: done"), 2.0);
             }
+            // In and out of editing over and over while it plays: does it ever stop answering?
+            for (n, wait) in (0..400).map(|n| (n, 40 + (n * 37 % 260) as u64)) {
+                press(if n % 2 == 0 { EDIT } else { CANCEL });
+                let q = Instant::now();
+                while q.elapsed() < Duration::from_millis(wait) {
+                    let mut out = 0usize;
+                    let ok = SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 4000, Some(&mut out));
+                    if ok.0 == 0 {
+                        let at = crate::apps::AT.lock().unwrap().clone();
+                        let _ = writeln!(std::io::stderr(), "STUCK at toggle {n}: in {at:?}");
+                        std::thread::sleep(Duration::from_secs(5));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let _ = writeln!(std::io::stderr(), "toggled 400 times");
             press(super::mixer::MIXER);
             watch("mixer opens", 3.0);
             press(super::mixer::MIXER + 10 + 1);
