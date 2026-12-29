@@ -984,13 +984,22 @@ impl Clips {
         PANEL + (PANEL_EDIT - PANEL) * self.anim.edit.value.clamp(0.0, 1.0)
     }
 
+    /// The room the picture leaves for the panel under it and for what's
+    /// beside it (Share or the Sound mixer): all they'll need from the moment
+    /// they start to come, until they've gone. So the picture changes size
+    /// once each time, not at every step of the way: Windows' player makes
+    /// its picture's buffers again for each size, on this window's thread.
+    fn room(&self) -> (f32, f32) {
+        let whole = |s: &Spring| if s.settled() { s.target } else { 1.0 };
+        let side = share::SHARE_W * whole(&self.anim.share).max(whole(&self.anim.mixer));
+        (PANEL + (PANEL_EDIT - PANEL) * whole(&self.anim.edit), side)
+    }
+
     fn secs_of(&self, path: &Path) -> Option<f64> {
         self.thumbs.secs(path)
     }
 
     fn place(&self) {
-        #[cfg(test)]
-        let _took = tests::Took(Instant::now());
         unsafe {
             if self.open.is_none() {
                 let _ = ShowWindow(self.video, SW_HIDE);
@@ -1002,16 +1011,16 @@ impl Clips {
             let k = crate::appwin::scale(self.hwnd);
             // The Timeline tab keeps its header and its games' row over the picture.
             let top = if self.tl.is_some() { TOP + CHIPS } else { TOP };
-            let (top, panel) = ((top * k) as i32, (self.panel_h() * k).round() as i32);
+            let (panel, side_panel) = self.room();
+            let (top, panel) = ((top * k) as i32, (panel * k).round() as i32);
             // In from the sides and off the panel: the picture sits in its
             // frame (see `stage`).
             let (side, gap) = ((STAGE_IN * k).round() as i32, (STAGE_GAP * k).round() as i32);
-            // While the panel grows or shrinks, the picture is moved every
-            // frame: Windows' player draws it again (UpdateVideo) rather than
-            // the window flashing black first.
+            // While the panel grows or shrinks, Windows' player draws the
+            // picture again rather than the window flashing black first.
             let still = self.anim.edit.settled() && self.anim.share.settled() && self.anim.mixer.settled();
             // The Share panel takes room at the right.
-            let share = (self.share_w() * k).round() as i32;
+            let share = (side_panel * k).round() as i32;
             let (aw, ah) = ((r.right - 2 * side - share).max(1), (r.bottom - top - panel - gap).max(1));
             // The window takes the picture's own shape, centred in the room
             // (the frame's black shows round it): the player then fills its
@@ -1102,8 +1111,6 @@ impl Clips {
 
     /// The held picture goes (its window first, so it doesn't turn black over the new one).
     fn let_go_held(&mut self) {
-        #[cfg(test)]
-        let _s = crate::apps::Slow::new("let go held");
         if let Some(v) = self.held.take() {
             unsafe {
                 let _ = ShowWindow(self.spare, SW_HIDE);
@@ -1119,8 +1126,6 @@ impl Clips {
 
     /// Plays from `at` (seconds along the whole, across pieces).
     fn load(&mut self, at: f64) {
-        #[cfg(test)]
-        let _s = crate::apps::Slow::new("load");
         // (The file has to stay free while a trimmed recording takes its place.)
         if self.trimming {
             self.unload();
@@ -3441,26 +3446,17 @@ impl App for Clips {
     }
 
     fn tick(&mut self, _: &Ctx) -> bool {
-        #[cfg(test)]
-        let _s = crate::apps::Slow::new("tick");
-        #[cfg(test)]
-        {
-            tests::TICKS.fetch_add(1, Ordering::Relaxed);
-            if let Some(t) = tests::LAST.lock().unwrap().replace(Instant::now()) {
-                tests::GAP_MS.fetch_max(t.elapsed().as_millis() as u32, Ordering::Relaxed);
-            }
-        }
         if let Some(s) = &mut self.settings {
             let moved = s.tick();
             return self.settings_gone() || moved;
         }
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
-        let (panel, side) = (self.panel_h(), self.share_w());
+        let room = self.room();
         let moving = self.anim.step();
         let animated = moving || std::mem::replace(&mut self.anim.was_busy, moving);
-        // The panel grew or shrank, or Share slid in or out: the picture makes room (or takes it back).
-        if self.open.is_some() && ((self.panel_h() - panel).abs() > 0.01 || (self.share_w() - side).abs() > 0.01) {
+        // The panel has shrunk, or Share has gone: the picture takes the room back.
+        if self.open.is_some() && self.room() != room {
             self.place();
         }
         let exporting = self.share.running.is_some() || self.busy;
@@ -3498,13 +3494,7 @@ impl App for Clips {
         let before = (self.len, self.pos);
         // Where it is along the whole (a timeline's pieces laid end to end).
         let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
-        #[cfg(test)]
-        let sl = crate::apps::Slow::new("position");
         let local = v.position();
-        #[cfg(test)]
-        drop(sl);
-        #[cfg(test)]
-        let _sl = crate::apps::Slow::new("after position");
         if let (None, Some(t)) = (self.drag, local) {
             self.pos = start + t;
         }
@@ -3644,21 +3634,16 @@ impl App for Clips {
         self.place();
     }
 
-    fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, c: &Ctx) -> bool {
-        let _ = c;
+    fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, _c: &Ctx) -> bool {
         match m {
             #[cfg(test)]
-            tests::PRESS => self.press(wp.0 as u32, c),
+            tests::PRESS => self.press(wp.0 as u32, _c),
             VIDEO_PAINT => {
-                #[cfg(test)]
-                tests::PAINTS.fetch_add(1, Ordering::Relaxed);
                 for v in self.player.iter().chain(&self.held) {
                     v.fit();
                 }
             }
             playback::ENGINE_EVENT => {
-                #[cfg(test)]
-                eprintln!("    engine event {}", wp.0);
                 let said = self.player.as_mut().map(|v| v.event(wp.0, lp.0));
                 if let Some(Said::TryOld) = said {
                     self.try_old();
@@ -3989,173 +3974,34 @@ mod tests {
         assert_eq!(View::of("something else"), View::Both);
     }
 
+    /// A press of the button in `wparam`, for the tests that open a window.
     pub(super) const PRESS: u32 = WM_APP + 99;
-    pub(super) static PAINTS: AtomicU32 = AtomicU32::new(0);
-    pub(super) static TICKS: AtomicU32 = AtomicU32::new(0);
-    /// The longest between two ticks (ms), and when the last was.
-    pub(super) static GAP_MS: AtomicU32 = AtomicU32::new(0);
-    pub(super) static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    static PLACED: AtomicU32 = AtomicU32::new(0);
-    static PLACED_MAX: AtomicU32 = AtomicU32::new(0);
-    pub(super) struct Took(pub Instant);
-    impl Drop for Took {
-        fn drop(&mut self) {
-            PLACED.fetch_add(1, Ordering::Relaxed);
-            PLACED_MAX.fetch_max(self.0.elapsed().as_micros() as u32, Ordering::Relaxed);
-        }
-    }
 
-    /// What's on the screen where `hwnd` is, into the test's output.
-    unsafe fn look(hwnd: HWND, name: &str) {
-        use windows::Win32::Graphics::Gdi::*;
-        let mut r = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut r);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let screen = GetDC(None);
-        let dc = CreateCompatibleDC(Some(screen));
-        let bmp = CreateCompatibleBitmap(screen, w, h);
-        let old = SelectObject(dc, bmp.into());
-        let _ = BitBlt(dc, 0, 0, w, h, Some(screen), r.left, r.top, SRCCOPY);
-        SelectObject(dc, old);
-        let mut bi = BITMAPINFO::default();
-        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        (bi.bmiHeader.biWidth, bi.bmiHeader.biHeight) = (w, -h);
-        (bi.bmiHeader.biPlanes, bi.bmiHeader.biBitCount) = (1, 32);
-        let mut px = vec![0u32; (w * h) as usize];
-        GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(dc);
-        ReleaseDC(None, screen);
-        for p in px.iter_mut() {
-            *p |= 0xFF00_0000;
-        }
-        let file = std::env::temp_dir().join(format!("look-{name}.png"));
-        if crate::snip::save_image(&file, &mut px, w, h) {
-            let b = crate::packages::share::base64(&std::fs::read(&file).unwrap());
-            use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "LOOK {name} {b} KOOL");
-        }
-    }
-
+    /// In and out of editing on the Timeline tab while it plays, and a part
+    /// saved: the window goes on answering all along, and the clip's there.
     #[test]
-    fn the_gallery_try() {
-        unsafe {
-            let root = std::env::temp_dir().join(format!("cascade-gal-{}", std::process::id()));
-            let now = std::time::SystemTime::now();
-            for n in 0..400u64 {
-                let game = ["cs2", "CasualtiesUnknown", "TheLongDrive"][(n % 3) as usize];
-                let dir = root.join(game);
-                std::fs::create_dir_all(&dir).unwrap();
-                let f = std::fs::File::create(dir.join(format!("{game} {n}.mp4"))).unwrap();
-                f.set_modified(now - Duration::from_secs(n * n * 400)).unwrap();
-            }
-            let folder = root.clone();
-            std::thread::spawn(move || {
-                super::super::run(w!("CascadeClipsTry2"), "Clips try", "Cascade.ClipsTry2", 1180, 780, |ctx| {
-                    let mut app = Clips::new(ctx, &Default::default(), folder, false);
-                    app.group = pick::GroupBy::Time;
-                    app.refresh_now();
-                    Box::new(app)
-                });
-            });
-            let mut hwnd = HWND::default();
-            for _ in 0..200 {
-                if let Ok(h) = FindWindowW(w!("CascadeClipsTry2"), PCWSTR::null()) {
-                    hwnd = h;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            assert!(!hwnd.0.is_null());
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 1000, 720, SWP_SHOWWINDOW);
-            std::thread::sleep(Duration::from_secs(3));
-            look(hwnd, "gallery");
-            let mut r = RECT::default();
-            let _ = GetClientRect(hwnd, &mut r);
-            let k = crate::appwin::scale(hwnd);
-            let x = r.right - (23.0 * k) as i32;
-            let at = |y: i32| LPARAM(((y << 16) | x) as isize);
-            let mouse = |m: u32, y: i32| {
-                let _ = PostMessageW(Some(hwnd), m, WPARAM(1), at(y));
-                std::thread::sleep(Duration::from_millis(120));
-            };
-            let _ = SetCursorPos(x, 200);
-            mouse(WM_MOUSEMOVE, 135);
-            mouse(WM_LBUTTONDOWN, 135);
-            for y in (140..420).step_by(20) {
-                mouse(WM_MOUSEMOVE, y);
-            }
-            look(hwnd, "dragged");
-            mouse(WM_LBUTTONUP, 420);
-            std::thread::sleep(Duration::from_millis(600));
-            look(hwnd, "let-go");
-            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            std::thread::sleep(Duration::from_secs(1));
-            let _ = std::fs::remove_dir_all(&root);
-        }
-    }
-
-    #[test]
-    fn editing_on_the_timeline_try() {
-        use std::io::Write;
+    fn editing_on_the_timeline_keeps_answering() {
         unsafe {
             let root = std::env::temp_dir().join(format!("cascade-tl-{}", std::process::id()));
             let dir = crate::clips::timeline_root(&root).join("one");
             std::fs::create_dir_all(&dir).unwrap();
-            let small = crate::clips::tests::tracks_file("sample", 3);
-            let _ = writeln!(std::io::stderr(), "LOOK sample {} KOOL", crate::packages::share::base64(&std::fs::read(&small).unwrap()));
-            let t = Instant::now();
-            let made = crate::clips::tests::movie("tl", 1280, 720, 30, 10, 3);
-            let _ = writeln!(std::io::stderr(), "movie {} bytes in {:?}", made.metadata().unwrap().len(), t.elapsed());
-            let bytes = made.metadata().unwrap().len();
-            let n = 30;
-            let pieces = (0..n)
+            let made = crate::clips::tests::movie("tl", 1280, 720, 30, 5, 3);
+            let pieces = (0..24)
                 .map(|i| {
                     let file = format!("{i}.mp4");
                     std::fs::copy(&made, dir.join(&file)).unwrap();
-                    crate::clips::Piece {
-                        file,
-                        start: i as f64 * 10.0,
-                        len: 10.0,
-                        bytes,
-                        tracks: vec!["Game".into(), "Discord".into()],
-                    }
+                    let (start, bytes) = (i as f64 * 5.0, made.metadata().unwrap().len());
+                    crate::clips::Piece { file, start, len: 5.0, bytes, tracks: vec!["Game".into(), "Discord".into()] }
                 })
-                .collect::<Vec<_>>();
-            Session { game: "Test".into(), started: 1, codec: "H.264".into(), pieces: pieces.clone(), ..Default::default() }
-                .save(&dir);
-            // How long saving takes.
-            let list: Vec<(PathBuf, f64)> = pieces.iter().map(|p| (dir.join(&p.file), p.start)).collect();
-            let dst = root.join("saved.mp4");
-            let costs = || {
-                use windows::Win32::System::ProcessStatus::*;
-                let mut m = PROCESS_MEMORY_COUNTERS::default();
-                let _ = K32GetProcessMemoryInfo(
-                    windows::Win32::System::Threading::GetCurrentProcess(),
-                    &mut m,
-                    std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                );
-                format!("({} MB at most)", m.PeakWorkingSetSize / 1_000_000)
-            };
-            for (name, places) in [("mix", vec![(0usize, 1.0f32)]), ("two", vec![(1, 1.0), (2, 0.5)]), ("again", vec![(1, 1.0), (2, 0.5)])] {
-                let t = Instant::now();
-                let r = crate::clips::join_picking(&list, &dst, 0.0, n as f64 * 10.0, &|_| places.clone(), &|_| {});
-                let len = dst.metadata().map_or(0, |m| m.len());
-                let _ = writeln!(std::io::stderr(), "picking {name}: {r:?} {len} bytes in {:?} {}", t.elapsed(), costs());
-            }
-            let only: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
-            let t = Instant::now();
-            let r = crate::clips::join(&list, &dst, 0.0, n as f64 * 10.0, &only, &[], &|_| {});
-            let _ = writeln!(std::io::stderr(), "join as is: {r:?} in {:?} {}", t.elapsed(), costs());
-            let t = Instant::now();
-            let _ = std::fs::copy(&dst, root.join("copy.mp4"));
-            let _ = writeln!(std::io::stderr(), "plain copy in {:?}", t.elapsed());
-
+                .collect();
+            let _ = std::fs::remove_file(&made);
+            Session { game: "Test".into(), started: 1, codec: "H.264".into(), pieces, ..Default::default() }.save(&dir);
             let folder = root.clone();
             std::thread::spawn(move || {
-                super::super::run(w!("CascadeClipsTry"), "Clips try", "Cascade.ClipsTry", 1180, 780, |ctx| {
+                super::super::run(w!("CascadeClipsTest"), "Clips test", "Cascade.ClipsTest", 1180, 780, |ctx| {
                     let mut app = Clips::new(ctx, &Default::default(), folder, false);
                     app.timeline = (true, 3600);
+                    // (The machine the tests run on has animations off.)
                     app.anim.motion = true;
                     app.refresh_now();
                     app.press(TAB_TIMELINE, ctx);
@@ -4164,94 +4010,55 @@ mod tests {
             });
             let mut hwnd = HWND::default();
             for _ in 0..200 {
-                if let Ok(h) = FindWindowW(w!("CascadeClipsTry"), PCWSTR::null()) {
+                if let Ok(h) = FindWindowW(w!("CascadeClipsTest"), PCWSTR::null()) {
                     hwnd = h;
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(50));
             }
             assert!(!hwnd.0.is_null());
-            let watch = |what: &str, secs: f32| {
-                for c in [&PAINTS, &TICKS, &PLACED, &PLACED_MAX, &GAP_MS] {
-                    c.store(0, Ordering::Relaxed);
+            // The longest it took to answer, over `ms`.
+            let watch = |ms: u64| {
+                let (since, mut worst) = (Instant::now(), Duration::ZERO);
+                while since.elapsed() < Duration::from_millis(ms) {
+                    let asked = Instant::now();
+                    SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 10_000, None);
+                    worst = worst.max(asked.elapsed());
+                    std::thread::sleep(Duration::from_millis(3));
                 }
-                let (t, mut worst) = (Instant::now(), 0u128);
-                while t.elapsed().as_secs_f32() < secs {
-                    let q = Instant::now();
-                    let mut out = 0usize;
-                    SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 20_000, Some(&mut out));
-                    worst = worst.max(q.elapsed().as_millis());
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                }
-                let g = |a: &AtomicU32| a.load(Ordering::Relaxed);
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "{what}: worst answer {worst} ms, {} ticks (longest apart {} ms), {} video paints, {} places (slowest {} us) in {secs} s",
-                    g(&TICKS), g(&GAP_MS), g(&PAINTS), g(&PLACED), g(&PLACED_MAX)
-                );
+                worst
             };
             let press = |id: u32| {
                 let _ = PostMessageW(Some(hwnd), PRESS, WPARAM(id as usize), LPARAM(0));
             };
-            watch("opened", 3.0);
-            look(hwnd, "watch");
-            watch("playing on", 14.0);
-            for round in ["playing", "paused", "maximised", "maximised playing"] {
-                if round == "paused" || round == "maximised playing" {
-                    press(PLAY);
-                }
-                if round == "maximised" {
-                    let _ = ShowWindowAsync(hwnd, SW_MAXIMIZE);
-                    watch("maximise", 1.0);
-                }
-                press(EDIT);
-                watch(&format!("{round}: edit"), 2.0);
-                if round == "playing" {
-                    look(hwnd, "edit");
-                }
-                press(SET_START);
-                watch(&format!("{round}: start"), 0.5);
-                press(CANCEL);
-                watch(&format!("{round}: done"), 2.0);
-            }
-            // In and out of editing over and over while it plays: does it ever stop answering?
-            for (n, wait) in (0..400).map(|n| (n, 40 + (n * 37 % 260) as u64)) {
+            watch(3000);
+            let mut worst = Duration::ZERO;
+            for n in 0..40 {
                 press(if n % 2 == 0 { EDIT } else { CANCEL });
-                let q = Instant::now();
-                while q.elapsed() < Duration::from_millis(wait) {
-                    let mut out = 0usize;
-                    let ok = SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 4000, Some(&mut out));
-                    if ok.0 == 0 {
-                        let at = crate::apps::AT.lock().unwrap().clone();
-                        let _ = writeln!(std::io::stderr(), "STUCK at toggle {n}: in {at:?}");
-                        std::thread::sleep(Duration::from_secs(5));
-                    }
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                worst = worst.max(watch(60 + n * 37 % 400));
             }
-            let _ = writeln!(std::io::stderr(), "toggled 400 times");
-            press(super::mixer::MIXER);
-            watch("mixer opens", 3.0);
-            press(super::mixer::MIXER + 10 + 1);
-            watch("an app muted", 6.0);
             press(EDIT);
-            watch("edit, muted", 3.0);
-            press(CANCEL);
-            watch("done, muted", 3.0);
-            press(EDIT);
-            watch("edit", 1.0);
+            watch(500);
             press(SAVE_NEW);
-            watch("save", 0.4);
-            look(hwnd, "saving");
-            watch("saving", 8.0);
-            look(hwnd, "saved");
-            press(CANCEL);
-            watch("done while saving", 5.0);
-            look(hwnd, "done");
+            let started = Instant::now();
+            let saved = || {
+                let all = crate::clips::list(&root);
+                all.into_iter().find(|c| crate::clips::duration(&c.path).is_some_and(|d| d > 100.0))
+            };
+            let mut clip = None;
+            while clip.is_none() && started.elapsed() < Duration::from_secs(40) {
+                worst = worst.max(watch(300));
+                clip = saved();
+            }
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("saved 2 minutes in {:?}; slowest answer {worst:?}\n", started.elapsed()).as_bytes(),
+            );
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            std::thread::sleep(Duration::from_secs(1));
             let _ = std::fs::remove_dir_all(&root);
-            panic!("looked");
+            assert!(clip.is_some(), "nothing was saved");
+            assert!(worst < Duration::from_secs(3), "{worst:?} without an answer");
         }
     }
 }

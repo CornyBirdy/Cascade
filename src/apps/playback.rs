@@ -158,6 +158,7 @@ impl Video {
     /// Starts playing `path` from `at` seconds in `window` (a child of
     /// `owner`, which hears the engine's news), hearing sound track `listen`.
     pub fn open(owner: HWND, window: HWND, path: &Path, at: f64, listen: usize) -> Result<Video, String> {
+        let _at = super::stall::at("opening a player");
         let id = MADE.fetch_add(1, Ordering::Relaxed) + 1;
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         unsafe {
@@ -243,6 +244,7 @@ impl Video {
 
     /// The engine's news (`ENGINE_EVENT`'s wparam and lparam).
     pub fn event(&mut self, event: usize, id: isize) -> Said {
+        let _at = super::stall::at("the player's news");
         if id != self.id as isize {
             return Said::Nothing;
         }
@@ -312,6 +314,7 @@ impl Video {
 
     /// Where the player's at (seconds), if it knows.
     pub fn position(&self) -> Option<f64> {
+        let _at = super::stall::at("asking the player where it is");
         unsafe {
             match &self.kind {
                 Kind::Engine { ready: false, .. } => Some(self.at),
@@ -332,6 +335,7 @@ impl Video {
     }
 
     pub fn play(&mut self) {
+        let _at = super::stall::at("starting the player");
         self.playing = true;
         unsafe {
             match &self.kind {
@@ -347,6 +351,7 @@ impl Video {
     }
 
     pub fn pause(&mut self) {
+        let _at = super::stall::at("pausing the player");
         self.playing = false;
         unsafe {
             match &self.kind {
@@ -362,6 +367,7 @@ impl Video {
     }
 
     pub fn seek(&mut self, secs: f64) {
+        let _at = super::stall::at("moving the player");
         let secs = secs.max(0.0);
         unsafe {
             match &self.kind {
@@ -450,8 +456,7 @@ impl Video {
     /// left and left the rest unpainted, so whatever was there before (the
     /// gallery's cards) showed beside it.
     pub fn fit(&self) {
-        #[cfg(test)]
-        let _s = crate::apps::Slow::new("fit");
+        let _at = super::stall::at("the player drawing its picture at its size");
         unsafe {
             match &self.kind {
                 Kind::Engine { me, ready: true, .. } => {
@@ -495,6 +500,7 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        let _at = super::stall::at("shutting a player down");
         self.log_frames();
         unsafe {
             match &self.kind {

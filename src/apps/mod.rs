@@ -22,6 +22,7 @@ pub mod playback;
 pub mod player;
 pub mod recover;
 pub mod soundrec;
+mod stall;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -62,29 +63,8 @@ impl Ctx {
 /// 16 ms wait up to two of its 15.6 ms steps, about 32 a second.
 pub const FRAME: u32 = 16;
 
-#[cfg(test)]
-pub(crate) struct Slow(String, Instant);
-#[cfg(test)]
-pub(crate) static AT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-#[cfg(test)]
-impl Slow {
-    pub fn new(what: impl Into<String>) -> Slow {
-        let what = what.into();
-        AT.lock().unwrap().push(what.clone());
-        Slow(what, Instant::now())
-    }
-}
-#[cfg(test)]
-impl Drop for Slow {
-    fn drop(&mut self) {
-        use std::io::Write;
-        AT.lock().unwrap().pop();
-        let ms = self.1.elapsed().as_millis();
-        if ms >= 70 {
-            let _ = writeln!(std::io::stderr(), "  SLOW {} {ms} ms", self.0);
-        }
-    }
-}
+/// The longest messages are taken in one after another before a frame's due.
+const BURST: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mouse {
@@ -727,6 +707,7 @@ pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl F
         })
     });
     appwin::redraw(hwnd);
+    stall::watch(hwnd, title);
     pump(hwnd);
     // How smooth it was: a frame over 16 ms is one a 60 Hz screen missed.
     if let Some(host) = HOST.with(|h| h.borrow_mut().take()) {
@@ -798,31 +779,32 @@ fn pump(hwnd: HWND) {
                 if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
                     break;
                 }
+                let _at = stall::at("a message");
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
                 continue;
             }
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            // Only for so long: messages that keep coming mustn't stop the
+            // app moving on and being painted.
+            let since = Instant::now();
+            while since.elapsed() < BURST && PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_QUIT {
                     break 'run;
                 }
-                #[cfg(test)]
-                let _s = Slow::new(format!("message {:#x} {:#x}", m.message, m.wParam.0));
+                let _at = stall::at("a message");
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
-            step(hwnd);
+            {
+                let _at = stall::at("a tick");
+                step(hwnd);
+            }
             // Paint now, then wait for the screen's next refresh.
-            #[cfg(test)]
-            let sl = Slow::new("paint");
-            let _ = UpdateWindow(hwnd);
-            #[cfg(test)]
-            drop(sl);
-            #[cfg(test)]
-            let _s = Slow::new("flush");
+            {
+                let _at = stall::at("painting");
+                let _ = UpdateWindow(hwnd);
+            }
             let t = Instant::now();
-            #[cfg(not(test))]
-            let _ = ();
             let flushed = DwmFlush().is_ok();
             if !flushed || t.elapsed() < Duration::from_millis(1) {
                 // Nothing for Windows to put on screen: a few ms by the clock
