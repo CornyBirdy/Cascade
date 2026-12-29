@@ -1647,9 +1647,10 @@ pub fn log(line: &str) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let _ = std::fs::create_dir_all(dir());
     let path = dir().join("cascade.log");
-    // Keep it small: start over past 64 KB.
+    // Keep it small: start over past 64 KB, with the one before kept beside
+    // it (what went wrong is often asked about hours later).
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&path, dir().join("cascade.old.log"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{secs}] {line}");
