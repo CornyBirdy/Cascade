@@ -737,11 +737,16 @@ pub fn spawn_full_restart() -> bool {
         "ping -n 3 127.0.0.1 >nul & taskkill /F /IM \"{name}\" >nul 2>&1 & ping -n 2 127.0.0.1 >nul & start \"\" \"{}\" {arg}",
         exe.display()
     );
-    std::process::Command::new("cmd.exe")
+    let started = std::process::Command::new("cmd.exe")
         .raw_arg(format!("/C \"{script}\""))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .is_ok()
+        .is_ok();
+    if started {
+        // This copy is ended, not closed: a wallpaper app's window has to be out of it by then.
+        crate::shellmode::park_guests();
+    }
+    started
 }
 
 /// Shows `menu` at the cursor and returns the chosen item id (0 = none).

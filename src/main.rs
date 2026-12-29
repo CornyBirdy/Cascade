@@ -124,6 +124,7 @@ mod usage;
 mod vdesk;
 mod viewer;
 mod viewzoom;
+mod wallguest;
 mod wallpaper;
 mod weather;
 mod widgets;
