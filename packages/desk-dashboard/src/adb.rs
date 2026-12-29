@@ -235,12 +235,33 @@ pub fn wakefulness(out: &str) -> Option<bool> {
 
 /// Turns the screen on and past a None or Swipe lock.
 pub fn wake(serial: &str) -> std::io::Result<()> {
-    shell(serial, "input keyevent 224; wm dismiss-keyguard")?;
+    shell(serial, &format!("{}; wm dismiss-keyguard", key(224)))?;
     Ok(())
 }
 
+/// A key press, the quick way first: `cmd input` (Android 11 and later)
+/// answers at once, while `input` starts a Java program each time (a second
+/// or more on a cheap phone).
+fn key(code: u32) -> String {
+    format!("cmd input keyevent {code} 2>/dev/null || input keyevent {code}")
+}
+
 pub fn sleep(serial: &str) -> std::io::Result<()> {
-    shell(serial, "input keyevent 223")?;
+    shell(serial, &key(223))?;
+    Ok(())
+}
+
+/// A touch on the screen (the page catches it to go full screen).
+pub fn tap(serial: &str, x: u32, y: u32) -> std::io::Result<()> {
+    shell(serial, &format!("cmd input tap {x} {y} 2>/dev/null || input tap {x} {y}"))?;
+    Ok(())
+}
+
+/// The screen off as the PC goes to sleep or shuts down: run in the
+/// background on the phone, so it still happens when the USB or Wi-Fi link
+/// goes down with the PC a moment later.
+pub fn sleep_now(serial: &str) -> std::io::Result<()> {
+    shell(serial, &format!("({}) </dev/null >/dev/null 2>&1 &", key(223)))?;
     Ok(())
 }
 
@@ -264,13 +285,35 @@ pub fn tcp_port(serial: &str) -> Option<u16> {
 
 /// Opens the dashboard in the phone's browser, in the same tab each time.
 pub fn open_page(serial: &str, port: u16) -> std::io::Result<()> {
-    shell(
-        serial,
-        &format!(
-            "am start -a android.intent.action.VIEW -d http://localhost:{port}/ --es com.android.browser.application_id cascade-desk-dashboard"
-        ),
-    )?;
+    let url = format!("http://localhost:{port}/");
+    // Installed as an app (Chrome's Add to home screen or Install app can
+    // make one): opened as itself, full screen with no browser around it.
+    let app = shell(serial, &format!("cmd package query-activities --components -a android.intent.action.VIEW -d {url}"))
+        .ok()
+        .and_then(|out| web_app(&out));
+    let cmd = match app {
+        Some(c) => format!("am start -a android.intent.action.VIEW -d {url} -n {c}"),
+        // The browser, in the same tab each time.
+        None => format!("am start -a android.intent.action.VIEW -d {url} --es com.android.browser.application_id cascade-desk-dashboard"),
+    };
+    shell(serial, &cmd)?;
     Ok(())
+}
+
+/// In the apps that open the page (`cmd package query-activities
+/// --components`), a web app made from it: Chrome's are packages named
+/// `org.chromium.webapk.…`, Samsung Internet's `….webapk.…`.
+pub fn web_app(out: &str) -> Option<String> {
+    out.split_whitespace()
+        .find(|t| {
+            let mut parts = t.splitn(2, '/');
+            let (pkg, act) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            !act.is_empty()
+                && pkg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+                && act.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
+                && pkg.split('.').any(|p| p == "webapk")
+        })
+        .map(str::to_string)
 }
 
 static EXE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -424,6 +467,16 @@ pub fn start_server(adb: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_web_app() {
+        let out = "com.android.chrome/com.google.android.apps.chrome.IntentDispatcher\n\
+                   org.chromium.webapk.a1b2c3d4e5_v2/org.chromium.webapk.shell_apk.h2o.H2OMainActivity\n";
+        assert_eq!(web_app(out).as_deref(), Some("org.chromium.webapk.a1b2c3d4e5_v2/org.chromium.webapk.shell_apk.h2o.H2OMainActivity"));
+        assert_eq!(web_app("com.sec.android.app.sbrowser/.SBrowserMainActivity\n"), None);
+        assert_eq!(web_app("No activities found"), None);
+        assert_eq!(web_app("org.chromium.webapk.x/a;rm -rf"), None);
+    }
 
     #[test]
     fn reads_device_lists() {

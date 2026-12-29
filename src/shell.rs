@@ -947,7 +947,13 @@ pub fn power(action: Power) {
                 }
             }
             Power::Sleep => {
-                let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+                // Not on the calling (UI) thread: SetSuspendState only returns
+                // after the PC wakes, and a thread stuck in it can't hear
+                // Windows' "going to sleep" (WM_POWERBROADCAST) in time, so
+                // packages (the Desk dashboard's phone) were never told.
+                std::thread::spawn(|| {
+                    let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+                });
             }
             Power::SignOut => run("shutdown.exe", "/l"),
             Power::Restart => run("shutdown.exe", "/r /t 0"),
