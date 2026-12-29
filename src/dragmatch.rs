@@ -144,13 +144,16 @@ unsafe extern "system" fn collect(h: HWND, out: LPARAM) -> BOOL {
 }
 
 /// The windows to be seen under `window` within `area`, the lowest (the
-/// desktop) first. Those always on top are over the pictures anyway.
+/// desktop) first. Those always on top are over the pictures anyway, unless
+/// `window` is always on top too.
 fn under(window: HWND, area: RECT) -> Vec<HWND> {
     let mut all: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize));
     }
     let below = all.iter().position(|&h| h == window).map_or(0, |i| i + 1);
+    let on_top = |h: HWND| unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    let over_all = on_top(window);
     let seen = |&h: &HWND| unsafe {
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(
@@ -162,7 +165,7 @@ fn under(window: HWND, area: RECT) -> Vec<HWND> {
         cloaked == 0
             && IsWindowVisible(h).as_bool()
             && !IsIconic(h).as_bool()
-            && GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0
+            && (over_all || !on_top(h))
             && meet(window_rect(h), area).is_some()
     };
     let mut list: Vec<HWND> = all[below..].iter().copied().filter(seen).collect();
@@ -370,7 +373,8 @@ mod tests {
             RegisterClassExW(&wc);
             let (w, h) = (r.right - r.left, r.bottom - r.top);
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                // Over whatever else is open.
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 class,
                 w!(""),
                 WS_POPUP | WS_VISIBLE,
@@ -384,7 +388,7 @@ mod tests {
                 None,
             )
             .unwrap();
-            let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = UpdateWindow(hwnd);
             hwnd
         }
@@ -407,6 +411,24 @@ mod tests {
         }
     }
 
+    /// What's on the screen round (`mid`, 0), a letter every 20 px, for the log.
+    fn picture(what: &str, mid: i32) {
+        use std::io::Write;
+        let mut out = format!("drag match: {what}\n");
+        for y in (10..420).step_by(20) {
+            for x in (-310..=310).step_by(20) {
+                out.push(match pixel(mid + x, y) {
+                    0x0000FF => 'R',
+                    0x00FF00 => 'g',
+                    0xFFFFFFFF => '?',
+                    _ => '.',
+                });
+            }
+            out.push('\n');
+        }
+        let _ = std::io::stderr().write_all(out.as_bytes());
+    }
+
     /// The real thing, on the one screen there is, as if its left and right
     /// halves were two screens, the right one a quarter sharper.
     #[test]
@@ -423,6 +445,7 @@ mod tests {
         let top = RECT { left: mid - 100, top: 200, right: mid + 100, bottom: 300 };
         let window = plain(w!("CascadeTestDrag"), RED, top);
         settle();
+        picture("before", mid);
         if pixel(mid - 50, 250) != RED || pixel(mid - 200, 250) != GREEN {
             let _ = writeln!(std::io::stderr(), "drag match: no screen to draw on here, not checked");
             return;
@@ -433,6 +456,7 @@ mod tests {
         // Held on the left: the right half runs from 250 to 375, 125 wide.
         m.tick(POINT { x: mid - 50, y: 210 });
         settle();
+        picture("held on the left", mid);
         let seen = |x: i32, y: i32| pixel(mid + x, y);
         assert_eq!(seen(-50, 210), RED, "the window itself is left alone");
         assert_eq!(seen(50, 210), GREEN, "the real half is covered by what's behind it");
@@ -444,6 +468,7 @@ mod tests {
         // Held on the right: now the left half is the smaller one, 160 to 240, 80 wide.
         m.tick(POINT { x: mid + 50, y: 210 });
         settle();
+        picture("held on the right", mid);
         assert_eq!(seen(50, 210), RED);
         assert_eq!(seen(50, 330), GREEN);
         assert_eq!(seen(-50, 170), RED);
