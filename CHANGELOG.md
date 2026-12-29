@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-29
+
+**Changed**
+- **The auto ducker is lighter**: it opened every app's audio session again about 12 times a second, all day, whether or not anything was playing. It now keeps them open and only reads them, lists them again once a second, and looks less often while the app it listens to has nothing playing. Measured on the PC with ten audio sessions, its own CPU went from about 2.5% of a core to 0.5%, and it wakes about 70% less often. It reacts as fast as before; an app that only just started playing sound can take up to a second to be noticed.
+
 ## 2026-12-26
 
 **Added**
