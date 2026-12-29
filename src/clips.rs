@@ -765,10 +765,10 @@ fn join_quick(
             (1..tracks).map(|k| (k, gain(keep, k))).filter(|m| m.1 > 0.0).collect();
         let from_piece = |p: &Path| places.map_or_else(|| mix_from.clone(), |f| f(p));
         let made = Stretches::new(used, &from_piece, base, (end * 1e7) as i64);
-        // (About two thirds of the time goes into the sound.)
-        unsafe { mix_file(&sound, made, ((end - start) * 1e7) as i64, &|f| said(f * 0.65)) }.map_err(|e| e.message())?;
+        // (Nearly all of the time goes into encoding the sound.)
+        unsafe { mix_file(&sound, made, ((end - start) * 1e7) as i64, &|f| said(f * 0.9)) }.map_err(|e| e.message())?;
         let kept = |k: usize| places.is_none() && k > 0 && gain(keep, k) > 0.0;
-        copy::copy(&pieces, &kept, Some(&sound), dst, from, to, &|f| said(0.65 + f * 0.35)).map_err(|e| e.to_string())
+        copy::copy(&pieces, &kept, Some(&sound), dst, from, to, &|f| said(0.9 + f * 0.1)).map_err(|e| e.to_string())
     })();
     let _ = std::fs::remove_file(&sound);
     made
@@ -988,7 +988,7 @@ impl Stretch {
 }
 
 /// The stretches of a copy's sound, made in order on a few threads ahead of
-/// where they're wanted (decoding is most of the work).
+/// where they're wanted, while they're encoded.
 struct Stretches {
     todo: std::vec::IntoIter<Stretch>,
     making: std::collections::VecDeque<std::thread::JoinHandle<Result<Mixed>>>,
@@ -1021,8 +1021,6 @@ impl Stretches {
 
     fn start(&mut self) {
         let most = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
-        #[cfg(test)]
-        let most = match tests::AHEAD.load(std::sync::atomic::Ordering::Relaxed) { 0 => most, n => n };
         while self.making.len() < most {
             let Some(s) = self.todo.next() else { return };
             self.making.push_back(std::thread::spawn(move || unsafe {
@@ -1631,51 +1629,6 @@ pub(crate) mod tests {
             let whole = |t: Vec<Vec<bool>>| t.into_iter().map(|t| t[..12].to_vec()).collect::<Vec<_>>();
             assert_eq!(whole(heard.unwrap()), whole(want.unwrap()));
         }
-    }
-
-    pub(super) static AHEAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-    #[test]
-    fn timing_try() {
-        let made = unsafe { movie("time", 1280, 720, 60, 10, 3) };
-        let mb = made.metadata().unwrap().len() / 1_000_000;
-        let dst = made.with_extension("t.mp4");
-        let pieces: Vec<(PathBuf, f64)> = (0..30)
-            .map(|i| {
-                let f = made.with_extension(format!("{i}.mp4"));
-                std::fs::copy(&made, &f).unwrap();
-                (f, i as f64 * 10.0)
-            })
-            .collect();
-        let used: Vec<&(PathBuf, f64)> = pieces.iter().collect();
-        let mut out = format!("TIME {mb} MB a piece\n");
-        for round in 0..2 {
-            for (keep, remixing) in [([1.0, 0.0, 0.0], false), ([1.0, 1.0, 0.5], true)] {
-                let t = std::time::Instant::now();
-                let r = join_quick(&used, &dst, (0.0, 300.0), &keep, remixing, None, &|_| {}).is_ok();
-                out += &format!("TIME {round} remixing {remixing}: quick {r} {:?}", t.elapsed());
-                let t = std::time::Instant::now();
-                let r = join_slow(&used, &dst, (0, 3_000_000_000), &keep, remixing, None, &|_| {}).is_ok();
-                out += &format!(", windows {r} {:?}\n", t.elapsed());
-            }
-        }
-        let t = std::time::Instant::now();
-        std::fs::copy(&dst, made.with_extension("c.mp4")).unwrap();
-        out += &format!("TIME plain copy {:?}\n", t.elapsed());
-        // (Once the other tests are out of the way.)
-        std::thread::sleep(std::time::Duration::from_secs(20));
-        for _ in 0..3 {
-            for n in [1usize, 2, 4] {
-                AHEAD.store(n, std::sync::atomic::Ordering::Relaxed);
-                let t = std::time::Instant::now();
-                mix_down(&used, &|_| vec![(1usize, 1.0f32), (2, 0.5)], 0, 3_000_000_000).unwrap();
-                let alone = t.elapsed();
-                let t = std::time::Instant::now();
-                join_quick(&used, &dst, (0.0, 300.0), &[1.0, 1.0, 0.5], true, None, &|_| {}).unwrap();
-                out += &format!("TIME {n} ahead: decoding {alone:?}, all of it {:?}\n", t.elapsed());
-            }
-        }
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
     }
 
     #[test]
