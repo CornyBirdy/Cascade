@@ -6,10 +6,23 @@
 //!
 //! Sliders take effect when they're let go (several apps at different
 //! volumes need a Mix made again, which takes a moment).
+//!
+//! The list scrolls. On the Timeline tab it has every app of hours of play,
+//! so the ones making a sound around the playhead come first: which those
+//! are is read from the piece's own tracks (`crate::clips::sounding`), off
+//! the window's thread, the first time each piece is shown with the panel open.
 
-use super::super::{Kit, Look};
-use super::{aim, Clips, STAGE_GAP, STAGE_IN, STAGE_RIM};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW};
+
+use super::super::{Ctx, Kit, Look};
+use super::{aim, Clips, STAGE_GAP, STAGE_IN, STAGE_RIM, WM_APP};
 use crate::gfx::{Align, Fonts, Painter};
+use crate::spring::Spring;
 use crate::theme::Depth;
 
 /// The Sound button on the bar, the panel's close and Reset.
@@ -20,6 +33,20 @@ const MIX_RESET: u32 = 952;
 const MIX_MUTE: u32 = 960;
 /// The ids the panel answers (`press` hands it these).
 pub(super) const IDS: std::ops::RangeInclusive<u32> = MIXER..=MIX_MUTE + 31;
+
+/// Which apps are heard when in a piece is known (lparam: a boxed `Heard`).
+pub(super) const HEARD_DONE: u32 = WM_APP + 17;
+/// The piece, and for each of its sound tracks the seconds it's heard in
+/// (none: it couldn't be read).
+pub(super) type Heard = (PathBuf, Vec<Vec<bool>>);
+/// How near the playhead (seconds, either side) an app's sound has to be to
+/// be playing there: a gap in speech or between songs doesn't move it.
+const NEAR: f64 = 10.0;
+
+/// A row's height, the step from one to the next, and a heading's.
+const ROW_H: f32 = 56.0;
+const ROW_STEP: f32 = 62.0;
+const HEAD_H: f32 = 24.0;
 
 /// The panel's width, with the gap to the picture (the same as Share's).
 const MIXER_W: f32 = super::share::SHARE_W;
@@ -32,6 +59,32 @@ pub(super) struct Mixer {
     pub drag: Option<String>,
     /// Where each app's slider was drawn: its name, the track's left end, centre and length.
     rows: Vec<(String, f32, f32, f32)>,
+    /// The pointer is over the panel (the rows keep their order under it).
+    pub over: bool,
+    /// Where the list was drawn: its top and bottom, and how far it scrolls.
+    list: (f32, f32),
+    max_scroll: f32,
+    /// The apps playing around the playhead (None: not known yet).
+    here: Option<BTreeSet<String>>,
+    /// When each piece's tracks are heard, and the pieces being read.
+    heard: HashMap<PathBuf, Vec<Vec<bool>>>,
+    reading: HashSet<PathBuf>,
+}
+
+impl Mixer {
+    /// Another timeline (or clip) is opened: what's known of the pieces goes.
+    pub fn forget_heard(&mut self) {
+        self.here = None;
+        self.heard.clear();
+        self.reading.clear();
+    }
+}
+
+/// Whether a track heard in `secs` (a flag a second) is playing around `at`.
+fn playing_near(secs: &[bool], at: f64) -> bool {
+    let from = (at - NEAR).max(0.0) as usize;
+    let to = ((at + NEAR).max(0.0) as usize + 1).min(secs.len());
+    secs.get(from..to).is_some_and(|s| s.contains(&true))
 }
 
 impl Clips {
@@ -49,6 +102,11 @@ impl Clips {
         }
         self.mixer.open = on;
         self.mixer.drag = None;
+        if on {
+            // From the top, with the rows where they go (not gliding there).
+            self.anim.mixer_scroll.snap(0.0);
+            self.anim.mixer_rows.clear();
+        }
         aim(&mut self.anim.mixer, on as u32 as f32, self.anim.motion);
         self.place();
     }
@@ -91,6 +149,87 @@ impl Clips {
         }
     }
 
+    /// Works out which apps are playing around the playhead, from the piece
+    /// there (read the first time it's asked for, and the next one ahead).
+    /// Until it's known, and while the pointer's over the list, it stays as it was.
+    fn find_here(&mut self) {
+        if self.tl.is_none() || !self.mixer.open {
+            return;
+        }
+        let near: Vec<(PathBuf, f64)> = self.pieces.iter().skip(self.piece).take(2).cloned().collect();
+        let Some((path, start)) = near.first() else { return };
+        let Some(heard) = self.mixer.heard.get(path) else {
+            self.read_heard(path);
+            return;
+        };
+        if self.mixer.here.is_none() || !(self.mixer.over || self.mixer.drag.is_some()) {
+            let apps = self.piece_apps.get(path).map(Vec::as_slice).unwrap_or_default();
+            // After the Mix, a track for each app (one app alone: the Mix is it).
+            let skip = usize::from(apps.len() > 1);
+            let at = self.pos - start;
+            let here = apps.iter().enumerate();
+            let here = here.filter(|(i, _)| heard.get(i + skip).is_some_and(|s| playing_near(s, at)));
+            self.mixer.here = Some(here.map(|(_, a)| a.clone()).collect());
+        }
+        if let Some((next, _)) = near.get(1) {
+            self.read_heard(next);
+        }
+    }
+
+    /// Reads when each of `path`'s tracks is heard, off this thread (once).
+    fn read_heard(&mut self, path: &Path) {
+        if self.mixer.heard.contains_key(path) || !self.mixer.reading.insert(path.to_path_buf()) {
+            return;
+        }
+        let (hwnd, src) = (self.hwnd.0 as isize, path.to_path_buf());
+        crate::named("clips heard", move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
+            let heard = crate::clips::sounding(&src).unwrap_or_else(|e| {
+                crate::config::log(&format!("clips: couldn't read the sound of {}: {e}", src.display()));
+                Vec::new()
+            });
+            let ptr: *mut Heard = Box::into_raw(Box::new((src, heard)));
+            unsafe {
+                if PostMessageW(Some(HWND(hwnd as *mut _)), HEARD_DONE, WPARAM(0), LPARAM(ptr as isize)).is_err() {
+                    drop(Box::from_raw(ptr));
+                }
+            }
+        });
+    }
+
+    /// A piece was read (kept only if it's still wanted: see `forget_heard`).
+    pub(super) fn heard_done(&mut self, (path, heard): Heard) {
+        if self.mixer.reading.remove(&path) {
+            self.mixer.heard.insert(path, heard);
+        }
+    }
+
+    /// Whether (x, y) is on the panel, in a window `w` wide.
+    fn over_mixer(&self, x: f32, y: f32, w: f32) -> bool {
+        let (top, bottom) = self.mixer.list;
+        self.mixer.open && x >= w - MIXER_W && y >= top && y < bottom
+    }
+
+    /// The wheel over the list scrolls it. True: the mixer took it.
+    pub(super) fn mixer_wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
+        let mut c = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut c);
+            let _ = ScreenToClient(self.hwnd, &mut c);
+        }
+        if !self.over_mixer(c.x as f32 / ctx.k, c.y as f32 / ctx.k, ctx.size().0) {
+            return false;
+        }
+        let to = (self.anim.mixer_scroll.target - delta as f32 * 0.6).clamp(0.0, self.mixer.max_scroll);
+        aim(&mut self.anim.mixer_scroll, to, self.anim.motion);
+        true
+    }
+
     fn set_vol(&mut self, name: &str, v: f32) {
         let v = ((v * 100.0).round() / 100.0).clamp(0.0, 1.0);
         if (v - 1.0).abs() < 0.001 {
@@ -102,7 +241,8 @@ impl Clips {
 
     /// A slider held and dragged (it takes effect when it's let go). Some:
     /// the mixer took it (true to redraw).
-    pub(super) fn mixer_mouse(&mut self, ev: super::Mouse, x: f32, y: f32) -> Option<bool> {
+    pub(super) fn mixer_mouse(&mut self, ev: super::Mouse, x: f32, y: f32, w: f32) -> Option<bool> {
+        self.mixer.over = self.over_mixer(x, y, w);
         let level = |x0: f32, w: f32| ((x - x0) / w).clamp(0.0, 1.0);
         if let Some(name) = self.mixer.drag.clone() {
             let row = self.mixer.rows.iter().find(|r| r.0 == name).cloned();
@@ -121,7 +261,7 @@ impl Clips {
             }
             return Some(true);
         }
-        if !self.mixer.open || !matches!(ev, super::Mouse::Down) {
+        if !self.mixer.over || !matches!(ev, super::Mouse::Down) {
             return None;
         }
         let hit =
@@ -160,10 +300,49 @@ impl Clips {
         if ph < 80.0 {
             return;
         }
-        let apps = self.apps();
+        self.find_here();
+        // The list's rows, each app with its place in `apps` (its mute
+        // button's id): on the timeline, those playing at the playhead first.
+        let apps: Vec<(usize, String)> = self.apps().into_iter().map(|(_, n)| n).enumerate().collect();
+        let (here, rest): (Vec<_>, Vec<_>) = match &self.mixer.here {
+            Some(set) if self.tl.is_some() => apps.iter().cloned().partition(|(_, n)| set.contains(n)),
+            _ => (Vec::new(), apps.clone()),
+        };
+        let split = !here.is_empty() && !rest.is_empty();
+        let mut heads: Vec<(f32, &str)> = Vec::new();
+        let mut places: Vec<(usize, String, f32)> = Vec::new();
+        let mut len = 0.0;
+        for (group, head) in [(here, "Playing here"), (rest, "Not playing here")] {
+            if split {
+                heads.push((len, head));
+                len += HEAD_H;
+            }
+            for (n, name) in group {
+                places.push((n, name, len));
+                len += ROW_STEP;
+            }
+        }
+        let changed = apps.len() > 1 && apps.iter().any(|(_, n)| (self.vol(n) - 1.0).abs() > 0.001);
+        let lines = if apps.len() < 2 { 72.0 } else { 36.0 };
+        // The list, from under the note to the panel's end (or to the button under it).
+        let top = y0 + 12.0 + 34.0 + lines + 8.0;
+        let bottom = (y0 + ph - 8.0 - if changed { 40.0 } else { 0.0 }).max(top);
+        self.mixer.list = (top, bottom);
+        self.mixer.max_scroll = (len - (ROW_STEP - ROW_H) - (bottom - top)).max(0.0);
+        if self.anim.mixer_scroll.target > self.mixer.max_scroll {
+            aim(&mut self.anim.mixer_scroll, self.mixer.max_scroll, self.anim.motion);
+        }
+        let scroll = self.anim.mixer_scroll.value;
+        for (_, name, at) in &mut places {
+            let motion = self.anim.motion;
+            let s = self.anim.mixer_rows.entry(name.clone()).or_insert_with(|| Spring::new(*at, 420.0, 40.0).pixels());
+            aim(s, *at, motion);
+            *at = s.value;
+        }
         let mut rows = Vec::new();
         // Closing, it's only a picture: it takes no clicks.
-        kit.quiet(!self.mixer.open);
+        let closing = !self.mixer.open;
+        kit.quiet(closing);
         p.faded(e, x - 8.0, y0 - 8.0, pw + 16.0, ph + 16.0, || {
             st.surface(p, x, y0, pw, ph, st.radius.min(10.0), Depth::Raised);
             p.clip(x, y0, pw, ph);
@@ -181,19 +360,27 @@ impl Clips {
             } else {
                 "What you hear is what's saved and exported. It's kept with this clip."
             };
-            let lines = if apps.len() < 2 { 72.0 } else { 36.0 };
             p.text_wrap(note, &f.small, cx + 2.0, y, cw - 4.0, lines, st.ink(0.6));
-            y += lines + 8.0;
-            for (n, (_, name)) in apps.iter().enumerate() {
-                if y + 56.0 > y0 + ph - 8.0 {
-                    break;
+            p.clip(x, top, pw, bottom - top);
+            for (at, head) in &heads {
+                let y = top + at - scroll;
+                p.text(head, &f.small, cx + 2.0, y, cw - 4.0, HEAD_H - 4.0, Align::Left, st.ink(0.6));
+            }
+            for (n, name, at) in &places {
+                let y = top + at - scroll;
+                if y + ROW_H <= top || y >= bottom {
+                    continue;
                 }
                 let v = self.vol(name);
-                self.mixer_plate(p, cx, y, cw, 56.0);
+                self.mixer_plate(p, cx, y, cw, ROW_H);
                 // The app, how loud, and its mute button; the slider under them.
                 let icon = if v <= 0.0 { 0xE74F } else { 0xE767 };
                 let look = if v <= 0.0 { Look::Chosen } else { Look::Plain };
-                kit.round(p, f, cx + 22.0, y + 28.0, 16.0, icon, look, MIX_MUTE + n as u32);
+                // (Scrolled half out of the list, the button takes no clicks: they'd land outside it.)
+                let whole = y + 12.0 >= top && y + 44.0 <= bottom;
+                kit.quiet(closing || !whole);
+                kit.round(p, f, cx + 22.0, y + 28.0, 16.0, icon, look, MIX_MUTE + *n as u32);
+                kit.quiet(closing);
                 let (tx, tw) = (cx + 48.0, cw - 48.0 - 56.0);
                 p.text(name, &f.small, tx, y + 6.0, tw, 18.0, Align::Left, st.ink(0.85));
                 let pct = format!("{}%", (v * 100.0).round());
@@ -204,10 +391,18 @@ impl Clips {
                 p.rrect(tx, ty - 2.0, tw * v, 4.0, 2.0, st.accent);
                 p.circle(tx + tw * v, ty, if held { 7.5 } else { 6.0 }, st.ink(0.95));
                 rows.push((name.clone(), tx, ty, tw));
-                y += 62.0;
             }
-            if apps.len() > 1 && apps.iter().any(|(_, n)| (self.vol(n) - 1.0).abs() > 0.001) && y + 36.0 < y0 + ph {
-                kit.button(p, f, cx, y + 2.0, cw, 32.0, "All at full volume", Some(0xE72C), Look::Plain, MIX_RESET);
+            p.unclip();
+            // How far down the list it is, when there's more than fits.
+            let (view, max) = (bottom - top, self.mixer.max_scroll);
+            if max > 0.5 && view > 40.0 {
+                let bar = (view * view / (view + max)).max(24.0);
+                let by = top + (view - bar) * (scroll / max).clamp(0.0, 1.0);
+                p.rrect(x + pw - 7.0, by, 3.0, bar, 1.5, st.ink(0.3));
+            }
+            if changed && y0 + ph - 42.0 >= top {
+                let by = y0 + ph - 42.0;
+                kit.button(p, f, cx, by, cw, 32.0, "All at full volume", Some(0xE72C), Look::Plain, MIX_RESET);
             }
             p.unclip();
         });
@@ -222,5 +417,24 @@ impl Clips {
         p.rrect(x, y, w, h, r, st.wash(0.045));
         let line = p.px(1.0);
         p.stroke_rrect(x + line / 2.0, y + line / 2.0, w - line, h - line, r, st.line(), line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playing_around_the_playhead() {
+        // Heard in seconds 30 to 34 of a minute.
+        let secs: Vec<bool> = (0..60).map(|s| (30..35).contains(&s)).collect();
+        assert!(playing_near(&secs, 32.0));
+        assert!(playing_near(&secs, 21.0));
+        assert!(playing_near(&secs, 44.0));
+        assert!(!playing_near(&secs, 5.0));
+        assert!(!playing_near(&secs, 50.0));
+        // Past its end, and nothing known.
+        assert!(!playing_near(&secs, 90.0));
+        assert!(!playing_near(&[], 3.0));
     }
 }

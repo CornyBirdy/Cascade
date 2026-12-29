@@ -9,6 +9,9 @@ Settings > Cascade > What's new shows the latest.
 **Added**
 - **Cancel in Clips' editing tools** (untested on Windows): on the Timeline tab after **Clip**, and in a clip after **Edit**, there's now a **Cancel** beside Save as new clip. It leaves without saving anything and puts the start and end back where they were. Sound volumes stay as you set them, since they belong to the clip or the timeline.
 
+**Changed**
+- **Clips' Sound list scrolls** (untested on Windows): at the usual window size only the first five or six apps fitted and the rest were cut off, so an app like Opera could seem to be missing. The mouse wheel now scrolls it, and a bar at its side shows there's more. On the Timeline tab, the apps making sound within 10 seconds of the playhead are at the top under **Playing here**, and the rest of the timeline's apps are below. The order holds still while the pointer is over the list.
+
 ## 2026-12-26
 
 **Added**

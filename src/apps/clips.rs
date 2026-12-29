@@ -192,6 +192,10 @@ struct Anim {
     /// The Share panel sliding in (1) or out (0), and the Sound mixer.
     share: Spring,
     mixer: Spring,
+    /// The Sound mixer's list: how far it's scrolled, and where each app's
+    /// row is in it (they glide when the apps playing change), in pixels.
+    mixer_scroll: Spring,
+    mixer_rows: HashMap<String, Spring>,
     /// The bar under the picked tab (its middle, in pixels), and whether
     /// it's yet to be drawn (it starts where it goes).
     tab_x: Spring,
@@ -230,6 +234,8 @@ impl Anim {
             edit: Spring::reveal(0.0),
             share: Spring::reveal(0.0),
             mixer: Spring::reveal(0.0),
+            mixer_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
+            mixer_rows: HashMap::new(),
             tab_x: Spring::new(0.0, 520.0, 42.0).pixels(),
             tab_new: true,
             scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
@@ -285,8 +291,10 @@ impl Anim {
 
     fn busy(&self) -> bool {
         let springs =
-            [&self.scene, &self.edit, &self.share, &self.mixer, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
-        springs.iter().any(|s| !s.settled()) || self.glow.values().any(|s| !s.settled()) || self.timed()
+            [&self.scene, &self.edit, &self.share, &self.mixer, &self.mixer_scroll, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+        springs.iter().any(|s| !s.settled())
+            || self.glow.values().chain(self.mixer_rows.values()).any(|s| !s.settled())
+            || self.timed()
     }
 
     /// Moves everything on by the time since the last step. True while
@@ -302,6 +310,7 @@ impl Anim {
             &mut self.edit,
             &mut self.share,
             &mut self.mixer,
+            &mut self.mixer_scroll,
             &mut self.tab_x,
             &mut self.scroll,
             &mut self.head,
@@ -312,7 +321,7 @@ impl Anim {
         ] {
             s.step(dt);
         }
-        for s in self.glow.values_mut() {
+        for s in self.glow.values_mut().chain(self.mixer_rows.values_mut()) {
             s.step(dt);
         }
         self.born.retain(|_, t| *t + Duration::from_secs(60) > now);
@@ -1045,6 +1054,7 @@ impl Clips {
         self.anim.share.snap(0.0);
         self.mixer.open = false;
         self.mixer.drag = None;
+        self.mixer.forget_heard();
         self.anim.mixer.snap(0.0);
         self.tl = None;
         self.zoom = None;
@@ -2603,10 +2613,10 @@ impl App for Clips {
         if self.open.is_none() {
             return false;
         }
-        if let Some(redraw) = self.mixer_mouse(ev, x, y) {
+        let (w, h) = ctx.size();
+        if let Some(redraw) = self.mixer_mouse(ev, x, y, w) {
             return redraw;
         }
-        let (w, h) = ctx.size();
         let (tx, ty, tw, th) = self.timeline(w, h);
         // Watching, the timeline only moves the playhead; the handles are editing's.
         let editing = self.editing;
@@ -2741,7 +2751,7 @@ impl App for Clips {
             return s.wheel(delta);
         }
         if self.open.is_some() {
-            return self.wheel_timeline(delta, ctx);
+            return self.mixer_wheel(delta, ctx) || self.wheel_timeline(delta, ctx);
         }
         if self.shot.is_some() {
             return true;
@@ -2753,6 +2763,7 @@ impl App for Clips {
     }
 
     fn leave(&mut self) -> bool {
+        self.mixer.over = false;
         std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some()
     }
 
@@ -2995,6 +3006,10 @@ impl App for Clips {
             mix::MIX_DONE => {
                 let done = unsafe { Box::from_raw(lp.0 as *mut mix::Mixed) };
                 self.mix_done(*done);
+            }
+            mixer::HEARD_DONE => {
+                let done = unsafe { Box::from_raw(lp.0 as *mut mixer::Heard) };
+                self.heard_done(*done);
             }
             shots::SHOT_LOADED => self.shot_loaded(),
             m if self.share_message(m, lp) => {}

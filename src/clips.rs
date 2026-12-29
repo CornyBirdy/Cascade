@@ -775,6 +775,76 @@ pub(crate) unsafe fn mix_down(
     Ok(acc.into_iter().map(|v| v.clamp(-32768, 32767) as i16).collect())
 }
 
+/// How loud a sample has to be to count as sound (about -50 dB: under it is hiss).
+const AUDIBLE: u16 = 100;
+
+/// Which seconds of `path` each of its sound tracks makes a sound in: for
+/// each track in the file's order, true for each second it's heard in.
+pub fn sounding(path: &Path) -> Result<Vec<Vec<bool>>> {
+    use crate::capture::helper::RATE;
+    let streams = sound_streams(path);
+    let mut out: Vec<Vec<bool>> = vec![Vec::new(); streams.len()];
+    if streams.is_empty() {
+        return Ok(out);
+    }
+    unsafe {
+        let pcm = MFCreateMediaType()?;
+        pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        // Samples a second in each track (every channel counted).
+        let mut rates = Vec::new();
+        for &i in &streams {
+            reader.SetStreamSelection(i, true)?;
+            reader.SetCurrentMediaType(i, None, &pcm)?;
+            let t = reader.GetCurrentMediaType(i)?;
+            let ch = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).max(1);
+            let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(RATE).max(1);
+            rates.push(ch as i64 * rate as i64);
+        }
+        let mut done = vec![false; streams.len()];
+        while !done.iter().all(|d| *d) {
+            let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
+            let mut sample: Option<IMFSample> = None;
+            reader.ReadSample(
+                MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                0,
+                Some(&mut idx),
+                Some(&mut flags),
+                Some(&mut ts),
+                Some(&mut sample),
+            )?;
+            let Some(k) = streams.iter().position(|s| *s == idx) else { break };
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                done[k] = true;
+                continue;
+            }
+            let Some(s) = sample else { continue };
+            let buf = s.ConvertToContiguousBuffer()?;
+            let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+            buf.Lock(&mut at, None, Some(&mut len))?;
+            let data = std::slice::from_raw_parts(at as *const i16, len as usize / 2);
+            // A buffer is a fraction of a second: looked at whole seconds at a time all the same.
+            let begin = ts.max(0) as i128 * rates[k] as i128 / 10_000_000;
+            let mut from = 0usize;
+            while from < data.len() {
+                let sec = ((begin + from as i128) / rates[k] as i128) as usize;
+                let next = ((sec as i128 + 1) * rates[k] as i128 - begin) as usize;
+                let to = next.clamp(from + 1, data.len());
+                if out[k].len() <= sec {
+                    out[k].resize(sec + 1, false);
+                }
+                out[k][sec] |= data[from..to].iter().any(|v| v.unsigned_abs() > AUDIBLE);
+                from = to;
+            }
+            buf.Unlock()?;
+        }
+    }
+    Ok(out)
+}
+
 /// 48 kHz stereo samples into stream `out` of `sink` (which encodes them), a second at a time.
 pub(crate) unsafe fn write_pcm(sink: &IMFSinkWriter, out: u32, pcm: &[i16]) -> Result<()> {
     use crate::capture::helper::RATE;
@@ -967,6 +1037,49 @@ pub fn trim_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file with two sound tracks, one silent and one that starts 3 s in.
+    #[test]
+    fn hears_which_tracks_sound_when() {
+        let file = std::env::temp_dir().join(format!("cascade-sounding-{}.mp4", std::process::id()));
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+            MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None).unwrap();
+            let mut outs = Vec::new();
+            for _ in 0..2 {
+                let (out, input) = crate::capture::helper::clip::audio_types().unwrap();
+                let o = sink.AddStream(&out).unwrap();
+                sink.SetInputMediaType(o, &input, None).unwrap();
+                outs.push(o);
+            }
+            sink.BeginWriting().unwrap();
+            let rate = crate::capture::helper::RATE as usize;
+            let quiet = vec![0i16; rate * 2 * 6];
+            let late: Vec<i16> = (0..rate * 2 * 6)
+                .map(|i| if i < rate * 2 * 3 { 0 } else { (((i / 2) as f32 * 0.06).sin() * 8000.0) as i16 })
+                .collect();
+            // A second of each at a time, as the recorder writes them.
+            for s in 0..6 {
+                for (o, pcm) in outs.iter().zip([&quiet, &late]) {
+                    let part: Vec<u8> =
+                        pcm[s * rate * 2..(s + 1) * rate * 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let sample = crate::recorder::sample(&part, s as i64 * 10_000_000, 10_000_000).unwrap();
+                    sink.WriteSample(*o, &sample).unwrap();
+                }
+            }
+            sink.Finalize().unwrap();
+        }
+        let heard = sounding(&file);
+        let _ = std::fs::remove_file(&file);
+        let heard = heard.unwrap();
+        assert_eq!(heard.len(), 2);
+        assert!(heard[0].iter().all(|s| !s), "{heard:?}");
+        assert!(!heard[1][0] && !heard[1][1] && heard[1][4], "{heard:?}");
+    }
 
     #[test]
     fn side_files_read_old_and_new() {
