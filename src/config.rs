@@ -309,6 +309,9 @@ screen_inches =
 # Work in progress: while a window is dragged across screens of different
 # sizes, show its two halves at the same real size. Needs shell mode and snap_drag.
 drag_match = false
+# Shell mode's wallpaper as one picture across every screen, at the same real
+# size on each and carrying on from one to the next.
+wallpaper_match = false
 
 # ---- Alt+Tab ----
 # Cascade's own window switcher (live previews, same theme) instead of Windows'.
@@ -731,6 +734,7 @@ pub struct Config {
     pub mouse_align: String,
     pub screen_inches: String,
     pub drag_match: bool,
+    pub wallpaper_match: bool,
     pub taskbar_left: String,
     pub taskbar_right: String,
     pub widgets_panel: String,
@@ -960,6 +964,7 @@ impl Default for Config {
             mouse_align: "auto".into(),
             screen_inches: String::new(),
             drag_match: false,
+            wallpaper_match: false,
             taskbar_left: "weather".into(),
             taskbar_right: "music,cpu,ram,desktops,widgets".into(),
             widgets_panel: "media,system,weather,calendar".into(),
@@ -1360,6 +1365,7 @@ impl Config {
                 "mouse_match" => set_b(&mut c.mouse_match),
                 "mouse_align" if matches!(v, "auto" | "top" | "middle" | "bottom") => c.mouse_align = v.into(),
                 "drag_match" => set_b(&mut c.drag_match),
+                "wallpaper_match" => set_b(&mut c.wallpaper_match),
                 "screen_inches" => c.screen_inches = v.trim_matches('"').to_string(),
                 "taskbar_left" => c.taskbar_left = v.trim_matches('"').to_string(),
                 "taskbar_right" => c.taskbar_right = v.trim_matches('"').to_string(),
@@ -1592,6 +1598,7 @@ impl Config {
             "mouse_match" => b(self.mouse_match),
             "mouse_align" => self.mouse_align.clone(),
             "drag_match" => b(self.drag_match),
+            "wallpaper_match" => b(self.wallpaper_match),
             "screen_inches" => self.screen_inches.clone(),
             "taskbar_left" => self.taskbar_left.clone(),
             "taskbar_right" => self.taskbar_right.clone(),

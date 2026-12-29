@@ -317,10 +317,11 @@ pub const PAGES: &[Page] = &[
         "win_night_strength",
         "win_night_schedule",
     ]),
-    part("pg_crossing", "Moving between screens", "The pointer's height across screens of different sizes", 0xE962, "pg_display", &[
+    part("pg_crossing", "Moving between screens", "The pointer, wallpaper and windows across screens of different sizes", 0xE962, "pg_display", &[
         "mouse_match",
         "mouse_align",
         "screen_inches",
+        "wallpaper_match",
         "drag_match",
         "screens_info",
     ]),
