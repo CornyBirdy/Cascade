@@ -152,6 +152,7 @@ From Cascade (stdin):
 | `job-open <id>` | That job's row was clicked (one with `"open": true`) |
 | `noted <id>\t<what>` | What was done with a notification: `open`, `dismiss`, `reply\t<text>` or `action\t<button>`. After a reply or a button it stays listed until `unnotify` |
 | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
+| `off` | It's being turned off or removed, not just stopped: take out anything it set up in Windows (file types, registry values). `quit` comes next |
 | `quit` | Stop now. After 5 seconds the package is ended |
 
 A closed stdin means Cascade went away: quit then too.

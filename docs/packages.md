@@ -92,9 +92,13 @@ are ignored.
 | Cascade to you | `job-stop <id>` / `job-open <id>` | The × on one of your jobs was pressed, or its row was clicked |
 | You to Cascade | `notify <json>`, `unnotify <id>` | A notification of yours, and taking it back (see "Notifications") |
 | Cascade to you | `noted <id>\t<what>` | What was done with one of them |
+| Cascade to you | `off` | You're being turned off or removed, not just stopped for an update or because Cascade is closing: take out anything you set up in Windows. `quit` comes straight after |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
 
 When you're off, you're not running: no process, thread, timer or hotkey.
+And if you set something up in Windows (a file type, a shell extension), set
+it up when you start and take it out on `off`, so off is as good as
+uninstalled there too. OpenOSV Extras does (`packages/openosv-extras/src/shell.rs`).
 
 ### Jobs in the notch
 
@@ -329,6 +333,7 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
 | Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
+| OpenOSV Extras | None: a viewer for DJI Osmo 360 clips, their pictures in Files and File Explorer, 360 exports in the open notch | Nothing (offline). Exports and a few clips need OpenOSV and FFmpeg |
 | Phone alerts | The phone (battery, its notifications) | Nothing (the free KDE Connect app on an Android phone, on the same network) |
 
 Phone alerts speaks KDE Connect's own protocol (version 8), written from the
@@ -343,6 +348,18 @@ are kept with `kit::seal`, the apps' icons in
 battery parts of KDE Connect and says so when connecting, so the phone doesn't
 offer it anything else. Android hides sign-in codes from apps like KDE Connect
 since version 15, so those may come without the code.
+
+OpenOSV Extras is `openosv-extras.exe`, the viewer: a WebView2 window that
+stitches both lenses of an .osv live, with its files served on localhost to
+its own page only. `--host` is what Cascade runs. It adds the viewer to
+"Open with" and the clips' covers as thumbnails for the signed-in user, keeps
+what each registry value was in
+`%APPDATA%\Cascade\openosv-extras\windows-before.json`, and puts it back on
+`off`. The covers come from a shell extension, `thumb/`, which Windows and
+Cascade load: a copy of it in `%LOCALAPPDATA%\OpenOSV` is what's registered,
+so the package's folder is never in use when it's updated. It's built with
+`cargo build --profile dll`, where a panic is caught rather than ending the
+program it's in. It doesn't open 360 photos: Cascade's own Photos does.
 
 Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
 and passes it to the phone with `adb reverse` (over USB or Wi-Fi); the

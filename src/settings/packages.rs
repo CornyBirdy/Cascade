@@ -531,7 +531,7 @@ impl Settings {
                     p.text(&m.description, &f.small, x + 56.0, y + 31.0, tw, 18.0, Align::Left, dim);
                     let cards = m.widgets.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
                     let sign = if m.options.iter().any(|o| o.secret()) { " \u{b7} signs in" } else { "" };
-                    let line = format!("Widgets: {cards}{sign}");
+                    let line = if cards.is_empty() { "No widgets".into() } else { format!("Widgets: {cards}") } + sign;
                     p.text(&line, &f.small, x + 56.0, y + 49.0, tw, 18.0, Align::Left, Color::white(0.45));
                 }
                 Block::Card(k) => {

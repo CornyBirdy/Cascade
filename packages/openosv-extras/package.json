@@ -1,0 +1,27 @@
+{
+  "id": "openosv-extras",
+  "name": "OpenOSV Extras",
+  "version": "1.2.0",
+  "publisher": "CornyBirdy",
+  "description": "DJI Osmo 360 clips (.osv): open one to look around it, see their pictures in Files, and export a 360 MP4.",
+  "icon": "E774",
+  "entry": "openosv-extras.exe",
+  "host": { "args": ["--host"] },
+  "start": [{ "name": "OpenOSV Viewer", "icon": "E774", "args": ["--open"] }],
+  "options": [
+    {
+      "key": "thumbs",
+      "label": "Pictures on .osv files",
+      "description": "Each clip's cover as its thumbnail, in Files, File Explorer and file pickers.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "icons",
+      "label": "Small pictures in lists too",
+      "description": "The cover in place of the icon in Details and List view. While it's on, this also covers the icon another app gave .osv files.",
+      "kind": "toggle",
+      "default": "true"
+    }
+  ]
+}

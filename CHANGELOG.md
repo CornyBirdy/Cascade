@@ -7,6 +7,13 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-29
 
 **Added**
+- **OpenOSV Extras** (untested on Windows): a new package for DJI Osmo 360 clips. Open an .osv and look around it by dragging, with the lens seam, exposure and horizon put right as it plays. Turn it on in **Settings > Cascade > Packages > Get more packages**.
+  - .osv files show their cover in Files, File Explorer and file pickers. A second switch in the package's settings does the same for the small icons in Details and List view.
+  - The viewer is in **Open with** for .osv files and in Start as **OpenOSV Viewer**. If OpenOSV Extras was already your default for them, it still is.
+  - **Export 360 MP4** (needs OpenOSV and FFmpeg; Cascade's own FFmpeg from **Start > Tools** will do) is a row in the open notch: how far it is, the time left, and an × to stop it. Close the viewer and the export carries on; click the row to get the viewer back.
+  - **Show in folder** opens Cascade's Files with the clip picked out.
+  - Turned off or removed, it takes itself out of Windows and puts back what was there before it. That includes OpenOSV Extras installed by itself, which can now be uninstalled.
+- **Packages hear when they're turned off** (`off`, in `docs/packages.md`), so one that adds something to Windows can take it out again.
 - **Desk dashboard over Wi-Fi** (untested on Windows): turn on **Connect over Wi-Fi** in the package's settings and plug the phone in once. From then on it can be unplugged and the dashboard keeps going over Wi-Fi (keep the phone on a charger). It comes back by itself when the Wi-Fi drops, and moving between USB and Wi-Fi doesn't reopen the page.
   - After the phone restarts, plug it in once again. Or, with no USB at all (Android 11 and later), pair it: on the phone open **Developer options > Wireless debugging > Pair device with pairing code** and type the 6-digit code into **Wi-Fi pairing code**.
   - The panel's card says when the phone is on Wi-Fi.
