@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-29
+
+**Added**
+- **Cancel in Clips' editing tools** (untested on Windows): on the Timeline tab after **Clip**, and in a clip after **Edit**, there's now a **Cancel** beside Save as new clip. It leaves without saving anything and puts the start and end back where they were. Sound volumes stay as you set them, since they belong to the clip or the timeline.
+
 ## 2026-12-26
 
 **Added**

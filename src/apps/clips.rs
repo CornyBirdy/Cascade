@@ -110,6 +110,8 @@ const TAB_TIMELINE: u32 = 21;
 /// Into editing, and back to watching.
 const EDIT: u32 = 24;
 const DONE: u32 = 25;
+/// Out of editing, with the part picked put back as it was before.
+const CANCEL: u32 = 27;
 /// How loud, muted, and which track to hear (the speaker button).
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
@@ -417,6 +419,8 @@ struct Clips {
     open: Option<Clip>,
     /// Its editing tools are in (Edit), rather than just watching it.
     editing: bool,
+    /// The part picked when editing began (Cancel puts it back).
+    sel_was: (f64, Option<f64>),
     /// The clip playing (see `playback`).
     player: Option<Video>,
     pos: f64,
@@ -736,10 +740,26 @@ impl Clips {
             return;
         }
         self.editing = on;
+        if on {
+            self.sel_was = self.sel;
+        }
         self.drag = None;
         self.hover_h = None;
         aim(&mut self.anim.edit, on as u32 as f32, self.anim.motion);
         self.place();
+    }
+
+    /// Out of editing without keeping the part picked. The Sound mixer's
+    /// volumes stay: they're the clip's (or the timeline's), watching too.
+    fn cancel_editing(&mut self) {
+        if !self.editing {
+            return;
+        }
+        // The timeline can have been read again since, and be shorter.
+        let (from, to) = self.sel_was;
+        let last = (self.len - 1.0).max(0.0);
+        self.sel = (from.min(last), to.map(|t| t.min(self.len)));
+        self.set_editing(false);
     }
 
     /// How tall the panel under the picture is now (it grows into editing).
@@ -1459,6 +1479,7 @@ impl Clips {
                     self.len = len;
                     self.zoom = None;
                     self.sel = (0.0, None);
+                    self.sel_was = self.sel;
                     self.load(0.0);
                     self.say(format!("Cut to {} (the original is in the Recycle Bin)", hms(len)));
                 } else {
@@ -2378,15 +2399,19 @@ impl Clips {
     }
 
     /// Editing's second row, in two groups: the part picked (start, end,
-    /// all, and how long it is), and saving.
+    /// all, and how long it is), and Cancel with saving.
     fn draw_edit_row(&mut self, p: &Painter, f: &Fonts, w: f32, y: f32, kit: &mut Kit) {
         let st = super::style();
         let cy = y + WELL / 2.0;
-        // Saving, at the right: cut the clip down to the part, or keep it as a clip of its own.
-        let save_w = if self.tl.is_none() { 4.0 + 136.0 + 2.0 + 164.0 + 4.0 } else { 4.0 + 164.0 + 4.0 };
+        // Saving, at the right: Cancel (nothing saved), cut the clip down to the part, or keep it as a clip of its own.
+        const CANCEL_W: f32 = 92.0;
+        let cut_w = if self.tl.is_none() { 136.0 + 2.0 } else { 0.0 };
+        let save_w = 4.0 + CANCEL_W + 2.0 + cut_w + 164.0 + 4.0;
         let save_x = w - SIDE - save_w;
         self.well(p, save_x, y, save_w);
         let mut sx = save_x + 4.0;
+        kit.button(p, f, sx, cy - 16.0, CANCEL_W, 32.0, "Cancel", Some(0xE711), Look::Plain, CANCEL);
+        sx += CANCEL_W + 2.0;
         if self.tl.is_none() {
             kit.button(p, f, sx, cy - 16.0, 136.0, 32.0, "Cut this clip", Some(0xE8C6), Look::Plain, TRIM);
             sx += 138.0;
@@ -2490,6 +2515,7 @@ impl App for Clips {
             BACK => self.close_editor(),
             EDIT => self.set_editing(true),
             DONE => self.set_editing(false),
+            CANCEL => self.cancel_editing(),
             VOLUME => self.toggle_mute(),
             id if (SPEED..SPEED + SPEEDS.len() as u32).contains(&id) => self.set_speed(SPEEDS[(id - SPEED) as usize]),
             OPEN_FOLDER => crate::shell::open_file(&self.root),
@@ -3078,6 +3104,7 @@ fn start(file: Option<String>, settings: Option<Option<String>>) {
             bitmaps: HashMap::new(),
             open: None,
             editing: false,
+            sel_was: (0.0, None),
             player: None,
             pos: 0.0,
             len: 0.0,
