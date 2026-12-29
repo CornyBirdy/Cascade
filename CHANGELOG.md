@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-29
+
+**Changed**
+- **Background jobs live in the open notch** (untested on Windows): importing clips no longer drops a pop-up out of the notch for every clip. Open the notch and each job running has a slim row over the tabs, on Media and Controls alike: what it's doing, how far it is, and an × to stop it. Clicking the row brings up its window. Nothing shows on the closed notch; importing still says once when it's finished or something went wrong.
+  - Also there: exporting from Clips, the file tools (compressing a video, transcribing...) and the programs they download, package downloads, and Cascade's own updates downloading. A job under a second doesn't show.
+
 ## 2026-12-26
 
 **Added**

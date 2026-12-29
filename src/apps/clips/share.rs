@@ -292,10 +292,22 @@ impl Clips {
         let progress = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let what = if part { format!("the part picked ({})", hms(to - from)) } else { format!("{} ({})", name, hms(to - from)) };
+        // How far, for whoever opens the notch to see.
+        let (seen, halt, title) = (progress.clone(), cancel.clone(), format!("Exporting {what}"));
+        let row = crate::bgtasks::follow(
+            0xE72D,
+            Some(self.hwnd),
+            move || {
+                let frac = Some(f32::from_bits(seen.load(Ordering::Acquire)));
+                Some(crate::bgtasks::State { title: title.clone(), note: String::new(), frac })
+            },
+            Some(Box::new(move || halt.store(true, Ordering::Relaxed))),
+        );
         self.share.running = Some(Running { progress: progress.clone(), cancel: cancel.clone(), what });
         self.share.made = None;
         let hwnd = self.hwnd.0 as isize;
         crate::named("clips export", move || {
+            let _row = row;
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
                     None,

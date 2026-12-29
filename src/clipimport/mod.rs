@@ -391,8 +391,6 @@ pub fn import(f: &Found, root: &Path, progress: &mut dyn FnMut(f64) -> bool) -> 
 /// What a pop-up from the Import window is about.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Note {
-    /// Importing, with how far along.
-    Busy,
     /// Done: `path` opens the clip.
     Done,
     Problem,
@@ -403,7 +401,6 @@ pub enum Note {
 pub fn note(kind: Note, text: &str, path: Option<&Path>, ms: u32) -> bool {
     let Some(main) = crate::helper::main_window() else { return false };
     let k = match kind {
-        Note::Busy => "busy",
         Note::Done => "done",
         Note::Problem => "problem",
     };
@@ -433,7 +430,6 @@ pub fn read_note(cds: &COPYDATASTRUCT) -> Option<(Note, String, Option<PathBuf>,
     let line = crate::run::copied_text(cds);
     let mut it = line.splitn(4, '\t');
     let kind = match it.next()? {
-        "busy" => Note::Busy,
         "done" => Note::Done,
         _ => Note::Problem,
     };

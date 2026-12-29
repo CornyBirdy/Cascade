@@ -287,8 +287,6 @@ enum CapKind {
     RecordStart,
     /// A bookmark was added.
     Marked,
-    /// Clips being imported from Steam or Medal (see `clipimport`).
-    Import,
     /// A screenshot was saved (the screenshot key).
     Shot,
     /// A downloaded update waits for a recording to end; its chip, Update
@@ -372,6 +370,9 @@ enum Hot {
     Quick(usize),
     /// The second row (see `winset::quick::ROW`): each opens a small menu.
     Quick2(usize),
+    /// A background job over the tabs (see `bgtasks`): its window, and its Stop.
+    Task(usize),
+    TaskStop(usize),
 }
 
 /// Controls' row of quick toggles: (label, the Windows setting it flips; see `winset`).
@@ -653,6 +654,8 @@ struct App {
     /// whether that pop-up may show over a fullscreen game (or with the notch off).
     capture: crate::capture::Watch,
     cap_note: Option<CapNote>,
+    /// Long jobs in the background, shown in the open notch.
+    tasks: crate::bgtasks::Tasks,
     /// Host packages running now (see `packages::host`).
     hosts: crate::packages::host::Hosts,
     /// What packages' widgets panel cards show, as they last sent it.
@@ -1018,10 +1021,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             if let Some(r) = crate::run::on_copydata(cds) {
                 return r;
             }
-            // The Import clips window's progress and results (see `clipimport::note`).
+            // The Import clips window's results (see `clipimport::note`).
             if let Some((kind, text, path, ms)) = crate::clipimport::read_note(cds) {
                 with_app(|a| a.on_import_note(kind, text, path, ms));
                 return LRESULT(1);
+            }
+            // A background job's news (see `bgtasks`): the answer can ask it to stop.
+            if let Some(line) = crate::bgtasks::read_line(cds) {
+                return LRESULT(with_app(|a| a.on_task(&line)).unwrap_or(0) as isize);
             }
             if cds.dwData == crate::run::COPY_PIN {
                 let path = crate::run::copied_text(cds);
@@ -1799,6 +1806,7 @@ impl App {
             device: None,
             capture: crate::capture::Watch::new(hwnd),
             cap_note: None,
+            tasks: Default::default(),
             hosts: Default::default(),
             pkg_cards: Default::default(),
             pkg_from: None,
@@ -2999,12 +3007,15 @@ impl App {
             }
             View::Peek => (iw + 110.0, ih + 12.0, (ih + 12.0) * 0.4),
             // Every tab is as wide, so the tab bar under them holds still.
-            View::Expanded => match self.mode {
-                Mode::Media if self.media.is_some() => (420.0, 148.0 + TAB_BAR, 30.0),
-                Mode::Media => (420.0, 102.0 + TAB_BAR, 28.0),
-                Mode::Controls if self.wifi_open || self.bt_open => (420.0, self.list_h() + TAB_BAR, 30.0),
-                Mode::Controls => (420.0, CONTROLS_H + self.quick2_h() + TAB_BAR + self.mixer_h(), 30.0),
-            },
+            View::Expanded => {
+                let (h, r) = match self.mode {
+                    Mode::Media if self.media.is_some() => (148.0, 30.0),
+                    Mode::Media => (102.0, 28.0),
+                    Mode::Controls if self.wifi_open || self.bt_open => (self.list_h(), 30.0),
+                    Mode::Controls => (CONTROLS_H + self.quick2_h() + self.mixer_h(), 30.0),
+                };
+                (420.0, h + self.tasks_h() + TAB_BAR, r)
+            }
         };
         // A pop-up in the row is never shallower than the notch resting there.
         let h = match (view, self.row_depth()) {
@@ -3047,6 +3058,9 @@ impl App {
 
         let view = self.compute_view();
         if view != self.view {
+            if view == View::Expanded {
+                self.tasks.sweep();
+            }
             self.view = view;
             self.fade.snap(0.0);
             self.fade.set(1.0);
@@ -3973,7 +3987,7 @@ impl App {
         self.show_peek(PeekKind::Capture);
     }
 
-    /// The Import clips window says how it's going: shown as game capture's
+    /// The Import clips window says how it went: shown as game capture's
     /// pop-ups are (it was asked for, so Quiet hours don't hold it).
     fn on_import_note(
         &mut self,
@@ -3987,7 +4001,6 @@ impl App {
             return;
         }
         let kind = match kind {
-            Note::Busy => CapKind::Import,
             Note::Done => CapKind::Saved,
             Note::Problem => CapKind::Problem,
         };
@@ -4136,7 +4149,6 @@ impl App {
             return;
         }
         match (n.kind, &n.path) {
-            (CapKind::Import, _) => crate::clipimport::open_window(),
             (CapKind::Problem, Some(p)) if p.as_os_str() == "--clips-import" => crate::clipimport::open_window(),
             (CapKind::Saved | CapKind::Shot, Some(path)) => crate::appwin::launch(&["--clips", &path.to_string_lossy()]),
             (CapKind::RecordStart | CapKind::Marked, _) => crate::appwin::launch(&["--clips"]),
@@ -4665,6 +4677,14 @@ impl App {
                 let (_, key) = crate::winset::quick::ROW[i];
                 crate::winset::quick::pick(key, self.hwnd);
             }
+            Hot::Task(i) => {
+                if let Some(t) = self.tasks.list().get(i).filter(|t| t.window != 0) {
+                    dock::focus_window(HWND(t.window as *mut _));
+                    self.expanded = false;
+                    self.hovered = None;
+                }
+            }
+            Hot::TaskStop(i) => self.tasks.stop(i),
             Hot::VolumeBar | Hot::BrightnessBar | Hot::AppBar(_) => {}
             // The Wi-Fi and Bluetooth lists' own (taken by `net_click`).
             Hot::WifiMore
@@ -4781,7 +4801,12 @@ impl App {
                     self.show_ring();
                 }
             }
-            TIMER_TICK => self.dirty = true,
+            TIMER_TICK => {
+                self.dirty = true;
+                if self.tasks.sweep() {
+                    self.retarget();
+                }
+            }
             TIMER_REC => self.dirty = true,
             TIMER_METER => self.listen_mixer(),
             TIMER_WAKE | TIMER_WAKE2 => self.refresh_after_wake(),
@@ -8329,6 +8354,16 @@ impl App {
         for i in 0..MODES.len() {
             out.push((Hot::Tab(i), tx + i as f32 * seg, ty, seg, TAB_H));
         }
+        let top = th - TAB_BAR - self.tasks_h() + TASK_GAP;
+        for (i, t) in self.tasks.list().iter().take(TASKS).enumerate() {
+            let y = top + i as f32 * TASK_ROW;
+            if t.can_stop && !t.stopping {
+                out.push((Hot::TaskStop(i), tw - 18.0 - TASK_STOP, y, TASK_STOP + 4.0, TASK_ROW));
+            }
+            if t.window != 0 {
+                out.push((Hot::Task(i), 14.0, y, tw - 28.0, TASK_ROW));
+            }
+        }
         match self.mode {
             Mode::Media if self.media.is_some() => {
                 for (h, dx) in [(Hot::Previous, -60.0), (Hot::PlayPause, 0.0), (Hot::Next, 60.0)] {
@@ -8660,16 +8695,6 @@ impl App {
                 p.stroke_circle(x, cy, 8.0, Color(1.0, 0.27, 0.23, alpha), 1.6);
                 p.circle(x, cy, 4.5, Color(1.0, 0.27, 0.23, alpha));
             }
-            // An arrow down into a tray: coming in.
-            CapKind::Import => {
-                let c = theme::accent().alpha(alpha);
-                fluent(p, &self.gfx.fonts, 0xE896, x, cy, 16.0, c, || {
-                    p.line(x, cy - 7.0, x, cy + 3.0, c, 1.8);
-                    p.line(x - 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
-                    p.line(x + 4.0, cy - 1.0, x, cy + 3.0, c, 1.8);
-                    p.line(x - 7.0, cy + 7.0, x + 7.0, cy + 7.0, c, 1.8);
-                });
-            }
             // A package's own news: its glyph.
             CapKind::Marked if self.pkg_from.is_some() => {
                 let g =
@@ -8830,7 +8855,81 @@ impl App {
             Mode::Media => self.draw_home(p, alpha),
             Mode::Controls => self.draw_controls(p, alpha),
         }
+        self.draw_tasks(p);
         self.draw_tabs(p);
+    }
+
+    /// The room the background jobs take, over the tab bar.
+    fn tasks_h(&self) -> f32 {
+        match self.tasks.list().len() {
+            0 => 0.0,
+            n => TASK_GAP + n.min(TASKS) as f32 * TASK_ROW + if n > TASKS { TASK_MORE } else { 0.0 },
+        }
+    }
+
+    /// A background job's news (see `bgtasks`): what to answer it. Nothing
+    /// is drawn for it unless the notch is open.
+    fn on_task(&mut self, line: &str) -> usize {
+        let before = self.tasks.list().len();
+        let answer = self.tasks.hear(line);
+        if self.view == View::Expanded {
+            if self.tasks.list().len() != before {
+                self.hovered = None;
+                self.retarget();
+            }
+            self.dirty = true;
+        }
+        answer
+    }
+
+    /// The background jobs (see `bgtasks`), over the tab bar on every tab:
+    /// what each is doing, how far it is, and a Stop if it has one.
+    fn draw_tasks(&self, p: &Painter) {
+        let alpha = self.tabs_fade.value.clamp(0.0, 1.0);
+        let n = self.tasks.list().len();
+        if n == 0 || alpha < 0.01 {
+            return;
+        }
+        let fonts = &self.gfx.fonts;
+        let (tw, th, _) = self.size_of(View::Expanded);
+        let ox = self.origin;
+        let top = th - TAB_BAR - self.tasks_h() + TASK_GAP;
+        let dim = Color::white(0.55 * alpha);
+        p.rrect(ox + 18.0, top - TASK_GAP / 2.0, tw - 36.0, 1.0, 0.0, Color::white(0.08 * alpha));
+        for (i, t) in self.tasks.list().iter().take(TASKS).enumerate() {
+            let y = top + i as f32 * TASK_ROW;
+            if self.hovered == Some(Hot::Task(i)) {
+                p.rrect(ox + 14.0, y + 1.0, tw - 28.0, TASK_ROW - 2.0, 8.0, Color::white(0.07 * alpha));
+            }
+            let c = Color::white(0.8 * alpha);
+            let (gx, gy) = (ox + 29.0, y + TASK_ROW / 2.0);
+            fluent(p, fonts, t.glyph, gx, gy, 14.0, c, || p.stroke_circle(gx, gy, 5.5, c, 1.4));
+            let x0 = ox + 48.0;
+            let x1 = ox + tw - 22.0 - if t.can_stop { TASK_STOP } else { 0.0 };
+            let note = t.note();
+            let nw = if note.is_empty() { 0.0 } else { p.measure(&note, &fonts.small) + 4.0 };
+            p.text(&t.state.title, &fonts.label, x0, y + 4.0, x1 - x0 - nw - 8.0, 18.0, Align::Left, Color::white(0.95 * alpha));
+            p.text(&note, &fonts.small, x1 - nw, y + 4.0, nw, 18.0, Align::Right, dim);
+            // As the song's own bar is.
+            p.rrect(x0, y + 26.0, x1 - x0, 4.0, 2.0, Color::white(0.18 * alpha));
+            if let Some(f) = t.state.frac.filter(|&f| f > 0.0) {
+                p.rrect(x0, y + 26.0, ((x1 - x0) * f).max(4.0), 4.0, 2.0, Color::white(0.9 * alpha));
+            }
+            if t.can_stop && !t.stopping {
+                let hot = self.hovered == Some(Hot::TaskStop(i));
+                let (cx, s) = (ox + tw - 18.0 - TASK_STOP / 2.0 + 2.0, 3.6);
+                if hot {
+                    p.circle(cx, gy, 11.0, Color::white(0.12 * alpha));
+                }
+                let c = Color::white(if hot { 0.95 } else { 0.5 } * alpha);
+                p.line(cx - s, gy - s, cx + s, gy + s, c, 1.4);
+                p.line(cx - s, gy + s, cx + s, gy - s, c, 1.4);
+            }
+        }
+        if n > TASKS {
+            let y = top + TASKS as f32 * TASK_ROW;
+            p.text(&format!("and {} more", n - TASKS), &fonts.small, ox + 48.0, y, tw - 66.0, TASK_MORE, Align::Left, dim);
+        }
     }
 
     fn draw_media(&self, p: &Painter, alpha: f32) {
@@ -9258,6 +9357,14 @@ const MIX_ROW: f32 = 28.0;
 const MIX_ITEM_H: f32 = 26.0;
 const MIX_SLIDER_X: f32 = 160.0;
 const MIX_APPS: usize = 5;
+
+/// Background jobs over the tab bar (see `bgtasks`): the gap above them, a
+/// job's row, its Stop, the most shown at once, and "and 2 more" under them.
+const TASK_GAP: f32 = 10.0;
+const TASK_ROW: f32 = 38.0;
+const TASK_STOP: f32 = 26.0;
+const TASKS: usize = 3;
+const TASK_MORE: f32 = 18.0;
 
 /// Height of the open notch's tab bar, and the room it takes at the bottom.
 const TAB_H: f32 = 30.0;

@@ -13,6 +13,7 @@ mod autoplay;
 mod avatar;
 mod backdrop;
 mod banner;
+mod bgtasks;
 mod brightness;
 mod bulkrename;
 mod bt;

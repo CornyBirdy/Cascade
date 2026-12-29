@@ -155,10 +155,23 @@ impl Import {
         self.job = Some((progress.clone(), stop.clone()));
         self.last = None;
         let (root, hwnd) = (self.root.clone(), self.hwnd.0 as isize);
+        // How far, for whoever opens the notch to see.
+        let (seen, halt) = (progress.clone(), stop.clone());
+        let row = crate::bgtasks::follow(
+            0xE896,
+            Some(self.hwnd),
+            move || {
+                let g = seen.lock().unwrap_or_else(|e| e.into_inner());
+                let note = if g.total > 1 { format!("{} of {}", g.index + 1, g.total) } else { String::new() };
+                let frac = (g.index as f64 + g.frac) / g.total.max(1) as f64;
+                Some(crate::bgtasks::State { title: format!("Importing {}", g.name), note, frac: Some(frac as f32) })
+            },
+            Some(Box::new(move || halt.store(true, Ordering::Relaxed))),
+        );
         crate::named("clip import", move || {
+            let _row = row;
             let post =
                 |m: u32, lp: isize| unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), m, WPARAM(0), LPARAM(lp)) };
-            let n = items.len();
             let mut results: Vec<Result<PathBuf, String>> = Vec::new();
             for (i, f) in items.iter().enumerate() {
                 if stop.load(Ordering::Relaxed) {
@@ -170,8 +183,6 @@ impl Import {
                     p.name = f.game.clone();
                 }
                 let _ = post(PROGRESS, 0);
-                let what = if n == 1 { f.game.clone() } else { format!("{} of {n} \u{2014} {}", i + 1, f.game) };
-                crate::clipimport::note(Note::Busy, &format!("Importing {what}"), None, 3000);
                 let mut last = Instant::now();
                 let r = crate::clipimport::import(f, &root, &mut |x| {
                     if let Ok(mut p) = progress.lock() {
