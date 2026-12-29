@@ -712,7 +712,7 @@ mod tests {
         write_files(&d, &STYLE).unwrap();
         for r in ROLES {
             let f = file_in(&d, r).unwrap();
-            for size in [32usize, 48, 128] {
+            for size in [32usize, 48, if r.moves() { 96 } else { 128 }] {
                 let got = picture(&f, size).unwrap_or_else(|| panic!("{r:?} doesn't load at {size}"));
                 let mut want = draw::picture(r, &STYLE, size, 0.0).rgba;
                 for c in want.as_chunks_mut::<4>().0 {
@@ -803,62 +803,5 @@ mod tests {
         // Nothing that points: not a pack.
         assert!(save_pack(&name, &[(Role::Help, d.join("Link Select.cur"))]).is_none());
         let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
-#[cfg(test)]
-mod diag {
-    use super::*;
-    use std::io::Write;
-    #[test]
-    fn cursors_diag() {
-        let mut e = std::io::stderr();
-        let root = std::env::var("SystemRoot").unwrap();
-        for f in ["aero_busy.ani", "aero_working.ani"] {
-            let b = std::fs::read(format!("{root}\\Cursors\\{f}")).unwrap();
-            let int = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-            let _ = writeln!(e, "DIAG {f} {} riff {}", b.len(), int(4));
-            let mut i = 12;
-            while i + 8 <= b.len() {
-                let n = int(i + 4) as usize;
-                let id = String::from_utf8_lossy(&b[i..i + 4]).into_owned();
-                let _ = writeln!(e, "DIAG  {id} {n} {:?}", &b[i + 8..(i + 8 + n.min(36)).min(b.len())]);
-                if id == "LIST" {
-                    let mut j = i + 12;
-                    for _ in 0..2 {
-                        if j + 8 > b.len() { break; }
-                        let _ = writeln!(e, "DIAG   {} {} {:?}", String::from_utf8_lossy(&b[j..j + 4]), int(j + 4), &b[j + 8..(j + 8 + 130).min(b.len())]);
-                        j += 8 + int(j + 4) as usize;
-                    }
-                }
-                i += 8 + n + (n & 1);
-            }
-        }
-        let st = Style { shape: Shape::Soft, finish: Finish::Solid, fill: 0xE81123, edge: 1.1, mark: 0xFFFFFF };
-        let f = std::env::temp_dir().join("diag.ani");
-        for sizes in [&[32usize][..], &[32, 48], &[32, 48, 64], &[32, 48, 64, 96], &[32, 48, 64, 96, 128], &[128, 96, 64, 48, 32]] {
-            for frames in [1usize, 2, 8, 16, 24] {
-                for ticks in [2u32, 3] {
-                    let fr: Vec<_> = (0..frames)
-                        .map(|t| draw::cur(&sizes.iter().map(|&s| draw::picture(Role::Wait, &st, s, t as f32 / 24.0)).collect::<Vec<_>>()))
-                        .collect();
-                    let bytes = draw::ani(&fr, ticks);
-                    std::fs::write(&f, &bytes).unwrap();
-                    let name = HSTRING::from(f.as_os_str());
-                    unsafe {
-                        let h = LoadImageW(None, PCWSTR(name.as_ptr()), IMAGE_CURSOR, 32, 32, LR_LOADFROMFILE);
-                        let d = h.as_ref().ok().map(|h| {
-                            [0u32, 1].map(|step| {
-                                let dc = CreateCompatibleDC(None);
-                                let r = DrawIconEx(dc, 0, 0, HICON(h.0), 32, 32, step, None, DI_NORMAL);
-                                let _ = DeleteDC(dc);
-                                format!("{r:?}")
-                            })
-                        });
-                        let _ = writeln!(e, "DIAG {sizes:?} x{frames} t{ticks} {} bytes: {:?} draw {d:?} pic {}", bytes.len(), h.map(|_| ()), picture(&f, 32).is_some());
-                    }
-                }
-            }
-        }
     }
 }

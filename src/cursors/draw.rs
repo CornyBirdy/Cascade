@@ -551,8 +551,9 @@ pub fn picture(role: Role, style: &Style, size: usize, t: f32) -> Picture {
 /// The sizes a still pointer's file holds: Windows takes the nearest one to
 /// the size it shows (pointer size and screen scale), and stretches it.
 const SIZES: [usize; 9] = [32, 40, 48, 64, 80, 96, 128, 192, 256];
-/// The moving ones have a file of these per frame, so they stop sooner.
-const MOVING: [usize; 5] = [32, 48, 64, 96, 128];
+/// The moving ones stop sooner: Windows won't load an `.ani` whose frames
+/// have a 128 px picture beside these (its own go up to 64).
+const MOVING: [usize; 4] = [32, 48, 64, 96];
 
 fn u16s(out: &mut Vec<u8>, v: &[u16]) {
     v.iter().for_each(|v| out.extend(v.to_le_bytes()));
