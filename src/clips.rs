@@ -298,6 +298,21 @@ pub fn time_frame(day: i64, today: i64) -> String {
     }
 }
 
+/// A picture file's size, without reading its pixels (COM must be started).
+pub fn picture_size(path: &Path) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let read = windows::Win32::Foundation::GENERIC_READ;
+        let file = HSTRING::from(path.as_os_str());
+        let dec = wic.CreateDecoderFromFilename(&file, None, read, WICDecodeMetadataCacheOnDemand).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        dec.GetFrame(0).ok()?.GetSize(&mut w, &mut h).ok()?;
+        Some((w, h))
+    }
+}
+
 /// A picture file's pixels (BGRA) and size, as it is (COM must be started).
 pub fn load_picture(path: &Path) -> Option<(Vec<u32>, u32, u32)> {
     use windows::Win32::Graphics::Imaging::*;

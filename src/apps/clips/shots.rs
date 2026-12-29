@@ -12,8 +12,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::super::{Kit, Look};
-use super::{card_title, when, Card, Clips, LOADED, STAGE_IN, STAGE_RIM, TOP, WM_APP};
-use crate::clips::Shot;
+use super::{card_title, eyes, glyph, when, Card, Clips, View, LOADED, STAGE_IN, STAGE_RIM, TOP, WM_APP};
+use crate::clips::{Item, Shot};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
 
@@ -22,12 +22,31 @@ const SHOT_SHOW: u32 = 941;
 const SHOT_DELETE: u32 = 942;
 const SHOT_PREV: u32 = 943;
 const SHOT_NEXT: u32 = 944;
+const SHOT_EYE: u32 = 945;
 
 /// A screenshot's picture has been read.
 pub(super) const SHOT_LOADED: u32 = WM_APP + 15;
 
-/// Pixels (premultiplied BGRA) and size.
-type Picture = (Vec<u32>, u32, u32);
+/// A screenshot's pixels (premultiplied BGRA) and size, and whether it's a
+/// VR one with both eyes' views side by side (one's shown at a time).
+struct Picture {
+    px: Vec<u32>,
+    size: (u32, u32),
+    vr: bool,
+}
+
+impl Picture {
+    /// What's shown of it: all of it, or `eye`'s half.
+    fn seen(&self, eye: eyes::Eye) -> (std::borrow::Cow<'_, [u32]>, u32, u32) {
+        let (w, h) = self.size;
+        if self.vr {
+            let (px, half) = eye.half(&self.px, w);
+            (px.into(), half, h)
+        } else {
+            (self.px.as_slice().into(), w, h)
+        }
+    }
+}
 
 /// A screenshot open big.
 pub(super) struct ShotView {
@@ -37,10 +56,22 @@ pub(super) struct ShotView {
     bmp: Option<(u32, ID2D1Bitmap)>,
 }
 
+/// A picture's size on a stage `sw` by `sh`: all of it in sight, and not
+/// blown up past four times.
+fn fitted(sw: f32, sh: f32, iw: u32, ih: u32) -> (f32, f32) {
+    let k = (sw / iw as f32).min(sh / ih as f32).min(4.0);
+    (iw as f32 * k, ih as f32 * k)
+}
+
 impl Clips {
-    /// The screenshots shown now (of the game picked), by place in `shots`.
+    /// The screenshots shown now (of the game picked), by place in `shots`,
+    /// in the order their cards are in.
     pub(super) fn shown_shots(&self) -> Vec<usize> {
-        (0..self.shots.len()).filter(|&i| self.filter.as_ref().is_none_or(|g| &self.shots[i].game == g)).collect()
+        let mut items = self.items(View::Shots);
+        items.retain(|&i| self.filter.as_ref().is_none_or(|g| self.game_of(i) == g));
+        self.sort_items(&mut items);
+        let cards = self.groups(items).into_iter().flat_map(|g| g.items);
+        cards.filter_map(|i| if let Item::Shot(i) = i { Some(i) } else { None }).collect()
     }
 
     /// Screenshot `i`'s card (its button `id`).
@@ -70,7 +101,11 @@ impl Clips {
                     windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
                 );
             }
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = crate::clips::load_picture(&path);
+            let picture = crate::clips::load_picture(&path).map(|(px, w, h)| {
+                let all = (0, 0, w as usize, h as usize);
+                Picture { vr: eyes::could_be(w, h) && eyes::stereo(&px, w as usize, all), px, size: (w, h) }
+            });
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = picture;
             unsafe {
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), SHOT_LOADED, WPARAM(0), LPARAM(0));
             }
@@ -98,16 +133,40 @@ impl Clips {
     }
 
     fn copy_shot(&mut self) {
-        let picture = self.shot.as_ref().and_then(|v| v.picture.lock().ok()?.clone());
-        let Some((px, w, h)) = picture else {
+        // (Of a VR one, the eye that's shown.)
+        let copied = self.shot.as_ref().and_then(|v| {
+            let picture = v.picture.lock().unwrap_or_else(|e| e.into_inner());
+            let (px, w, h) = picture.as_ref()?.seen(self.eye);
+            Some(unsafe { crate::snip::copy_image(Some(self.hwnd), &px, w as i32, h as i32) })
+        });
+        let Some(copied) = copied else {
             self.say("The picture isn't read yet");
             return;
         };
-        if unsafe { crate::snip::copy_image(Some(self.hwnd), &px, w as i32, h as i32) } {
+        if copied {
             self.say("Copied: paste it anywhere");
         } else {
             self.say("Couldn't copy the picture");
         }
+    }
+
+    /// Whether the screenshot open is a VR one with both eyes' views.
+    fn shot_is_vr(&self) -> bool {
+        self.shot.as_ref().is_some_and(|v| {
+            v.picture.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.vr)
+        })
+    }
+
+    /// The other eye's view, from here on (the cards follow as they're read again).
+    fn switch_eye(&mut self) {
+        if !self.shot_is_vr() {
+            return;
+        }
+        self.eye = self.eye.other();
+        if let Some(v) = &mut self.shot {
+            v.bmp = None;
+        }
+        crate::config::Config::set("clips_eye", self.eye.word());
     }
 
     fn delete_shot(&mut self) {
@@ -142,13 +201,14 @@ impl Clips {
             SHOT_DELETE => self.delete_shot(),
             SHOT_PREV => self.step_shot(false),
             SHOT_NEXT => self.step_shot(true),
+            SHOT_EYE => self.switch_eye(),
             _ => return false,
         }
         true
     }
 
     /// Keys while a screenshot is open: Esc back, the arrows through the
-    /// others, Delete, Ctrl+C.
+    /// others, Delete, Ctrl+C, E for the other eye.
     pub(super) fn shot_key(&mut self, vk: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         match VIRTUAL_KEY(vk) {
@@ -157,6 +217,7 @@ impl Clips {
             VK_RIGHT => self.step_shot(true),
             VK_DELETE => self.delete_shot(),
             VK_C if ctrl => self.copy_shot(),
+            VK_E if !ctrl => self.switch_eye(),
             _ => return false,
         }
         true
@@ -173,11 +234,12 @@ impl Clips {
         // The picture as a bitmap, once it's read (and again if the painter started over).
         let pic = view.picture.clone();
         let pic = pic.lock().unwrap_or_else(|e| e.into_inner());
-        let size = pic.as_ref().map(|(_, w, h)| (*w, *h));
+        let vr = pic.as_ref().is_some_and(|p| p.vr);
+        let size = pic.as_ref().map(|p| (if vr { p.size.0 / 2 } else { p.size.0 }, p.size.1));
         if view.bmp.as_ref().is_none_or(|(g, _)| *g != gen) {
-            if let Some((px, pw, ph)) = pic.as_ref() {
+            if let Some((px, pw, ph)) = pic.as_ref().map(|p| p.seen(self.eye)) {
                 let bytes = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
-                view.bmp = p.bitmap(*pw, *ph, bytes).map(|b| (gen, b));
+                view.bmp = p.bitmap(pw, ph, bytes).map(|b| (gen, b));
             }
         }
         drop(pic);
@@ -212,8 +274,7 @@ impl Clips {
             p.rrect(x, y, sw, sh, 2.0, Color(0.0, 0.0, 0.0, 1.0));
             match (&bmp, size) {
                 (Some(b), Some((iw, ih))) => {
-                    let k = (sw / iw as f32).min(sh / ih as f32).min(4.0);
-                    let (dw, dh) = (iw as f32 * k, ih as f32 * k);
+                    let (dw, dh) = fitted(sw, sh, iw, ih);
                     p.image(b, x + (sw - dw) / 2.0, y + (sh - dh) / 2.0, dw, dh, 1.0);
                 }
                 _ => {
@@ -222,6 +283,26 @@ impl Clips {
                 }
             }
         });
+        // A VR one: which eye's view it is, small and faint in the corner of
+        // the picture until the pointer's on it. A click shows the other's.
+        if let (true, Some((iw, ih))) = (vr, size) {
+            let (dw, dh) = fitted(sw, sh, iw, ih);
+            let (cx, cy) = (x + (sw + dw) / 2.0 - 24.0, y + (sh + dh) / 2.0 - 24.0);
+            let (hot, _) = kit.lit(SHOT_EYE);
+            let hv = self.anim.glow(SHOT_EYE, hot as u32 as f32).min(1.0);
+            p.faded(e, cx - 200.0, cy - 16.0, 216.0, 32.0, || {
+                if hv > 0.01 {
+                    let label = self.eye.label();
+                    let tw = p.measure(label, &f.small) + 40.0;
+                    p.rrect(cx + 14.0 - tw, cy - 14.0, tw, 28.0, 14.0, Color(0.0, 0.0, 0.0, 0.6 * hv));
+                    let left = cx + 26.0 - tw;
+                    p.text(label, &f.small, left, cy - 14.0, tw - 38.0, 28.0, Align::Left, Color::white(0.9 * hv));
+                }
+                p.circle(cx, cy, 14.0, Color(0.0, 0.0, 0.0, 0.28 * (1.0 - hv)));
+                glyph(p, f, 0xE7B3, cx - 8.0, cy - 8.0, 16.0, Color::white(0.4 + 0.5 * hv));
+            });
+            kit.hit(cx - 14.0, cy - 14.0, 28.0, 28.0, SHOT_EYE);
+        }
         // The others, either side.
         let shown = self.shown_shots();
         if shown.len() > 1 {

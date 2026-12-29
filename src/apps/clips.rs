@@ -10,7 +10,7 @@
 //! Cutting copies the picture and sound as they are (see `crate::clips::cut`),
 //! from the keyframe at or before the start (one comes every second).
 //!
-//! Share (by Edit) slides a panel in at the right: copy the clip or the
+//! Share (in a clip's header, or by Clip on the timeline) slides a panel in at the right: copy the clip or the
 //! frame showing, save the frame as a screenshot, or export an MP4 that fits
 //! a size limit (`share`).
 //!
@@ -34,6 +34,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod eyes;
 mod mix;
 mod mixer;
 mod pick;
@@ -133,6 +134,10 @@ const VIEW: u32 = 90;
 const CARD: u32 = 10_000;
 /// The Timeline tab's row: jump to a game (by its place in `tl_games`), or to the latest moment.
 const JUMP: u32 = 5000;
+/// Beside the games in that row, where they scroll out of sight: a click there does nothing.
+const JUMP_EDGE: u32 = 4998;
+/// Where the row's games start.
+const JUMP_X: f32 = 88.0;
 const LATEST: u32 = 4999;
 
 // Ids of the fades that aren't buttons (see `Anim::glow`): the handles and
@@ -216,6 +221,8 @@ struct Anim {
     /// The gallery's drop-down coming in (1) or going (0), and its list's scroll.
     menu: Spring,
     menu_scroll: Spring,
+    /// How far the Timeline tab's row of games is scrolled along, in pixels.
+    jump: Spring,
     mixer_rows: HashMap<String, Spring>,
     /// The bar under the picked tab (its middle, in pixels), and whether
     /// it's yet to be drawn (it starts where it goes).
@@ -259,6 +266,7 @@ impl Anim {
             mixer_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
             menu: Spring::reveal(0.0),
             menu_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
+            jump: Spring::new(0.0, 420.0, 40.0).pixels(),
             mixer_rows: HashMap::new(),
             tab_x: Spring::new(0.0, 520.0, 42.0).pixels(),
             tab_new: true,
@@ -322,7 +330,7 @@ impl Anim {
 
     fn busy(&self) -> bool {
         let springs =
-            [&self.scene, &self.edit, &self.share, &self.mixer, &self.mixer_scroll, &self.menu, &self.menu_scroll, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+            [&self.scene, &self.edit, &self.share, &self.mixer, &self.mixer_scroll, &self.menu, &self.menu_scroll, &self.jump, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
         springs.iter().any(|s| !s.settled())
             || self.glow.values().chain(self.mixer_rows.values()).any(|s| !s.settled())
             || self.timed()
@@ -344,6 +352,7 @@ impl Anim {
             &mut self.mixer_scroll,
             &mut self.menu,
             &mut self.menu_scroll,
+            &mut self.jump,
             &mut self.tab_x,
             &mut self.scroll,
             &mut self.head,
@@ -383,6 +392,8 @@ struct Card {
 struct Thumb {
     px: Option<Vec<u8>>,
     secs: Option<f64>,
+    /// The eye it shows, of a VR screenshot with both.
+    eye: Option<eyes::Eye>,
 }
 
 type Loaded = Arc<Mutex<HashMap<PathBuf, Thumb>>>;
@@ -429,6 +440,17 @@ impl Seg {
     fn wall(&self, t: f64) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + Duration::from_secs_f64(self.sess.started as f64 + self.own(t).max(0.0))
     }
+}
+
+/// How much room the Timeline tab's row has for games, before Latest.
+fn jump_room(w: f32) -> f32 {
+    (w - 24.0 - 104.0 - 8.0 - JUMP_X).max(40.0)
+}
+
+/// That row's scroll bar, `scroll` of `max` along: where it starts and how long it is.
+fn jump_bar(room: f32, max: f32, scroll: f32) -> (f32, f32) {
+    let len = (room * room / (room + max)).max(24.0);
+    ((room - len) * (scroll / max.max(0.001)).clamp(0.0, 1.0), len)
 }
 
 /// The colour a game's part of the timeline (and its jump chip's dot) gets.
@@ -487,10 +509,17 @@ struct Clips {
     /// What the cards are grouped by, the groups folded away (by heading),
     /// and the drop-down that's open (see `pick`).
     group: pick::GroupBy,
+    /// The cards' order, and each one's place in it by name or size (see
+    /// `pick::ranks`), worked out once: they're sorted for every frame.
+    sort: pick::SortBy,
+    ranks: pick::Ranks,
     folded: HashSet<String>,
     menu: Option<pick::Menu>,
     /// Where the grouping's button is (its drop-down opens under it).
     group_x: f32,
+    group_w: f32,
+    /// The eye shown of VR screenshots that have both.
+    eye: eyes::Eye,
     /// Clips, screenshots or both.
     view: View,
     /// The cards as last drawn, by their files: what a click on one means,
@@ -553,6 +582,10 @@ struct Clips {
     /// Its games, in the order they first come (their colours), and which
     /// part the playhead was in when last drawn (the jump row lights it).
     tl_games: Vec<String>,
+    /// How far that row can scroll (0: they all fit), and where on its
+    /// scroll bar it's being dragged by.
+    jump_max: f32,
+    jump_drag: Option<f32>,
     drawn_seg: Option<usize>,
     /// What the editor plays, laid end to end: each file and where it starts (one, for a clip).
     pieces: Vec<(PathBuf, f64)>,
@@ -800,33 +833,47 @@ impl Clips {
         }
         self.clips = read.clips;
         self.shots = read.shots;
+        self.rank();
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
             self.filter = None;
         }
         if !self.clips.iter().any(|c| c.side.favorite) {
             self.favs_only = false;
         }
+        // VR screenshots' thumbnails with the other eye's view (it was
+        // switched) are made again.
+        let eye = self.eye;
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).retain(|p, t| {
+            let right = t.eye.is_none_or(|e| e == eye);
+            if !right {
+                self.asked.remove(p);
+                self.bitmaps.remove(p);
+            }
+            right
+        });
         // Thumbnails and lengths for the ones not asked for yet, on a thread.
-        let want: Vec<PathBuf> = self
+        let want: Vec<(PathBuf, bool)> = self
             .items(View::Both)
             .into_iter()
-            .map(|i| self.path_of(i).clone())
-            .filter(|p| !self.asked.contains(p))
+            .map(|i| (self.path_of(i).clone(), matches!(i, Item::Shot(_))))
+            .filter(|(p, _)| !self.asked.contains(p))
             .collect();
         if want.is_empty() {
             return;
         }
-        self.asked.extend(want.iter().cloned());
+        self.asked.extend(want.iter().map(|w| w.0.clone()));
         let (loaded, hwnd) = (self.loaded.clone(), self.hwnd.0 as isize);
         crate::named("clips thumbs", move || unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
-            for p in want {
-                let px = crate::filesio::thumbnail(&p.to_string_lossy(), THUMB_PX);
+            for (p, shot) in want {
+                let one = if shot { eyes::thumbnail(&p, eye) } else { None };
+                let eye = one.is_some().then_some(eye);
+                let px = one.or_else(|| crate::filesio::thumbnail(&p.to_string_lossy(), THUMB_PX));
                 let secs = crate::clips::duration(&p);
-                loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(p, Thumb { px, secs });
+                loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(p, Thumb { px, secs, eye });
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
             }
         });
@@ -1318,6 +1365,47 @@ impl Clips {
     fn seg_at(&self, t: f64) -> Option<usize> {
         let segs = self.tl.as_ref()?;
         Some(segs.iter().position(|g| t < g.end).unwrap_or(segs.len().saturating_sub(1)))
+    }
+
+    /// The wheel over the Timeline tab's row of games: along them.
+    fn jump_wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
+        let mut c = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut c);
+            let _ = ScreenToClient(self.hwnd, &mut c);
+        }
+        let y = c.y as f32 / ctx.k;
+        if self.tl.is_none() || self.jump_max <= 0.0 || !(TOP - 4.0..TOP + 40.0).contains(&y) {
+            return false;
+        }
+        let to = (self.anim.jump.target - delta as f32 * 0.8).clamp(0.0, self.jump_max);
+        aim(&mut self.anim.jump, to, self.anim.motion);
+        true
+    }
+
+    /// The bar under that row: pressed and dragged along. None: not its business.
+    fn jump_mouse(&mut self, ev: Mouse, x: f32, y: f32, w: f32) -> Option<bool> {
+        let room = jump_room(w);
+        if self.tl.is_none() || self.jump_max <= 0.0 {
+            self.jump_drag = None;
+            return None;
+        }
+        let (bar, len) = jump_bar(room, self.jump_max, self.anim.jump.value.clamp(0.0, self.jump_max));
+        let at = x - JUMP_X;
+        match ev {
+            Mouse::Down if (TOP + 30.0..TOP + 40.0).contains(&y) && (0.0..=room).contains(&at) => {
+                // Held where it's pressed; pressed beside it, it comes there.
+                let on_bar = (bar..=bar + len).contains(&at);
+                self.jump_drag = Some(if on_bar { at - bar } else { len / 2.0 });
+            }
+            Mouse::Move if self.jump_drag.is_some() => {}
+            Mouse::Up if self.jump_drag.take().is_some() => return Some(true),
+            _ => return None,
+        }
+        let held = self.jump_drag.unwrap_or(0.0);
+        let to = (at - held) / (room - len).max(1.0) * self.jump_max;
+        self.anim.jump.snap(to.clamp(0.0, self.jump_max));
+        Some(true)
     }
 
     /// Jumps to game `k`'s latest part of the timeline (while editing, it's
@@ -1971,7 +2059,7 @@ impl Clips {
     }
 
     /// What the gallery shows now, one entry a card: clips, screenshots or
-    /// both (`view`), of the game picked, or the favourites.
+    /// both (`view`), of the game picked, or the favourites, in the order picked.
     fn cards(&self) -> Vec<Item> {
         let mut items = self.items(self.view);
         items.retain(|&i| self.filter.as_ref().is_none_or(|g| self.game_of(i) == g));
@@ -1979,6 +2067,7 @@ impl Clips {
             // (Only clips can be starred.)
             items.retain(|&i| matches!(i, Item::Clip(c) if self.clips[c].side.favorite));
         }
+        self.sort_items(&mut items);
         items
     }
 
@@ -2087,14 +2176,10 @@ impl Clips {
         kit.round(p, f, w - 68.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Game clips' settings.
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE713, Look::Plain, SETTINGS);
-        // The timeline open: Share, by the folder.
+        // (The timeline's Share is on the bar under the picture: here it would
+        // move the tabs from under the pointer each time one's picked.)
         let viewing = self.timeline_tab && self.tl.is_some() && self.open.is_some();
-        let mut right = w - 224.0;
-        if viewing {
-            self.draw_share_button(p, f, right - 8.0, kit);
-            right -= 8.0 + 112.0;
-        }
-        let tabs = self.draw_tabs(p, f, kit, right - 16.0);
+        let tabs = self.draw_tabs(p, f, kit, w - 224.0 - 16.0);
         let sub = if self.timeline_tab {
             let (on, secs) = self.timeline;
             let shown = self.tl.as_ref().and_then(|v| v.last()).map_or(0.0, |g| g.end);
@@ -2202,25 +2287,51 @@ impl Clips {
     }
 
     /// The Timeline tab's games, to jump to (the one the playhead is in is
-    /// lit; each has its colour on the timeline), and Latest.
+    /// lit; each has its colour on the timeline), and Latest. More games
+    /// than fit scroll along (the wheel over them, or the bar under them).
     fn draw_jump_row(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
         let st = super::style();
         let y = TOP;
         let cur = self.seg_at(self.pos);
-        self.drawn_seg = cur;
+        let moved = std::mem::replace(&mut self.drawn_seg, cur) != cur;
         let cur_game = cur.and_then(|i| self.tl.as_ref()?.get(i)).map(|g| g.game.clone());
         p.text("Jump to", &f.small, 24.0, y, 64.0, 30.0, Align::Left, st.ink(0.6));
         let latest = w - 24.0 - 104.0;
-        let mut x = 88.0;
         let games = self.tl_games.clone();
-        for (k, g) in games.iter().enumerate() {
-            let cw = p.measure(g, &f.body) + 28.0 + 16.0;
-            if x + cw > latest - 8.0 {
-                break;
+        let widths: Vec<f32> = games.iter().map(|g| p.measure(g, &f.body) + 28.0 + 16.0).collect();
+        let (room, all) = (jump_room(w), widths.iter().map(|w| w + 8.0).sum::<f32>() - 8.0);
+        self.jump_max = (all - room).max(0.0);
+        let is_cur = |g: &String| cur_game.as_ref() == Some(g);
+        let mut to = self.anim.jump.target.clamp(0.0, self.jump_max);
+        // The playhead went into another game: its button comes into sight.
+        if let (true, None, Some(k)) = (moved, self.jump_drag, games.iter().position(is_cur)) {
+            let from = widths[..k].iter().map(|w| w + 8.0).sum::<f32>();
+            to = to.min(from).max((from + widths[k] - room).min(from)).clamp(0.0, self.jump_max);
+        }
+        if to != self.anim.jump.target {
+            aim(&mut self.anim.jump, to, self.anim.motion);
+        }
+        let scroll = self.anim.jump.value.clamp(0.0, self.jump_max);
+        let over = self.jump_max > 0.0;
+        if over {
+            // (Room for the plates' shadows, but nothing past the ends.)
+            p.clip(JUMP_X, y - 4.0, room, 38.0);
+        }
+        let mut x = JUMP_X - scroll;
+        for (k, (g, cw)) in games.iter().zip(widths).enumerate() {
+            if x + cw > JUMP_X && x < JUMP_X + room {
+                self.choice(p, f, kit, x, y, cw, 30.0, g, None, is_cur(g), JUMP + k as u32, Some(game_colour(k)));
             }
-            let on = cur_game.as_deref() == Some(g.as_str());
-            self.choice(p, f, kit, x, y, cw, 30.0, g, None, on, JUMP + k as u32, Some(game_colour(k)));
             x += cw + 8.0;
+        }
+        if over {
+            p.unclip();
+            kit.hit(0.0, y, JUMP_X, 30.0, JUMP_EDGE);
+            kit.hit(JUMP_X + room, y, w - JUMP_X - room, 30.0, JUMP_EDGE);
+            let (bar, len) = jump_bar(room, self.jump_max, scroll);
+            p.rrect(JUMP_X, y + 33.0, room, 3.0, 1.5, st.wash(0.08));
+            let ink = if self.jump_drag.is_some() { 0.6 } else { 0.35 };
+            p.rrect(JUMP_X + bar, y + 33.0, len, 3.0, 1.5, st.ink(ink));
         }
         self.choice(p, f, kit, latest, y, 104.0, 30.0, "Latest", Some(0xE893), false, LATEST, None);
     }
@@ -2468,7 +2579,7 @@ impl Clips {
                 let mut key = std::collections::hash_map::DefaultHasher::new();
                 (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav)
                     .hash(&mut key);
-                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), gen, cw.to_bits(), ch.to_bits())
+                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), thumb.and_then(|t| t.eye), gen, cw.to_bits(), ch.to_bits())
                     .hash(&mut key);
                 (st.dark, st.glass, st.layers, st.radius.to_bits(), st.accent.0.to_bits(), st.accent.1.to_bits())
                     .hash(&mut key);
@@ -2808,10 +2919,25 @@ impl Clips {
         let (label, icon) = if self.tl.is_some() { ("Clip", 0xE8C6) } else { ("Edit", 0xE70F) };
         kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, label, Some(icon), Look::Accent, EDIT);
         let edit_x = self.draw_sound_button(p, f, edit_x, y, kit);
+        let edit_x = self.draw_bar_share(p, f, x, edit_x, y, kit);
         self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, "", 0.55);
     }
 
-    /// Share, in the header (`right`: where it ends): lit while its panel's open.
+    /// The timeline's Share, on the bar left of Sound (which starts at
+    /// `right`): only its icon where what just happened needs the room
+    /// (from `x`). A clip's is in its header. Returns where it starts.
+    fn draw_bar_share(&mut self, p: &Painter, f: &Fonts, x: f32, right: f32, y: f32, kit: &mut Kit) -> f32 {
+        if self.tl.is_none() {
+            return right;
+        }
+        let (label, bw) = if right - x > 112.0 + 180.0 { ("Share", 104.0) } else { ("", 36.0) };
+        let look = if self.share.open { Look::Chosen } else { Look::Soft };
+        let left = right - 8.0 - bw;
+        kit.button(p, f, left, y + (WELL - 36.0) / 2.0, bw, 36.0, label, Some(0xE72D), look, share::SHARE);
+        left
+    }
+
+    /// Share, in a clip's header (`right`: where it ends): lit while its panel's open.
     fn draw_share_button(&mut self, p: &Painter, f: &Fonts, right: f32, kit: &mut Kit) {
         let look = if self.share.open { Look::Chosen } else { Look::Key };
         kit.button(p, f, right - 112.0, 16.0, 112.0, 32.0, "Share", Some(0xE72D), look, share::SHARE);
@@ -2826,7 +2952,8 @@ impl Clips {
         } else {
             let done_x = w - SIDE - 112.0;
             kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
-            self.draw_sound_button(p, f, done_x, y, kit)
+            let sound_x = self.draw_sound_button(p, f, done_x, y, kit);
+            self.draw_bar_share(p, f, x, sound_x, y, kit)
         };
         let (s, e) = (self.sel.0, self.sel_end());
         let idle = format!("{} picked", hms(e - s));
@@ -3058,7 +3185,7 @@ impl App for Clips {
             return false;
         }
         let (w, h) = ctx.size();
-        if let Some(redraw) = self.mixer_mouse(ev, x, y, w) {
+        if let Some(redraw) = self.jump_mouse(ev, x, y, w).or_else(|| self.mixer_mouse(ev, x, y, w)) {
             return redraw;
         }
         let (tx, ty, tw, th) = self.timeline(w, h);
@@ -3195,7 +3322,7 @@ impl App for Clips {
             return s.wheel(delta);
         }
         if self.open.is_some() {
-            return self.mixer_wheel(delta, ctx) || self.wheel_timeline(delta, ctx);
+            return self.jump_wheel(delta, ctx) || self.mixer_wheel(delta, ctx) || self.wheel_timeline(delta, ctx);
         }
         if self.shot.is_some() {
             return true;
@@ -3229,6 +3356,8 @@ impl App for Clips {
         // (a fade, the bar sliding, the playhead passing into another game).
         if self.tl.is_some()
             && (!self.anim.tab_x.settled()
+                || !self.anim.jump.settled()
+                || self.jump_drag.is_some()
                 || self.anim.glow.values().any(|g| !g.settled())
                 || self.drawn_seg != self.seg_at(self.pos))
         {
@@ -3630,9 +3759,13 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
             filter: None,
             favs_only: false,
             group: pick::GroupBy::of(&s.group),
+            sort: pick::SortBy::of(&s.sort),
+            ranks: Default::default(),
             folded: HashSet::new(),
             menu: None,
             group_x: 24.0,
+            group_w: 100.0,
+            eye: eyes::Eye::of(&s.eye),
             view: View::of(&s.show),
             drawn: Vec::new(),
             reads: 0,
@@ -3660,6 +3793,8 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
             sessions: Vec::new(),
             tl: None,
             tl_games: Vec::new(),
+            jump_max: 0.0,
+            jump_drag: None,
             drawn_seg: None,
             pieces: Vec::new(),
             piece: 0,
@@ -3730,6 +3865,17 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_games_scroll_bar_reaches_both_ends() {
+        let room = jump_room(1180.0);
+        for max in [1.0, 300.0, 90_000.0] {
+            let (at, len) = jump_bar(room, max, 0.0);
+            assert_eq!(at, 0.0);
+            assert!(len >= 24.0 && len < room);
+            assert!((jump_bar(room, max, max).0 + len - room).abs() < 0.01);
+        }
+    }
 
     #[test]
     fn counts_only_the_kinds_there_are() {
