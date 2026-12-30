@@ -4,6 +4,7 @@
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
 };
+use windows::Win32::Graphics::Direct2D::ID2D1PathGeometry;
 
 use crate::gfx::{pt, Color, Painter};
 
@@ -22,7 +23,7 @@ const OUTLINE: &str = "M756.28 122.09 L706.47 165.39 C676.21 130.58 626.06 120.9
     M849.63 349.65 C890.86 316.77 928.49 316.97 958.64 301.90 C984.71 288.87 1001.33 266.34 1030.98 291.26 C1065.83 320.54 1046.31 354.53 1038.00 372.00 C1039.34 321.15 984.53 305.51 939.24 360.49 C888.30 422.33 932.47 472.63 865.04 525.84 C885.72 493.95 891.21 462.79 888.24 432.84 C883.86 388.49 862.62 363.70 849.63 349.65 Z";
 
 #[derive(Debug, PartialEq)]
-enum Step {
+pub(crate) enum Step {
     Move([f32; 2]),
     Line([f32; 2]),
     Curve([f32; 6]),
@@ -30,7 +31,7 @@ enum Step {
 }
 
 /// Reads path data into steps; None if it isn't all M, L, C and Z.
-fn steps(d: &str) -> Option<Vec<Step>> {
+pub(crate) fn steps(d: &str) -> Option<Vec<Step>> {
     fn take<const N: usize>(first: &str, words: &mut std::str::SplitWhitespace) -> Option<[f32; N]> {
         let mut v = [0.0; N];
         v[0] = first.parse().ok()?;
@@ -61,10 +62,18 @@ pub fn height(w: f32) -> f32 {
 
 /// Draws the mark `w` wide with its top left at (x, y).
 pub fn draw(p: &Painter, x: f32, y: f32, w: f32, c: Color) {
-    let Some(steps) = steps(OUTLINE) else { return };
     let k = w / BOX.2;
-    let at = |px: f32, py: f32| pt(x + (px - BOX.0) * k, y + (py - BOX.1) * k);
-    let path = p.path(|s| unsafe {
+    if let Some(g) = shape(p, OUTLINE, x - BOX.0 * k, y - BOX.1 * k, k) {
+        p.fill_geometry(&g, c);
+    }
+}
+
+/// An outline (`d`: absolute M, L, C and Z only, each number a word of its
+/// own) with its (0, 0) at (x, y), `k` times its own size.
+pub fn shape(p: &Painter, d: &str, x: f32, y: f32, k: f32) -> Option<ID2D1PathGeometry> {
+    let steps = steps(d)?;
+    let at = |px: f32, py: f32| pt(x + px * k, y + py * k);
+    p.path(|s| unsafe {
         for step in &steps {
             match *step {
                 Step::Move([a, b]) => s.BeginFigure(at(a, b), D2D1_FIGURE_BEGIN_FILLED),
@@ -75,10 +84,7 @@ pub fn draw(p: &Painter, x: f32, y: f32, w: f32, c: Color) {
                 Step::Close => s.EndFigure(D2D1_FIGURE_END_CLOSED),
             }
         }
-    });
-    if let Some(g) = path {
-        p.fill_geometry(&g, c);
-    }
+    })
 }
 
 #[cfg(test)]

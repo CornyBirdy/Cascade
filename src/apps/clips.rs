@@ -125,6 +125,8 @@ const TAB_TIMELINE: u32 = 21;
 const EDIT: u32 = 24;
 /// Back to watching, with the part picked put back as it was before.
 const CANCEL: u32 = 27;
+/// Shows the highlights on the timeline, or hides them.
+const HIGHLIGHTS: u32 = 28;
 /// How loud, muted, and which track to hear (the speaker button).
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
@@ -597,6 +599,8 @@ struct Clips {
     hover_h: Option<Drag>,
     /// The highlight pointed at there (see `moments`).
     hover_mark: Option<usize>,
+    /// Highlights are shown on the timeline (`clips_highlights_shown`).
+    marks_shown: bool,
     /// Dragging along the timeline: where the picture should go next (see
     /// `SCRUB_GAP`), when the last seek was, and whether to play on after.
     scrub: Option<f64>,
@@ -1736,7 +1740,9 @@ impl Clips {
     /// little before it, to see it happen).
     fn jump_mark(&mut self, forward: bool) {
         let mut marks = self.marks();
-        marks.extend(self.highlights().iter().map(|h| h.lead_in()));
+        if self.marks_shown {
+            marks.extend(self.highlights().iter().map(|h| h.lead_in()));
+        }
         marks.sort_by(|a, b| a.total_cmp(b));
         let next = if forward {
             marks.iter().copied().find(|&m| m > self.pos + 0.3)
@@ -2848,7 +2854,7 @@ impl Clips {
                 p.rrect(x - 0.75, ty, 1.5, th, 0.5, amber.alpha(0.8));
             });
         }
-        self.draw_highlights(p, f, w, h);
+        self.draw_highlights(p, w, h);
         let g = self
             .anim
             .glow(GL_HEAD, (drag == Some(Drag::Head) || self.hover_h == Some(Drag::Head)) as u32 as f32)
@@ -2960,12 +2966,17 @@ impl Clips {
         if self.solo {
             return x;
         }
-        // Bookmarks: back, add (just the flag), forward.
-        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0;
+        // Bookmarks: back, add (just the flag), forward; and, where there are
+        // any, whether highlights are shown.
+        let lit = !self.highlights().is_empty();
+        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0 + if lit { 34.0 } else { 0.0 };
         self.well(p, x, y, marks_w);
         kit.button(p, f, x + 4.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76B), Look::Plain, PREV_MARK);
         kit.button(p, f, x + 38.0, cy - 16.0, 32.0, 32.0, "", Some(0xE7C1), Look::Plain, MARK);
         kit.button(p, f, x + 72.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76C), Look::Plain, NEXT_MARK);
+        if lit {
+            self.draw_highlights_button(p, f, x + 106.0, cy - 16.0, kit);
+        }
         x + marks_w + WELL_GAP
     }
 
@@ -2976,7 +2987,7 @@ impl Clips {
         let edit_x = w - SIDE - 120.0;
         let (label, icon) = if self.tl.is_some() { ("Clip", 0xE8C6) } else { ("Edit", 0xE70F) };
         kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, label, Some(icon), Look::Accent, EDIT);
-        let edit_x = self.draw_sound_button(p, f, edit_x, y, kit);
+        let edit_x = self.draw_sound_button(p, f, x, edit_x, y, kit);
         let edit_x = self.draw_bar_share(p, f, x, edit_x, y, kit);
         // (A save goes on with its button out of sight.)
         let saving = self.save_words(self.save_by).filter(|_| self.busy).unwrap_or_default();
@@ -3010,7 +3021,7 @@ impl Clips {
         let right = if self.solo {
             w - SIDE
         } else {
-            let sound_x = self.draw_sound_button(p, f, w - SIDE + 8.0, y, kit);
+            let sound_x = self.draw_sound_button(p, f, x, w - SIDE + 8.0, y, kit);
             self.draw_bar_share(p, f, x, sound_x, y, kit)
         };
         let (s, e) = (self.sel.0, self.sel_end());
@@ -3214,6 +3225,7 @@ impl App for Clips {
             MARK => self.add_mark(),
             PREV_MARK => self.jump_mark(false),
             NEXT_MARK => self.jump_mark(true),
+            HIGHLIGHTS => self.show_highlights(!self.marks_shown),
             SAVE_NEW => self.cut(false),
             TRIM => self.cut(true),
             RENAME if self.tl.is_some() => {}
@@ -3913,6 +3925,7 @@ impl Clips {
                 anim: Anim::new(),
                 hover_h: None,
                 hover_mark: None,
+                marks_shown: s.highlights_shown,
                 volume: 1.0,
                 muted: false,
                 vols: std::collections::BTreeMap::new(),
