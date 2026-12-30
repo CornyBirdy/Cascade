@@ -34,6 +34,7 @@ pub mod tree;
 mod board;
 mod changelog;
 mod deskdash;
+mod features;
 mod packages;
 mod scenepick;
 mod scenes;
@@ -41,6 +42,7 @@ mod wbpreview;
 mod widgetboard;
 mod winrows;
 
+use features::FtPart;
 use packages::PkgPart;
 pub use scenepick::{run as pick_for_scene, SCENE_PICK};
 use scenes::ScPart;
@@ -344,8 +346,8 @@ fn blur(px: &mut [u8], w: usize, h: usize, radius: usize) {
 const SEARCH: usize = SECTIONS.len();
 /// First-run setup: its steps are pages after the search page, with no sidebar (see `setup_rows`).
 pub const SETUP: usize = SECTIONS.len() + 1;
-/// Cascade > Packages (see `packages::open_page`).
-pub const PACKAGES_PAGE: usize = tree::PACKAGES;
+/// Cascade > Features (see `packages::open_page`).
+pub const FEATURES_PAGE: usize = tree::FEATURES;
 const SETUP_STEPS: usize = 5;
 /// The bar along the bottom of setup (Back, Skip, Next).
 const SETUP_BAR: f32 = 68.0;
@@ -386,7 +388,8 @@ fn aliases(key: &str) -> &'static str {
         "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",
         "clips_seconds" | "clips_limits" | "clips_ram_mb" => "clip length memory ram limit space calculator how long automatic advanced",
         "pg_scenes" | "scenes" => "scene modes routines mode routine automation automations automate automatic shortcuts bixby tasker if then trigger condition when gaming bedtime focus schedule profile profiles",
-        "pg_packages" | "packages" | "packages_open" | "packages_folder" => "packages package plugins plug-ins add-ons addons extensions mods install uninstall store optional make your own sdk developer mode ai prompt load folder",
+        "pg_features" | "features" => "features extras packages package plugins plug-ins add-ons addons extensions mods install uninstall update remove store optional turn on off",
+        "pg_packages" | "packages" => "packages package plugins plug-ins add-ons addons extensions mods install store make your own sdk developer mode ai prompt load folder zip github link",
         "pg_changelog" | "changelog" => "changelog change log whats new what's new release notes patch notes version history updates",
         "taskbar_auto_full" => "dock bar floating full width maximised maximized flush switch automatic auto lumabar island",
         "taskbar_screen_apps" => "multi monitor multiple screens displays windows only this screen per screen separate each",
@@ -404,6 +407,11 @@ fn aliases(key: &str) -> &'static str {
         "win_mouse_vanish" => "mouse hide cursor typing",
         "win_mouse_snap" => "mouse snap default button dialog",
         "win_mouse_shadow" => "mouse cursor shadow",
+        "pg_pointer" | "cursor_look" | "cursor_colour_look" | "cursor_custom" | "cursor_finish" | "cursor_edge" => {
+            "mouse cursor custom cursors pointer scheme theme skin arrow hand black white colour color"
+        }
+        "win_cursor_size" | "win_acc_pointer" => "mouse cursor pointer size bigger larger",
+        "cursor_pack_pick" => "mouse custom cursors cursor scheme theme skin download import install cur ani inf zip",
         "win_kb_delay" | "win_kb_rate" => "keyboard key repeat typing speed",
         "win_kb_blink" => "keyboard caret text cursor blink",
         "win_kb_cues" => "keyboard accelerator underline alt",
@@ -521,7 +529,7 @@ fn searchable(s: usize) -> Vec<Row> {
     let mut out = Vec::new();
     for r in rows(s) {
         match r.ctl {
-            Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Looks(_) | Ctl::Links(_) => {}
+            Ctl::Heading | Ctl::Note | Ctl::More | Ctl::Preview(_) | Ctl::Pointers | Ctl::Looks(_) | Ctl::Links(_) => {}
             // The Bluetooth list is found as a link to its page.
             Ctl::Devices => out.push(row(
                 r.key,
@@ -529,10 +537,16 @@ fn searchable(s: usize) -> Vec<Row> {
                 "Pair, connect, disconnect or remove headphones, mice, controllers and phones.",
                 Ctl::Open(tree::BLUETOOTH),
             )),
+            // Cascade's own packages by name, each as a link to its row.
+            Ctl::Features => out.extend(
+                crate::packages::catalog::all()
+                    .iter()
+                    .map(|m| row(packages::row_key(&m.id), &m.name, &m.description, Ctl::Open(tree::FEATURES))),
+            ),
             Ctl::Packages => out.push(row(
                 r.key,
-                "Install, turn on or off, update or remove packages",
-                "Optional parts of Cascade, such as Clips.",
+                "Install a package from a link or a zip, or make your own",
+                "Paste a GitHub repo, pick a zip, copy the AI prompt or turn on Developer mode.",
                 Ctl::Open(tree::PACKAGES),
             )),
             Ctl::Scenes => out.push(row(
@@ -652,6 +666,12 @@ enum Ctl {
     Text {
         secret: bool,
     },
+    /// A shortcut: click it, then press the keys (see `keygrab`); nothing
+    /// is typed. With `mouse`, a tablet button's: a chevron at its end lists
+    /// right-click, middle-click, the eraser and nothing too.
+    Keys {
+        mouse: bool,
+    },
     /// Segmented buttons: (config value, label).
     Choice(&'static [(&'static str, &'static str)]),
     Button(&'static str),
@@ -690,6 +710,8 @@ enum Ctl {
     Links(&'static [(&'static str, usize)]),
     /// The page's part of Cascade drawn as it's set up now (true: with Start open).
     Preview(bool),
+    /// Every mouse pointer as it's set up now, over light and dark (see `cursors`).
+    Pointers,
     /// The fold: the rows under it show only once it's clicked open.
     More,
     /// Opens another page (see `tree`): the whole card is the button, with
@@ -698,8 +720,11 @@ enum Ctl {
     /// Bluetooth: Add device (looking nearby, pairing with Cascade's own
     /// prompts) and the paired devices, to connect, disconnect or remove.
     Devices,
-    /// Packages: install one, and every package as a card to turn on or
-    /// off, open, update or remove (see `packages`).
+    /// Every feature, built in or a package, to search, filter, turn on or
+    /// off, install and remove (see `features`).
+    Features,
+    /// Packages from elsewhere: install one from a link or a zip, or make
+    /// one (see `packages`).
     Packages,
     /// Scenes: the list of them, and the editor (see `scenes`).
     Scenes,
@@ -712,8 +737,6 @@ enum Ctl {
 /// Which cards a `Ctl::Cards` row shows.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Shelf {
-    /// Every feature, filtered by the chips above them.
-    Features,
     /// The animations.
     Motion,
     /// The extras first-run setup offers.
@@ -750,7 +773,7 @@ fn row_h(r: &Row) -> f32 {
         // Sized to the window in `refit`; this is only a first guess.
         Ctl::Tiles(_) | Ctl::Chips(_) | Ctl::Links(_) => BOARD_HEAD + 140.0,
         Ctl::Looks(_) | Ctl::Cards(_) => BOARD_HEAD + 480.0,
-        Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => 400.0,
+        Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => 400.0,
         Ctl::More => ROW_H,
         _ if r.desc.is_empty() => COMPACT_H,
         _ => ROW_H,
@@ -1798,7 +1821,7 @@ fn rows(section: usize) -> Vec<Row> {
             ),
         ],
         page::FEATURES => vec![
-            row("features", "", "", Cards(Shelf::Features)),
+            row(features::ROW, "", "", Features),
         ],
         s if (SETUP..SETUP + SETUP_STEPS).contains(&s) => setup_rows(s - SETUP),
         page::DISPLAY => vec![
@@ -1843,6 +1866,18 @@ fn rows(section: usize) -> Vec<Row> {
                 "Screen sizes",
                 "Diagonal inches, left to right (27,24). Empty = read from the screens.",
                 Text { secret: false },
+            ),
+            row(
+                "wallpaper_match",
+                "Match wallpaper across screens",
+                "One picture across every screen, at the same real size on each, carrying on from one to the next. Not for wallpaper apps (Wallpaper Engine): they draw their own.",
+                Toggle,
+            ),
+            row(
+                "drag_match",
+                "Match window size while dragging (work in progress)",
+                "A window dragged across two screens keeps one real size.",
+                Toggle,
             ),
             row("screens_info", "Detected", "", Note),
                 ],
@@ -1984,7 +2019,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_mouse_vanish", "Hide the pointer while typing", "It comes back when you move the mouse.", Toggle),
             row("win_mouse_snap", "Snap to the default button", "In dialog boxes the pointer jumps to the button you'd most likely press.", Toggle),
             row("win_mouse_shadow", "Pointer shadow", "A soft shadow under the pointer.", Toggle),
-            row("win_mouse_pointers", "Pointers", "The pointer scheme and its look (Windows' Mouse properties).", Button("Open")),
+            row("win_mouse_pointers", "Windows' pointer schemes", "Each pointer one at a time (Windows' Mouse properties).", Button("Open")),
             heading("h_keyboard", "Keyboard"),
             row("win_kb_delay", "Repeat delay", "How long a key is held before it repeats (0 short, 3 long).", slider(0.0, 3.0, 1.0, Unit::Count)),
             row("win_kb_rate", "Repeat rate", "How fast it repeats (31 fastest).", slider(0.0, 31.0, 1.0, Unit::Count)),
@@ -2051,14 +2086,14 @@ fn rows(section: usize) -> Vec<Row> {
                 "",
                 Choice(&[("right", "Right-click"), ("middle", "Middle-click"), ("eraser", "Eraser"), ("keys", "Shortcut"), ("none", "Nothing")]),
             ),
-            row("tablet_lower_keys", "Its shortcut", "Keys it presses, held while the button is: ctrl+z, shift, f5\u{2026}", Text { secret: false }),
+            row("tablet_lower_keys", "Its shortcut", "Click the box, then press the keys. They're held while the button is.", Keys { mouse: false }),
             row(
                 "tablet_upper",
                 "Upper pen button",
                 "",
                 Choice(&[("right", "Right-click"), ("middle", "Middle-click"), ("eraser", "Eraser"), ("keys", "Shortcut"), ("none", "Nothing")]),
             ),
-            row("tablet_upper_keys", "Its shortcut", "Keys it presses, held while the button is: ctrl+z, shift, f5\u{2026}", Text { secret: false }),
+            row("tablet_upper_keys", "Its shortcut", "Click the box, then press the keys. They're held while the button is.", Keys { mouse: false }),
             row(
                 "tablet_hold_click",
                 "Press and hold to right-click",
@@ -2069,21 +2104,21 @@ fn rows(section: usize) -> Vec<Row> {
             row(
                 "tablet_keys_note",
                 "The buttons on the tablet",
-                "Each a shortcut (ctrl+z, space, shift, f5\u{2026}, held while the button is), or right, middle, eraser or none. Press one to see which it is.",
+                "Press a button on the tablet (or click a box), then the keys it should press: they're held while the button is. The arrow has right-click, middle-click, the eraser and nothing.",
                 Note,
             ),
-            row("tablet_key1", "Button 1", "", Text { secret: false }),
-            row("tablet_key2", "Button 2", "", Text { secret: false }),
-            row("tablet_key3", "Button 3", "", Text { secret: false }),
-            row("tablet_key4", "Button 4", "", Text { secret: false }),
-            row("tablet_key5", "Button 5", "", Text { secret: false }),
-            row("tablet_key6", "Button 6", "", Text { secret: false }),
-            row("tablet_key7", "Button 7", "", Text { secret: false }),
-            row("tablet_key8", "Button 8", "", Text { secret: false }),
-            row("tablet_key9", "Button 9", "", Text { secret: false }),
-            row("tablet_key10", "Button 10", "", Text { secret: false }),
-            row("tablet_key11", "Button 11", "", Text { secret: false }),
-            row("tablet_key12", "Button 12", "", Text { secret: false }),
+            row("tablet_key1", "Button 1", "", Keys { mouse: true }),
+            row("tablet_key2", "Button 2", "", Keys { mouse: true }),
+            row("tablet_key3", "Button 3", "", Keys { mouse: true }),
+            row("tablet_key4", "Button 4", "", Keys { mouse: true }),
+            row("tablet_key5", "Button 5", "", Keys { mouse: true }),
+            row("tablet_key6", "Button 6", "", Keys { mouse: true }),
+            row("tablet_key7", "Button 7", "", Keys { mouse: true }),
+            row("tablet_key8", "Button 8", "", Keys { mouse: true }),
+            row("tablet_key9", "Button 9", "", Keys { mouse: true }),
+            row("tablet_key10", "Button 10", "", Keys { mouse: true }),
+            row("tablet_key11", "Button 11", "", Keys { mouse: true }),
+            row("tablet_key12", "Button 12", "", Keys { mouse: true }),
         ],
         // Everything about the look, Cascade's and Windows', on one page: the
         // theme (the title and description show the one picked), its colours, the glass.
@@ -2118,6 +2153,25 @@ fn rows(section: usize) -> Vec<Row> {
                 "Tint the taskbar, Start menu, panels and the lip with it, as Windows can.",
                 Toggle,
             ),
+            heading("h_cursor", "Mouse pointer"),
+            row("cursor_preview", "", "", Pointers),
+            row("cursor_look", "Shape", "Cascade's own pointers, used by every app. Windows puts back the ones you had.", Tiles(Picker::Pointer)),
+            row("cursor_colour_look", "Colour", "The accent colour follows Cascade's.", Tiles(Picker::PointerColour)),
+            row("cursor_custom", "Your colour", "", Button("Choose\u{2026}")),
+            row(
+                "cursor_finish",
+                "Finish",
+                "Glass lets what's under it show through; Outline is hollow.",
+                Choice(&[("solid", "Solid"), ("glass", "Glass"), ("outline", "Outline")]),
+            ),
+            row(
+                "cursor_edge",
+                "Edge",
+                "The line round it that keeps it in sight on any background.",
+                Choice(&[("thin", "Thin"), ("normal", "Normal"), ("thick", "Thick")]),
+            ),
+            row("win_cursor_size", "Size", "1 is Windows' usual size.", slider(1.0, 15.0, 1.0, Unit::Count)),
+            row("cursor_pack_pick", "Cursor pack", "Use pointers you've downloaded: a .zip, or a folder of .cur and .ani files.", Pick),
             heading("h_mode", "Light and dark"),
             row("win_dark_apps", "Dark mode for apps", "Apps that follow Windows' choice.", Toggle),
             row("win_dark_windows", "Dark mode for Windows", "Windows' own menus and dialogs.", Toggle),
@@ -2233,7 +2287,7 @@ fn rows(section: usize) -> Vec<Row> {
             row("win_gpu_autohdr", "Auto HDR", "Brighter colour for older games on an HDR screen.", Toggle),
             // Cascade's game clips (see `capture`): clipping's switch here; everything
             // else about them is set in Clips (see `apps::clipset`). The Clips package's
-            // own switch (`clips`) is on Settings > Cascade > Packages: turning clipping
+            // own switch (`clips`) is on Settings > Cascade > Features: turning clipping
             // off here leaves the package, Clips and its clips where they are.
             heading("h_clips", "Game clips"),
             row(
@@ -2395,7 +2449,7 @@ fn rows(section: usize) -> Vec<Row> {
             heading("h_cascade_files", "Cascade's files"),
             row("open_config", "Config file", "Every setting, as plain text.", Button("Open")),
             row("open_folder", "Data folder", "Config, pinned apps and logs.", Button("Open")),
-            // Packages (see `packages`): the whole page is this one row.
+            // Add your own (see `packages`): the whole page is this one row.
             row(packages::ROW, "", "", Packages),
             // Scenes, the same (see `scenes`).
             row(scenes::ROW, "", "", Scenes),
@@ -2477,7 +2531,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         return true;
     }
     // A package's switch shows only while it's on: off, it's as good as
-    // uninstalled, and Settings > Cascade > Packages turns it back on.
+    // uninstalled, and Settings > Cascade > Features turns it back on.
     if crate::packages::ROLES.iter().any(|r| r.switch == key) && !on(key) {
         return false;
     }
@@ -2494,6 +2548,12 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         // Check first; Update now once there's something to update to.
         (0, "update_now") => on("update_available"),
         (0, "update_check_now") => !on("update_available"),
+        (page::LOOK, "cursor_colour_look" | "cursor_finish" | "cursor_edge") => {
+            !matches!(get("cursor_style").as_str(), "windows" | "pack")
+        }
+        (page::LOOK, "cursor_custom") => {
+            !matches!(get("cursor_style").as_str(), "windows" | "pack") && get("cursor_colour") == "custom"
+        }
         (page::LOOK, "refraction") => get("theme") == "liquid_glass",
         (page::KEYS, "alt_tab_look") => on("alt_tab"),
         // Explorer snaps windows when it's the shell; Cascade does when it is.
@@ -2561,7 +2621,9 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (page::DEVICES, "tablet_lower_keys") => on("tablet") && get("tablet_lower") == "keys",
         (page::DEVICES, "tablet_upper_keys") => on("tablet") && get("tablet_upper") == "keys",
         (page::DEVICES, k) if k.starts_with("tablet_") => on("tablet"),
-        (page::DISPLAY, "mouse_align" | "screen_inches") => on("mouse_match"),
+        (page::DISPLAY, "mouse_align" | "screen_inches") => {
+            on("mouse_match") || on("drag_match") || on("wallpaper_match")
+        }
         // Weather.
         (6, "weather_location" | "fahrenheit" | "weather_click") => on("weather"),
         (6, "weather_url") => on("weather") && get("weather_click") == "custom",
@@ -2629,6 +2691,18 @@ fn live_desc(key: &str, get: &dyn Fn(&str) -> String) -> Option<(&'static str, b
         ),
         "shell_mode" if !on("dock") || !on("launcher") => (
             "Turn on Cascade's taskbar and Start menu first: as the shell, they are the only ones there are.",
+            true,
+        ),
+        "wallpaper_match" if !on("shell_active") => (
+            "Needs Cascade as the shell: until then Windows draws the wallpaper.",
+            true,
+        ),
+        "drag_match" if !on("shell_active") || !on("snap_drag") => (
+            "WORK IN PROGRESS: expect glitches. Needs Cascade as the shell, and Windows & shortcuts > Snap by dragging on.",
+            true,
+        ),
+        "drag_match" => (
+            "WORK IN PROGRESS: expect glitches. Both halves of a window look the same size while you drag it across screens. Once you let go it's back to normal.",
             true,
         ),
         "shortcut_win_n" if !on("dock") => (taskbar_off, true),
@@ -2747,10 +2821,8 @@ enum Hit {
     Pick(usize, usize),
     /// A saved look's delete button: row, look.
     LookDel(usize, usize),
-    /// A card: row, card, and whether it's the card's Options link.
-    Card(usize, usize, bool),
-    /// A filter pill over the features: row, filter.
-    Filter(usize, usize),
+    /// A card: row, card.
+    Card(usize, usize),
     /// The Apply box: a part's tick, Apply, Cancel, or the box itself.
     ApplyPart(usize),
     ApplyOk,
@@ -2766,7 +2838,9 @@ enum Hit {
     Dev(usize, DevPart),
     /// Something on the Scenes page: row, which.
     Scene(usize, ScPart),
-    /// A button or switch on the Packages page: row, which.
+    /// Something on the Features page: row, which.
+    Ft(usize, FtPart),
+    /// A button or switch for a package: row, which.
     Pkg(usize, PkgPart),
 }
 
@@ -2915,7 +2989,7 @@ fn changed(r: &Row, value: &str) -> Option<String> {
             (Ok(a), Ok(b)) => (a - b).abs() > step / 2.0,
             _ => value != d,
         },
-        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } => value != d,
+        Ctl::Toggle | Ctl::Choice(_) | Ctl::Text { .. } | Ctl::Keys { .. } => value != d,
         _ => false,
     };
     differs.then_some(d)
@@ -2956,6 +3030,8 @@ pub struct Settings {
     pad: RefCell<Vec<Vec<(f32, f32, f32)>>>,
     pad_down: bool,
     pen_seq: u64,
+    /// The tablet's own buttons held when last looked (see `follow_buttons`).
+    tablet_held: u16,
     /// The trigger app's level for the Auto ducker's slider: the meter, the
     /// level shown (dB, quick up and slow down; None: no app chosen), when it
     /// was last read, and the apps it watches (and when they were last read).
@@ -3010,8 +3086,6 @@ pub struct Settings {
     in_use: RefCell<HashMap<(bool, usize), bool>>,
     /// Pages whose "More options" fold is open.
     expanded: HashSet<usize>,
-    /// The Features page's filter (0 all, then each category, then those on).
-    filter: usize,
     /// The Apply box, while a look is being applied.
     apply: Option<ApplyBox>,
     /// "Applied …" with its Undo, for a while after.
@@ -3056,7 +3130,9 @@ pub struct Settings {
     bt_pin: String,
     /// The paired device whose Remove was clicked once (a second click removes it).
     bt_remove: Option<String>,
-    /// The Packages page's state (see `packages`).
+    /// The Features page's state (see `features`).
+    ft: RefCell<features::FtUi>,
+    /// The packages' (see `packages`).
     pkg: RefCell<packages::PkgUi>,
     /// The Scenes page's (see `scenes`).
     sc: RefCell<scenes::ScUi>,
@@ -3071,6 +3147,65 @@ pub struct Settings {
     /// How far each page was scrolled when a page under it was opened (Back
     /// comes out to it there).
     scrolled: HashMap<usize, f32>,
+    /// The shortcut box that was clicked and is waiting for keys.
+    grab: Option<KeyBox>,
+}
+
+/// A shortcut box waiting for keys (see `keygrab`).
+struct KeyBox {
+    key: &'static str,
+    /// The keys held now, shown as they're pressed.
+    held: Vec<u16>,
+    /// Why the last keys weren't taken.
+    note: Option<String>,
+}
+
+/// The width of a tablet button box's arrow (its mouse actions).
+const KEYS_MENU_W: f32 = 34.0;
+
+/// A tablet button's mouse actions: (setting, as shown).
+const MOUSE_ACTIONS: [(&str, &str); 4] =
+    [("right", "Right-click"), ("middle", "Middle-click"), ("eraser", "Eraser"), ("none", "Nothing")];
+
+/// A shortcut box's value as keycaps ("Ctrl", "Shift", "Z"), or a mouse
+/// action's name as the one cap.
+fn key_caps(value: &str) -> Vec<String> {
+    let v = value.trim().to_ascii_lowercase();
+    let mouse = match v.as_str() {
+        "" | "none" | "nothing" => Some("Nothing"),
+        "right" | "right-click" | "right click" => Some("Right-click"),
+        "middle" | "middle-click" | "middle click" => Some("Middle-click"),
+        "eraser" => Some("Eraser"),
+        _ => None,
+    };
+    if let Some(m) = mouse {
+        return vec![m.to_string()];
+    }
+    match crate::tablet::keys(&v) {
+        Some(vks) => vks.iter().map(|&vk| cap_name(vk)).collect(),
+        // Not a shortcut it can read: as it's written.
+        None => vec![value.trim().to_string()],
+    }
+}
+
+/// A key as its cap shows it.
+fn cap_name(vk: u16) -> String {
+    match vk {
+        0x11 => "Ctrl".into(),
+        0x10 => "Shift".into(),
+        0x12 => "Alt".into(),
+        0x5B => "Win".into(),
+        0xBB => "=".into(),
+        0xBD => "-".into(),
+        _ => {
+            let t = crate::tablet::keys_text(&[vk]).unwrap_or_else(|| format!("#{vk}"));
+            let mut c = t.chars();
+            match c.next() {
+                Some(first) => first.to_uppercase().chain(c).collect(),
+                None => t,
+            }
+        }
+    }
 }
 
 /// The rows shown (see `shown`), their heights (descriptions wrap onto
@@ -3436,6 +3571,9 @@ impl Settings {
 
     /// Opens page `section`: it slides in, and the sidebar shows it.
     fn go_to(&mut self, section: usize) {
+        if self.grab.take().is_some() {
+            crate::keygrab::stop();
+        }
         self.sc_leave();
         if section != self.section {
             self.page_since = Instant::now();
@@ -3540,6 +3678,7 @@ impl Settings {
     /// sized again, on the next frame.
     fn stale(&self) {
         self.forget_values();
+        self.ft.borrow_mut().stale();
         self.thumbs.borrow_mut().clear();
         self.fit_dirty.set(true);
     }
@@ -3788,10 +3927,14 @@ impl Settings {
             self.apply_closing = None;
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
+        // The Features page's panels opening and closing.
+        let panels = self.ft_tick();
         // The toast fading in or out (it waits in between without redrawing).
         let toast = self.toast.as_ref().map(|t| t.at.elapsed().as_secs_f32());
         let fading = motion && toast.is_some_and(|a| !(0.25..=TOAST_S - 0.45).contains(&a));
         let busy = sliding
+            || panels
+            || self.pkg_moving()
             || fading
             || apply_moving
             || self.apply_closing.is_some()
@@ -3807,10 +3950,14 @@ impl Settings {
             || self.flash.is_some()
             || growing;
         self.moving.set(busy);
-        // With the pen's settings showing, the pen is followed (redrawn only as it moves).
+        // With the pen's settings (or the tablet's buttons) showing, the pen
+        // is followed (redrawn only as it moves).
         let watching = {
             let fit = self.fit.borrow();
-            fit.section == Some(self.section) && fit.rows.iter().any(|r| matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad))
+            fit.section == Some(self.section)
+                && fit.rows.iter().any(|r| {
+                    matches!(r.ctl, Ctl::PenCurve | Ctl::PenPad) || crate::config::tablet_key_index(r.key).is_some()
+                })
         };
         let mut pen_moved = false;
         if watching {
@@ -3818,7 +3965,14 @@ impl Settings {
             if live.seq != self.pen_seq {
                 self.pen_seq = live.seq;
                 self.follow_pen(&live);
+                self.follow_buttons(live.buttons);
                 pen_moved = true;
+            }
+            // With the tablet's buttons showing (and Settings in front), a
+            // press only picks its box: its shortcut isn't run.
+            let buttons_page = self.fit.borrow().rows.iter().any(|r| crate::config::tablet_key_index(r.key).is_some());
+            if buttons_page && unsafe { GetForegroundWindow() } == self.hwnd {
+                crate::tablet::quiet_buttons();
             }
         }
         // With the Auto ducker's cutoff in view, the trigger app's level is followed.
@@ -3883,6 +4037,29 @@ impl Settings {
     }
 
     /// The pen's latest reading: it draws on the test pad while it touches inside it.
+    /// The tablet's own buttons held now: one just pressed, with its row in
+    /// view, is the one set: its row is shown and lit, and its box waits for
+    /// the keys (so there's no working out which number a button is).
+    fn follow_buttons(&mut self, held: u16) {
+        let pressed = held & !self.tablet_held;
+        self.tablet_held = held;
+        let in_front = unsafe { GetForegroundWindow() } == self.hwnd;
+        if pressed == 0 || !in_front || self.grab.is_some() {
+            return;
+        }
+        let rows = self.rows();
+        let found = rows.iter().enumerate().find(|(_, r)| {
+            crate::config::tablet_key_index(r.key).is_some_and(|b| pressed & (1 << b) != 0)
+                && matches!(r.ctl, Ctl::Keys { .. })
+        });
+        let Some((i, r)) = found else { return };
+        self.scroll_to = (self.offset(i) - 16.0).clamp(0.0, self.max_scroll());
+        self.flash = Some((r.key, Instant::now()));
+        self.grab = Some(KeyBox { key: r.key, held: Vec::new(), note: None });
+        crate::keygrab::start(self.hwnd);
+        self.invalidate();
+    }
+
     fn follow_pen(&mut self, live: &crate::tablet::Live) {
         let rows = self.rows();
         let Some(i) = rows.iter().position(|r| matches!(r.ctl, Ctl::PenPad)) else { return };
@@ -3950,6 +4127,7 @@ impl Settings {
                 pad: RefCell::default(),
                 pad_down: false,
                 pen_seq: 0,
+                tablet_held: 0,
                 duck_meter: crate::ducker::Meter::default(),
                 duck_db: None,
                 duck_read: Instant::now(),
@@ -3978,7 +4156,6 @@ impl Settings {
                 moving: Cell::new(false),
                 in_use: RefCell::default(),
                 expanded: HashSet::new(),
-                filter: 0,
                 apply: None,
                 toast: None,
                 hover_since: Instant::now(),
@@ -3998,6 +4175,7 @@ impl Settings {
                 pressed: None,
                 bt_pin: String::new(),
                 bt_remove: None,
+                ft: RefCell::default(),
                 pkg: RefCell::default(),
                 sc: RefCell::default(),
                 page_dir: 0.0,
@@ -4005,6 +4183,7 @@ impl Settings {
                 apply_closing: None,
                 flash: None,
                 scrolled: HashMap::new(),
+                grab: None,
             };
             s.apply_dpi(None);
             s.search_edit = CreateWindowExW(
@@ -4329,7 +4508,7 @@ impl Settings {
             | Ctl::Heading
             | Ctl::Tiles(_)
             | Ctl::Chips(_) => cw - 36.0,
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => cw,
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => cw,
             Ctl::More => cw - 36.0 - 120.0,
             Ctl::Open(_) => cw - OPEN_PAD - 48.0,
             _ => {
@@ -4342,6 +4521,13 @@ impl Settings {
     /// A row's description as shown: live text for some rows, and for the
     /// weather location a note (with its colour and a tick or cross).
     fn desc(&self, r: &Row, get: &dyn Fn(&str) -> String, build: u32) -> (String, Color, Option<bool>) {
+        // A shortcut box waiting: what to do (or why the keys weren't taken).
+        if let Some(g) = self.grab.as_ref().filter(|g| g.key == r.key) {
+            return match &g.note {
+                Some(n) => (n.clone(), WARN, None),
+                None => ("Press the keys. Esc stops; Backspace sets it to nothing.".to_string(), theme::accent(), None),
+            };
+        }
         let picked =
             matches!(r.ctl, Ctl::Gallery).then(|| theme::THEMES.iter().find(|t| t.key == get(r.key))).flatten();
         let desc = if let Some(t) = picked {
@@ -4471,8 +4657,9 @@ impl Settings {
                         | Ctl::Looks(_)
                         | Ctl::Cards(_)
                         | Ctl::Links(_)
-                        | Ctl::Preview(_)
+                        | Ctl::Preview(_) | Ctl::Pointers
                         | Ctl::Devices
+                        | Ctl::Features
                         | Ctl::Packages
                         | Ctl::Scenes
                         | Ctl::Widgets
@@ -4527,12 +4714,23 @@ impl Settings {
         for &(e, key, _) in &self.edits {
             unsafe {
                 // (The Scenes page's row has two boxes.)
-                let row_key = if key == scenes::WORDS { scenes::ROW } else { key };
+                let row_key = match key {
+                    scenes::WORDS => scenes::ROW,
+                    features::FIND => features::ROW,
+                    k => k,
+                };
                 let Some(i) = rows.iter().position(|r| r.key == row_key) else {
                     let _ = ShowWindow(e, SW_HIDE);
                     continue;
                 };
                 let (x, y, w, h) = match rows[i].ctl {
+                    Ctl::Features => match self.ft_find_rect(i) {
+                        Some(r) => r,
+                        None => {
+                            let _ = ShowWindow(e, SW_HIDE);
+                            continue;
+                        }
+                    },
                     Ctl::Packages => self.pkg_link_rect(i),
                     Ctl::Scenes => match self.sc_box(i, key) {
                         Some(r) => r,
@@ -4565,6 +4763,7 @@ impl Settings {
             Ctl::Toggle => (x1 - 40.0, y + (h - 20.0) / 2.0, 40.0, 20.0),
             Ctl::Slider { .. } => (x1 - 170.0, y + 14.0, 170.0, h - 28.0),
             Ctl::Text { .. } => (x1 - 250.0, y + (h - 30.0) / 2.0, 250.0, 30.0),
+            Ctl::Keys { .. } => (x1 - 250.0, y + (h - 32.0) / 2.0, 250.0, 32.0),
             Ctl::Choice(opts) => {
                 let w = opts.len() as f32 * self.seg_w(i);
                 (x1 - w, y + (h - 32.0) / 2.0, w, 32.0)
@@ -4598,7 +4797,7 @@ impl Settings {
                 (self.x0() + 18.0, y + BOARD_HEAD, self.content_w() - 36.0, (h - BOARD_HEAD - 16.0).max(0.0))
             }
             // Across the page, under the title (if it has one).
-            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => {
+            Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets => {
                 let head = self.rows().get(i).map_or(0.0, bare_head);
                 (self.x0(), y + head, self.content_w(), (h - head - 4.0).max(0.0))
             }
@@ -4636,8 +4835,9 @@ impl Settings {
             for r in rows(self.section) {
                 match r.ctl {
                     Ctl::Text { secret } => boxes.push((r.key, secret, get(r.key))),
-                    // The Packages page's link box, and the Scenes page's name and
-                    // words: kept out of the config (see `packages` and `scenes`).
+                    // The Features page's search box, Add your own's link box, and the
+                    // Scenes page's name and words: kept out of the config (see each).
+                    Ctl::Features => boxes.push((features::FIND, false, self.ft_query())),
                     Ctl::Packages => boxes.push((r.key, false, String::new())),
                     Ctl::Scenes => {
                         boxes.push((scenes::ROW, false, self.sc_name()));
@@ -4702,9 +4902,62 @@ impl Settings {
         }
     }
 
+    /// The keys pressed into a shortcut box changed (`keygrab::message`):
+    /// the shortcut, once they're let go of.
+    pub fn grabbed(&mut self) -> Option<Change> {
+        use crate::keygrab::{Grab, BACKSPACE};
+        let news = crate::keygrab::take()?;
+        self.invalidate();
+        let g = self.grab.as_mut()?;
+        match news {
+            Grab::Held(keys) => {
+                g.held = keys;
+                g.note = None;
+                None
+            }
+            Grab::Cancelled => {
+                self.grab = None;
+                None
+            }
+            Grab::Done(keys) => {
+                let key = g.key;
+                let text =
+                    if keys == [BACKSPACE] { Some("none".to_string()) } else { crate::tablet::keys_text(&keys) };
+                match text {
+                    Some(t) => {
+                        self.grab = None;
+                        Some(Change::Set(key, t))
+                    }
+                    None => {
+                        g.held.clear();
+                        g.note = Some("A button can't press that key. Try another.".to_string());
+                        crate::keygrab::start(self.hwnd);
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    /// A tablet button's arrow was clicked: its mouse actions, to pick from
+    /// (run once the window's handler has returned: the menu waits).
+    pub fn pick_mouse_action(owner: HWND, key: &str) {
+        let now = crate::config::Config::load().get(key).trim().to_ascii_lowercase();
+        let names: Vec<String> = MOUSE_ACTIONS.iter().map(|(_, n)| n.to_string()).collect();
+        let current = MOUSE_ACTIONS.iter().position(|(v, _)| *v == now);
+        if let Some(i) = crate::winset::pick(owner, &names, current) {
+            crate::config::Config::set(key, MOUSE_ACTIONS[i].0);
+            crate::msg::post(crate::msg::RELOAD, 0, 0);
+        }
+    }
+
     /// A text box lost focus: returns its new value.
     pub fn commit_edit(&self, edit: HWND) -> Option<Change> {
         let (_, key, loaded) = self.edits.iter().find(|(h, key, _)| *h == edit && *key != packages::ROW)?;
+        if *key == features::FIND {
+            self.ft_left();
+            return None;
+        }
         if self.sc_commit(key) {
             return None;
         }
@@ -4776,6 +5029,7 @@ impl Settings {
                     | Ctl::Cards(_)
                     | Ctl::Links(_)
                     | Ctl::Devices
+                    | Ctl::Features
                     | Ctl::Packages
                     | Ctl::Scenes
                     | Ctl::Widgets
@@ -4983,6 +5237,12 @@ impl Settings {
     }
 
     pub fn on_down(&mut self, x: i32, y: i32, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        // A shortcut box waiting for keys stops at any click (a second click on it too).
+        let waited = self.grab.take().map(|g| g.key);
+        if waited.is_some() {
+            crate::keygrab::stop();
+            self.invalidate();
+        }
         let hit = self.hit(x, y, get)?;
         self.pressed = Some(hit);
         match hit {
@@ -4990,7 +5250,7 @@ impl Settings {
             Hit::Pick(..)
             | Hit::LookDel(..)
             | Hit::Card(..)
-            | Hit::Filter(..)
+            | Hit::Ft(..)
             | Hit::ApplyPart(_)
             | Hit::ApplyOk
             | Hit::ApplyCancel
@@ -5137,6 +5397,10 @@ impl Settings {
                             self.leave_search();
                             self.go_to(page);
                             self.sync_edits(get);
+                            // One of Cascade's packages: its row among the features.
+                            if let Some(id) = r.key.strip_prefix(packages::KEY) {
+                                self.ft_light(id, get);
+                            }
                         } else {
                             self.open_page(page, get);
                         }
@@ -5178,6 +5442,27 @@ impl Settings {
                             self.pad.borrow_mut().clear();
                             self.invalidate();
                         }
+                        None
+                    }
+                    Ctl::Keys { mouse } => {
+                        let (cx, cy, cw, ch) = self.ctl_rect(i, &r.ctl);
+                        if mouse && x as f32 / self.k >= cx + cw - KEYS_MENU_W {
+                            // The arrow: the mouse actions drop down from the box.
+                            let k = self.k;
+                            let mut a = POINT { x: (cx * k) as i32, y: (cy * k) as i32 };
+                            let mut b = POINT { x: ((cx + cw) * k) as i32, y: ((cy + ch) * k) as i32 };
+                            unsafe {
+                                let _ = ClientToScreen(self.hwnd, &mut a);
+                                let _ = ClientToScreen(self.hwnd, &mut b);
+                            }
+                            crate::menu::set_anchor(RECT { left: a.x, top: a.y, right: b.x, bottom: b.y });
+                            return Some(Change::Action(r.key));
+                        }
+                        if waited != Some(r.key) {
+                            self.grab = Some(KeyBox { key: r.key, held: Vec::new(), note: None });
+                            crate::keygrab::start(self.hwnd);
+                        }
+                        self.invalidate();
                         None
                     }
                     // The list drops down from the control.
@@ -5581,6 +5866,42 @@ impl Settings {
             Ctl::Text { .. } => {
                 p.rrect(cx, cy, cwid, ch, 6.0, Color(0.17, 0.17, 0.17, 1.0));
                 p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, Color::white(0.12), 1.0);
+            }
+            Ctl::Keys { mouse } => {
+                let waiting = self.grab.as_ref().filter(|g| g.key == r.key);
+                let lit = self.glow(Hit::Row(i));
+                p.rrect(cx, cy, cwid, ch, 6.0, Color::white(if waiting.is_some() { 0.09 } else { 0.05 + 0.03 * lit }));
+                let (edge, width) = if waiting.is_some() { (theme::accent(), 1.5) } else { (Color::white(0.12), 1.0) };
+                p.stroke_rrect(cx + 0.5, cy + 0.5, cwid - 1.0, ch - 1.0, 6.0, edge, width);
+                let end = if mouse { cx + cwid - KEYS_MENU_W } else { cx + cwid - 6.0 };
+                let caps: Vec<String> = match waiting {
+                    Some(g) => g.held.iter().map(|&vk| cap_name(vk)).collect(),
+                    None => key_caps(&get(r.key)),
+                };
+                if waiting.is_some() && caps.is_empty() {
+                    let c = Color::white(0.6);
+                    p.text("Press the keys\u{2026}", &f.small, cx + 12.0, cy, end - cx - 12.0, ch, Align::Left, c);
+                }
+                // Each key a cap, as Windows' own shortcut boxes show them.
+                let mut kx = cx + 7.0;
+                for cap in &caps {
+                    let kw = p.measure(cap, &f.small) + 16.0;
+                    if kx + kw > end {
+                        break;
+                    }
+                    p.rrect(kx, cy + 5.0, kw, ch - 10.0, 4.0, Color::white(0.10));
+                    p.stroke_rrect(kx + 0.5, cy + 5.5, kw - 1.0, ch - 11.0, 4.0, Color::white(0.14), 1.0);
+                    p.text(cap, &f.small, kx, cy + 5.0, kw, ch - 10.0, Align::Center, Color::white(0.92));
+                    kx += kw + 5.0;
+                }
+                if mouse {
+                    // The arrow: right-click, middle-click, the eraser or nothing.
+                    let ax = cx + cwid - KEYS_MENU_W;
+                    p.line(ax, cy + 7.0, ax, cy + ch - 7.0, Color::white(0.10), 1.0);
+                    let (vx, vy) = (ax + KEYS_MENU_W / 2.0, cy + ch / 2.0);
+                    p.line(vx - 4.0, vy - 2.0, vx, vy + 2.0, Color::white(0.6), 1.5);
+                    p.line(vx, vy + 2.0, vx + 4.0, vy - 2.0, Color::white(0.6), 1.5);
+                }
             }
             Ctl::Choice(opts) => {
                 let current = get(r.key);
@@ -6002,8 +6323,9 @@ impl Settings {
             | Ctl::Looks(_)
             | Ctl::Cards(_)
             | Ctl::Links(_)
-            | Ctl::Preview(_)
+            | Ctl::Preview(_) | Ctl::Pointers
             | Ctl::Devices
+            | Ctl::Features
             | Ctl::Packages
             | Ctl::Scenes
             | Ctl::Widgets => {}
@@ -6032,7 +6354,7 @@ impl Settings {
 
 /// Rows drawn without a card of their own (they hold cards).
 fn bare(ctl: &Ctl) -> bool {
-    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Devices | Ctl::Packages | Ctl::Scenes | Ctl::Widgets)
+    matches!(ctl, Ctl::Looks(_) | Ctl::Cards(_) | Ctl::Links(_) | Ctl::Preview(_) | Ctl::Pointers | Ctl::Devices | Ctl::Features | Ctl::Packages | Ctl::Scenes | Ctl::Widgets)
 }
 
 /// Room above a bare row's content for its title and description.
@@ -6046,7 +6368,7 @@ fn bare_head(r: &Row) -> f32 {
 
 /// Gap between cards and tiles.
 const GRID_GAP: f32 = 12.0;
-/// A pill of `Ctl::Chips`, and the filter pills over the features.
+/// A pill of `Ctl::Chips`, and the tags over the features.
 const CHIP_H: f32 = 32.0;
 /// The Apply box's size.
 const APPLY_W: f32 = 660.0;
@@ -6371,24 +6693,7 @@ impl Settings {
                 .filter_map(|k| library::feature(k))
                 .filter(|c| shown(c.page, c.key, get))
                 .collect(),
-            Shelf::Features => library::FEATURES
-                .iter()
-                .filter(|c| shown(c.page, c.key, get))
-                .filter(|c| match self.filter {
-                    0 => true,
-                    f if f <= library::CATEGORIES.len() => c.cat == f - 1,
-                    _ => c.is_on(get),
-                })
-                .collect(),
         }
-    }
-
-    /// The filter pills over the features: their labels.
-    fn filters(&self) -> Vec<&'static str> {
-        let mut out = vec!["All"];
-        out.extend(library::CATEGORIES);
-        out.push("Switched on");
-        out
     }
 
     /// Pills laid out across `w` from (x, y): each one's (x, y, w).
@@ -6467,15 +6772,6 @@ impl Settings {
         }
     }
 
-    /// Where a Features shelf's cards start, under its filter pills.
-    fn shelf_top(&self, s: Shelf) -> f32 {
-        if s != Shelf::Features {
-            return 0.0;
-        }
-        let pills = self.pills(&self.filters(), 0.0, 0.0, self.ctl_w(&Ctl::Cards(s)));
-        pills.last().map_or(0.0, |&(_, y, _)| y + CHIP_H + 16.0)
-    }
-
     /// The height of a new kind of row's control (its content, under the title).
     fn visual_h(&self, r: &Row, get: &dyn Fn(&str) -> String) -> f32 {
         let n = match r.ctl {
@@ -6491,10 +6787,12 @@ impl Settings {
                 let w = self.ctl_w(&r.ctl);
                 return if start { (w * 0.34).clamp(150.0, 300.0) } else { (w * 0.28).clamp(130.0, 260.0) };
             }
+            Ctl::Pointers => return 2.0 * self.pointer_cell(),
             Ctl::Devices => {
                 let blocks = dev_blocks(&crate::bt::report());
                 return blocks.iter().map(|b| b.h() + DEV_GAP).sum::<f32>() - DEV_GAP;
             }
+            Ctl::Features => return self.ft_height(get),
             Ctl::Packages => return self.pkg_height(),
             Ctl::Scenes => return self.sc_height(),
             Ctl::Widgets => return self.wb_height(get),
@@ -6502,11 +6800,15 @@ impl Settings {
         };
         let (cols, _, h) = self.grid(r, get);
         let rows = n.div_ceil(cols.max(1));
-        let top = if let Ctl::Cards(s) = r.ctl { self.shelf_top(s) } else { 0.0 };
         if n == 0 {
-            return top + if matches!(r.ctl, Ctl::Looks(_)) { LOOKS_EMPTY_H } else { 40.0 };
+            return if matches!(r.ctl, Ctl::Looks(_)) { LOOKS_EMPTY_H } else { 40.0 };
         }
-        top + rows as f32 * (h + GRID_GAP) - GRID_GAP
+        rows as f32 * (h + GRID_GAP) - GRID_GAP
+    }
+
+    /// The size of each pointer's cell in `Ctl::Pointers` (all of them in a row).
+    fn pointer_cell(&self) -> f32 {
+        (self.ctl_w(&Ctl::Pointers) / crate::cursors::draw::ROLES.len() as f32).max(20.0)
     }
 
     /// A new kind of row's whole height.
@@ -6523,7 +6825,8 @@ impl Settings {
         let area = self.ctl_rect(i, &r.ctl);
         let inside = |x: f32, y: f32, w: f32, h: f32| lx >= x && lx < x + w && ly >= y && ly < y + h;
         match r.ctl {
-            Ctl::Packages => self.pkg_hit(i, area, lx, ly, get),
+            Ctl::Features => self.ft_hit(i, area, lx, ly, get),
+            Ctl::Packages => self.pkg_hit(i, area, lx, ly),
             Ctl::Scenes => self.sc_hit(i, area, lx, ly),
             Ctl::Widgets => self.wb_hit(i, area, lx, ly, get),
             Ctl::Devices => {
@@ -6569,35 +6872,14 @@ impl Settings {
                 None
             }
             Ctl::Cards(s) => {
-                if s == Shelf::Features {
-                    let pills = self.pills(&self.filters(), area.0, area.1, area.2);
-                    if let Some(k) = pills.iter().position(|&(x, y, w)| inside(x, y, w, CHIP_H)) {
-                        return Some(Hit::Filter(i, k));
-                    }
-                }
-                let top = self.shelf_top(s);
-                let area = (area.0, area.1 + top, area.2, area.3 - top);
                 let (cols, w, h) = self.grid(r, get);
-                let cards = self.shelf(s, get);
-                for (k, c) in cards.iter().enumerate() {
+                (0..self.shelf(s, get).len()).find_map(|k| {
                     let (x, y) = cell(area, cols, w, h, k);
-                    if inside(x, y, w, h) {
-                        let options = self.card_has_options(s, c) && inside(x, y + h - 44.0, w * 0.5, 44.0);
-                        return Some(Hit::Card(i, k, options));
-                    }
-                }
-                None
+                    inside(x, y, w, h).then_some(Hit::Card(i, k))
+                })
             }
             _ => None,
         }
-    }
-
-    /// Whether a card offers Options (a link to the page its settings are on).
-    fn card_has_options(&self, s: Shelf, c: &library::Card) -> bool {
-        s != Shelf::Motion
-            && !self.in_setup()
-            && tree::home_of(c.key).unwrap_or(tree::page_for(c.page)) != self.section
-            && !c.on.is_empty()
     }
 
     /// A click on a new kind of row: what to change.
@@ -6662,24 +6944,11 @@ impl Settings {
                 self.invalidate();
                 None
             }
-            Hit::Filter(_, k) => {
-                self.filter = k;
-                self.fit.borrow_mut().section = None;
-                self.invalidate();
-                None
-            }
-            Hit::Card(i, k, options) => {
+            Hit::Card(i, k) => {
                 let r = self.rows().into_iter().nth(i)?;
                 let Ctl::Cards(s) = r.ctl else { return None };
                 let c = *self.shelf(s, get).get(k)?;
                 self.invalidate();
-                if options {
-                    // The page the card's settings are on, the card's own setting lit up.
-                    let page = tree::home_of(c.key).unwrap_or(tree::page_for(c.page));
-                    self.scrolled.insert(self.section, self.scroll_to);
-                    self.jump(page, c.key, get);
-                    return None;
-                }
                 match c.flipped(get) {
                     Some(v) => Some(Change::Set(c.key, v)),
                     None => Some(Change::Action(c.key)),
@@ -6689,6 +6958,7 @@ impl Settings {
                 self.dev_press(part);
                 None
             }
+            Hit::Ft(i, part) => self.ft_press(i, part, get),
             Hit::Pkg(_, part) => self.pkg_press(part, get),
             Hit::Scene(i, part) => {
                 self.sc_press(i, part, get);
@@ -6932,14 +7202,14 @@ impl Settings {
         if crate::bt::report().searching && self.rows().iter().any(|r| matches!(r.ctl, Ctl::Devices)) {
             return true;
         }
-        // The Packages page while a job runs, a card is outlined or Remove waits.
-        if self.pkg_moving() || self.sc_moving() {
+        // The Features page while a job runs, a row is outlined, Remove waits or a picture plays.
+        if self.pkg_moving() || self.sc_moving() || self.ft_playing(get) {
             return true;
         }
         if let Some(Hit::Pick(i, _)) = self.hovered {
             return matches!(self.rows().get(i).map(|r| r.ctl.clone()), Some(Ctl::Tiles(p)) if p.moves());
         }
-        let Some(Hit::Card(i, k, _)) = self.hovered else { return false };
+        let Some(Hit::Card(i, k)) = self.hovered else { return false };
         let rows = self.rows();
         let Some(Ctl::Cards(s)) = rows.get(i).map(|r| r.ctl.clone()) else { return false };
         self.shelf(s, get).get(k).is_some_and(|c| library::moves(c.art))
@@ -6989,6 +7259,21 @@ impl Settings {
                 });
                 p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color::white(0.10), 1.0);
                 p.text("Live preview", &f.small, x + 10.0, y + 8.0, 200.0, 16.0, Align::Left, Color::white(0.75));
+            }
+            Ctl::Pointers => {
+                let (x, y, w, h) = area;
+                let cell = self.pointer_cell();
+                self.thumb(p, hash_of(r.key), x, y, w, h, |q, tw, th| {
+                    q.rrect(0.0, 0.0, tw, th, 8.0, Color(0.13, 0.13, 0.14, 1.0));
+                    q.clip(0.0, 0.0, tw, th / 2.0);
+                    q.rrect(0.0, 0.0, tw, th, 8.0, Color(0.95, 0.95, 0.96, 1.0));
+                    q.unclip();
+                    for (k, role) in crate::cursors::draw::ROLES.into_iter().enumerate() {
+                        let x = (k as f32 + 0.5) * cell;
+                        library::pointer(q, role, &[(x, cell * 0.5), (x, cell * 1.5)], (cell - 6.0).min(36.0), get);
+                    }
+                });
+                p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.10), 1.0);
             }
             Ctl::Links(links) => {
                 let (cols, w, h) = self.grid(r, get);
@@ -7121,22 +7406,6 @@ impl Settings {
                 }
             }
             Ctl::Cards(s) => {
-                let mut top = 0.0;
-                if s == Shelf::Features {
-                    let labels = self.filters();
-                    for (k, (px, py, pw)) in self.pills(&labels, area.0, area.1, area.2).into_iter().enumerate() {
-                        let on = self.fade(r.key, k, self.filter == k);
-                        let lit = self.glow(Hit::Filter(i, k));
-                        p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, Color::white((0.06 + 0.04 * lit) * (1.0 - on)));
-                        if on > 0.0 {
-                            p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, theme::accent().alpha(on));
-                        }
-                        let ink = mix(Color::white(0.8), Color(0.03, 0.08, 0.14, 1.0), on);
-                        p.text(labels[k], &f.body, px, py, pw, CHIP_H, Align::Center, ink);
-                    }
-                    top = self.shelf_top(s);
-                }
-                let area = (area.0, area.1 + top, area.2, area.3 - top);
                 let cards = self.shelf(s, get);
                 if cards.is_empty() {
                     p.text(
@@ -7153,12 +7422,12 @@ impl Settings {
                 let (cols, w, h) = self.grid(r, get);
                 for (k, c) in cards.iter().enumerate() {
                     let (x, y) = cell(area, cols, w, h, k);
-                    let lit = self.glow(Hit::Card(i, k, false)).max(self.glow(Hit::Card(i, k, true)));
+                    let lit = self.glow(Hit::Card(i, k));
                     let y = y - 2.0 * lit;
                     self.card(p, x, y, w, h, 8.0, lit);
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 8.0, Color::white(0.04 + 0.06 * lit), 1.0);
                     let pic = (w * 0.44).clamp(96.0, 150.0);
-                    let t = self.play(Hit::Card(i, k, false)).max(self.play(Hit::Card(i, k, true)));
+                    let t = self.play(Hit::Card(i, k));
                     if t > 0.0 {
                         library::art(p, f, c.art, x + 1.0, y + 1.0, w - 2.0, pic, t, get, wall);
                     } else {
@@ -7194,20 +7463,6 @@ impl Settings {
                     }
                     let fy = y + h - 44.0;
                     p.line(x + 1.0, fy, x + w - 1.0, fy, Color::white(0.06), 1.0);
-                    if self.card_has_options(s, c) {
-                        let lit = self.glow(Hit::Card(i, k, true));
-                        let a = theme::accent();
-                        p.text(
-                            "Options",
-                            &f.body,
-                            x + 14.0,
-                            fy,
-                            120.0,
-                            44.0,
-                            Align::Left,
-                            Color(a.0, a.1, a.2, 0.85 + 0.15 * lit),
-                        );
-                    }
                     if c.on.is_empty() {
                         let (bx, by) = (x + w - 94.0, fy + 8.0);
                         p.rrect(bx, by, 80.0, 28.0, 5.0, Color::white(0.06 + 0.035 * lit));
@@ -7220,13 +7475,14 @@ impl Settings {
                             e.1 = on as u8 as f32;
                             ease(e.0)
                         };
-                        let held = self.fade(c.key, FADE_KNOB, self.pressed == Some(Hit::Card(i, k, false)));
-                        draw_switch(p, x + w - 54.0, fy + 12.0, tt, self.glow(Hit::Card(i, k, false)), held);
+                        let held = self.fade(c.key, FADE_KNOB, self.pressed == Some(Hit::Card(i, k)));
+                        draw_switch(p, x + w - 54.0, fy + 12.0, tt, self.glow(Hit::Card(i, k)), held);
                     }
                 }
             }
             Ctl::Devices => self.paint_devices(p, f, i, area),
-            Ctl::Packages => self.paint_packages(p, f, i, area, get),
+            Ctl::Features => self.paint_features(p, f, i, area, get, wall),
+            Ctl::Packages => self.paint_packages(p, f, i, area),
             Ctl::Scenes => self.paint_scenes(p, f, i, area),
             Ctl::Widgets => self.wb_paint(p, f, i, area, get),
             _ => {}
@@ -7488,6 +7744,9 @@ impl Settings {
 
 impl Drop for Settings {
     fn drop(&mut self) {
+        if self.grab.is_some() {
+            crate::keygrab::stop();
+        }
         unsafe {
             if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());
@@ -7666,10 +7925,15 @@ mod tests {
         };
         assert!(visible_rows(clips, &off_clipping).iter().any(|r| r.key == "clips_capture"));
         assert!(shown(tree::APPS, "pg_clips", &off_clipping));
-        // The Packages page has its list, and is found by search.
-        assert!(rows(tree::PACKAGES).iter().any(|r| matches!(r.ctl, Ctl::Packages)));
-        search_in("packages", &off);
-        assert!(rows(SEARCH).iter().any(|r| matches!(r.ctl, Ctl::Open(p) if p == tree::PACKAGES)));
+        // The Features page has the package's row still, and is found by search.
+        assert!(rows(tree::FEATURES).iter().any(|r| matches!(r.ctl, Ctl::Features)));
+        for q in ["packages", "add-ons", "features"] {
+            search_in(q, &off);
+            assert!(rows(SEARCH).iter().any(|r| matches!(r.ctl, Ctl::Open(p) if p == tree::FEATURES)), "{q}");
+        }
+        // So are Cascade's own packages, by name, installed or not.
+        search_in("discord", &off);
+        assert!(rows(SEARCH).iter().any(|r| r.key == "package:discord"));
     }
 
     #[test]

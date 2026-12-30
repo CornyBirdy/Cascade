@@ -37,13 +37,54 @@ pub(super) enum GroupBy {
 impl GroupBy {
     /// As they're offered: the setting's word, the row, and what the button says.
     const ALL: [(GroupBy, &'static str, &'static str, &'static str); 3] = [
-        (GroupBy::Nothing, "none", "No groups", "Group"),
-        (GroupBy::Game, "game", "By game", "By game"),
-        (GroupBy::Time, "time", "By time", "By time"),
+        (GroupBy::Nothing, "none", "Nothing", ""),
+        (GroupBy::Game, "game", "Game", "By game"),
+        (GroupBy::Time, "time", "Time", "By time"),
     ];
 
     pub fn of(word: &str) -> GroupBy {
         Self::ALL.iter().find(|g| g.1 == word).map_or(GroupBy::Nothing, |g| g.0)
+    }
+}
+
+/// The order the cards are in, under each heading (`clips_sort`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum SortBy {
+    Newest,
+    Oldest,
+    Name,
+    Largest,
+}
+
+impl SortBy {
+    /// As they're offered: the setting's word, and the row.
+    const ALL: [(SortBy, &'static str, &'static str); 4] = [
+        (SortBy::Newest, "newest", "Newest first"),
+        (SortBy::Oldest, "oldest", "Oldest first"),
+        (SortBy::Name, "name", "Name (A to Z)"),
+        (SortBy::Largest, "largest", "Largest first"),
+    ];
+
+    pub fn of(word: &str) -> SortBy {
+        Self::ALL.iter().find(|s| s.1 == word).map_or(SortBy::Newest, |s| s.0)
+    }
+}
+
+/// Each clip's and each screenshot's place by name or size.
+#[derive(Default)]
+pub(super) struct Ranks {
+    clips: Vec<u32>,
+    shots: Vec<u32>,
+}
+
+/// What the grouping's button says: what's picked, or what it's for.
+fn button_label(group: GroupBy, sort: SortBy) -> String {
+    let group = GroupBy::ALL.iter().find(|g| g.0 == group).map_or("", |g| g.3);
+    let sort = SortBy::ALL.iter().find(|s| s.0 == sort && s.0 != SortBy::Newest).map_or("", |s| s.2);
+    match (group, sort) {
+        ("", "") => "Group and sort".into(),
+        (one, "") | ("", one) => one.into(),
+        (g, s) => format!("{g}, {}", s.to_lowercase().replace(" (a to z)", " (A to Z)")),
     }
 }
 
@@ -55,7 +96,7 @@ pub(super) struct Group {
 
 /// An open drop-down (closing, it's still drawn while it fades: `Anim::menu`).
 pub(super) struct Menu {
-    /// The games, or what to group by.
+    /// The games, or what to group and sort by.
     games: bool,
     open: bool,
     /// What's typed in the search box.
@@ -72,13 +113,15 @@ struct Row {
     label: String,
     count: Option<usize>,
     on: bool,
-    pick: Pick,
+    /// What it picks (None: a heading over the ones below).
+    pick: Option<Pick>,
 }
 
 #[derive(Clone)]
 enum Pick {
     Game(Option<String>),
     Group(GroupBy),
+    Sort(SortBy),
 }
 
 /// Whether every word typed is somewhere in the game's name ("long drive"
@@ -89,8 +132,49 @@ fn matches(game: &str, typed: &str) -> bool {
 }
 
 impl Clips {
-    /// The cards under their headings: a game each (the one with the newest
-    /// first), or how long ago. One group with no heading, when it's off.
+    /// Works out where each comes by name or size, if that's the order.
+    pub(super) fn rank(&mut self) {
+        let (clips, shots) = (self.clips.len(), self.shots.len());
+        self.ranks = Ranks { clips: vec![0; clips], shots: vec![0; shots] };
+        let mut items = self.items(View::Both);
+        match self.sort {
+            SortBy::Newest | SortBy::Oldest => return,
+            SortBy::Name => items.sort_by_cached_key(|&i| {
+                let name = match i {
+                    Item::Clip(i) => self.clips[i].name(),
+                    Item::Shot(i) => self.shots[i].name(),
+                };
+                super::card_title(self.game_of(i), name).to_lowercase()
+            }),
+            SortBy::Largest => items.sort_by_key(|&i| {
+                std::cmp::Reverse(match i {
+                    Item::Clip(i) => self.clips[i].bytes,
+                    Item::Shot(i) => self.shots[i].bytes,
+                })
+            }),
+        }
+        for (at, i) in items.into_iter().enumerate() {
+            match i {
+                Item::Clip(i) => self.ranks.clips[i] = at as u32,
+                Item::Shot(i) => self.ranks.shots[i] = at as u32,
+            }
+        }
+    }
+
+    /// Puts `items` (the newest first) in the order picked.
+    pub(super) fn sort_items(&self, items: &mut [Item]) {
+        match self.sort {
+            SortBy::Newest => {}
+            SortBy::Oldest => items.reverse(),
+            SortBy::Name | SortBy::Largest => items.sort_by_key(|&i| match i {
+                Item::Clip(i) => self.ranks.clips[i],
+                Item::Shot(i) => self.ranks.shots[i],
+            }),
+        }
+    }
+
+    /// The cards under their headings: a game each (the one with the first
+    /// card first), or how long ago. One group with no heading, when it's off.
     pub(super) fn groups(&self, items: Vec<Item>) -> Vec<Group> {
         match self.group {
             GroupBy::Nothing => vec![Group { title: String::new(), items }],
@@ -111,6 +195,10 @@ impl Clips {
             GroupBy::Time => {
                 let today = crate::calendar::now().div_euclid(crate::ics::DAY);
                 let frame = |i: &Item| crate::clips::time_frame(crate::clips::local_day(self.made(*i)), today);
+                let mut items = items;
+                if self.sort != SortBy::Newest {
+                    items.sort_by_key(|&i| std::cmp::Reverse(self.made(i)));
+                }
                 let mut out = Vec::new();
                 let mut rest = items.as_slice();
                 // They're the newest first, so each heading's are together:
@@ -121,6 +209,11 @@ impl Clips {
                     out.push(Group { title, items: rest[..n].to_vec() });
                     rest = &rest[n..];
                 }
+                // Then each heading's cards in the order picked.
+                out.iter_mut().for_each(|g: &mut Group| self.sort_items(&mut g.items));
+                if self.sort == SortBy::Oldest {
+                    out.reverse();
+                }
                 out
             }
         }
@@ -129,10 +222,12 @@ impl Clips {
     fn menu_rows(&self) -> Vec<Row> {
         let Some(m) = &self.menu else { return Vec::new() };
         if !m.games {
-            return GroupBy::ALL
-                .iter()
-                .map(|g| Row { label: g.2.into(), count: None, on: g.0 == self.group, pick: Pick::Group(g.0) })
-                .collect();
+            let row = |label: &str, on, pick| Row { label: label.into(), count: None, on, pick };
+            let mut rows = vec![row("Group by", false, None)];
+            rows.extend(GroupBy::ALL.iter().map(|g| row(g.2, g.0 == self.group, Some(Pick::Group(g.0)))));
+            rows.push(row("Sort by", false, None));
+            rows.extend(SortBy::ALL.iter().map(|s| row(s.2, s.0 == self.sort, Some(Pick::Sort(s.0)))));
+            return rows;
         }
         let items = self.items(self.view);
         let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -145,13 +240,13 @@ impl Clips {
                 label: "All games".into(),
                 count: Some(items.len()),
                 on: self.filter.is_none(),
-                pick: Pick::Game(None),
+                pick: Some(Pick::Game(None)),
             });
         }
         rows.extend(self.chip_games().into_iter().filter(|g| matches(g, &m.typed)).map(|g| Row {
             count: counts.get(g.as_str()).copied(),
             on: self.filter.as_ref() == Some(&g),
-            pick: Pick::Game(Some(g.clone())),
+            pick: Some(Pick::Game(Some(g.clone()))),
             label: g,
         }));
         rows
@@ -206,6 +301,16 @@ impl Clips {
                     }
                 }
             }
+            Pick::Sort(s) => {
+                if s != self.sort {
+                    self.sort = s;
+                    self.rank();
+                    self.reset_view();
+                    if let Some(v) = SortBy::ALL.iter().find(|v| v.0 == s) {
+                        crate::config::Config::set("clips_sort", v.1);
+                    }
+                }
+            }
         }
     }
 
@@ -228,8 +333,8 @@ impl Clips {
                 self.reset_view();
             }
             id if (ROWS..FOLD).contains(&id) => {
-                if let Some(r) = self.menu_rows().get((id - ROWS) as usize) {
-                    self.take(r.pick.clone());
+                if let Some(pick) = self.menu_rows().get((id - ROWS) as usize).and_then(|r| r.pick.clone()) {
+                    self.take(pick);
                 }
             }
             id if (FOLD..super::CARD).contains(&id) => {
@@ -265,15 +370,16 @@ impl Clips {
         }
         let rows = self.menu_rows();
         let Some(m) = &mut self.menu else { return false };
-        let last = rows.len().saturating_sub(1);
+        // The rows the keys can be on: not the headings.
+        let picks = |n: &usize| rows.get(*n).is_some_and(|r| r.pick.is_some());
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE if !m.typed.is_empty() => self.typed_now(String::new()),
             VK_ESCAPE => self.close_menu(),
-            VK_DOWN => (m.at, m.moved) = ((m.at + 1).min(last), true),
-            VK_UP => (m.at, m.moved) = (m.at.saturating_sub(1), true),
+            VK_DOWN => (m.at, m.moved) = ((m.at + 1..rows.len()).find(picks).unwrap_or(m.at), true),
+            VK_UP => (m.at, m.moved) = ((0..m.at).rev().find(picks).unwrap_or(m.at), true),
             VK_RETURN => {
-                if let Some(r) = rows.get(m.at) {
-                    self.take(r.pick.clone());
+                if let Some(pick) = rows.get(m.at).and_then(|r| r.pick.clone()) {
+                    self.take(pick);
                 }
             }
             VK_BACK => {
@@ -332,16 +438,21 @@ impl Clips {
             vx += vw + 4.0;
         }
         let around = 35.0 + 32.0;
-        let group = GroupBy::ALL.iter().find(|g| g.0 == self.group).map_or("Group", |g| g.3);
-        let gw = p.measure(group, &f.body) + around;
+        // In a narrow window the grouping's button is only its icon and arrow.
+        let mut group = button_label(self.group, self.sort);
+        let mut gw = p.measure(&group, &f.body) + around;
+        if end - 24.0 - gw - 8.0 < 150.0 {
+            group.clear();
+            gw = around - 2.0;
+        }
         let game = self.filter.clone().unwrap_or_else(|| "All games".into());
         // A long name gives way to what's beside it.
         let most = (end - 24.0 - gw - 8.0).clamp(120.0, 300.0);
         let w1 = (p.measure(&game, &f.body) + around).clamp(150.0_f32.min(most), most);
         self.draw_drop(p, f, kit, 24.0, w1, 0xE7FC, &game, GAME_MENU);
         let mut x = 24.0 + w1 + 8.0;
-        self.group_x = x;
-        self.draw_drop(p, f, kit, x, gw, 0xF168, group, GROUP_MENU);
+        (self.group_x, self.group_w) = (x, gw);
+        self.draw_drop(p, f, kit, x, gw, 0xE8CB, &group, GROUP_MENU);
         x += gw + 8.0;
         let fw = p.measure("Favourites", &f.body) + 28.0 + 22.0;
         if self.view != View::Shots && self.clips.iter().any(|c| c.side.favorite) && x + fw <= end {
@@ -416,7 +527,7 @@ impl Clips {
         // A click anywhere else closes it, but the row's own drop-downs still answer.
         kit.hit(0.0, 0.0, w, h, OUTSIDE);
         kit.hit(24.0, TOP, self.group_x - 8.0 - 24.0, 30.0, GAME_MENU);
-        kit.hit(self.group_x, TOP, 100.0, 30.0, GROUP_MENU);
+        kit.hit(self.group_x, TOP, self.group_w, 30.0, GROUP_MENU);
         kit.hit(x, y, mw, mh, PLATE);
         p.faded(e, x - 8.0, y - 8.0, mw + 16.0, mh + 24.0, || {
             p.translate(0.0, (e - 1.0) * 8.0);
@@ -446,6 +557,10 @@ impl Clips {
             for (n, r) in rows.iter().enumerate() {
                 let ry = top + n as f32 * ROW_H - scroll;
                 if ry + ROW_H <= top || ry >= top + list {
+                    continue;
+                }
+                if r.pick.is_none() {
+                    p.text(&r.label, &f.small, x + 18.0, ry + 4.0, mw - 38.0, ROW_H - 4.0, Align::Left, st.ink(0.55));
                     continue;
                 }
                 let id = ROWS + n as u32;
@@ -496,5 +611,20 @@ mod tests {
             s.set("clips_group", word);
             assert_eq!(GroupBy::of(&s.group), group);
         }
+        for (sort, word, _) in SortBy::ALL {
+            let mut s = crate::capture::settings::Settings::default();
+            s.set("clips_sort", word);
+            assert_eq!(SortBy::of(&s.sort), sort);
+        }
+        assert_eq!(SortBy::of("something else"), SortBy::Newest);
+    }
+
+    #[test]
+    fn the_button_says_what_is_picked() {
+        assert_eq!(button_label(GroupBy::Nothing, SortBy::Newest), "Group and sort");
+        assert_eq!(button_label(GroupBy::Time, SortBy::Newest), "By time");
+        assert_eq!(button_label(GroupBy::Nothing, SortBy::Name), "Name (A to Z)");
+        assert_eq!(button_label(GroupBy::Game, SortBy::Oldest), "By game, oldest first");
+        assert_eq!(button_label(GroupBy::Game, SortBy::Name), "By game, name (A to Z)");
     }
 }

@@ -202,7 +202,10 @@ unsafe extern "system" fn unsnag_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
         let injected = info.flags & LLMHF_INJECTED != 0;
         let mut now = POINT::default();
         if !injected && GetCursorPos(&mut now).is_ok() {
-            if let Some(to) = across(now, info.pt) {
+            // With window sizes matched across screens, at the same real
+            // height (`dragmatch`); else straight across in pixels.
+            let matched = crate::mouseedge::layout().and_then(|l| l.cross(now, info.pt));
+            if let Some(to) = matched.or_else(|| across(now, info.pt)) {
                 if SetCursorPos(to.x, to.y).is_ok() {
                     LET_THROUGH.fetch_add(1, Ordering::Relaxed);
                     // This move is done: Windows mustn't stop it at the edge.
@@ -860,6 +863,8 @@ pub fn on_start(window: HWND) {
         // The pointer runs on over edges between screens, at any speed.
         let unsnag = Unsnag::start();
         let mut strip_on = false;
+        // The part on the other screen, at the same real size (`drag_match`).
+        let mut matched = crate::dragmatch::Match::start(w);
         let mut preview = Preview::default();
         let animate = crate::snapanim::enabled();
         let mut tick = std::time::Instant::now();
@@ -891,6 +896,9 @@ pub fn on_start(window: HWND) {
             let mut p = POINT::default();
             unsafe {
                 let _ = GetCursorPos(&mut p);
+            }
+            if let Some(m) = &mut matched {
+                m.tick(p);
             }
             let found =
                 screen_at(p).and_then(|(m, work)| edge_zone(p, m).map(|(z, shared)| (z, target(z, work), shared)));
@@ -940,6 +948,7 @@ pub fn on_start(window: HWND) {
             std::thread::sleep(pause);
         }
         drop(unsnag);
+        drop(matched);
         let through = LET_THROUGH.swap(0, Ordering::Relaxed);
         if through > 0 {
             config::log(&format!("snap: let the pointer across to another screen {through} time(s) in that drag"));

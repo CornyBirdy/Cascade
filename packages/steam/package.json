@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Friends online and what they're playing, your recent games with a Play button, downloads and updates in progress, and wishlist games on sale. Downloads are read from Steam on this PC; the rest comes from Steam's Web API with a key you make yourself.",
   "icon": "E7FC",
+  "tag": "Gaming",
   "entry": "steam.exe",
   "host": { "args": [] },
   "widgets": [

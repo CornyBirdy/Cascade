@@ -144,60 +144,97 @@ impl Button {
     }
 }
 
+/// Keys by name: (the name written, virtual key, other spellings read).
+const KEY_NAMES: &[(&str, u16, &[&str])] = &[
+    ("ctrl", 0x11, &["control"]),
+    ("shift", 0x10, &[]),
+    ("alt", 0x12, &[]),
+    ("win", 0x5B, &["windows"]),
+    ("space", 0x20, &[]),
+    ("tab", 0x09, &[]),
+    ("enter", 0x0D, &["return"]),
+    ("esc", 0x1B, &["escape"]),
+    ("backspace", 0x08, &[]),
+    ("delete", 0x2E, &["del"]),
+    ("insert", 0x2D, &["ins"]),
+    ("home", 0x24, &[]),
+    ("end", 0x23, &[]),
+    ("pageup", 0x21, &["pgup"]),
+    ("pagedown", 0x22, &["pgdn"]),
+    ("left", 0x25, &[]),
+    ("up", 0x26, &[]),
+    ("right", 0x27, &[]),
+    ("down", 0x28, &[]),
+    ("plus", 0xBB, &["="]),
+    ("minus", 0xBD, &["-"]),
+    ("[", 0xDB, &[]),
+    ("]", 0xDD, &[]),
+    (",", 0xBC, &[]),
+    (".", 0xBE, &[]),
+    ("/", 0xBF, &[]),
+    (";", 0xBA, &[]),
+    ("'", 0xDE, &[]),
+    ("`", 0xC0, &[]),
+    ("\\", 0xDC, &[]),
+    ("capslock", 0x14, &[]),
+    ("printscreen", 0x2C, &["prtsc"]),
+    ("pause", 0x13, &[]),
+    ("multiply", 0x6A, &[]),
+    ("add", 0x6B, &[]),
+    ("subtract", 0x6D, &[]),
+    ("decimal", 0x6E, &[]),
+    ("divide", 0x6F, &[]),
+];
+
 /// A shortcut as virtual-key codes: "ctrl+shift+z", "f5", "space", "[".
-/// None if a part isn't a key it knows.
+/// Parts may be split by spaces too ("ctrl z"). None if a part isn't a key it knows.
 pub fn keys(text: &str) -> Option<Vec<u16>> {
     let mut out = Vec::new();
-    for part in text.split('+').map(|p| p.trim().to_ascii_lowercase()) {
-        if part.is_empty() {
+    for chunk in text.split('+') {
+        if chunk.trim().is_empty() {
             // "ctrl++": the + key itself.
             out.push(0xBB);
             continue;
         }
-        let vk: u16 = match part.as_str() {
-            "ctrl" | "control" => 0x11,
-            "shift" => 0x10,
-            "alt" => 0x12,
-            "win" | "windows" => 0x5B,
-            "space" => 0x20,
-            "tab" => 0x09,
-            "enter" | "return" => 0x0D,
-            "esc" | "escape" => 0x1B,
-            "backspace" => 0x08,
-            "delete" | "del" => 0x2E,
-            "insert" | "ins" => 0x2D,
-            "home" => 0x24,
-            "end" => 0x23,
-            "pageup" | "pgup" => 0x21,
-            "pagedown" | "pgdn" => 0x22,
-            "left" => 0x25,
-            "up" => 0x26,
-            "right" => 0x27,
-            "down" => 0x28,
-            "plus" | "=" => 0xBB,
-            "minus" | "-" => 0xBD,
-            "[" => 0xDB,
-            "]" => 0xDD,
-            "," => 0xBC,
-            "." => 0xBE,
-            "/" => 0xBF,
-            ";" => 0xBA,
-            "'" => 0xDE,
-            "`" => 0xC0,
-            "\\" => 0xDC,
-            p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => p.as_bytes()[0].to_ascii_uppercase() as u16,
-            p if p.starts_with('f') && p.len() <= 3 => {
-                let n: u16 = p[1..].parse().ok()?;
-                if !(1..=24).contains(&n) {
-                    return None;
-                }
-                0x70 + n - 1
-            }
-            _ => return None,
-        };
-        out.push(vk);
+        for part in chunk.split_whitespace().map(str::to_ascii_lowercase) {
+            out.push(key_vk(&part)?);
+        }
     }
     Some(out)
+}
+
+fn key_vk(p: &str) -> Option<u16> {
+    if let Some(&(_, vk, _)) = KEY_NAMES.iter().find(|(n, _, other)| *n == p || other.contains(&p)) {
+        return Some(vk);
+    }
+    let b = p.as_bytes();
+    if b.len() == 1 && b[0].is_ascii_alphanumeric() {
+        return Some(b[0].to_ascii_uppercase() as u16);
+    }
+    if let Some(n) = p.strip_prefix("num").and_then(|n| n.parse::<u16>().ok()) {
+        return (n <= 9).then_some(0x60 + n);
+    }
+    let n: u16 = p.strip_prefix('f')?.parse().ok()?;
+    (1..=24).contains(&n).then_some(0x70 + n - 1)
+}
+
+fn key_name(vk: u16) -> Option<String> {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_ascii_lowercase().to_string()),
+        0x60..=0x69 => Some(format!("num{}", vk - 0x60)),
+        0x70..=0x87 => Some(format!("f{}", vk - 0x6F)),
+        _ => KEY_NAMES.iter().find(|&&(_, v, _)| v == vk).map(|(n, _, _)| n.to_string()),
+    }
+}
+
+/// Keys pressed (as `keygrab` gives them) as a tablet button's setting,
+/// "ctrl+shift+z"; None if one isn't a key a button can press.
+pub fn keys_text(vks: &[u16]) -> Option<String> {
+    if vks.is_empty() {
+        return None;
+    }
+    let names = vks.iter().map(|&vk| key_name(vk)).collect::<Option<Vec<_>>>()?;
+    Some(names.join("+"))
 }
 
 /// Presses (or lets go of) keys, as one batch.
@@ -611,13 +648,24 @@ pub fn curve(level: f32, tip: f32, full: f32, firmness: f32) -> f32 {
 
 /// A report of the tablet's own buttons (as OpenTabletDriver reads the
 /// 10moon's): which are held, bit n for button n + 1. None for other reports.
+///
+/// While a button's held, every report says so; the first that doesn't (a
+/// pen report, or the same report with byte 11 back at 0xFF, which is how a
+/// button's let go of with the pen away) means none is: Some(0). Without
+/// that, a release was never seen, so the same button pressed again counted
+/// for nothing and its shortcut's keys stayed down.
 fn parse_buttons(m: &Model, r: &[u8]) -> Option<u16> {
     match m.format {
         Format::TenMoon => {
-            if r.len() < 13 || r[11] == 0xFF {
+            if r.len() < 13 {
                 return None;
             }
             let (code, bits) = (r[12], r[11]);
+            // Buttons 1, 7, 8 and 9 come as byte 12 alone, with byte 11 at
+            // 0xFF like a pen report's.
+            if bits == 0xFF && !BYTE12_BUTTONS.contains(&code) {
+                return Some(0);
+            }
             let held = |b: u8| code == 0x33 && bits & (1 << b) == 0;
             let list = [
                 code == 0x31,
@@ -638,11 +686,15 @@ fn parse_buttons(m: &Model, r: &[u8]) -> Option<u16> {
     }
 }
 
+/// Byte 12 of a 10moon report that's a tablet button (1, 7, 8 or 9) held,
+/// not the pen.
+const BYTE12_BUTTONS: [u8; 4] = [0x31, 0x23, 0x32, 0x13];
+
 /// A report from the pen interface, if it's a pen report.
 fn parse(m: &Model, r: &[u8]) -> Option<Pen> {
     match m.format {
         Format::TenMoon => {
-            if r.len() < 12 || r[11] != 0xFF {
+            if r.len() < 12 || r[11] != 0xFF || r.get(12).is_some_and(|c| BYTE12_BUTTONS.contains(c)) {
                 return None;
             }
             let x = ((r[1] as u16) << 8 | r[2] as u16) as f32;
@@ -701,6 +753,21 @@ fn place(m: &Model, s: &Setup, pen: &Pen) -> POINT {
     POINT { x: area.left + (u * (sw - 1.0)).round() as i32, y: area.top + (v * (sh - 1.0)).round() as i32 }
 }
 
+/// Until when the tablet's own buttons only show which they are (Settings
+/// has their page in front: pressing one picks its box there), their
+/// shortcuts held back.
+static QUIET_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Holds the tablet's buttons' shortcuts back for a moment; called over and
+/// over while Settings shows them, so it lapses on its own once it doesn't.
+pub fn quiet_buttons() {
+    *QUIET_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + Duration::from_millis(600));
+}
+
+fn buttons_quiet() -> bool {
+    QUIET_UNTIL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| Instant::now() < t)
+}
+
 /// Where the pen was last, for the transitions Windows wants.
 #[derive(Default)]
 struct Out {
@@ -715,6 +782,9 @@ struct Out {
     /// of them is holding the eraser on.
     aux: u16,
     aux_eraser: bool,
+    /// The buttons whose press was acted on (so their release is too): one
+    /// pressed while Settings shows the buttons isn't.
+    aux_acted: u16,
 }
 
 impl Out {
@@ -724,11 +794,25 @@ impl Out {
         if changed == 0 {
             return;
         }
+        let quiet = buttons_quiet();
         for i in 0..12 {
-            if changed & (1 << i) == 0 {
+            let bit = 1 << i;
+            if changed & bit == 0 {
                 continue;
             }
-            let pressed = down & (1 << i) != 0;
+            let pressed = down & bit != 0;
+            if pressed && quiet {
+                crate::config::log(&format!("tablet: button {} pressed (Settings shows the buttons: nothing done)", i + 1));
+                continue;
+            }
+            if !pressed && self.aux_acted & bit == 0 {
+                continue;
+            }
+            if pressed {
+                self.aux_acted |= bit;
+            } else {
+                self.aux_acted &= !bit;
+            }
             match s.keys.get(i) {
                 Some(Button::Eraser) => self.aux_eraser = pressed,
                 Some(b) => button(b, pressed, None),
@@ -1019,11 +1103,12 @@ fn read(m: &'static Model, h: HANDLE) {
         };
         match rx.recv_timeout(Duration::from_millis(60)) {
             Ok(Some(r)) => {
+                if let Some(down) = parse_buttons(m, &r) {
+                    out.buttons(&s, down);
+                }
                 if let Some(pen) = parse(m, &r) {
                     last = Instant::now();
                     out.send(m, &s, Some(pen));
-                } else if let Some(down) = parse_buttons(m, &r) {
-                    out.buttons(&s, down);
                 }
             }
             Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -1108,6 +1193,19 @@ mod tests {
         assert_eq!(keys("f5"), Some(vec![0x74]));
         assert_eq!(keys("ctrl+plus"), Some(vec![0x11, 0xBB]));
         assert_eq!(keys("ctrl+nope"), None);
+        // Typed with a space rather than a +.
+        assert_eq!(keys("ctrl z"), Some(vec![0x11, b'Z' as u16]));
+        assert_eq!(keys("ctrl + shift z"), Some(vec![0x11, 0x10, b'Z' as u16]));
+        // Keys pressed into a box are written back as they're read.
+        assert_eq!(keys_text(&[0x11, 0x10, b'Z' as u16]).as_deref(), Some("ctrl+shift+z"));
+        assert_eq!(keys_text(&[0x11, 0xBB]).as_deref(), Some("ctrl+plus"));
+        assert_eq!(keys_text(&[0x12]).as_deref(), Some("alt"));
+        assert_eq!(keys_text(&[0xFF]), None);
+        for vk in 0x08..=0xDE {
+            if let Some(t) = keys_text(&[0x11, vk]) {
+                assert_eq!(keys(&t), Some(vec![0x11, vk]), "{t}");
+            }
+        }
         assert_eq!(Button::from_text("Right"), Button::Right);
         assert_eq!(Button::from_text(""), Button::Nothing);
         assert_eq!(Button::from_text("space"), Button::Keys(vec![0x20]));
@@ -1119,8 +1217,16 @@ mod tests {
         assert_eq!(parse_buttons(m, &r), Some(1));
         r[12] = 0x33;
         assert_eq!(parse_buttons(m, &r), Some(1 << 9));
+        // Let go of: the same report with byte 11 back at 0xFF (as the
+        // 10moon sends it with the pen away), or any pen report.
         r[11] = 0xFF;
-        assert_eq!(parse_buttons(m, &r), None);
+        assert_eq!(parse_buttons(m, &r), Some(0));
+        assert_eq!(parse_buttons(m, &r[..12]), None);
+        // One of the buttons byte 11 doesn't carry (as a T605 sends its
+        // lower ones): byte 12 alone, which isn't a pen report.
+        r[12] = 0x32;
+        assert_eq!(parse_buttons(m, &r), Some(1 << 7));
+        assert!(parse(m, &r).is_none());
     }
 
     #[test]

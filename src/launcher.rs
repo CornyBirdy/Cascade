@@ -1863,7 +1863,7 @@ impl Launcher {
         if target == SETTINGS_TARGET {
             Action::Settings
         } else if let Some(rest) = target.strip_prefix("package:") {
-            // A package's Start entry ("package:<id>:<n>"), or Settings' Packages page ("package:").
+            // A package's Start entry ("package:<id>:<n>"), or Settings' Features page ("package:").
             match rest.rsplit_once(':') {
                 Some((id, n)) => crate::packages::open_entry(id, n.parse().unwrap_or(0)),
                 None => crate::packages::open_page(rest),

@@ -1,16 +1,17 @@
 {
   "id": "desk-dashboard",
   "name": "Desk dashboard",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "publisher": "Cascade",
   "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, a Bambu Lab printer with its camera, a button deck, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB or Wi-Fi with adb: no app on the phone, no root.",
   "icon": "E8EA",
+  "tag": "Phone & chat",
   "entry": "desk-dashboard.exe",
   "host": { "args": [], "events": ["power", "media", "stats", "weather", "cards", "controls"] },
   "start": [
+    { "name": "Edit desk dashboard", "icon": "E70F", "args": ["--edit"] },
     { "name": "Phone screen on", "icon": "E7E8", "args": ["--on"] },
-    { "name": "Phone screen off", "icon": "E708", "args": ["--off"] },
-    { "name": "Edit desk dashboard", "icon": "E70F", "args": ["--edit"] }
+    { "name": "Phone screen off", "icon": "E708", "args": ["--off"] }
   ],
   "widgets": [
     { "id": "phone", "name": "Desk dashboard", "icon": "E8EA", "description": "The phone's screen: on, off, open the dashboard, edit it", "min": [2, 1], "max": [4, 3] }

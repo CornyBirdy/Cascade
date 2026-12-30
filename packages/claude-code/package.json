@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "How much Claude Code you've used today and in the current 5-hour window, read from its own logs on this PC. Nothing goes online.",
   "icon": "E99A",
+  "tag": "Developer",
   "entry": "claude-code.exe",
   "host": { "args": [] },
   "widgets": [

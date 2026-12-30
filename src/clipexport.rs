@@ -169,13 +169,13 @@ unsafe fn audio(job: &Job) -> windows::core::Result<()> {
     if used.is_empty() || job.sound.is_empty() && job.by_piece.iter().all(|v| v.is_empty()) {
         return Err(fail("no sound to export"));
     }
-    let pcm = crate::clips::mix_down(&used, &|p| crate::clips::picked_streams(p, &job.places(p)), start, end - start)?;
+    let pcm = crate::clips::mix_down(&used, &|p| job.places(p), start, end - start)?;
     let sink = MFCreateSinkWriterFromURL(&HSTRING::from(job.dst.as_os_str()), None, None)?;
     let (o, i) = aac_types(crate::capture::helper::RATE, 2, 192_000)?;
     let out = sink.AddStream(&o)?;
     sink.SetInputMediaType(out, &i, None)?;
     sink.BeginWriting()?;
-    crate::clips::write_pcm(&sink, out, &pcm)?;
+    crate::clips::write_pcm(&sink, out, &pcm, 0)?;
     sink.Finalize()
 }
 
@@ -286,14 +286,13 @@ fn export(job: &Job, progress: &dyn Fn(f32), cancel: &AtomicBool) -> Result<Made
         return Ok(Made { bytes, h: 0 });
     }
     if job.limit.is_none() && pr.h264 && !(job.exact && encodes_exact(&first.0, job.from)) {
-        progress(0.5);
         if job.by_piece.is_empty() && job.sound == [(0, 1.0)] {
             // The Mix alone goes as it is (a later piece can hold more tracks than the first).
             let mix_only: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
-            crate::clips::join(&job.pieces, &job.dst, job.from, job.to, &mix_only, &[])
+            crate::clips::join(&job.pieces, &job.dst, job.from, job.to, &mix_only, &[], progress)
         } else {
             // One track, made of what's heard.
-            crate::clips::join_picking(&job.pieces, &job.dst, job.from, job.to, &|p| job.places(p))
+            crate::clips::join_picking(&job.pieces, &job.dst, job.from, job.to, &|p| job.places(p), progress)
         }
         .map_err(|e| e.message())?;
         let bytes = std::fs::metadata(&job.dst).map(|m| m.len()).unwrap_or(0);
@@ -568,9 +567,8 @@ unsafe fn encode(
     }
     // Several tracks added together (or an odd format), made up front and written after.
     if let (Some(a), None) = (aout, live) {
-        let pcm =
-            crate::clips::mix_down(&used, &|p| crate::clips::picked_streams(p, &job.places(p)), start, end - start)?;
-        crate::clips::write_pcm(&sink, a, &pcm)?;
+        let pcm = crate::clips::mix_down(&used, &|p| job.places(p), start, end - start)?;
+        crate::clips::write_pcm(&sink, a, &pcm, 0)?;
     }
     sink.Finalize()?;
     progress(1.0);

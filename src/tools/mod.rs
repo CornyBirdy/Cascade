@@ -26,7 +26,7 @@ pub enum Cat {
     Audio,
     Video,
     Pc,
-    /// Packages that are on, by their Start entries (see `packages`), and Settings' Packages page.
+    /// Packages that are on, by their Start entries (see `packages`), and Settings' Features page.
     Packages,
 }
 
@@ -565,11 +565,11 @@ pub const TOOLS: &[Tool] = &[
     // Packages: Settings' page that adds and removes them (theirs join this group, see `all`).
     t(
         "packages",
-        "Packages",
+        "Get more features",
         Packages,
         0xE7B8,
         &["packages", "package", "add-ons", "addons", "plugins", "extensions", "install", "store"],
-        "Add, update and remove parts of Cascade",
+        "Install, update and remove parts of Cascade",
         Open("package:"),
         "",
     ),

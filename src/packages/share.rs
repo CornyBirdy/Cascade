@@ -250,7 +250,7 @@ pub fn cards_list(except: &str) -> String {
 }
 
 /// What of Cascade's a package with these `host.events` can see, for its
-/// card on the Packages page ("what's playing, stats"), or "".
+/// row on the Features page ("what's playing, stats"), or "".
 pub fn sees(events: &[String]) -> String {
     let names = [
         (MEDIA, "what's playing"),

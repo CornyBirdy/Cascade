@@ -547,7 +547,9 @@ pub fn action(key: &str, owner: HWND) {
         "win_update" => system::check_updates(),
         "win_taskmgr" => open("taskmgr.exe"),
         "update_branch" => crate::update::pick_channel(owner),
+        k if crate::config::tablet_key_index(k).is_some() => crate::settings::Settings::pick_mouse_action(owner, k),
         "ducker_trigger" | "ducker_targets" => crate::ducker::pick_apps(owner, key),
+        "cursor_pack_pick" => crate::cursors::pick_pack(owner),
         _ => {}
     }
 }

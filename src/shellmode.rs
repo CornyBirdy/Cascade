@@ -912,6 +912,14 @@ fn wallpaper_window() -> Option<HWND> {
     (h != 0).then_some(HWND(h as *mut c_void))
 }
 
+/// Keeps wallpaper apps' windows safe for the next Cascade, which is about
+/// to take over from this one (see `wallguest`).
+pub(crate) fn park_guests() {
+    if let Some(w) = wallpaper_window() {
+        crate::wallguest::park(w);
+    }
+}
+
 /// Loads the wallpaper again (the setting or the screens changed).
 pub(crate) fn reload_wallpaper() {
     if let Some(w) = wallpaper_window() {
@@ -975,6 +983,7 @@ pub fn keep_desktop() {
             cover_screens(d);
         }
     }
+    crate::wallguest::watch(wall);
     let r = virtual_screen();
     crate::wallpaper::check(wall, (r.left, r.top));
 }
@@ -1430,6 +1439,9 @@ pub fn init(instance: HINSTANCE, main: HWND) {
     if let Some(h) = unsafe { create_desktop(instance) } {
         DESKTOP.store(h.0 as isize, Ordering::Release);
     }
+    if let Some(w) = wallpaper_window() {
+        crate::wallguest::adopt(w);
+    }
     register_hotkeys(main);
     crate::snapdrag::create(instance, main);
     // Explorer's snap layouts on the maximise button: Cascade's own, as the shell.
@@ -1457,6 +1469,10 @@ pub fn shutdown(main: HWND) {
     }
     if let Some(w) = wallpaper_window() {
         crate::deskicons::revoke_drop(w);
+        // A wallpaper app's window would go with the desktop, and might never come back.
+        if INTENT.load(Ordering::Acquire) == 2 {
+            park_guests();
+        }
     }
     let h = DESKTOP.swap(0, Ordering::AcqRel);
     WALLPAPER.store(0, Ordering::Release);
