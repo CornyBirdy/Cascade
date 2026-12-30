@@ -1,0 +1,54 @@
+{
+  "id": "bambu-printer",
+  "name": "3D printer",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "A Bambu Lab printer on your own network (a P2S, say): what it's printing, how far along, the time left and its temperatures on a widgets panel card and in the notch, and its live camera on the Desk dashboard. Read the way Bambu Studio does in LAN mode, never through the internet.",
+  "icon": "E749",
+  "tag": "Productivity",
+  "entry": "bambu-printer.exe",
+  "host": { "args": [], "events": [] },
+  "widgets": [
+    {
+      "id": "print",
+      "name": "3D printer",
+      "icon": "E749",
+      "description": "What's printing, how far along, the time left and the temperatures",
+      "min": [2, 1],
+      "max": [4, 3]
+    }
+  ],
+  "options": [
+    {
+      "key": "printer_ip",
+      "label": "IP address",
+      "description": "A Bambu Lab printer on this network, such as a P2S. On the printer's screen, open Settings > Network (WLAN) for its IP address. Giving it a fixed address in your router keeps it from changing.",
+      "kind": "text"
+    },
+    {
+      "key": "printer_serial",
+      "label": "Serial number",
+      "description": "On the printer's screen under Settings > Device (or on the sticker on the back, or in Bambu Studio's Device tab). Letters and numbers only.",
+      "kind": "text"
+    },
+    {
+      "key": "printer_code",
+      "label": "Access code",
+      "description": "The LAN access code, under Settings > Network (WLAN) on the printer's screen. For the camera, also turn on LAN Only Liveview there. Newer firmware may also need LAN Only Mode with Developer Mode on before other programs can read the printer.",
+      "kind": "secret"
+    },
+    {
+      "key": "prints",
+      "label": "Prints in the notch",
+      "description": "While something prints, open Cascade's notch to see how far it is and the time left. This keeps one quiet connection to the printer on your own network (never the internet). Off: it's only connected while its card or the Desk dashboard's 3D printer tile is on show.",
+      "kind": "toggle",
+      "default": "true"
+    },
+    {
+      "key": "ffmpeg",
+      "label": "ffmpeg.exe",
+      "description": "The printer's camera is turned into pictures the Desk dashboard can show by FFmpeg. Leave empty: Cascade's own (Start > Tools) or one on your PATH. Or give the full path to an ffmpeg.exe.",
+      "kind": "text"
+    }
+  ]
+}
