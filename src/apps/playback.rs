@@ -809,23 +809,25 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             };
-            // How fast it says it plays, and how far it got in a second. The
-            // other tests run beside this one, and on a busy machine the
-            // picture can stand still a moment as it plays on: slower than
-            // `want`, it's timed again, up to three times (the file is 12 s
-            // long). One that really plays at another speed is off each time.
-            let near = |went: f64, want: f32| (went - want as f64).abs() <= 0.3;
+            // How fast it says it plays, and how fast it went: a second's
+            // worth of short steps, the middle one, leaving out those it
+            // didn't move in or that it began or ended part way. Beside the
+            // other tests the player can stand still for a second or two as
+            // it plays on; once it moves it's at its speed at once.
             let mut said = Vec::new();
             let mut look = |v: &mut Video, what: &'static str, want: f32| {
-                run(v, 0.3, &|_| false);
-                let mut tries = Vec::new();
-                while tries.len() < 3 && !tries.last().is_some_and(|&t| near(t, want)) {
-                    let (from, at) = (v.position().unwrap_or(0.0), Instant::now());
-                    run(v, 1.0, &|_| false);
-                    let went = (v.position().unwrap_or(0.0) - from) / at.elapsed().as_secs_f64();
-                    tries.push((went * 10.0).round() / 10.0);
+                let (since, mut steps) = (Instant::now(), Vec::new());
+                let (mut from, mut at) = (v.position().unwrap_or(0.0), Instant::now());
+                while steps.len() < 10 && since.elapsed() < Duration::from_secs(20) {
+                    run(v, 0.1, &|_| false);
+                    let (to, now) = (v.position().unwrap_or(0.0), Instant::now());
+                    if to != from {
+                        steps.push((to - from) / (now - at).as_secs_f64());
+                    }
+                    (from, at) = (to, now);
                 }
-                said.push((what, want, v.rate(), tries));
+                steps.sort_by(f64::total_cmp);
+                said.push((what, want, v.rate(), steps.get(steps.len() / 2).copied().unwrap_or(0.0)));
             };
             // Asked for before it's open, as a timeline's next minute is.
             v.set_rate(1.5);
@@ -844,9 +846,7 @@ mod tests {
             drop(v);
             let _ = DestroyWindow(owner);
             let _ = std::fs::remove_file(&file);
-            let right = said.iter().all(|(_, want, rate, tries)| {
-                (rate - want).abs() < 0.01 && tries.last().is_some_and(|&t| near(t, *want))
-            });
+            let right = said.iter().all(|&(_, want, rate, went)| (rate - want).abs() < 0.01 && (went - want as f64).abs() < 0.1);
             assert!(right, "(when, wanted, said, played at): {said:?}");
         }
     }
