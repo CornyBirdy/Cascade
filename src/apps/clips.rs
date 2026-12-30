@@ -4040,6 +4040,7 @@ mod tests {
     /// just before it, and a right-click takes it away (from the disk too).
     #[test]
     fn a_highlight_is_clicked_and_taken_away() {
+        let _alone = playback::tests::alone();
         use crate::highlight::Highlight;
         unsafe {
             let root = std::env::temp_dir().join(format!("cascade-hl-{}", std::process::id()));
@@ -4148,6 +4149,7 @@ mod tests {
     /// saved: the window goes on answering all along, and the clip's there.
     #[test]
     fn editing_on_the_timeline_keeps_answering() {
+        let _alone = playback::tests::alone();
         unsafe {
             let root = std::env::temp_dir().join(format!("cascade-tl-{}", std::process::id()));
             let dir = crate::clips::timeline_root(&root).join("one");
