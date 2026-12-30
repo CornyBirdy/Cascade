@@ -341,6 +341,7 @@ impl Watch {
             sort: s.sort.clone(),
             eye: s.eye.clone(),
             highlights_shown: s.highlights_shown,
+            size: s.size.clone(),
             export_copy: s.export_copy,
             two_games: s.two_games.clone(),
             // (A game only hears it's wanted as it starts, so the next one played

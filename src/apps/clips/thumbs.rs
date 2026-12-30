@@ -23,10 +23,11 @@ const KEEP_PAGES: f32 = 2.5;
 /// How many more than those to be kept there can be before the rest go.
 const SPARE: usize = 24;
 
-/// A card's thumbnail (premultiplied BGRA, `THUMB_PX` square; none if it
-/// has none).
+/// A card's thumbnail (premultiplied BGRA, `size` square; none if it has
+/// none).
 struct Thumb {
     px: Option<Vec<u8>>,
+    size: u32,
     /// The eye it shows, of a VR screenshot with both.
     eye: Option<eyes::Eye>,
     /// Which reading it came from: a file read again has another picture.
@@ -38,6 +39,7 @@ struct Want {
     path: PathBuf,
     shot: bool,
     eye: eyes::Eye,
+    size: u32,
 }
 
 #[derive(Default)]
@@ -64,6 +66,8 @@ pub(super) struct Thumbs {
     hwnd: HWND,
     shared: Arc<(Mutex<Shared>, Condvar)>,
     started: bool,
+    /// How big they're read (square), to suit the cards' size.
+    size: u32,
     /// As the painter has them: its generation, which reading, the bitmap.
     bitmaps: HashMap<PathBuf, (u32, u32, ID2D1Bitmap)>,
 }
@@ -74,7 +78,20 @@ fn lock(shared: &(Mutex<Shared>, Condvar)) -> MutexGuard<'_, Shared> {
 
 impl Thumbs {
     pub fn new(hwnd: HWND) -> Self {
-        Thumbs { hwnd, shared: Default::default(), started: false, bitmaps: HashMap::new() }
+        Thumbs { hwnd, shared: Default::default(), started: false, size: THUMB_PX, bitmaps: HashMap::new() }
+    }
+
+    /// Reads them `size` square from here on. Those there already are still
+    /// drawn until theirs has been read again.
+    pub fn set_size(&mut self, size: u32) {
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        let mut s = lock(&self.shared);
+        s.want.clear();
+        s.loaded.clear();
+        s.busy.clear();
     }
 
     /// A clip's length, if it's been read.
@@ -93,7 +110,7 @@ impl Thumbs {
     /// Reads `path` (a clip opened with no card drawn: its length is wanted).
     pub fn ask(&mut self, path: &Path, eye: eyes::Eye) {
         let mut s = lock(&self.shared);
-        s.want.push(Want { path: path.to_path_buf(), shot: false, eye });
+        s.want.push(Want { path: path.to_path_buf(), shot: false, eye, size: self.size });
         drop(s);
         self.wake();
     }
@@ -111,7 +128,7 @@ impl Thumbs {
             .iter()
             .rev()
             .filter(|(p, _)| !there(&s, p))
-            .map(|(p, shot)| Want { path: p.clone(), shot: *shot, eye })
+            .map(|(p, shot)| Want { path: p.clone(), shot: *shot, eye, size: self.size })
             .collect();
         let any = !want.is_empty();
         s.want = want;
@@ -139,7 +156,7 @@ impl Thumbs {
             }
         }
         let read = thumb.map_or(0, |t| t.read);
-        let bmp = thumb.and_then(|t| t.px.as_ref()).and_then(|px| p.bitmap(THUMB_PX, THUMB_PX, px));
+        let bmp = thumb.and_then(|t| p.bitmap(t.size, t.size, t.px.as_ref()?));
         match &bmp {
             Some(b) => {
                 self.bitmaps.insert(path.clone(), (gen, read, b.clone()));
@@ -188,9 +205,9 @@ fn reader(shared: &(Mutex<Shared>, Condvar), hwnd: isize) {
             let timed = w.shot || s.secs.contains_key(&w.path);
             (w, turn, timed)
         };
-        let one = if w.shot { eyes::thumbnail(&w.path, w.eye) } else { None };
+        let one = if w.shot { eyes::thumbnail(&w.path, w.eye, w.size) } else { None };
         let eye = one.is_some().then_some(w.eye);
-        let px = one.or_else(|| crate::filesio::thumbnail(&w.path.to_string_lossy(), THUMB_PX));
+        let px = one.or_else(|| crate::filesio::thumbnail(&w.path.to_string_lossy(), w.size));
         let secs = if timed { None } else { crate::clips::duration(&w.path) };
         let mut s = lock(shared);
         // Forgotten meanwhile: the file changed as it was read.
@@ -199,7 +216,7 @@ fn reader(shared: &(Mutex<Shared>, Condvar), hwnd: isize) {
             if let Some(t) = secs {
                 s.secs.insert(w.path.clone(), t);
             }
-            s.loaded.insert(w.path, Thumb { px, eye, read: turn });
+            s.loaded.insert(w.path, Thumb { px, size: w.size, eye, read: turn });
         }
         drop(s);
         unsafe {
@@ -271,7 +288,7 @@ mod tests {
         assert!(lock(&t.shared).want.is_empty() && lock(&t.shared).busy.is_empty());
         // Scrolled away, among more than can stay.
         for n in 0..SPARE {
-            let other = Thumb { px: None, eye: None, read: 0 };
+            let other = Thumb { px: None, size: 0, eye: None, read: 0 };
             lock(&t.shared).loaded.insert(PathBuf::from(format!("{n}.png")), other);
         }
         t.near(&[], &[], eyes::Eye::Right);

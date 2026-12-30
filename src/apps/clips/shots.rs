@@ -51,8 +51,9 @@ impl Picture {
 /// A screenshot open big.
 pub(super) struct ShotView {
     pub shot: Shot,
-    /// Its picture, once read (on a thread), and as a bitmap (by the painter's generation).
-    picture: Arc<Mutex<Option<Picture>>>,
+    /// Its picture, once read (on a thread; `Some(None)`: it couldn't be),
+    /// and as a bitmap (by the painter's generation).
+    picture: Arc<Mutex<Option<Option<Picture>>>>,
     bmp: Option<(u32, ID2D1Bitmap)>,
 }
 
@@ -105,7 +106,10 @@ impl Clips {
                 let all = (0, 0, w as usize, h as usize);
                 Picture { vr: eyes::could_be(w, h) && eyes::stereo(&px, w as usize, all), px, size: (w, h) }
             });
-            *slot.lock().unwrap_or_else(|e| e.into_inner()) = picture;
+            if picture.is_none() {
+                crate::config::log(&format!("clips: couldn't read the screenshot {}", path.display()));
+            }
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
             unsafe {
                 let _ = PostMessageW(Some(HWND(hwnd as *mut _)), SHOT_LOADED, WPARAM(0), LPARAM(0));
             }
@@ -115,6 +119,8 @@ impl Clips {
     }
 
     pub(super) fn close_shot(&mut self) {
+        // The gallery comes back to where this one is.
+        self.reveal = self.shot.as_ref().map(|v| v.shot.path.clone());
         self.shot = None;
         self.anim.cards_back();
         self.refresh();
@@ -136,7 +142,7 @@ impl Clips {
         // (Of a VR one, the eye that's shown.)
         let copied = self.shot.as_ref().and_then(|v| {
             let picture = v.picture.lock().unwrap_or_else(|e| e.into_inner());
-            let (px, w, h) = picture.as_ref()?.seen(self.eye);
+            let (px, w, h) = picture.as_ref()?.as_ref()?.seen(self.eye);
             Some(unsafe { crate::snip::copy_image(Some(self.hwnd), &px, w as i32, h as i32) })
         });
         let Some(copied) = copied else {
@@ -153,7 +159,8 @@ impl Clips {
     /// Whether the screenshot open is a VR one with both eyes' views.
     fn shot_is_vr(&self) -> bool {
         self.shot.as_ref().is_some_and(|v| {
-            v.picture.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.vr)
+            let picture = v.picture.lock().unwrap_or_else(|e| e.into_inner());
+            picture.as_ref().and_then(Option::as_ref).is_some_and(|p| p.vr)
         })
     }
 
@@ -172,20 +179,37 @@ impl Clips {
     fn delete_shot(&mut self) {
         let Some(path) = self.shot.as_ref().map(|v| v.shot.path.clone()) else { return };
         let name = self.shot.as_ref().map(|v| v.shot.name()).unwrap_or_default();
-        // On to the next one (or back to the gallery, if it was the last).
-        let shown = self.shown_shots();
-        let at = shown.iter().position(|&i| self.shots[i].path == path);
-        let next = at.and_then(|a| shown.get(a + 1).or(a.checked_sub(1).and_then(|b| shown.get(b))));
-        let next = next.map(|&i| self.shots[i].clone());
+        let next = self.next_shot(&path);
         let hwnd = self.hwnd.0 as isize;
         crate::deskicons::delete_then(self.hwnd, &[path.to_string_lossy().into_owned()], false, move || unsafe {
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
         });
         self.say(format!("\u{201C}{name}\u{201D} moved to the Recycle Bin"));
+        // Out of the list now, not when the folder's next read: stepping
+        // back onto it would open a file that isn't there.
+        self.forget_files(&[path]);
+        self.go_on(next);
+    }
+
+    /// The screenshot after the one at `path` (or, at the end, before it).
+    fn next_shot(&self, path: &std::path::Path) -> Option<Shot> {
+        let shown = self.shown_shots();
+        let at = shown.iter().position(|&i| self.shots[i].path == path)?;
+        let next = shown.get(at + 1).or_else(|| shown.get(at.checked_sub(1)?));
+        next.map(|&i| self.shots[i].clone())
+    }
+
+    /// The open one's gone: on to `next`, or back to the gallery.
+    fn go_on(&mut self, next: Option<Shot>) {
         match next {
             Some(s) => self.open_shot(s),
             None => self.close_shot(),
         }
+    }
+
+    /// Whether the open screenshot's picture is still being read.
+    pub(super) fn shot_loading(&self) -> bool {
+        self.shot.as_ref().is_some_and(|v| v.picture.lock().unwrap_or_else(|e| e.into_inner()).is_none())
     }
 
     /// The open screenshot's buttons. True if `id` was one.
@@ -234,10 +258,12 @@ impl Clips {
         // The picture as a bitmap, once it's read (and again if the painter started over).
         let pic = view.picture.clone();
         let pic = pic.lock().unwrap_or_else(|e| e.into_inner());
-        let vr = pic.as_ref().is_some_and(|p| p.vr);
-        let size = pic.as_ref().map(|p| (if vr { p.size.0 / 2 } else { p.size.0 }, p.size.1));
+        let failed = matches!(*pic, Some(None));
+        let read = pic.as_ref().and_then(Option::as_ref);
+        let vr = read.is_some_and(|p| p.vr);
+        let size = read.map(|p| (if vr { p.size.0 / 2 } else { p.size.0 }, p.size.1));
         if view.bmp.as_ref().is_none_or(|(g, _)| *g != gen) {
-            if let Some((px, pw, ph)) = pic.as_ref().map(|p| p.seen(self.eye)) {
+            if let Some((px, pw, ph)) = read.map(|p| p.seen(self.eye)) {
                 let bytes = unsafe { std::slice::from_raw_parts(px.as_ptr() as *const u8, px.len() * 4) };
                 view.bmp = p.bitmap(pw, ph, bytes).map(|b| (gen, b));
             }
@@ -277,6 +303,9 @@ impl Clips {
                     let (dw, dh) = fitted(sw, sh, iw, ih);
                     p.image(b, x + (sw - dw) / 2.0, y + (sh - dh) / 2.0, dw, dh, 1.0);
                 }
+                _ if failed => {
+                    p.text("Couldn't open this picture", &f.body, x, y, sw, sh, Align::Center, Color::white(0.7));
+                }
                 _ => {
                     let t = super::super::spin_time();
                     st.spinner(p, x + sw / 2.0, y + sh / 2.0, 14.0, t);
@@ -311,10 +340,18 @@ impl Clips {
         }
     }
 
-    /// The picture has been read: drawn next frame.
+    /// A picture has been read (or couldn't be): drawn next frame. One
+    /// whose file has gone is left out, and the next one opens.
     pub(super) fn shot_loaded(&mut self) {
-        if let Some(v) = &mut self.shot {
-            v.bmp = None;
+        let Some(v) = &mut self.shot else { return };
+        v.bmp = None;
+        let failed = matches!(*v.picture.lock().unwrap_or_else(|e| e.into_inner()), Some(None));
+        let path = v.shot.path.clone();
+        if failed && !path.exists() {
+            let next = self.next_shot(&path);
+            self.forget_files(&[path]);
+            self.say("That screenshot's no longer there");
+            self.go_on(next);
         }
     }
 }
