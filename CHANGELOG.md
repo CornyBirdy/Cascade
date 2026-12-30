@@ -6,6 +6,9 @@ Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-30
 
+**Fixed**
+- **Start search learns what you open** (not tried on a PC yet): if you always click iCUE after typing "icue" but it never came first, that's fixed. A file or program found by name (not just the apps list) is now remembered for what you typed, and comes before the apps next time. A newer pick also outweighs an older one for the same words, so a wrong one from long ago doesn't keep the top place.
+
 **Added**
 - **Features and Packages are one page** (not tried on a PC yet): **Settings > Cascade > Features** now lists everything Cascade can do in one place, so there's no guessing which of the two something is under. What's built in has a switch, and a package has **Install** until you have it, then a switch too.
   - **Search** by name or by what it does, show **All**, only what's **On** or what's **Not installed**, and pick a **tag**: Windows, Taskbar & Start, Notch, Productivity, Sound & devices, Gaming, Phone & chat, Developer or Money. Clicking the tag on a feature does the same.
