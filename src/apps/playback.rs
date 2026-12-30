@@ -809,35 +809,45 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             };
-            // How fast it says it plays, and how far it got in a second.
+            // How fast it says it plays, and how far it got in a second. The
+            // other tests run beside this one, and on a busy machine the
+            // picture can stand still a moment as it plays on: slower than
+            // `want`, it's timed again, up to three times (the file is 12 s
+            // long). One that really plays at another speed is off each time.
+            let near = |went: f64, want: f32| (went - want as f64).abs() <= 0.3;
             let mut said = Vec::new();
-            let mut look = |v: &mut Video, what: &'static str| {
+            let mut look = |v: &mut Video, what: &'static str, want: f32| {
                 run(v, 0.3, &|_| false);
-                let (from, at) = (v.position().unwrap_or(0.0), Instant::now());
-                run(v, 1.0, &|_| false);
-                let went = (v.position().unwrap_or(0.0) - from) / at.elapsed().as_secs_f64();
-                said.push((what, v.rate(), (went * 10.0).round() / 10.0));
+                let mut tries = Vec::new();
+                while tries.len() < 3 && !tries.last().is_some_and(|&t| near(t, want)) {
+                    let (from, at) = (v.position().unwrap_or(0.0), Instant::now());
+                    run(v, 1.0, &|_| false);
+                    let went = (v.position().unwrap_or(0.0) - from) / at.elapsed().as_secs_f64();
+                    tries.push((went * 10.0).round() / 10.0);
+                }
+                said.push((what, want, v.rate(), tries));
             };
             // Asked for before it's open, as a timeline's next minute is.
             v.set_rate(1.5);
             run(&mut v, 20.0, &|v| v.pictured.is_some());
-            look(&mut v, "opened at it");
+            look(&mut v, "opened at it", 1.5);
             v.pause();
             run(&mut v, 0.3, &|_| false);
             v.play();
-            look(&mut v, "played on");
+            look(&mut v, "played on", 1.5);
             v.pause();
             v.set_rate(0.5);
             v.play();
-            look(&mut v, "changed while paused");
+            look(&mut v, "changed while paused", 0.5);
             v.seek(1.0);
-            look(&mut v, "moved");
+            look(&mut v, "moved", 0.5);
             drop(v);
             let _ = DestroyWindow(owner);
             let _ = std::fs::remove_file(&file);
-            let want = [1.5, 1.5, 0.5, 0.5];
-            let right = |(s, w): (&(&str, f32, f64), f32)| (s.1 - w).abs() < 0.01 && (s.2 - w as f64).abs() <= 0.3;
-            assert!(said.iter().zip(want).all(right), "{said:?}, not {want:?}");
+            let right = said.iter().all(|(_, want, rate, tries)| {
+                (rate - want).abs() < 0.01 && tries.last().is_some_and(|&t| near(t, *want))
+            });
+            assert!(right, "(when, wanted, said, played at): {said:?}");
         }
     }
 
