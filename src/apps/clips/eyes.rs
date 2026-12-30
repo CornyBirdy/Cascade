@@ -7,7 +7,6 @@
 
 use std::path::Path;
 
-use super::THUMB_PX;
 
 /// Which eye's view is shown (`clips_eye`). The left half is the left eye's.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -56,15 +55,15 @@ impl Eye {
 }
 
 /// `eye`'s half of the screenshot at `path` as a card's thumbnail
-/// (`THUMB_PX` square), if it's one with both eyes'. Call on a thread that
-/// has COM.
-pub fn thumbnail(path: &Path, eye: Eye) -> Option<Vec<u8>> {
+/// (`px` square), if it's one with both eyes'. Call on a thread that has
+/// COM.
+pub fn thumbnail(path: &Path, eye: Eye, px: u32) -> Option<Vec<u8>> {
     let (w, h) = crate::clips::picture_size(path)?;
     if !could_be(w, h) {
         return None;
     }
     // Twice the size, as half of it is kept; the picture fills its width.
-    let (side, one) = (2 * THUMB_PX as usize, THUMB_PX as usize);
+    let (side, one) = (2 * px as usize, px as usize);
     let px = crate::filesio::thumbnail(&path.to_string_lossy(), side as u32)?;
     let px: Vec<u32> = px.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p)).collect();
     let high = (side * h as usize / w as usize).min(side);

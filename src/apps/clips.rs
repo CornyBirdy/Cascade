@@ -79,7 +79,6 @@ const SOUND_MIN_SPEED: f32 = 0.5;
 /// How long after a new speed is asked for the player is asked what it's at.
 const SPEED_CHECK: Duration = Duration::from_millis(500);
 /// The gallery's cards: their least width and the gaps between them.
-const CARD_MIN: f32 = 250.0;
 const GAP: f32 = 16.0;
 /// Thumbnails are fetched this big (square, the picture fitted inside).
 const THUMB_PX: u32 = 384;
@@ -449,6 +448,17 @@ fn jump_bar(room: f32, max: f32, scroll: f32) -> (f32, f32) {
     ((room - len) * (scroll / max.max(0.001)).clamp(0.0, 1.0), len)
 }
 
+/// How far down the gallery to be for a card `high` tall at `top` to be in
+/// a view `view` tall: where it is (`at`) if the card's all in sight there,
+/// else with the card in the middle.
+fn scroll_to_show(top: f32, high: f32, at: f32, view: f32, max: f32) -> f32 {
+    if top >= at && top + high <= at + view {
+        at.clamp(0.0, max)
+    } else {
+        (top - (view - high) / 2.0).clamp(0.0, max)
+    }
+}
+
 /// The colour a game's part of the timeline (and its jump chip's dot) gets.
 fn game_colour(k: usize) -> Color {
     const HUES: [Color; 6] = [
@@ -514,6 +524,17 @@ struct Clips {
     /// Where the grouping's button is (its drop-down opens under it).
     group_x: f32,
     group_w: f32,
+    /// Where the size's button is, as the grouping's.
+    size_x: f32,
+    size_w: f32,
+    /// How big the cards are, and how far Ctrl and the wheel have turned
+    /// towards the next size.
+    size: pick::Size,
+    size_turn: i32,
+    /// A card the gallery is to scroll to when it's next drawn (the one just
+    /// looked at), and the one in the middle of the view when it last was.
+    reveal: Option<PathBuf>,
+    middle: Option<PathBuf>,
     /// The eye shown of VR screenshots that have both.
     eye: eyes::Eye,
     /// Clips, screenshots or both.
@@ -904,6 +925,7 @@ impl Clips {
     /// The gallery starts over (another tab, another game): back to the top,
     /// and the cards come in again.
     fn reset_view(&mut self) {
+        self.reveal = None;
         self.scroll = 0.0;
         self.anim.scroll.snap(0.0);
         self.anim.cards_back();
@@ -1418,6 +1440,10 @@ impl Clips {
         }
         self.leave();
         self.forget_mix();
+        // The gallery comes back to where this one is.
+        if self.tl.is_none() {
+            self.reveal = self.open.as_ref().map(|c| c.path.clone());
+        }
         // The clip as it is now, for its card (the folder is read again behind it).
         if let Some(open) = self.open.as_ref().filter(|_| self.tl.is_none()) {
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == open.path) {
@@ -2450,13 +2476,23 @@ impl Clips {
             self.scroll = 0.0;
             self.rail = rail::Rail::default();
             self.picks.clear();
+            self.reveal = None;
             return;
         }
         // The cards, as many across as fit, under their headings if they're
         // grouped: where each goes.
         let groups = self.groups(cards);
+        // The card to scroll to may be in a group folded away: it opens.
+        if let Some(path) = &self.reveal {
+            for g in &groups {
+                if self.folded.contains(&g.title) && g.items.iter().any(|&i| self.path_of(i) == path) {
+                    self.folded.remove(&g.title);
+                }
+            }
+        }
+        let card_min = self.size.card_min();
         let lay = |inner: f32| {
-            let cols = (((inner + GAP) / (CARD_MIN + GAP)).floor() as usize).max(1);
+            let cols = (((inner + GAP) / (card_min + GAP)).floor() as usize).max(1);
             let cw = (inner - GAP * (cols - 1) as f32) / cols as f32;
             let ch = cw * 9.0 / 16.0 + 60.0;
             let mut spots: Vec<(Item, usize, f32)> = Vec::new();
@@ -2490,10 +2526,19 @@ impl Clips {
         if self.anim.scroll.target > self.max_scroll {
             aim(&mut self.anim.scroll, self.max_scroll, self.anim.motion);
         }
+        if let Some(path) = self.reveal.take() {
+            if let Some(&(_, _, at)) = spots.iter().find(|s| self.path_of(s.0) == &path) {
+                let to = scroll_to_show(at + 4.0, ch, self.anim.scroll.target, sy + sh - y0, self.max_scroll);
+                self.anim.scroll.snap(to);
+                self.anim.quick = true;
+            }
+        }
         // On whole pixels, so the cards' text (drawn on whole pixels) and
         // their plates move together, and a card scrolled is the same picture.
         let k = crate::appwin::scale(self.hwnd).max(0.5);
         self.scroll = (self.anim.scroll.value.clamp(0.0, self.max_scroll) * k).round() / k;
+        let mid = self.scroll + (sy + sh - y0) / 2.0;
+        self.middle = spots.iter().find(|s| s.2 + ch >= mid).map(|s| self.path_of(s.0).clone());
         p.clip(sx, sy + 1.0, sw, sh - 2.0);
         let gen = p.generation();
         // The thumbnails wanted now: these cards', and those a scroll away.
@@ -3434,6 +3479,10 @@ impl App for Clips {
         if self.menu_wheel(delta) {
             return true;
         }
+        if !self.timeline_tab && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+            self.size_wheel(delta);
+            return true;
+        }
         // The page glides to where the wheel sent it.
         let to = (self.anim.scroll.target - delta as f32 * 0.6).clamp(0.0, self.max_scroll);
         aim(&mut self.anim.scroll, to, self.anim.motion);
@@ -3888,6 +3937,12 @@ impl Clips {
                 menu: None,
                 group_x: 24.0,
                 group_w: 100.0,
+                size_x: 140.0,
+                size_w: 100.0,
+                size: pick::Size::of(&s.size),
+                size_turn: 0,
+                reveal: None,
+                middle: None,
                 eye: eyes::Eye::of(&s.eye),
                 view: View::of(&s.show),
                 drawn: Vec::new(),
@@ -3896,7 +3951,11 @@ impl Clips {
                 reads: 0,
                 scroll: 0.0,
                 max_scroll: 0.0,
-                thumbs: thumbs::Thumbs::new(ctx.hwnd),
+                thumbs: {
+                    let mut thumbs = thumbs::Thumbs::new(ctx.hwnd);
+                    thumbs.set_size(pick::Size::of(&s.size).thumb_px());
+                    thumbs
+                },
                 open: None,
                 editing: false,
                 sel_was: (0.0, None),
@@ -4022,6 +4081,19 @@ mod tests {
             assert!(len >= 24.0 && len < room);
             assert!((jump_bar(room, max, max).0 + len - room).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn the_gallery_scrolls_only_if_the_card_is_out_of_sight() {
+        // In sight: stays put.
+        assert_eq!(scroll_to_show(500.0, 200.0, 400.0, 700.0, 5000.0), 400.0);
+        // Below, above, and cut off at the edge: to the middle.
+        assert_eq!(scroll_to_show(3000.0, 200.0, 400.0, 700.0, 5000.0), 2750.0);
+        assert_eq!(scroll_to_show(1000.0, 200.0, 4000.0, 700.0, 5000.0), 750.0);
+        assert_eq!(scroll_to_show(1000.0, 200.0, 400.0, 700.0, 5000.0), 750.0);
+        // Not past either end.
+        assert_eq!(scroll_to_show(4.0, 200.0, 900.0, 700.0, 5000.0), 0.0);
+        assert_eq!(scroll_to_show(5500.0, 200.0, 0.0, 700.0, 5000.0), 5000.0);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Settings {
     pub sort: String,
     /// `clips_eye`: the eye shown of a VR screenshot that has both: right or left.
     pub eye: String,
+    /// `clips_size`: how big the gallery's cards are: small, medium, large or huge.
+    pub size: String,
     /// `clips_export_copy`: an export goes on the clipboard once it's made.
     pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
@@ -123,6 +125,7 @@ impl Default for Settings {
             group: "none".into(),
             sort: "newest".into(),
             eye: "right".into(),
+            size: "medium".into(),
             export_copy: true,
             target: "games".into(),
             two_games: "front".into(),
@@ -185,6 +188,7 @@ impl Settings {
             "clips_group" => self.group = one_of(&["none", "game", "time"]).unwrap_or(self.group.clone()),
             "clips_sort" => self.sort = one_of(&["newest", "oldest", "name", "largest"]).unwrap_or(self.sort.clone()),
             "clips_eye" => self.eye = one_of(&["right", "left"]).unwrap_or(self.eye.clone()),
+            "clips_size" => self.size = one_of(&["small", "medium", "large", "huge"]).unwrap_or(self.size.clone()),
             "clips_show" => self.show = one_of(&["both", "clips", "screenshots"]).unwrap_or(self.show.clone()),
             "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
@@ -245,6 +249,7 @@ impl Settings {
             "clips_sort" => self.sort.clone(),
             "clips_eye" => self.eye.clone(),
             "clips_show" => self.show.clone(),
+            "clips_size" => self.size.clone(),
             "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),
             "clips_two_games" => self.two_games.clone(),

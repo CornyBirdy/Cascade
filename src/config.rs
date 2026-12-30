@@ -577,7 +577,8 @@ clips_cursor = false
 # What its gallery shows is kept in clips_show (both,
 # clips or screenshots), what they're grouped by in clips_group (none, game or time),
 # and their order in clips_sort (newest, oldest, name or largest). clips_eye is the eye
-# shown of a VR screenshot that has both (right or left).
+# shown of a VR screenshot that has both (right or left), and clips_size how big
+# its cards are (small, medium, large or huge).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).

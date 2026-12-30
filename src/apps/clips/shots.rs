@@ -119,6 +119,8 @@ impl Clips {
     }
 
     pub(super) fn close_shot(&mut self) {
+        // The gallery comes back to where this one is.
+        self.reveal = self.shot.as_ref().map(|v| v.shot.path.clone());
         self.shot = None;
         self.anim.cards_back();
         self.refresh();

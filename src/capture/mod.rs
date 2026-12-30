@@ -334,6 +334,7 @@ impl Watch {
             group: s.group.clone(),
             sort: s.sort.clone(),
             eye: s.eye.clone(),
+            size: s.size.clone(),
             export_copy: s.export_copy,
             two_games: s.two_games.clone(),
             ..old.clone()

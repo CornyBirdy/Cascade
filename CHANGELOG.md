@@ -7,6 +7,7 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-30
 
 **Added**
+- **Thumbnail size in Clips** (untested on Windows): a drop-down over the gallery has Small, Medium, Large and Extra large, and **Ctrl+scroll** steps through them.
 - **Pick several clips and screenshots at once in Clips** (untested on Windows): tick the circle in a card's corner, or **Ctrl+click**. **Shift+click** picks everything from the last one, and **Ctrl+A** picks everything shown. While any are picked, a click picks more, and the bar over the gallery has **Select all**, **Favourite**, **Copy** (the files, to paste into a folder or a chat) and **Delete** (to the Recycle Bin, pressed twice when it's more than one). **Esc** lets go.
 - **Features and Packages are one page** (not tried on a PC yet): **Settings > Cascade > Features** now lists everything Cascade can do in one place, so there's no guessing which of the two something is under. What's built in has a switch, and a package has **Install** until you have it, then a switch too.
   - **Search** by name or by what it does, show **All**, only what's **On** or what's **Not installed**, and pick a **tag**: Windows, Taskbar & Start, Notch, Productivity, Sound & devices, Gaming, Phone & chat, Developer or Money. Clicking the tag on a feature does the same.
@@ -25,6 +26,7 @@ Settings > Cascade > What's new shows the latest.
 - **A timeline down the side of Clips' gallery** (untested on Windows): with more than fits in the window, the right side shows the days and months your clips are from (or games or letters, going by how the gallery is grouped and sorted). Drag along it to fly through them, with the exact day beside the pointer, or click a name to go there.
 
 **Changed**
+- **Clips keeps your place** (untested on Windows): going back from a screenshot or clip, the gallery shows the one you were looking at, even after stepping through with the arrows.
 - **Pointer shadow** and Windows' pointer schemes moved from the Mouse page to the new Mouse pointer page.
 - **Shortcut boxes take the keys you press** (untested on Windows): in Settings (tablet and pen buttons) and in Clips' shortcuts, click a box and press the combination instead of typing it. **Esc** cancels and **Backspace** clears. Win, Alt, F10 and Cascade's own hotkeys are caught too.
 - **Press a tablet button to pick it** (untested on Windows): on the Tablet buttons page, pressing a button on the tablet scrolls to its row and waits for the keys, without running its current shortcut.
