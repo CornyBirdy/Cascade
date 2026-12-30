@@ -63,6 +63,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "bambu-printer"
+version = "1.0.0"
+dependencies = [
+ "cascade-kit",
+ "rustls",
+ "serde_json",
+]
+
+[[package]]
 name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -191,10 +200,9 @@ dependencies = [
 
 [[package]]
 name = "desk-dashboard"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "cascade-kit",
- "rustls",
  "serde_json",
  "windows-sys 0.59.0",
 ]

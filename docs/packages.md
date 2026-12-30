@@ -330,7 +330,8 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
-| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
+| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time) |
+| 3D printer | A Bambu Lab printer: what's printing, how far along, time left, temperatures (also in the notch, and with its camera on the Desk dashboard) | The printer's IP address, serial number and LAN access code |
 | Phone alerts | The phone (battery, its notifications) | Nothing (the free KDE Connect app on an Android phone, on the same network) |
 
 Phone alerts speaks KDE Connect's own protocol (version 8), written from the
@@ -370,21 +371,37 @@ the kept address, then mDNS (`_adb._tcp` named for its serial, or
 `_adb-tls-connect._tcp`). adb.exe runs only for these; moving between USB
 and Wi-Fi doesn't open the page again.
 
-The **3D printer** tile reads a Bambu Lab printer (a P2S, say) on the same
-network, the way Bambu Studio does in LAN mode: MQTT over TLS on port 8883,
-user `bblp` and the printer's access code, `device/<serial>/report` merged
-report by report after a `pushall`. While something prints it's a row in
-the open notch too (see "Jobs in the notch"), so one quiet connection to
-the printer stays up while it's set up. With **Prints in the notch** off
-it's connected only while a printer tile can be seen. Its camera is RTSP over TLS on port 322 (LAN Only
-Liveview on); FFmpeg turns it into pictures served at `/printer/cam`
-(`multipart/x-mixed-replace`), and runs only while a page watches it.
+**3D printer** (`bambu-printer`) reads a Bambu Lab printer (a P2S, say) on
+the same network, the way Bambu Studio does in LAN mode: MQTT over TLS on
+port 8883, user `bblp` and the printer's access code,
+`device/<serial>/report` merged report by report after a `pushall`. While
+something prints it's a row in the open notch too (see "Jobs in the
+notch"), so one quiet connection to the printer stays up while it's set up.
+With **Prints in the notch** off it's connected only while its card is on
+an open panel or a Desk dashboard printer tile can be seen. Its camera is
+RTSP over TLS on port 322 (LAN Only Liveview on); FFmpeg turns it into
+pictures, only while something watches. It serves `/status` (JSON) and
+`/cam` (`multipart/x-mixed-replace`) on 127.0.0.1, at the port and with
+the key in `%APPDATA%\Cascade\bambu-printer\link.json` (`?k=<key>` on
+each ask). The Desk dashboard's printer tile asks for `/status` every 2
+seconds while it can be seen, and passes `/cam` on at its own
+`/printer/cam`.
 
-The **button deck**'s buttons (`b1` to `b6` in its `opts`; a game's key in
-`g1` to `g6`) go back to Cascade with the `controls` event: save a clip,
-screenshot, record, bookmark, mute the mic. Play/pause, next and previous
-are media keys, and a game is one of the Steam or Epic games found on the
-PC, started by its own launcher.
+The **button deck** has up to 12 keys. Its `opts` say what each does
+(`b1` to `b12`), what with (`p1`…: an app, file or folder, a website, a
+shortcut such as `Ctrl+Shift+M`, a layout's name), a game's key (`g1`…)
+and a name of its own (`l1`…). The page only posts `{"do": "key", "tile":
+<place among the tiles showing>, "n": <key>}`: what's done is read from
+the saved layout (`deck.rs`). Save a clip, screenshot, record, bookmark
+and mute the mic go to Cascade with the `controls` event; play/pause, next
+and previous are media keys; volume and shortcuts are key presses; a game
+is one of the Steam or Epic games found on the PC, started by its own
+launcher; a website must be http or https.
+
+A host package starts in its own folder. One that starts a program which
+keeps running (adb's server, say) should move to another folder first
+(`set_current_dir`), or that program holds the folder; Cascade's update
+then moves the files one by one instead of the whole folder.
 
 `layout.json` can hold named layouts besides the main tiles:
 `"layouts": [{"name": "Gaming", "tiles": [...]}]`, and `"using": "Gaming"`
