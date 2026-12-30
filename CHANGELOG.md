@@ -4,6 +4,12 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-31
+
+**Fixed**
+- **Clips opens straight away** (not timed on a PC yet), also with thousands of clips and screenshots on a hard disk. It used to go to every single one on the disk before showing anything, which could take half a minute the first time after starting the PC. Now the window comes up at once and the list is read behind it, from the folders' own listings. The first time after this update takes a little longer than the ones after it.
+  - Thumbnails show as soon as they're read, without waiting for each clip's length.
+
 ## 2026-12-30
 
 **Added**
