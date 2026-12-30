@@ -44,6 +44,7 @@ mod winrows;
 
 use features::FtPart;
 use packages::PkgPart;
+pub use features::{pick_tag, TAG_PICK};
 pub use scenepick::{run as pick_for_scene, SCENE_PICK};
 use scenes::ScPart;
 
@@ -1581,12 +1582,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("alt_tab", "Alt+Tab switcher", "Cascade's own, with live previews, instead of Windows'.", Toggle),
             row("alt_tab_look", "Alt+Tab look", "Cards with live previews, larger previews, big app icons, or a list of titles.", Tiles(Picker::AltTab)),
             heading("h_menus", "Windows' shortcut menus, in Cascade's look"),
-            row(
-                "shortcut_win_x",
-                "Win+X",
-                "The quick links menu (Device Manager, Terminal, Task Manager, shut down...) above Start. Right-clicking Start opens it too.",
-                Toggle,
-            ),
             row(
                 "shortcut_win_n",
                 "Win+N",

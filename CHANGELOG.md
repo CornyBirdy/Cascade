@@ -32,6 +32,8 @@ Settings > Cascade > What's new shows the latest.
 
 **Changed**
 - **Clips keeps your place** (untested on Windows): going back from a screenshot or clip, the gallery shows the one you were looking at, even after stepping through with the arrows.
+- **The top of the Features page is tidier**: the tags are a drop-down beside the search box (**All categories**), with how many features each one has. Under it, **All**, **On**, **Not installed** and **Updates** are on the left with the count, and **Add your own** is a button on the right.
+- **The Win+X menu is always on**: it's a part of Windows rather than an extra, so **Quick links menu** is no longer in **Settings > Cascade > Features**, and the **Win+X** switch in the shortcut settings is gone. If you had it off, Win+X and right-clicking Start now open Cascade's menu.
 - **Pointer shadow** and Windows' pointer schemes moved from the Mouse page to the new Mouse pointer page.
 - **Shortcut boxes take the keys you press** (untested on Windows): in Settings (tablet and pen buttons) and in Clips' shortcuts, click a box and press the combination instead of typing it. **Esc** cancels and **Backspace** clears. Win, Alt, F10 and Cascade's own hotkeys are caught too.
 - **Press a tablet button to pick it** (untested on Windows): on the Tablet buttons page, pressing a button on the tablet scrolls to its row and waits for the keys, without running its current shortcut.
@@ -47,6 +49,7 @@ Settings > Cascade > What's new shows the latest.
 
 **Fixed**
 - **A screenshot stuck loading in Clips** (untested on Windows), usually after deleting one: a deleted screenshot stayed in the list for a moment and the arrows could land on it. It leaves the list at once now, and a picture that can't be read says so instead of spinning.
+- **Preview and Settings on the Features page** can be read with a dark accent colour (grey or black): they were nearly the colour of the page.
 - **Clips' playback speed** went back to 1x when you paused and played on, while the button still showed the speed you picked. It now stays until you change it.
 - **The pointer popping up when it crosses low down** between screens of different sizes (with **Match the pointer across screens** on). Coming from a sharper or taller screen, below the other one's last row of pixels, Windows brought the pointer in at the bottom, and Cascade matched the height from there instead of from where it really was. It now goes straight across. A pointer that had only been resting by the edge is no longer moved either.
 - **Windows no longer blink when they're minimised** (untested on a real PC): the window vanished for a moment, came back where it was, and only then went into its button. Windows only said it was minimised once the app was done with it (a tenth of a second for Unreal Editor). Cascade now hears of it as it goes, and has the picture of the window in front ready beforehand. A window that reaches behind the taskbar also stays behind it on the way in and out, where it used to jump over it.
