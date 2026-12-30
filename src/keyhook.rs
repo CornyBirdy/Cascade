@@ -620,7 +620,8 @@ pub const TAB_BIT: u32 = 1 << 26;
 
 pub fn shortcuts(cfg: &crate::config::Config) -> u32 {
     let bit = |c: u8, on: bool| if on { 1u32 << (c - b'A') } else { 0 };
-    bit(b'X', cfg.shortcut_win_x)
+    // Win+X is always Cascade's: it's a part of Windows, not an extra.
+    bit(b'X', true)
         // The widgets panel opens from Cascade's taskbar. Controls come down
         // from the notch, or on their own with the notch off.
         | bit(b'N', cfg.shortcut_win_n && cfg.dock)

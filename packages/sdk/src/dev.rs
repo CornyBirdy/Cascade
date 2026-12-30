@@ -28,6 +28,7 @@ Commands (what Cascade would do):
                              dismiss, reply <text> or action <button>
   option <key> <value>       sets an option (kept in .cascade-dev.json)
   fg <exe path>              a window of that program came to the front
+  off                        it's turned off or removed: says off, then quit
   say <line>                 sends a line as it is
   wait <seconds>             waits (for scripts piping commands in)
   cards                      draws the last cards again
@@ -317,6 +318,10 @@ impl Host {
                     println!("note: host.events has no \"foreground\", so Cascade wouldn't send this");
                 }
                 self.say(&format!("foreground 4242\t{rest}"));
+            }
+            "off" => {
+                self.say("off");
+                self.stop();
             }
             "say" => self.say(rest),
             "cards" => {

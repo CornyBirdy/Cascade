@@ -44,6 +44,7 @@ mod winrows;
 
 use features::FtPart;
 use packages::PkgPart;
+pub use features::{pick_tag, TAG_PICK};
 pub use scenepick::{run as pick_for_scene, SCENE_PICK};
 use scenes::ScPart;
 
@@ -386,6 +387,7 @@ fn aliases(key: &str) -> &'static str {
         "clips_preset" | "clips_quality" | "clips_codec" | "clips_fps" | "clips_resolution" => "quality preset low balanced high ultra custom bitrate resolution frame rate fps codec",
         "clips_app" => "gallery editor trim cut clips videos recordings watch settings options cascade clips",
         "clips_timeline" | "clips_timeline_seconds" => "timeline background recording disk storage space steam rewind hours calculator",
+        "clips_highlights" => "highlights kills deaths ace mvp rounds won events moments markers automatic counter-strike counter strike cs2 csgo steam timeline",
         "clips_seconds" | "clips_limits" | "clips_ram_mb" => "clip length memory ram limit space calculator how long automatic advanced",
         "pg_scenes" | "scenes" => "scene modes routines mode routine automation automations automate automatic shortcuts bixby tasker if then trigger condition when gaming bedtime focus schedule profile profiles",
         "pg_features" | "features" => "features extras packages package plugins plug-ins add-ons addons extensions mods install uninstall update remove store optional turn on off",
@@ -1580,12 +1582,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("alt_tab", "Alt+Tab switcher", "Cascade's own, with live previews, instead of Windows'.", Toggle),
             row("alt_tab_look", "Alt+Tab look", "Cards with live previews, larger previews, big app icons, or a list of titles.", Tiles(Picker::AltTab)),
             heading("h_menus", "Windows' shortcut menus, in Cascade's look"),
-            row(
-                "shortcut_win_x",
-                "Win+X",
-                "The quick links menu (Device Manager, Terminal, Task Manager, shut down...) above Start. Right-clicking Start opens it too.",
-                Toggle,
-            ),
             row(
                 "shortcut_win_n",
                 "Win+N",

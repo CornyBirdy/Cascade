@@ -53,6 +53,7 @@ mod gfx;
 mod glass;
 mod glassmath;
 mod helper;
+mod highlight;
 mod http;
 mod icons;
 mod ics;

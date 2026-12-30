@@ -1,0 +1,28 @@
+[package]
+name = "openosv-extras"
+version = "1.2.0"
+description = "DJI Osmo 360 clips on the PC: a 360 viewer, thumbnails, and exports in Cascade's notch"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit.workspace = true
+openosv-extras-thumb = { path = "thumb" }
+serde.workspace = true
+serde_json.workspace = true
+tiny_http = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+wry = "0.47"
+tao = "0.30"
+rfd = { version = "0.15", default-features = false }
+windows-sys = { workspace = true, features = [
+	"Win32_System_Diagnostics_ToolHelp",
+	"Win32_System_Registry",
+	"Win32_System_Threading",
+	"Win32_UI_Shell",
+] }
+
+[build-dependencies]
+embed-resource = "3"

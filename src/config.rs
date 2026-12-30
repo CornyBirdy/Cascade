@@ -382,9 +382,8 @@ launcher = true
 launcher_win_key = true
 # ---- Shortcuts ----
 # Cascade's own, themed versions of Windows' shortcut menus, in place of
-# Windows' (the key does nothing different when turned off).
-# Win+X (and right-clicking Start): the quick links menu, above Start.
-shortcut_win_x = true
+# Windows' (the key does nothing different when turned off). Win+X's quick
+# links menu has no switch: it's always Cascade's.
 # Win+N: the widgets panel with your notifications and the calendar (needs
 # Cascade's taskbar).
 shortcut_win_n = true
@@ -534,6 +533,10 @@ clips_ram_mb = 1024
 # nearly full).
 clips_timeline = true
 clips_timeline_seconds = 3600
+# Highlights: your kills, deaths and rounds won are marked on the timeline (and
+# in clips), for games that say when they happen. Only Counter-Strike 2 for now:
+# a small file in its cfg folder asks it to tell Cascade, from its next start.
+clips_highlights = false
 # The picture: low, balanced, high or ultra; custom uses clips_quality,
 # clips_fps and clips_resolution below.
 clips_preset = balanced
@@ -577,7 +580,9 @@ clips_cursor = false
 # What its gallery shows is kept in clips_show (both,
 # clips or screenshots), what they're grouped by in clips_group (none, game or time),
 # and their order in clips_sort (newest, oldest, name or largest). clips_eye is the eye
-# shown of a VR screenshot that has both (right or left).
+# shown of a VR screenshot that has both (right or left), clips_highlights_shown
+# whether highlights are shown on the timeline (true or false), and clips_size how big
+# its cards are (small, medium, large or huge).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).
@@ -768,7 +773,6 @@ pub struct Config {
     pub stats_seconds: u32,
     pub launcher: bool,
     pub launcher_win_key: bool,
-    pub shortcut_win_x: bool,
     pub shortcut_win_n: bool,
     pub shortcut_win_a: bool,
     pub shortcut_win_v: bool,
@@ -1004,7 +1008,6 @@ impl Default for Config {
             stats_seconds: 2,
             launcher: true,
             launcher_win_key: true,
-            shortcut_win_x: true,
             shortcut_win_n: true,
             shortcut_win_a: false,
             shortcut_win_v: true,
@@ -1414,7 +1417,6 @@ impl Config {
                 "stats_seconds" => set_u(&mut c.stats_seconds, 1.0, 10.0),
                 "launcher" => set_b(&mut c.launcher),
                 "launcher_win_key" => set_b(&mut c.launcher_win_key),
-                "shortcut_win_x" => set_b(&mut c.shortcut_win_x),
                 "shortcut_win_n" => set_b(&mut c.shortcut_win_n),
                 "shortcut_win_a" => set_b(&mut c.shortcut_win_a),
                 "shortcut_win_v" => set_b(&mut c.shortcut_win_v),
@@ -1654,7 +1656,6 @@ impl Config {
             "stats_seconds" => self.stats_seconds.to_string(),
             "launcher" => b(self.launcher),
             "launcher_win_key" => b(self.launcher_win_key),
-            "shortcut_win_x" => b(self.shortcut_win_x),
             "shortcut_win_n" => b(self.shortcut_win_n),
             "shortcut_win_a" => b(self.shortcut_win_a),
             "shortcut_win_v" => b(self.shortcut_win_v),

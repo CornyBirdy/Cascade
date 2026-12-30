@@ -720,7 +720,6 @@ pub enum Art {
     Switcher,
     Desktops,
     Clipboard,
-    QuickLinks,
     Taskbar,
     Start,
     Search,
@@ -775,7 +774,7 @@ const fn card(
 
 use crate::settings::page;
 
-pub const FEATURES: [Card; 22] = [
+pub const FEATURES: [Card; 21] = [
     card(
         "super_drag",
         "Super drag",
@@ -821,15 +820,6 @@ pub const FEATURES: [Card; 22] = [
         &[],
         page::MOTION,
         Art::Popup,
-    ),
-    card(
-        "shortcut_win_x",
-        "Quick links menu",
-        "Win+X: Device Manager, Terminal, Task Manager and shut down, in Cascade's look.",
-        0,
-        &[],
-        page::KEYS,
-        Art::QuickLinks,
     ),
     card("dock", "Cascade taskbar", "Cascade's own taskbar in place of Windows' one.", 1, &[], 3, Art::Taskbar),
     card(
@@ -1032,7 +1022,6 @@ pub fn glyph(a: Art) -> u32 {
         Art::Switcher => 0xE8AB,
         Art::Desktops | Art::TaskView => 0xE7C4,
         Art::Popup => 0xE8A7,
-        Art::QuickLinks => 0xE71B,
         Art::Search => 0xE721,
         Art::Peek => 0xE7B3,
         Art::Live => 0xE8D6,
@@ -1849,29 +1838,18 @@ pub fn art(
                 }
             }
         }
-        Art::Clipboard | Art::QuickLinks => {
+        Art::Clipboard => {
             wallpaper(p, x, y, w, h, wall, tone);
             window(p, x + w * 0.06, y + h * 0.1, w * 0.52, h * 0.66, 1.0);
             let (mx, my, mw) = (x + w * 0.46, y + h * 0.16, w * 0.44);
-            let n = if a == Art::Clipboard { 3 } else { 6 };
-            let rh = if a == Art::Clipboard { h * 0.17 } else { h * 0.1 };
+            let n = 3;
+            let rh = h * 0.17;
             glass_panel(p, mx, my, mw, rh * n as f32 + h * 0.06, 5.0, get);
             for i in 0..n {
                 let ry = my + h * 0.03 + i as f32 * rh;
-                if a == Art::Clipboard {
-                    p.rrect(mx + w * 0.02, ry + 1.0, mw - w * 0.04, rh - 3.0, 3.0, Color::white(0.07));
-                    p.rrect(mx + w * 0.04, ry + rh * 0.3, mw * 0.6, rh * 0.14, 1.0, Color::white(0.45));
-                    p.rrect(mx + w * 0.04, ry + rh * 0.56, mw * 0.4, rh * 0.12, 1.0, Color::white(0.25));
-                } else {
-                    p.rrect(
-                        mx + w * 0.03,
-                        ry + rh * 0.35,
-                        mw * (0.5 + 0.08 * (i % 3) as f32),
-                        rh * 0.3,
-                        1.0,
-                        Color::white(0.4),
-                    );
-                }
+                p.rrect(mx + w * 0.02, ry + 1.0, mw - w * 0.04, rh - 3.0, 3.0, Color::white(0.07));
+                p.rrect(mx + w * 0.04, ry + rh * 0.3, mw * 0.6, rh * 0.14, 1.0, Color::white(0.45));
+                p.rrect(mx + w * 0.04, ry + rh * 0.56, mw * 0.4, rh * 0.12, 1.0, Color::white(0.25));
             }
         }
         Art::Mixer | Art::Duck => {

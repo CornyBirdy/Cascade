@@ -3,7 +3,7 @@
 # workspace of its own, so `cargo build` at the top builds only Cascade.
 [workspace]
 resolver = "2"
-members = ["manifest", "kit", "sdk", "github", "linear", "stripe", "shopify", "crypto", "stocks", "claude-code", "sticky-notes", "discord", "steam", "desk-dashboard", "phone-alerts"]
+members = ["manifest", "kit", "sdk", "github", "linear", "stripe", "shopify", "crypto", "stocks", "claude-code", "sticky-notes", "discord", "steam", "desk-dashboard", "phone-alerts", "bambu-printer", "openosv-extras", "openosv-extras/thumb"]
 
 [workspace.package]
 edition = "2021"
@@ -35,3 +35,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# For DLLs other programs load (openosv-extras/thumb, a shell extension): a
+# panic is caught at the edge there, not the end of the program it's in.
+# `cargo build --profile dll -p openosv-extras-thumb` puts it in target/dll,
+# and CI adds a package's DLLs from there to its zip.
+[profile.dll]
+inherits = "release"
+panic = "unwind"
