@@ -4,7 +4,8 @@
 //! game or time (`pick`), and several can be picked to copy, favourite or
 //! delete together (`select`). A clip (or a timeline session) opens in a viewer: play it, move along
 //! its timeline (with the bookmarks set while playing on it, and what the game
-//! said happened: `moments`), rename it, show
+//! said happened: `moments`, and a small picture of wherever the pointer is
+//! over it: `peek`), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
 //! clip down to it, bookmark more, and choose which sound tracks to keep.
@@ -39,6 +40,7 @@ mod eyes;
 mod mix;
 mod mixer;
 mod moments;
+mod peek;
 mod pick;
 mod rail;
 mod select;
@@ -627,6 +629,8 @@ struct Clips {
     hover_h: Option<Drag>,
     /// The highlight pointed at there (see `moments`).
     hover_mark: Option<usize>,
+    /// The picture over the pointer there (see `peek`).
+    peek: peek::Peek,
     /// Highlights are shown on the timeline (`clips_highlights_shown`).
     marks_shown: bool,
     /// Dragging along the timeline: where the picture should go next (see
@@ -1102,6 +1106,7 @@ impl Clips {
     /// Lets go of the file (to rename, cut or delete it).
     fn unload(&mut self) {
         // Let go of at once (dropping it shuts it down), so the file's free.
+        self.peek.let_go();
         self.player = None;
         self.let_go_held();
         self.let_leave();
@@ -1457,6 +1462,7 @@ impl Clips {
             self.close_window();
             return;
         }
+        self.peek.hide();
         self.leave();
         self.forget_mix();
         // The gallery comes back to where this one is.
@@ -3392,6 +3398,12 @@ impl App for Clips {
         let (vx, vy, vw) = self.volume_track(h);
         let on_volume = y >= vy - 14.0 && y <= vy + 14.0 && x >= vx - 8.0 && x <= vx + vw + 8.0;
         let level = |x: f32| ((x - vx) / vw).clamp(0.0, 1.0);
+        // What's there, in a bubble over it (not while it's dragged: the
+        // picture itself shows that).
+        match ev {
+            Mouse::Move if on_track && self.drag.is_none() && !self.vol_drag => self.peek.point(x),
+            _ => self.peek.hide(),
+        }
         // A highlight's icon (editing, a handle over it comes first).
         let near = |t: f64| editing && (x - x_of(t)).abs() <= 8.0;
         let mark = if on_track && !near(self.sel.0) && !near(self.sel_end()) { self.highlight_at(x, y, w, h) } else { None };
@@ -3545,6 +3557,7 @@ impl App for Clips {
 
     fn leave(&mut self) -> bool {
         self.mixer.over = false;
+        self.peek.hide();
         self.rail_left() | std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some() | self.hover_mark.take().is_some()
     }
 
@@ -3580,7 +3593,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.shot_loading() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.peek.busy() || self.shot_loading() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() || self.busy {
             // An export's progress, or a save's.
@@ -3599,6 +3612,7 @@ impl App for Clips {
             let moved = s.tick();
             return self.settings_gone() || moved;
         }
+        self.show_peek();
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
         let room = self.room();
@@ -3854,6 +3868,11 @@ impl App for Clips {
                 let done = unsafe { Box::from_raw(lp.0 as *mut mixer::Heard) };
                 self.heard_done(*done);
             }
+            // (Its bubble's a window of its own: nothing here to paint.)
+            peek::PEEKED => {
+                self.peek.came();
+                return false;
+            }
             shots::SHOT_LOADED => self.shot_loaded(),
             // A shortcut box in Clips' settings reads its keys (see `keygrab`).
             m if m == crate::keygrab::message() => {
@@ -4042,6 +4061,7 @@ impl Clips {
                 timeline: (s.timeline && s.background(), s.timeline_seconds),
                 anim: Anim::new(),
                 hover_h: None,
+                peek: peek::Peek::new(ctx.hwnd),
                 hover_mark: None,
                 marks_shown: s.highlights_shown,
                 volume: 1.0,

@@ -7,6 +7,7 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-30
 
 **Added**
+- **See what's on Clips' timeline by pointing at it**: rest the pointer anywhere along the timeline, in a clip, the Timeline tab or a screen recording being edited, and a small picture of that moment comes up over it in a speech bubble, with its time. It follows the pointer, and gets more exact when the pointer stops.
 - **Highlights in Clips** (off by default, not tried in a real match yet): your kills, deaths, round wins, MVPs and match wins are marked on the timeline by themselves, as Steam does, and in the clips and recordings you save. Only **Counter-Strike 2** for now, through Valve's own Game State Integration: nothing is read from the game's memory or its picture.
   - Turn on **Highlights** in Clips' settings, then restart Counter-Strike 2 if it's open. A small file in its cfg folder asks it to tell Cascade; turning Highlights off takes the file away.
   - Each is a small icon on a thin line at its moment. A kill is a crosshair (a second, third or fourth in the round is its number), an ace a crown, a death a skull, a round won a tick, MVP a star and a match won a trophy. Point at one to see what it was, click it to play from 3 seconds before, right-click to take it away. The bookmark arrows step through them too.
