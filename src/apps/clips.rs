@@ -2796,7 +2796,8 @@ impl Clips {
                 p.rrect(x0 + gap, ty, (x1 - x0 - gap).max(0.0), th, 6.0, c.alpha(0.22));
                 p.rrect(x0 + gap, ty + th - 3.0, (x1 - x0 - gap).max(0.0), 3.0, 1.5, c.alpha(0.85));
                 let nw = p.measure(&g.game, &f.small);
-                if x1 - x0 > nw + 16.0 {
+                // (An icon over the name would make both hard to read; the row above names it too.)
+                if x1 - x0 > nw + 16.0 && !self.highlight_over(w, h, x0 + 8.0, x0 + 8.0 + nw) {
                     p.text(&g.game, &f.small, x0 + 8.0, ty, x1 - x0 - 12.0, th - 2.0, Align::Left, st.ink(0.8));
                 }
             }

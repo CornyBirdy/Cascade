@@ -9,7 +9,7 @@ use crate::highlight::{spots, Highlight, Spot};
 
 /// How big an icon is, how far from its middle it's still pointed at, and
 /// how far apart two are at least.
-const SIZE: f32 = 13.0;
+const SIZE: f32 = 12.0;
 const REACH: f32 = 9.0;
 const APART: f32 = 16.0;
 /// What it was, when pointed at: each line's height, and the room round them.
@@ -28,13 +28,15 @@ const TROPHY: &str = "M4 1.4 L12 1.4 L12 2.6 L14.8 2.6 C14.8 6 13.4 7.8 11.4 8.1
     L4 2.6 Z";
 const STAR: &str = "M8 1.3 L9.82 5.99 L14.85 6.28 L10.95 9.46 L12.23 14.32 L8 11.6 L3.77 14.32 L5.05 9.46 L1.15 6.28 \
     L6.18 5.99 Z";
+const SIGHT: &str = "M8 3.1 C10.7 3.1 12.9 5.3 12.9 8 C12.9 10.7 10.7 12.9 8 12.9 C5.3 12.9 3.1 10.7 3.1 8 \
+    C3.1 5.3 5.3 3.1 8 3.1 Z M8 1 L8 4.6 Z M8 11.4 L8 15 Z M1 8 L4.6 8 Z M11.4 8 L15 8 Z";
 
 /// What a highlight's icon is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Face {
     /// A crosshair (a kill).
     Sight,
-    /// How many kills it makes in the round, on a plate.
+    /// How many kills it makes in the round.
     Count(u32),
     /// One of the outlines above.
     Shape(&'static str),
@@ -55,63 +57,34 @@ fn face(h: &Highlight) -> Face {
     }
 }
 
-/// Its colour, on a light or a dark panel.
-fn colour(kind: &str, dark: bool) -> Color {
-    match (kind, dark) {
-        ("match" | "mvp" | "ace", _) => Color(0.91, 0.64, 0.0, 1.0),
-        ("kill", true) => Color(1.0, 0.42, 0.39, 1.0),
-        ("kill" | "multi", _) => Color(0.88, 0.26, 0.24, 1.0),
-        ("win", true) => Color(0.35, 0.79, 0.51, 1.0),
-        ("win", false) => Color(0.18, 0.62, 0.35, 1.0),
-        ("death", true) => Color(0.79, 0.81, 0.85, 1.0),
-        ("death", false) => Color(0.37, 0.39, 0.43, 1.0),
-        _ => Color(0.35, 0.50, 0.85, 1.0),
-    }
-}
-
 /// A crosshair about (`x`, `y`), `k` times its 16 by 16 box, its lines `w` wide.
+/// (One path, so its lines don't show through each other.)
 fn sight(p: &Painter, x: f32, y: f32, k: f32, c: Color, w: f32) {
-    p.stroke_circle(x, y, 4.9 * k, c, w * k);
-    for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
-        let at = |r: f32| (x + dx * r * k, y + dy * r * k);
-        p.polyline(&[at(3.4), at(7.0)], false, c, w * k);
+    if let Some(g) = crate::maker::shape(p, SIGHT, x - 8.0 * k, y - 8.0 * k, k) {
+        p.stroke_round(&g, c, w);
     }
 }
 
-/// An icon about (`x`, `y`), edged in `edge` (the panel's colour) so it
-/// stands out from the track and from the one beside it.
-fn draw_face(p: &Painter, face: Face, x: f32, y: f32, c: Color, edge: Color) {
+/// An icon about (`x`, `y`): one plain colour, part of the track.
+fn draw_face(p: &Painter, face: Face, x: f32, y: f32, c: Color) {
     let k = SIZE / 16.0;
     match face {
-        Face::Sight => {
-            sight(p, x, y, k, edge, 5.0);
-            sight(p, x, y, k, c, 1.9);
-        }
+        Face::Sight => sight(p, x, y, k, c, 1.2),
         Face::Count(n) => {
-            let r = SIZE / 2.0;
-            p.rrect(x - r, y - r, r * 2.0, r * 2.0, 4.0, edge);
-            p.rrect(x - r + 1.0, y - r + 1.0, r * 2.0 - 2.0, r * 2.0 - 2.0, 3.0, c);
-            if let Some(font) = p.font(9.5, true) {
-                p.text(&n.to_string(), &font, x - r, y - r - 0.5, r * 2.0, r * 2.0, Align::Center, Color::white(1.0));
+            if let Some(font) = p.font(11.5, true) {
+                p.text(&n.to_string(), &font, x - SIZE, y - SIZE - 0.5, SIZE * 2.0, SIZE * 2.0, Align::Center, c);
             }
         }
         Face::Shape(d) => {
             if let Some(g) = crate::maker::shape(p, d, x - 8.0 * k, y - 8.0 * k, k) {
-                p.fill_geometry(&g, edge);
-                p.stroke_round(&g, edge, 3.4 * k);
                 p.fill_geometry(&g, c);
             }
         }
         Face::Tick => {
             let at = |a: f32, b: f32| (x + (a - 8.0) * k, y + (b - 8.0) * k);
-            let line = [at(2.6, 8.6), at(6.4, 12.4), at(13.4, 4.4)];
-            p.polyline(&line, false, edge, 5.8 * k);
-            p.polyline(&line, false, c, 2.6 * k);
+            p.polyline(&[at(2.6, 8.6), at(6.4, 12.4), at(13.4, 4.4)], false, c, 1.6);
         }
-        Face::Dot => {
-            p.circle(x, y, 5.0, edge);
-            p.circle(x, y, 3.5, c);
-        }
+        Face::Dot => p.circle(x, y, 2.5, c),
     }
 }
 
@@ -152,12 +125,17 @@ impl Clips {
         let (_, ty, _, th) = self.timeline(w, h);
         let cy = ty + th / 2.0;
         let all = self.highlights();
-        let edge = crate::theme::surfaces(st.dark).overlay;
         for (x, s) in self.highlight_spots(w, h) {
-            let k = if self.hover_mark == Some(s.show) { 1.2 } else { 1.0 };
-            let c = colour(&all[s.show].kind, st.dark);
-            p.scaled(k, x, cy, || draw_face(p, face(&all[s.show]), x, cy, c, edge));
+            // Quiet until it's pointed at.
+            let over = self.hover_mark == Some(s.show);
+            let c = st.ink(if over { 0.95 } else { 0.58 });
+            p.scaled(if over { 1.15 } else { 1.0 }, x, cy, || draw_face(p, face(&all[s.show]), x, cy, c));
         }
+    }
+
+    /// Whether an icon is in the way of words from `from` to `to` across.
+    pub(super) fn highlight_over(&self, w: f32, h: f32, from: f32, to: f32) -> bool {
+        self.highlight_spots(w, h).iter().any(|(x, _)| *x > from - SIZE && *x < to + SIZE)
     }
 
     /// The button beside the bookmarks that shows them or hides them: a
@@ -243,7 +221,7 @@ mod tests {
 
     #[test]
     fn every_outline_reads() {
-        for d in [SKULL, CROWN, TROPHY, STAR] {
+        for d in [SIGHT, SKULL, CROWN, TROPHY, STAR] {
             assert!(crate::maker::steps(d).is_some_and(|s| s.last() == Some(&crate::maker::Step::Close)), "{d}");
         }
     }
