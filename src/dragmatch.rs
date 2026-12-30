@@ -79,13 +79,13 @@ fn same(a: RECT, b: RECT) -> bool {
     near(a.left, b.left) && near(a.top, b.top) && near(a.right, b.right) && near(a.bottom, b.bottom)
 }
 
-/// The part of a picture placed by `f` (at its own size) that's within
-/// `hole`: where in the picture (`size` big), and where on the screen.
-fn part_in(f: Fit, size: SIZE, hole: RECT) -> Option<(RECT, RECT)> {
-    let on = meet(f.dst, hole)?;
-    let src = f.src.unwrap_or(RECT { left: 0, top: 0, right: size.cx, bottom: size.cy });
-    let part = moved(on, src.left - f.dst.left, src.top - f.dst.top);
-    Some((meet(part, src)?, on))
+/// The part of a window's picture within `hole`: where in the picture, and
+/// where on the screen. `seen` is the window's visible part, `rect` all of it:
+/// a part of a thumbnail is asked for from the corner of the window's rect,
+/// see-through borders and all, though the thumbnail doesn't show those.
+fn part_in(seen: RECT, rect: RECT, hole: RECT) -> Option<(RECT, RECT)> {
+    let on = meet(seen, hole)?;
+    Some((moved(on, -rect.left, -rect.top), on))
 }
 
 /// A live picture of a window (a DWM thumbnail).
@@ -183,7 +183,8 @@ struct Over {
     /// Where on the screen it is: the screen's free area (the taskbar stays
     /// in front, as it does of the window).
     area: RECT,
-    under: Vec<(Picture, Fit, SIZE)>,
+    /// What's behind the window: each one's picture, visible part and rect.
+    under: Vec<(Picture, RECT, RECT)>,
     /// The dragged window, over the rest (the last one made is on top).
     window: Picture,
     up: bool,
@@ -218,8 +219,9 @@ impl Over {
             .filter_map(|h| {
                 note_insets(h);
                 let p = Picture::new(hwnd, h)?;
-                let size = p.size();
-                Some((p, fit(h, window_rect(h), size), size))
+                let rect = window_rect(h);
+                let seen = fit(h, rect, p.size()).dst;
+                Some((p, seen, rect))
             })
             .collect();
         let Some(window) = Picture::new(hwnd, window) else {
@@ -243,8 +245,8 @@ impl Over {
             bottom: real.bottom + SHADOW,
         };
         let hole = meet(around, self.area);
-        for (p, f, size) in &mut self.under {
-            let part = hole.and_then(|h| part_in(*f, *size, h));
+        for (p, seen, rect) in &mut self.under {
+            let part = hole.and_then(|h| part_in(*seen, *rect, h));
             p.show(part.map(|(src, dst)| (Some(src), moved(dst, x, y))));
         }
         // What runs off the screen is cut off by the window it's on.
@@ -341,18 +343,32 @@ mod tests {
 
     #[test]
     fn only_the_part_behind_the_window_is_drawn() {
-        let size = SIZE { cx: 816, cy: 608 };
         // See-through borders of 8 px left, right and below.
-        let f = Fit {
-            src: Some(RECT { left: 8, top: 0, right: 808, bottom: 600 }),
-            dst: RECT { left: 100, top: 50, right: 900, bottom: 650 },
-            sure: true,
-        };
+        let rect = RECT { left: 92, top: 50, right: 908, bottom: 658 };
+        let seen = RECT { left: 100, top: 50, right: 900, bottom: 650 };
         let hole = RECT { left: 0, top: 100, right: 300, bottom: 200 };
-        let (src, dst) = part_in(f, size, hole).unwrap();
+        let (src, dst) = part_in(seen, rect, hole).unwrap();
         assert_eq!(dst, RECT { left: 100, top: 100, right: 300, bottom: 200 });
         assert_eq!(src, RECT { left: 8, top: 50, right: 208, bottom: 150 });
-        assert_eq!(part_in(f, size, RECT { left: 0, top: 0, right: 100, bottom: 50 }), None);
+        assert_eq!(part_in(seen, rect, RECT { left: 0, top: 0, right: 100, bottom: 50 }), None);
+    }
+
+    /// A window with a corner of another colour, to tell where it's drawn.
+    unsafe extern "system" fn cornered(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if m == WM_PAINT {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            let mut r = RECT::default();
+            let _ = GetClientRect(h, &mut r);
+            let (green, blue) = (CreateSolidBrush(COLORREF(0x00FF00)), CreateSolidBrush(COLORREF(0xFF0000)));
+            FillRect(dc, &r, green);
+            FillRect(dc, &RECT { left: 350, top: 200, ..r }, blue);
+            let _ = DeleteObject(green.into());
+            let _ = DeleteObject(blue.into());
+            let _ = EndPaint(h, &ps);
+            return LRESULT(0);
+        }
+        DefWindowProcW(h, m, wp, lp)
     }
 
     unsafe extern "system" fn paint(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -360,11 +376,21 @@ mod tests {
     }
 
     fn plain(class: windows::core::PCWSTR, colour: u32, r: RECT) -> HWND {
+        open(class, colour, r, WS_POPUP, paint)
+    }
+
+    fn open(
+        class: windows::core::PCWSTR,
+        colour: u32,
+        r: RECT,
+        style: WINDOW_STYLE,
+        proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    ) -> HWND {
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(paint),
+                lpfnWndProc: Some(proc),
                 hInstance: instance,
                 hbrBackground: CreateSolidBrush(COLORREF(colour)),
                 lpszClassName: class,
@@ -377,7 +403,7 @@ mod tests {
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                 class,
                 w!(""),
-                WS_POPUP | WS_VISIBLE,
+                style | WS_VISIBLE,
                 r.left,
                 r.top,
                 w,
@@ -479,6 +505,37 @@ mod tests {
         settle();
         assert_eq!(seen(-50, 290), RED);
         assert_eq!(seen(50, 290), RED);
+        // An ordinary window behind it, with a title bar and see-through
+        // borders: it mustn't move by a pixel when it's drawn as a picture.
+        let framed = RECT { left: mid - 300, top: 0, right: mid + 300, bottom: 500 };
+        let framed = open(w!("CascadeTestFramed"), GREEN, framed, WS_OVERLAPPEDWINDOW, cornered);
+        settle();
+        // Its corner is where the window dragged will be over it.
+        let mut corner = POINT { x: 350, y: 200 };
+        let _ = unsafe { ClientToScreen(framed, &mut corner) };
+        let edges = || {
+            let blue = |x: i32, y: i32| pixel(x, y) == 0xFF0000;
+            let x = (corner.x - 20..corner.x + 20).find(|&x| blue(x, corner.y + 40));
+            let y = (corner.y - 20..corner.y + 20).find(|&y| blue(corner.x + 60, y));
+            (x, y)
+        };
+        let before = edges();
+        let _ =
+            unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        // The other screen half as sharp: the dragged window's picture there is
+        // small and higher up, so all of its real half shows what's behind it.
+        let screens =
+            vec![Screen { rect: left, ppm_x: 4.0, ppm_y: 4.0 }, Screen { rect: right, ppm_x: 2.0, ppm_y: 2.0 }];
+        let mut m = Match::with(window, Layout { screens, align: Align::Start });
+        m.tick(POINT { x: mid - 50, y: 210 });
+        settle();
+        let after = edges();
+        let _ = writeln!(std::io::stderr(), "drag match: corner at {corner:?}, seen {before:?}, drawn {after:?}");
+        picture("over an ordinary window", mid);
+        drop(m);
+        assert_eq!(before, (Some(corner.x), Some(corner.y)));
+        assert_eq!(after, before);
+        let _ = unsafe { DestroyWindow(framed) };
         let _ = writeln!(std::io::stderr(), "drag match: checked on the screen");
         unsafe {
             let _ = DestroyWindow(window);
