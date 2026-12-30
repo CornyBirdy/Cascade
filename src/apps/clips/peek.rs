@@ -30,8 +30,8 @@ const PIC_H: f32 = 132.0;
 const EDGE: f32 = 4.0;
 const LABEL: f32 = 22.0;
 /// The tail: how far down it reaches, and half its width.
-const TAIL: f32 = 8.0;
-const TAIL_W: f32 = 8.0;
+const TAIL: f32 = 12.0;
+const TAIL_W: f32 = 10.0;
 /// Room round it for its shadow.
 const SHADE: f32 = 8.0;
 /// How far over the track its tip is (clear of the playhead's knob).
@@ -303,17 +303,17 @@ fn paint(p: &Painter, f: &Fonts, look: &Look, bmp: Option<&ID2D1Bitmap>) {
     let (w, h) = (pw + EDGE * 2.0, bubble_h(look.blank, ph));
     let (x, y) = (SHADE, SHADE);
     let r = st.r(h, 8.0);
-    if st.layers {
-        let k = if st.dark { 1.0 } else { 0.45 };
-        for i in 1..=4 {
-            let d = i as f32;
-            p.rrect(x - d * 0.5, y + d * 0.5, w + d, h + d * 0.5, r + d, Color(0.0, 0.0, 0.0, 0.06 * k));
-        }
-    }
     let tail = look.tail.clamp(x + r + TAIL_W, (x + w - r - TAIL_W).max(x + r + TAIL_W));
     if let Some(g) = bubble(p, (x, y, w, h), r, tail, look.tail) {
-        // The edge under the fill, so it's a line of its own round it all.
-        p.stroke_geometry(&g, if st.dark { Color::white(0.22) } else { Color(0.0, 0.0, 0.0, 0.22) }, p.px(2.0));
+        // The shadow and the edge go round the tail too: it's over the
+        // panel, which is much the same colour. (Under the fill, so only
+        // what's outside it shows.)
+        if st.layers {
+            for i in 1..=4 {
+                p.stroke_geometry(&g, Color(0.0, 0.0, 0.0, if st.dark { 0.07 } else { 0.04 }), i as f32 * 3.0);
+            }
+        }
+        p.stroke_geometry(&g, if st.dark { Color::white(0.3) } else { Color(0.0, 0.0, 0.0, 0.32) }, p.px(2.0));
         p.fill_geometry(&g, Color(st.popup.0, st.popup.1, st.popup.2, 1.0));
     }
     if !look.blank {
@@ -687,6 +687,21 @@ mod tests {
                 assert!(r.bottom < at.y && at.y - r.bottom < (40.0 * k) as i32, "{r:?}, the pointer {at:?}");
                 assert!(r.right - r.left > (PIC_W * k) as i32);
             }
+            // The picture comes in it: not one colour from corner to corner.
+            let r = bubble().unwrap();
+            let screen = GetDC(None);
+            let spots = || -> Vec<u32> {
+                let spot = |n: i32| {
+                    let (x, y) = (r.left + (r.right - r.left) * (3 + n) / 12, r.top + ((20.0 + n as f32 * 14.0) * k) as i32);
+                    GetPixel(screen, x, y).0 & 0xFF
+                };
+                (0..6).map(spot).collect()
+            };
+            wait("a picture in it", &|| {
+                let s = spots();
+                s.iter().max().unwrap() - s.iter().min().unwrap() > 12
+            });
+            ReleaseDC(None, screen);
             // SHOW
             std::thread::sleep(Duration::from_millis(800));
             {
