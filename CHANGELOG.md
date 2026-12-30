@@ -6,6 +6,9 @@ Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-30
 
+**Fixed**
+- **Start search learns what you open** (not tried on a PC yet): if you always click iCUE after typing "icue" but it never came first, that's fixed. A file or program found by name (not just the apps list) is now remembered for what you typed, and comes before the apps next time. A newer pick also outweighs an older one for the same words, so a wrong one from long ago doesn't keep the top place.
+
 **Added**
 - **Highlights in Clips** (off by default, not tried in a real match yet): your kills, deaths, round wins, MVPs and match wins are marked on the timeline by themselves, as Steam does, and in the clips and recordings you save. Only **Counter-Strike 2** for now, through Valve's own Game State Integration: nothing is read from the game's memory or its picture.
   - Turn on **Highlights** in Clips' settings, then restart Counter-Strike 2 if it's open. A small file in its cfg folder asks it to tell Cascade; turning Highlights off takes the file away.
