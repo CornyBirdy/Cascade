@@ -5,10 +5,10 @@ and Developer mode), read the SDK guide, [sdk.md](sdk.md). This page is the
 reference.
 
 A package is an optional part of Cascade with its own program. Cascade finds it
-by its folder, shows it in Settings > Cascade > Packages, Start's Tools and
+by its folder, shows it in Settings > Cascade > Features, Start's Tools and
 Files' sidebar, and starts it only while it's on. A package that's off is as
 good as uninstalled: nothing of it runs, Start doesn't list or find it, and
-only the Packages page turns it back on. Nothing about a package is written
+only the Features page turns it back on. Nothing about a package is written
 into Cascade's code: a new package is a `package.json` and an exe, zipped.
 
 ## The folder
@@ -39,6 +39,7 @@ you don't use:
   "publisher": "Your name",
   "description": "One line on what it does.",
   "icon": "E8BD",
+  "tag": "Productivity",
   "min_cascade": 0,
   "entry": "hello.exe",
   "start": [{ "name": "Hello", "icon": "E8BD", "args": ["--window"] }],
@@ -52,14 +53,15 @@ you don't use:
 | Field | What it does |
 | --- | --- |
 | `id` | Folder name and key: lower-case letters, digits and `-` |
-| `name`, `version`, `publisher`, `description` | What the Packages page shows. Version like `1.2.3`, compared with release tags for updates |
+| `name`, `version`, `publisher`, `description` | What the Features page shows. Version like `1.2.3`, compared with release tags for updates |
 | `icon` | A Segoe Fluent Icons glyph, as hex (`E714`) |
+| `tag` | What it's filed under on the Features page, one of `Windows`, `Taskbar & Start`, `Notch`, `Productivity`, `Sound & devices`, `Gaming`, `Phone & chat`, `Developer` or `Money`. Without one of these it's under Other |
 | `min_cascade` | The lowest Cascade build it needs (0 = any) |
 | `entry` | Your exe, relative to the folder. It can't point outside it |
 | `role` | A slot of Cascade's it takes over (only `clips` for now, see below). Leave it out otherwise |
 | `start` | Cards in Start's Tools (Packages group) and Start search; each starts `entry` with its `args` |
 | `files` | Folders in Files' sidebar (`%VAR%` allowed) |
-| `settings` | Arguments that open your own settings (the Settings button on the Packages page) |
+| `settings` | Arguments that open your own settings (the Settings button on the Features page) |
 | `host` | Run in the background while on, talking to Cascade (see below) |
 | `widgets` | Cards it adds to the widgets panel (see "Widgets" below). Needs `host` |
 | `options` | Settings Cascade asks for and keeps for it, such as a sign-in key (see "Options" below) |
@@ -79,7 +81,7 @@ are ignored.
 
 | Direction | Line | Meaning |
 | --- | --- | --- |
-| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages page. `info` and `recording` wait for Quiet hours to end |
+| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Features page. `info` and `recording` wait for Quiet hours to end |
 | You to Cascade | `job <id>\t<json>` / `job-end <id>` | A long job of yours as a row in the open notch, and that it's over (see "Jobs in the notch") |
 | You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
 | Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
@@ -300,7 +302,7 @@ things happen, like Discord or Sticky notes) and call `kit::run`.
 
 `kind` is `text`, `secret`, `toggle` (`true`/`false`) or `choice`. Cascade
 draws the settings window from them (the **Set up** / **Settings** button on
-the Packages page, or `cascade.exe --package-setup <id>`) unless you have your
+the Features page, or `cascade.exe --package-setup <id>`) unless you have your
 own `settings`. Values are kept in `packages\.options\<id>.json`; secrets are
 encrypted to the Windows account (DPAPI) and only decrypted to send them to
 you. A package that's installed with a secret not set yet opens its settings
@@ -315,8 +317,8 @@ with `kit::seal` (`packages\.secrets\<id>.*`).
 used by cascade.exe too), `sdk` (cascade-pkg, the SDK's tool) and one crate
 per package, the folder named after the package's id. CI builds each into
 `<id>.zip` (its exe and `package.json`) on the same release as `cascade.exe`,
-and `src/packages/catalog.rs` lists their manifests, so Settings > Packages
-offers them under **Get more packages** and installs them from the release
+and `src/packages/catalog.rs` lists their manifests, so Settings > Features
+lists them (**Not installed** shows only those) and installs them from the release
 that matches the Cascade running. To add one: make the crate, add it to the
 workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 
@@ -426,11 +428,11 @@ By hand:
 
 1. Zip `package.json` and your files, either at the top of the zip or in one
    folder inside it.
-2. Install it: Settings > Cascade > Packages > **From a file…**, or attach the zip to a
+2. Install it: Settings > Cascade > Features > Add your own > **From a file…**, or attach the zip to a
    GitHub release and paste `owner/repo` (or the zip's link) into the box at
    the top, then **Install**.
 3. For updates, add `source` and publish each version as a release whose tag
-   is the version (`v1.1.0`). The Packages page shows **Update** when the
+   is the version (`v1.1.0`). The Features page shows **Update** when the
    latest tag is newer than the installed `version`.
 
 The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked
@@ -441,7 +443,7 @@ stopped first.
 
 ## Developer mode
 
-Settings > Cascade > Packages > **Make your own** has a Developer mode
+Settings > Cascade > Features > Add your own has a Developer mode
 switch; while it's on, **Load a folder…** runs a package straight from the
 folder it's made in (`cascade-pkg link` does the same). The links are kept in
 `packages\state.json` as `dev` (`{ "dir": "...", "target": "..." }`, where
@@ -471,7 +473,7 @@ copy is used again.
 
 A package's switch and its features are separate. The role's switch is the
 package itself (off: as good as uninstalled, managed only on Settings >
-Cascade > Packages); what it does inside is turned on and off by its own
+Cascade > Features); what it does inside is turned on and off by its own
 settings. For Clips, `clips_capture` is clipping: off, nothing records, but
 Clips, the clips already saved and the screenshot key stay. A new package's
 features get settings of their own the same way, never its role switch.

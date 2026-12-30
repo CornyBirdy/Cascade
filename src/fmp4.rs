@@ -12,6 +12,8 @@
 //!
 //! Plain Rust over files: no Windows calls, so it's tested on its own.
 
+pub mod copy;
+
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -661,17 +663,7 @@ pub fn join(parts: &[Part], dst: &Path, progress: &mut dyn FnMut(f64) -> bool) -
     }
 
     // 2. The frames into one mdat, a piece of each stream at a time.
-    let mut f = io::BufWriter::with_capacity(1 << 20, File::create(dst)?);
-    let mut ftyp = Vec::new();
-    ftyp.extend_from_slice(b"isom");
-    put32(&mut ftyp, 0x200);
-    for b in [b"isom", b"iso2", b"mp41"] {
-        ftyp.extend_from_slice(b);
-    }
-    let ftyp = bx(b"ftyp", &ftyp);
-    f.write_all(&ftyp)?;
-    let mdat_at = ftyp.len() as u64;
-    put_mdat_head(&mut f, 0)?;
+    let (mut f, mdat_at) = start(dst)?;
     let mut pos = mdat_at + 16;
     let mut outs: Vec<Out> =
         tracks.iter().map(|t| Out { track: t.clone(), samples: Vec::new(), chunks: Vec::new(), delay: 0.0 }).collect();
@@ -700,6 +692,35 @@ pub fn join(parts: &[Part], dst: &Path, progress: &mut dyn FnMut(f64) -> bool) -
             }
         }
     }
+    let secs = finish(f, mdat_at, pos, outs)?;
+    let codec = match tracks[lead].stsd.get(20..24) {
+        Some(b"hvc1" | b"hev1") => "hevc",
+        Some(b"avc1" | b"avc3") => "h264",
+        Some(b"av01") => "av1",
+        _ => "",
+    };
+    Ok(Joined { start: start_secs, secs, codec })
+}
+
+/// Begins the MP4 `dst`: the file, and where its `mdat` is (its frames go
+/// in from 16 bytes after that).
+fn start(dst: &Path) -> io::Result<(io::BufWriter<File>, u64)> {
+    let mut f = io::BufWriter::with_capacity(1 << 20, File::create(dst)?);
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"isom");
+    put32(&mut ftyp, 0x200);
+    for b in [b"isom", b"iso2", b"mp41"] {
+        ftyp.extend_from_slice(b);
+    }
+    let ftyp = bx(b"ftyp", &ftyp);
+    f.write_all(&ftyp)?;
+    put_mdat_head(&mut f, 0)?;
+    Ok((f, ftyp.len() as u64))
+}
+
+/// The frames are in, up to `pos`: the index of `outs` goes after them.
+/// Returns how long it is, in seconds.
+fn finish(mut f: io::BufWriter<File>, mdat_at: u64, pos: u64, mut outs: Vec<Out>) -> io::Result<f64> {
     let mdat_len = pos - mdat_at;
     // Where each track starts after the earliest.
     let t0 = outs
@@ -734,13 +755,7 @@ pub fn join(parts: &[Part], dst: &Path, progress: &mut dyn FnMut(f64) -> bool) -
     file.seek(SeekFrom::Start(mdat_at))?;
     put_mdat_head(&mut file, mdat_len)?;
     file.flush()?;
-    let codec = match tracks[lead].stsd.get(20..24) {
-        Some(b"hvc1" | b"hev1") => "hevc",
-        Some(b"avc1" | b"avc3") => "h264",
-        Some(b"av01") => "av1",
-        _ => "",
-    };
-    Ok(Joined { start: start_secs, secs, codec })
+    Ok(secs)
 }
 
 /// An `mdat` header with a 64-bit size (`len` counts the header).

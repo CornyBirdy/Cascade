@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Whether you're muted or deafened, who's in the call with you and who's talking, with buttons to mute, deafen or leave. Talks to the Discord app on this PC through Discord's own RPC, with a Discord app you make yourself.",
   "icon": "E8BD",
+  "tag": "Phone & chat",
   "entry": "discord.exe",
   "host": { "args": [] },
   "widgets": [

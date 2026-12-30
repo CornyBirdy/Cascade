@@ -1,5 +1,5 @@
 //! Developer mode: packages loaded straight from the folder they're being
-//! made in (Settings > Cascade > Packages > Load a folder…, or the SDK's
+//! made in (Settings > Cascade > Features > Add your own > Load a folder…, or the SDK's
 //! `cascade-pkg link`), with no zip and no install.
 //!
 //! The links live in `packages\state.json` (`dev`), and only count while

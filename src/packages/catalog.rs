@@ -1,5 +1,5 @@
-//! Packages Cascade offers to install (Settings > Cascade > Packages, under
-//! "Get more"): the ones kept in this repo's `packages` folder, built by CI
+//! Packages Cascade offers to install (Settings > Cascade > Features, those
+//! not installed): the ones kept in this repo's `packages` folder, built by CI
 //! into zips attached to the same release as this Cascade (see
 //! `update::asset_url`), so what's offered always fits the build running.
 //! Their manifests are read in here, so the list needs no connection; only
@@ -23,13 +23,14 @@ const LIST: &[&str] = &[
     include_str!("../../packages/openosv-extras/package.json"),
 ];
 
-/// Every package on offer, in the order they're listed.
-pub fn all() -> Vec<Manifest> {
-    LIST.iter().filter_map(|t| Manifest::parse(t).ok()).collect()
+/// Every package on offer, in the order they're listed (read the first time).
+pub fn all() -> &'static [Manifest] {
+    static ALL: std::sync::OnceLock<Vec<Manifest>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| LIST.iter().filter_map(|t| Manifest::parse(t).ok()).collect())
 }
 
-pub fn get(id: &str) -> Option<Manifest> {
-    all().into_iter().find(|m| m.id == id)
+pub fn get(id: &str) -> Option<&'static Manifest> {
+    all().iter().find(|m| m.id == id)
 }
 
 /// Where package `id`'s zip is: beside this build of Cascade.

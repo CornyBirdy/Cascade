@@ -39,6 +39,10 @@ pub struct Settings {
     pub show: String,
     /// `clips_group`: what they're grouped by there: none, game or time.
     pub group: String,
+    /// `clips_sort`: their order there: newest, oldest, name or largest.
+    pub sort: String,
+    /// `clips_eye`: the eye shown of a VR screenshot that has both: right or left.
+    pub eye: String,
     /// `clips_export_copy`: an export goes on the clipboard once it's made.
     pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
@@ -117,6 +121,8 @@ impl Default for Settings {
             export_mb: 10,
             show: "both".into(),
             group: "none".into(),
+            sort: "newest".into(),
+            eye: "right".into(),
             export_copy: true,
             target: "games".into(),
             two_games: "front".into(),
@@ -177,6 +183,8 @@ impl Settings {
                 self.export_mb = n.map(|n| if n < 1.0 { 0 } else { (n as u32).clamp(MIN_EXPORT_MB, MAX_EXPORT_MB) }).unwrap_or(self.export_mb)
             }
             "clips_group" => self.group = one_of(&["none", "game", "time"]).unwrap_or(self.group.clone()),
+            "clips_sort" => self.sort = one_of(&["newest", "oldest", "name", "largest"]).unwrap_or(self.sort.clone()),
+            "clips_eye" => self.eye = one_of(&["right", "left"]).unwrap_or(self.eye.clone()),
             "clips_show" => self.show = one_of(&["both", "clips", "screenshots"]).unwrap_or(self.show.clone()),
             "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
@@ -234,6 +242,8 @@ impl Settings {
             "clips_shot_copy" => self.shot_copy.to_string(),
             "clips_export_mb" => self.export_mb.to_string(),
             "clips_group" => self.group.clone(),
+            "clips_sort" => self.sort.clone(),
+            "clips_eye" => self.eye.clone(),
             "clips_show" => self.show.clone(),
             "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),

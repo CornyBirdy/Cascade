@@ -660,6 +660,11 @@ impl Painter<'_> {
         (w * k).round().max(1.0) / k
     }
 
+    /// Device pixels to a layout unit.
+    pub fn scale(&self) -> f32 {
+        self.gfx.scale.get()
+    }
+
     /// A coordinate rounded to a whole device pixel.
     pub fn snap(&self, v: f32) -> f32 {
         let k = self.gfx.scale.get();

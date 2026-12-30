@@ -170,6 +170,7 @@ body.light .media .shade { background: linear-gradient(90deg, rgba(255,255,255,.
 .card .empty { color: var(--dim); margin: auto; font-size: max(12px, 6.5cqmin); text-align: center; }
 
 /* Status and hints */
+#tapcatch { position: fixed; inset: 0; z-index: 99; }
 #status { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 8px 16px; border-radius: 99px;
   background: rgba(30,30,34,.92); color: #fff; font-size: 14px; display: none; gap: 8px; align-items: center; z-index: 5; }
 #status.on { display: flex; }
@@ -477,6 +478,7 @@ function connect() {
     if (!dirty) draft = editing ? clone(S.layout || { tiles: [] }) : null;
     if (PC && !editing) startEdit();
     applyLayout(); updateAll(); phoneLine();
+    setTimeout(askForTap, 700);
   });
   on("media", d => { S.media = d; update("media"); });
   on("stats", d => { S.stats = d; pushHist(d); update("stats"); });
@@ -888,7 +890,7 @@ function fillPrinter(r, P) {
     r.pct.textContent = "Offline";
     r.pct.style.fontSize = "min(13cqh, 10cqw)";
     r.sub.textContent = !why ? "Waiting for the PC…" : why === "Not set up"
-      ? "Add its IP, serial number and access code in the Desk dashboard package's options (Settings > Cascade > Packages)" : why;
+      ? "Add its IP, serial number and access code in the Desk dashboard package's options (Settings > Cascade > Features)" : why;
     r.sub.classList.remove("ellip");
     r.bar.parentNode.style.visibility = "hidden";
     if (r.temps) r.temps.textContent = "";
@@ -967,6 +969,24 @@ document.addEventListener("click", () => {
   hint.remove();
   keepAwake();
 }, { capture: true });
+// Full screen by itself: a browser only goes full screen after a touch, so
+// the page asks the PC for one (adb taps the middle of the screen), with a
+// cover over everything to catch it, so it can't press a tile. The click
+// above, seen first, does the rest. A few tries each time it's shown.
+let tapAsks = 0;
+function askForTap() {
+  if (PC || editing || document.hidden || document.fullscreenElement || !document.documentElement.requestFullscreen) return;
+  if (matchMedia("(display-mode: fullscreen)").matches || tapAsks >= 3 || document.getElementById("tapcatch")) return;
+  tapAsks++;
+  const cover = h("div", { id: "tapcatch" });
+  cover.addEventListener("click", e => { e.stopPropagation(); cover.remove(); });
+  cover.addEventListener("pointerdown", e => e.stopPropagation());
+  document.body.append(cover);
+  setTimeout(() => cover.remove(), 4000);
+  const dpr = window.devicePixelRatio || 1;
+  post({ do: "tap", x: Math.round(screen.width * dpr / 2), y: Math.round(screen.height * dpr / 2) });
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) tapAsks = 0; });
 // No long-press menus, text picking or pinch zoom: it's a dashboard.
 document.addEventListener("contextmenu", e => e.preventDefault());
 document.addEventListener("gesturestart", e => e.preventDefault());

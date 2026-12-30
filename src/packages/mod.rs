@@ -18,10 +18,11 @@
 //! Off means off, as if it weren't installed: a package that's off or
 //! removed has no process, no thread, no timer and no hotkey, Start doesn't
 //! list or find it, its settings page is gone and its own command lines
-//! (`--clips`) open Settings > Cascade > Packages instead. That page (see
-//! `settings`, `Ctl::Packages`) is where packages are installed, updated,
-//! removed and turned on or off (see `install`); Cascade then reads them
-//! again (`changed`). A role package's switch is its old setting (`clips`),
+//! (`--clips`) open Settings > Cascade > Features instead. That page (see
+//! `settings`, `Ctl::Features`) lists packages among Cascade's own features,
+//! and is where they're installed, updated, removed and turned on or off
+//! (see `install`); Add your own, under it, installs one from a link or a
+//! zip and has Developer mode. Cascade then reads them again (`changed`). A role package's switch is its old setting (`clips`),
 //! so a switch for it anywhere else in Settings is the same switch.
 
 pub mod builtin;
@@ -85,6 +86,13 @@ impl Package {
         glyph(&self.m.icon)
     }
 
+    /// What it's filed under in Settings' Features: a place in
+    /// `cascade_manifest::TAGS`, or past the end for Other. One of Cascade's
+    /// own installed before they had tags goes by the list's.
+    pub fn tag(&self) -> usize {
+        tag(&self.m)
+    }
+
     /// It's on: a role's own switch for a role package (Clips: `clips`),
     /// else not in the list of those turned off.
     pub fn on(&self) -> bool {
@@ -114,6 +122,13 @@ impl Package {
 /// A glyph from hex ("E714", "0xE714"), or the box.
 pub fn glyph(hex: &str) -> u32 {
     cascade_manifest::glyph(hex).unwrap_or(BOX)
+}
+
+/// The tag of a manifest (see `Package::tag`).
+pub fn tag(m: &Manifest) -> usize {
+    cascade_manifest::tag(&m.tag)
+        .or_else(|| catalog::get(&m.id).and_then(|c| cascade_manifest::tag(&c.tag)))
+        .unwrap_or(cascade_manifest::TAGS.len())
 }
 
 /// Set in a package's environment when Cascade starts it, so a package that
@@ -183,12 +198,14 @@ pub struct Role {
     pub switch: &'static str,
     /// Its page in Settings (see `settings::tree`), shown only while it's on.
     pub page: &'static str,
+    /// The picture its Preview shows in Settings' Features.
+    pub preview: Option<crate::library::Art>,
 }
 
 pub const ROLES: &[Role] = &[
     // Game clips: `--capture <pid> <hwnd> <name>` (lines on stdout, see
     // `capture`), `--clips [file]` for the gallery, `--clips --settings`.
-    Role { name: "clips", switch: "clips", page: "pg_clips" },
+    Role { name: "clips", switch: "clips", page: "pg_clips", preview: Some(crate::library::Art::Clips) },
 ];
 
 pub fn role(name: &str) -> Option<&'static Role> {
@@ -302,7 +319,7 @@ pub fn open_entry(id: &str, n: usize) {
     }
 }
 
-/// Opens Settings > Cascade > Packages, package `id`'s card lit up if it
+/// Opens Settings > Cascade > Features, package `id`'s row lit up if it
 /// isn't empty. Works from any process: Cascade's main window is asked.
 pub fn open_page(id: &str) {
     let lit = all().iter().position(|p| p.m.id == id).map_or(0, |i| i + 1);
@@ -314,14 +331,14 @@ pub fn open_page(id: &str) {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 Some(main),
                 crate::msg::OPEN_SETTINGS_AT,
-                windows::Win32::Foundation::WPARAM(crate::settings::PACKAGES_PAGE + 1),
+                windows::Win32::Foundation::WPARAM(crate::settings::FEATURES_PAGE + 1),
                 windows::Win32::Foundation::LPARAM(lit as isize),
             );
         }
     }
 }
 
-/// Something about packages changed (Settings' Packages page, a job it ran):
+/// Something about packages changed (Settings' Features page, a job it ran):
 /// Cascade reads them again, starts or stops host packages, and Start and
 /// Files list what's there now.
 pub fn changed() {

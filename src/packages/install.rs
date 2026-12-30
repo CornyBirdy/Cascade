@@ -237,7 +237,7 @@ pub fn stop_in(pkg: &Path) {
     }
     // Cascade lets go of what it started from packages first (see `host`):
     // host packages are told to quit, Clips' helper is stopped. It starts them
-    // again when Settings' Packages page says it's done (`changed`).
+    // again when Settings' Features page says it's done (`changed`).
     if let Some(main) = crate::helper::main_window() {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(

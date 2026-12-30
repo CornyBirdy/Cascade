@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Linear issues assigned to you that aren't done yet.",
   "icon": "E9D5",
+  "tag": "Developer",
   "entry": "linear.exe",
   "host": { "args": [] },
   "widgets": [

@@ -50,7 +50,7 @@ jobs:
           cargo build --release --manifest-path setup/Cargo.toml
           exit $LASTEXITCODE
       # Cascade's own packages (packages/Cargo.toml): each one's exe and
-      # package.json zipped as <id>.zip, offered in Settings > Packages. The
+      # package.json zipped as <id>.zip, offered in Settings > Features. The
       # same workspace builds the SDK's cascade-pkg.exe (packages/sdk, no
       # package.json, so not zipped), attached to the release as it is.
       - name: Packages

@@ -26,6 +26,7 @@ mod clips;
 mod clockdata;
 mod clockhost;
 mod config;
+mod cursors;
 mod deskicons;
 mod deskosd;
 mod deskslide;
@@ -36,6 +37,7 @@ mod diskmap;
 mod disktree;
 mod dock;
 mod drafts;
+mod dragmatch;
 mod editbox;
 mod eject;
 mod drop;
@@ -56,6 +58,7 @@ mod icons;
 mod ics;
 mod intro;
 mod intromath;
+mod keygrab;
 mod keyhook;
 mod lang;
 mod launcher;
@@ -122,6 +125,7 @@ mod usage;
 mod vdesk;
 mod viewer;
 mod viewzoom;
+mod wallguest;
 mod wallpaper;
 mod weather;
 mod widgets;
@@ -238,7 +242,7 @@ pub mod msg {
     pub const PANEL_INFO: u32 = WM_APP + 59;
     /// Game clips' helper said something (a boxed `(capture::Event, String)`: the event and the game).
     pub const CAPTURE: u32 = WM_APP + 60;
-    /// Packages changed (Settings' Packages page, see `packages::changed`): read
+    /// Packages changed (Settings' Features page, see `packages::changed`): read
     /// them again. wParam `packages::install::LET_GO`: first stop what runs
     /// from packages, one's being updated or removed.
     pub const PACKAGES: u32 = WM_APP + 61;
@@ -254,6 +258,9 @@ pub mod msg {
     pub const CLOCK: u32 = WM_APP + 70;
     /// Scenes (see `scenes`): wParam says what (`scenes::FACTS`...), lParam a boxed value or a scene's id.
     pub const SCENES: u32 = WM_APP + 76;
+    /// A window (wParam) is going into its button, heard before the app
+    /// itself is done with it (see `minanim::watch`).
+    pub const MINIMISING: u32 = WM_APP + 80;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -386,7 +393,7 @@ fn main() {
         return;
     }
     // Clips while its package is off: it's as good as uninstalled, so its
-    // command lines open Settings > Cascade > Packages, on Clips, instead.
+    // command lines open Settings > Cascade > Features, on Clips, instead.
     let clips_args = args.iter().any(|a| a == "--clips" || a == "--clips-import");
     if clips_args && std::env::var_os(packages::GUARD).is_none() && !packages::role_on("clips") {
         packages::open_page("clips");
@@ -421,7 +428,7 @@ fn main() {
         apps::pkgset::run(&id);
         return;
     }
-    // Packages are in Settings (Cascade > Packages), on one package if named.
+    // Packages are in Settings (Cascade > Features), on one package if named.
     if let Some(id) = after("--packages") {
         packages::open_page(id.as_deref().unwrap_or(""));
         return;

@@ -1,24 +1,25 @@
-//! Settings > Cascade > Packages (`Ctl::Packages`): every package Cascade
-//! knows, as cards to turn on or off, open, set up, update and remove, and
-//! a box at the top to install one from a GitHub link or a zip on the PC.
-//! It's the one place packages are managed (there's no window of its own).
+//! Packages in Settings: what's behind their rows on Settings > Cascade >
+//! Features (`features`, which lists them among Cascade's own features), and
+//! the page under it, Add your own (`Ctl::Packages`): a box to install one
+//! from a GitHub link or a zip on the PC, and "Make your own".
 //!
 //! The work (downloads, unpacking) runs on a thread, which tells Cascade
 //! when it's done (`packages::changed`), so Start, Files and background
 //! packages follow; the page picks up what it came back with on its next
-//! frame (`pkg_poll`).
+//! frame (`pkg_poll`). What's being done, or what came of it, shows on the
+//! package's own row; for one from a link or a file, on Add your own.
 //!
 //! A role package's switch is its old setting (Clips: `clips`), so the
 //! switch here sends that setting like any other row's: Apps & gaming's
 //! switch for it is the same switch. Off, a package is as good as
 //! uninstalled: its page in Apps & gaming goes, Start stops listing it,
-//! and only this page can turn it back on (see `packages`).
+//! and only the Features page can turn it back on (see `packages`).
 //!
-//! At the bottom, "Make your own packages": Copy AI prompt (the SDK's
-//! prompt, docs/sdk-prompt.md, for any AI chat), the SDK guide, and the
-//! Developer mode switch, which adds Load a folder… (see `packages::dev`).
-//! A loaded package's card has Reload and Unload instead of Update and
-//! Remove: its folder is the developer's and is never deleted.
+//! "Make your own packages": Copy AI prompt (the SDK's prompt,
+//! docs/sdk-prompt.md, for any AI chat), the SDK guide, and the Developer
+//! mode switch, which adds Load a folder… (see `packages::dev`). A loaded
+//! package's row has Reload and Unload instead of Update and Remove: its
+//! folder is the developer's and is never deleted.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,6 +27,7 @@ use std::time::Instant;
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, SetWindowTextW};
 
 use super::{draw_switch, ease, edit_text, tree, Change, Ctl, Hit, Settings, FADE_KNOB};
@@ -36,8 +38,8 @@ use crate::theme;
 /// The key of the Packages row (and of its link box among `Settings::edits`).
 pub(super) const ROW: &str = "packages";
 
-/// A button of the Packages page: what it does (and on which package, by
-/// its place in the list).
+/// A button for a package: what it does (and on which package, by its place
+/// in the list).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum PkgPart {
     Install,
@@ -65,19 +67,13 @@ const PROMPT: &str = include_str!("../../docs/sdk-prompt.md");
 /// The SDK's guide.
 const GUIDE: &str = "https://github.com/CornyBirdy/Cascade/blob/beta/docs/sdk.md";
 
-/// A part of the page, top to bottom.
+/// A part of Add your own, top to bottom.
 #[derive(Clone, Copy, PartialEq)]
 enum Block {
     /// The link box, Install, From a file and the folder.
     Install,
     /// What's being done, or what last happened.
     Status,
-    Label,
-    Card(usize),
-    /// "Get more packages", and one of Cascade's own not installed yet
-    /// (by its place in `catalog::all`).
-    More,
-    Offer(usize),
     /// "Make your own", its card (AI prompt, guide, Developer mode), and
     /// Load a folder… while Developer mode is on.
     MakeLabel,
@@ -90,10 +86,6 @@ impl Block {
         match self {
             Block::Install => 112.0,
             Block::Status => 28.0,
-            Block::Label => 36.0,
-            Block::Card(_) => 84.0,
-            Block::More => 36.0,
-            Block::Offer(_) => 72.0,
             Block::MakeLabel => 36.0,
             Block::Make => 84.0,
             Block::Load => 72.0,
@@ -110,8 +102,8 @@ const LINK_H: f32 = 32.0;
 const INSTALL_W: f32 = 96.0;
 const FILE_W: f32 = 128.0;
 const FOLDER_W: f32 = 40.0;
-/// How long a card asked for stays outlined, and Remove waits for its second click.
-const LIT_S: f32 = 2.5;
+/// How long a row asked for stays outlined, and Remove waits for its second click.
+pub(super) const LIT_S: f32 = 2.5;
 const CONFIRM_S: u64 = 4;
 
 /// What a job on the thread came back with.
@@ -135,42 +127,66 @@ pub(super) struct PkgUi {
     updates: Arc<Mutex<Option<Updates>>>,
     looked: bool,
     /// What's being done now ("Installing…"), and how far.
-    busy: Option<String>,
+    pub(super) busy: Option<String>,
+    /// The package it's being done to (none: one from a link, a file or a folder).
+    pub(super) busy_on: Option<String>,
     progress: Arc<Mutex<(u64, u64)>>,
     done: Arc<Mutex<Option<Done>>>,
-    /// The last thing that happened: (text, went wrong).
-    status: Option<(String, bool)>,
+    /// The last thing that happened, and to which package (as `busy_on`).
+    pub(super) status: Option<Status>,
     /// The package whose Remove was clicked once (a second click removes it).
     confirm: Option<(String, Instant)>,
     /// The package asked for (`packages::open_page`), outlined for a moment.
-    lit: Option<(String, Instant)>,
+    pub(super) lit: Option<(String, Instant)>,
+}
+
+/// What last happened to a package.
+#[derive(Clone)]
+pub(super) struct Status {
+    pub(super) text: String,
+    /// It went wrong.
+    pub(super) wrong: bool,
+    pub(super) on: Option<String>,
+}
+
+impl PkgUi {
+    /// The packages are read again when next asked for.
+    pub(super) fn forget(&mut self) {
+        self.list = None;
+    }
 }
 
 /// Newer versions found: (id, tag).
 type Updates = Vec<(String, String)>;
 
 /// A button: what it does, where (x, y, w, h), its label.
-type Button = (PkgPart, (f32, f32, f32, f32), String);
+pub(super) type Button = (PkgPart, (f32, f32, f32, f32), String);
 
 /// A package's switch's knob, which eases between on and off, by a key that
 /// lives as long as the window (a role's switch shares the setting's own).
-fn knob_key(p: &Package) -> &'static str {
+pub(super) fn knob_key(p: &Package) -> &'static str {
     if let Some(r) = packages::role(&p.m.role) {
         return r.switch;
     }
+    row_key(&p.m.id)
+}
+
+/// What search's rows for packages start their keys with (see `row_key`).
+pub(super) const KEY: &str = "package:";
+
+/// Package `id`'s key: its switch's knob, and its row in what search finds.
+pub(super) fn row_key(id: &str) -> &'static str {
     thread_local! {
         static KEYS: std::cell::RefCell<HashMap<String, &'static str>> = Default::default();
     }
     KEYS.with(|k| {
-        *k.borrow_mut()
-            .entry(p.m.id.clone())
-            .or_insert_with(|| Box::leak(format!("package:{}", p.m.id).into_boxed_str()))
+        *k.borrow_mut().entry(id.to_string()).or_insert_with(|| Box::leak(format!("{KEY}{id}").into_boxed_str()))
     })
 }
 
 impl Settings {
     /// The packages (read once, again after a change) and which are off.
-    fn pkg_list(&self) -> (Vec<Package>, Vec<String>) {
+    pub(super) fn pkg_list(&self) -> (Vec<Package>, Vec<String>) {
         let mut ui = self.pkg.borrow_mut();
         if ui.list.is_none() {
             let state = packages::State::load();
@@ -184,13 +200,17 @@ impl Settings {
                 .filter(|p| p.dev.is_none() && p.m.source.as_ref().is_some_and(|s| !s.github.is_empty()))
                 .collect();
             if !with_source.is_empty() {
-                let found = ui.updates.clone();
+                let (found, hwnd) = (ui.updates.clone(), self.hwnd.0 as isize);
                 std::thread::spawn(move || {
                     let list = with_source
                         .iter()
                         .filter_map(|p| install::check(p).ok().flatten().map(|tag| (p.m.id.clone(), tag)))
                         .collect();
                     *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(list);
+                    // Drawn again, with their Update buttons.
+                    unsafe {
+                        let _ = InvalidateRect(Some(HWND(hwnd as *mut _)), None, false);
+                    }
                 });
             }
         }
@@ -203,60 +223,59 @@ impl Settings {
         self.pkg.borrow().dev_mode
     }
 
-    /// Whether `p` is on: a role's setting, or not in the list of those off.
-    fn pkg_on(p: &Package, off: &[String], get: &dyn Fn(&str) -> String) -> bool {
-        match packages::role(&p.m.role) {
-            Some(r) => get(r.switch) == "true",
-            None => !off.contains(&p.m.id),
-        }
+    /// Whether the search for updates has come back.
+    pub(super) fn pkg_updates_known(&self) -> bool {
+        self.pkg.borrow().updates.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
-    fn pkg_update(&self, id: &str) -> Option<String> {
+    /// The newer version of `p` there is, if any.
+    pub(super) fn pkg_update(&self, p: &Package) -> Option<String> {
         // A developer's copy is updated by building it.
-        if packages::get(id).is_some_and(|p| p.dev.is_some()) {
+        if p.dev.is_some() {
             return None;
         }
         // One of Cascade's own, older than the one beside this build.
-        if let (Some(c), Some(p)) = (packages::catalog::get(id), packages::get(id)) {
-            if !p.bundled() && packages::newer(&c.version, &p.m.version) {
-                return Some(c.version);
+        if let Some(c) = packages::catalog::get(&p.m.id).filter(|_| !p.bundled()) {
+            if packages::newer(&c.version, &p.m.version) {
+                return Some(c.version.clone());
             }
         }
         let ui = self.pkg.borrow();
         let found = ui.updates.lock().unwrap_or_else(|e| e.into_inner());
-        found.as_ref()?.iter().find(|(i, _)| i == id).map(|(_, tag)| tag.clone())
+        found.as_ref()?.iter().find(|(i, _)| *i == p.m.id).map(|(_, tag)| tag.clone())
+    }
+
+    /// Whether Add your own has something to say: a job running, or what
+    /// happened to a package without a row (one with a row says it there).
+    fn pkg_says_here(&self) -> bool {
+        let ui = self.pkg.borrow();
+        ui.busy.is_some() || ui.status.as_ref().is_some_and(|s| s.on.is_none())
+    }
+
+    /// What's being done, with how far along it is.
+    pub(super) fn pkg_progress(&self) -> Option<String> {
+        let ui = self.pkg.borrow();
+        let label = ui.busy.as_ref()?;
+        let (a, t) = *ui.progress.lock().unwrap_or_else(|e| e.into_inner());
+        Some(if let Some(pct) = (a * 100).checked_div(t) {
+            format!("{label} {pct}%")
+        } else if a > 0 {
+            format!("{label} {}", crate::appwin::size_text(a))
+        } else {
+            label.clone()
+        })
     }
 
     fn pkg_blocks(&self) -> Vec<Block> {
-        let (list, _) = self.pkg_list();
-        let ui = self.pkg.borrow();
         let mut out = vec![Block::Install];
-        if ui.busy.is_some() || ui.status.is_some() {
+        if self.pkg_says_here() {
             out.push(Block::Status);
         }
-        out.push(Block::Label);
-        out.extend((0..list.len()).map(Block::Card));
-        let offers = Self::pkg_offers(&list);
-        if !offers.is_empty() {
-            out.push(Block::More);
-            out.extend(offers.into_iter().map(Block::Offer));
-        }
         out.extend([Block::MakeLabel, Block::Make]);
-        drop(ui);
         if self.pkg_dev() {
             out.push(Block::Load);
         }
         out
-    }
-
-    /// Cascade's own packages not installed yet: their places in `catalog::all`.
-    fn pkg_offers(installed: &[Package]) -> Vec<usize> {
-        packages::catalog::all()
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| !installed.iter().any(|p| p.m.id == m.id))
-            .map(|(k, _)| k)
-            .collect()
     }
 
     /// The Packages row's height.
@@ -272,15 +291,7 @@ impl Settings {
     }
 
     /// The buttons of a block at (x, y), `w` wide.
-    fn pkg_buttons(
-        &self,
-        b: Block,
-        pkgs: &(Vec<Package>, Vec<String>),
-        x: f32,
-        y: f32,
-        w: f32,
-        get: &dyn Fn(&str) -> String,
-    ) -> Vec<Button> {
+    fn pkg_buttons(b: Block, x: f32, y: f32, w: f32) -> Vec<Button> {
         let h = b.h();
         match b {
             Block::Install => {
@@ -292,49 +303,6 @@ impl Settings {
                     (PkgPart::File, (fx - 8.0 - FILE_W, by, FILE_W, LINK_H), "From a file\u{2026}".into()),
                     (PkgPart::Folder, (fx, by, FOLDER_W, LINK_H), String::new()),
                 ]
-            }
-            Block::Card(k) => {
-                let Some(p) = pkgs.0.get(k) else { return Vec::new() };
-                let on = Self::pkg_on(p, &pkgs.1, get);
-                let mut out = Vec::new();
-                // Right to left, from the switch.
-                let mut rx = x + w - 16.0 - 40.0 - 20.0;
-                let by = y + (h - 32.0) / 2.0;
-                let mut add = |part: PkgPart, label: &str, bw: f32| {
-                    rx -= bw;
-                    out.push((part, (rx, by, bw, 32.0), label.to_string()));
-                    rx -= 8.0;
-                };
-                if p.dev.is_some() {
-                    add(PkgPart::Unload(k), "Unload", 92.0);
-                    if on && p.m.host.is_some() {
-                        add(PkgPart::Reload(k), "Reload", 92.0);
-                    }
-                } else if !p.bundled() {
-                    let armed = self
-                        .pkg
-                        .borrow()
-                        .confirm
-                        .as_ref()
-                        .is_some_and(|(id, t)| *id == p.m.id && t.elapsed().as_secs() < CONFIRM_S);
-                    add(PkgPart::Remove(k), if armed { "Remove?" } else { "Remove" }, 96.0);
-                }
-                if self.pkg_update(&p.m.id).is_some() {
-                    add(PkgPart::Update(k), "Update", 92.0);
-                }
-                if on && packages::has_settings(p) {
-                    // Packages that sign in to something are set up here first.
-                    let label = if packages::options::needs_setup(p) { "Set up" } else { "Settings" };
-                    add(PkgPart::Settings(k), label, 96.0);
-                }
-                if on && !p.m.start.is_empty() && p.usable() {
-                    add(PkgPart::Open(k), "Open", 80.0);
-                }
-                out
-            }
-            Block::Offer(k) => {
-                let by = y + (h - 32.0) / 2.0;
-                vec![(PkgPart::Get(k), (x + w - 16.0 - 96.0, by, 96.0, 32.0), "Install".into())]
             }
             Block::Make => {
                 // Right to left from the Developer mode switch.
@@ -353,25 +321,51 @@ impl Settings {
         }
     }
 
-    /// The switch of card `k` at (x, y), `w` wide.
-    fn pkg_switch(x: f32, y: f32, w: f32) -> (f32, f32, f32, f32) {
-        (x + w - 16.0 - 40.0, y + (Block::Card(0).h() - 20.0) / 2.0, 40.0, 20.0)
+    /// What can be done with package `k` (`p`) besides its switch, its
+    /// settings and an update, for the panel under its row: (what, label).
+    pub(super) fn pkg_actions(&self, p: &Package, k: usize, on: bool) -> Vec<(PkgPart, &'static str)> {
+        let mut out = Vec::new();
+        if on && !p.m.start.is_empty() && p.usable() {
+            out.push((PkgPart::Open(k), "Open"));
+        }
+        if p.dev.is_some() {
+            if on && p.m.host.is_some() {
+                out.push((PkgPart::Reload(k), "Reload"));
+            }
+            out.push((PkgPart::Unload(k), "Unload"));
+        } else if !p.bundled() {
+            let confirm = &self.pkg.borrow().confirm;
+            let armed = confirm.as_ref().is_some_and(|(id, t)| *id == p.m.id && t.elapsed().as_secs() < CONFIRM_S);
+            out.push((PkgPart::Remove(k), if armed { "Remove?" } else { "Remove" }));
+        }
+        out
     }
 
-    /// What a package's card says under its description: (text, a problem).
-    fn pkg_state(&self, p: &Package) -> (String, bool) {
+    /// The Developer mode switch on its card at (x, y), `w` wide.
+    fn pkg_dev_switch(x: f32, y: f32, w: f32) -> (f32, f32, f32, f32) {
+        (x + w - 16.0 - 40.0, y + (Block::Make.h() - 20.0) / 2.0, 40.0, 20.0)
+    }
+
+    /// What keeps package `p` from working, if anything.
+    pub(super) fn pkg_problem(p: &Package) -> Option<String> {
         if !p.fits() {
-            return (format!("Needs Cascade build {} or later", p.m.min_cascade), true);
+            return Some(format!("Needs Cascade build {} or later", p.m.min_cascade));
         }
-        if let (Some(link), false) = (&p.dev, p.usable()) {
-            return (format!("No build of {} in {} yet: build it (cargo build)", p.m.entry, link.dir), true);
+        if p.bundled() || p.usable() {
+            return None;
         }
+        Some(match &p.dev {
+            Some(link) => format!("No build of {} in {} yet: build it (cargo build)", p.m.entry, link.dir),
+            None => format!("{} is missing: install it again", p.m.entry),
+        })
+    }
+
+    /// What's installed of package `p`: its version, who it's by, what of
+    /// Cascade's it can see.
+    pub(super) fn pkg_state(&self, p: &Package) -> String {
         if let Some(link) = &p.dev {
             let again = if p.m.host.is_some() { " \u{b7} restarts when you rebuild it" } else { "" };
-            return (format!("Developer copy {} from {}{again}", p.m.version, link.dir), false);
-        }
-        if !p.bundled() && !p.usable() {
-            return (format!("{} is missing: install it again", p.m.entry), true);
+            return format!("Developer copy {} from {}{again}", p.m.version, link.dir);
         }
         let mut s = if p.bundled() {
             "Part of Cascade".to_string()
@@ -380,7 +374,7 @@ impl Settings {
         } else {
             format!("Installed {}", p.m.version)
         };
-        if let Some(tag) = self.pkg_update(&p.m.id) {
+        if let Some(tag) = self.pkg_update(p) {
             s += &format!(" \u{b7} {tag} is out");
         }
         if !p.m.publisher.is_empty() && !p.bundled() {
@@ -391,32 +385,26 @@ impl Settings {
         if !sees.is_empty() {
             s += &format!(" \u{b7} sees {sees}");
         }
-        (s, false)
+        s
     }
 
-    /// Draws the Packages page's list in `area` (row `i`).
+    /// Draws Add your own in `area` (row `i`).
     pub(super) fn paint_packages(
         &self,
         p: &Painter,
         f: &Fonts,
         i: usize,
         area: (f32, f32, f32, f32),
-        get: &dyn Fn(&str) -> String,
     ) {
-        let pkgs = self.pkg_list();
         let (x, w) = (area.0, area.2);
         let mut y = area.1;
         let white = Color::white(0.95);
         let dim = Color::white(0.6);
         let accent = theme::accent();
         let bad = Color(1.0, 0.6, 0.5, 1.0);
-        let lit_id = {
-            let ui = self.pkg.borrow();
-            ui.lit.as_ref().filter(|(_, t)| t.elapsed().as_secs_f32() < LIT_S).map(|(id, _)| id.clone())
-        };
         for b in self.pkg_blocks() {
             let h = b.h();
-            if matches!(b, Block::Install | Block::Card(_) | Block::Offer(_) | Block::Make | Block::Load) {
+            if matches!(b, Block::Install | Block::Make | Block::Load) {
                 self.card(p, x, y, w, h, 6.0, 0.0);
                 if !theme::layers() {
                     p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 6.0, Color(0.0, 0.0, 0.0, 0.22), 1.0);
@@ -442,29 +430,13 @@ impl Settings {
                     p.stroke_rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0, Color::white(0.12), 1.0);
                 }
                 Block::Status => {
-                    let ui = self.pkg.borrow();
-                    let (text, c) = if let Some(label) = &ui.busy {
-                        let (a, t) = *ui.progress.lock().unwrap_or_else(|e| e.into_inner());
-                        let text = if let Some(pct) = (a * 100).checked_div(t) {
-                            format!("{label} {pct}%")
-                        } else if a > 0 {
-                            format!("{label} {}", crate::appwin::size_text(a))
-                        } else {
-                            label.clone()
-                        };
-                        (text, accent)
-                    } else if let Some((text, wrong)) = &ui.status {
-                        (text.clone(), if *wrong { bad } else { Color::white(0.75) })
-                    } else {
-                        (String::new(), dim)
+                    let said = self.pkg.borrow().status.clone();
+                    let (text, c) = match (self.pkg_progress(), said) {
+                        (Some(text), _) => (text, accent),
+                        (None, Some(s)) => (s.text, if s.wrong { bad } else { Color::white(0.75) }),
+                        _ => (String::new(), dim),
                     };
                     p.text(&text, &f.small, x + 4.0, y, w - 8.0, h, Align::Left, c);
-                }
-                Block::Label => {
-                    p.text("Your packages", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
-                }
-                Block::More => {
-                    p.text("Get more packages", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
                 }
                 Block::MakeLabel => {
                     p.text("Make your own", &f.label, x + 2.0, y + 10.0, w, 22.0, Align::Left, Color::white(0.9));
@@ -473,8 +445,7 @@ impl Settings {
                     let dev = self.pkg_dev();
                     p.circle(x + 30.0, y + h / 2.0, 18.0, Color::white(0.06));
                     crate::ui::fluent(p, f, 0xE943, x + 30.0, y + h / 2.0, 16.0, if dev { accent } else { dim }, || {});
-                    let left = self
-                        .pkg_buttons(b, &pkgs, x, y, w, get)
+                    let left = Self::pkg_buttons(b, x, y, w)
                         .iter()
                         .map(|(_, (bx, ..), _)| *bx)
                         .fold(x + w - 16.0 - 40.0 - 20.0, f32::min);
@@ -496,7 +467,7 @@ impl Settings {
                         "Developer mode: load packages from your own folders"
                     };
                     p.text(mode, &f.small, x + 56.0, y + 53.0, tw, 18.0, Align::Left, Color::white(0.45));
-                    let (sx, sy, ..) = Self::pkg_switch(x, y, w);
+                    let (sx, sy, ..) = Self::pkg_dev_switch(x, y, w);
                     let tt = {
                         let mut knobs = self.knobs.borrow_mut();
                         let e = knobs.entry("packages_dev").or_insert((dev as u8 as f32, dev as u8 as f32));
@@ -522,80 +493,13 @@ impl Settings {
                         dim,
                     );
                 }
-                Block::Offer(k) => {
-                    let Some(m) = packages::catalog::all().into_iter().nth(k) else { continue };
-                    p.circle(x + 30.0, y + h / 2.0, 18.0, Color::white(0.06));
-                    crate::ui::fluent(p, f, packages::glyph(&m.icon), x + 30.0, y + h / 2.0, 16.0, dim, || {});
-                    let tw = (w - 16.0 - 96.0 - 12.0 - 56.0).max(40.0);
-                    p.text(&m.name, &f.body, x + 56.0, y + 10.0, tw, 20.0, Align::Left, white);
-                    p.text(&m.description, &f.small, x + 56.0, y + 31.0, tw, 18.0, Align::Left, dim);
-                    let cards = m.widgets.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ");
-                    let sign = if m.options.iter().any(|o| o.secret()) { " \u{b7} signs in" } else { "" };
-                    let line = if cards.is_empty() { "No widgets".into() } else { format!("Widgets: {cards}") } + sign;
-                    p.text(&line, &f.small, x + 56.0, y + 49.0, tw, 18.0, Align::Left, Color::white(0.45));
-                }
-                Block::Card(k) => {
-                    let Some(pk) = pkgs.0.get(k) else { continue };
-                    let on = Self::pkg_on(pk, &pkgs.1, get);
-                    if lit_id.as_deref() == Some(pk.m.id.as_str()) {
-                        p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 6.0, accent, 2.0);
-                    }
-                    p.circle(x + 30.0, y + h / 2.0, 18.0, Color::white(0.06));
-                    crate::ui::fluent(
-                        p,
-                        f,
-                        pk.glyph(),
-                        x + 30.0,
-                        y + h / 2.0,
-                        16.0,
-                        if on { accent } else { dim },
-                        || {},
-                    );
-                    let left = self
-                        .pkg_buttons(b, &pkgs, x, y, w, get)
-                        .iter()
-                        .map(|(_, (bx, ..), _)| *bx)
-                        .fold(x + w - 16.0 - 40.0 - 20.0, f32::min);
-                    let tw = (left - 12.0 - (x + 56.0)).max(40.0);
-                    p.text(&pk.m.name, &f.body, x + 56.0, y + 12.0, tw, 20.0, Align::Left, white);
-                    p.text(&pk.m.description, &f.small, x + 56.0, y + 33.0, tw, 18.0, Align::Left, dim);
-                    let (state, wrong) = self.pkg_state(pk);
-                    let state = if on || wrong { state } else { format!("Off \u{b7} {state}") };
-                    p.text(
-                        &state,
-                        &f.small,
-                        x + 56.0,
-                        y + 53.0,
-                        tw,
-                        18.0,
-                        Align::Left,
-                        if wrong { bad } else { Color::white(0.45) },
-                    );
-                    // Its switch, eased as the settings' own are.
-                    let (sx, sy, ..) = Self::pkg_switch(x, y, w);
-                    let key = knob_key(pk);
-                    let tt = {
-                        let mut knobs = self.knobs.borrow_mut();
-                        let e = knobs.entry(key).or_insert((on as u8 as f32, on as u8 as f32));
-                        e.1 = on as u8 as f32;
-                        ease(e.0)
-                    };
-                    let hit = Hit::Pkg(i, PkgPart::Switch(k));
-                    let held = self.fade(key, FADE_KNOB, self.pressed == Some(hit));
-                    draw_switch(p, sx, sy, tt, self.glow(hit), held);
-                }
             }
             let busy = self.pkg.borrow().busy.is_some();
-            for (part, (bx, by, bw, bh), label) in self.pkg_buttons(b, &pkgs, x, y, w, get) {
+            for (part, (bx, by, bw, bh), label) in Self::pkg_buttons(b, x, y, w) {
                 let hit = Hit::Pkg(i, part);
                 let held = self.pressed == Some(hit);
                 let lit = self.glow(hit);
-                let primary = match part {
-                    PkgPart::Install | PkgPart::Get(_) | PkgPart::LoadFolder => !busy,
-                    PkgPart::Update(_) => true,
-                    PkgPart::Remove(_) => label.ends_with('?'),
-                    _ => false,
-                };
+                let primary = matches!(part, PkgPart::Install | PkgPart::LoadFolder) && !busy;
                 let fill = if primary {
                     accent.alpha(if held { 0.8 } else { 0.9 + 0.1 * lit })
                 } else {
@@ -614,32 +518,19 @@ impl Settings {
     }
 
     /// What the pointer's on in the Packages row `i`.
-    pub(super) fn pkg_hit(
-        &self,
-        i: usize,
-        area: (f32, f32, f32, f32),
-        lx: f32,
-        ly: f32,
-        get: &dyn Fn(&str) -> String,
-    ) -> Option<Hit> {
+    pub(super) fn pkg_hit(&self, i: usize, area: (f32, f32, f32, f32), lx: f32, ly: f32) -> Option<Hit> {
         let inside = |(x, y, w, h): (f32, f32, f32, f32)| lx >= x && lx < x + w && ly >= y && ly < y + h;
-        let pkgs = self.pkg_list();
         let mut y = area.1;
         for b in self.pkg_blocks() {
-            for (part, rect, _) in self.pkg_buttons(b, &pkgs, area.0, y, area.2, get) {
+            for (part, rect, _) in Self::pkg_buttons(b, area.0, y, area.2) {
                 if inside(rect) {
                     return Some(Hit::Pkg(i, part));
                 }
             }
-            let switch = match b {
-                Block::Card(k) => Some(PkgPart::Switch(k)),
-                Block::Make => Some(PkgPart::DevSwitch),
-                _ => None,
-            };
-            if let Some(part) = switch {
-                let (sx, sy, sw, sh) = Self::pkg_switch(area.0, y, area.2);
+            if b == Block::Make {
+                let (sx, sy, sw, sh) = Self::pkg_dev_switch(area.0, y, area.2);
                 if inside((sx - 6.0, sy - 8.0, sw + 12.0, sh + 16.0)) {
-                    return Some(Hit::Pkg(i, part));
+                    return Some(Hit::Pkg(i, PkgPart::DevSwitch));
                 }
             }
             y += b.h() + GAP;
@@ -661,12 +552,13 @@ impl Settings {
         }
     }
 
-    fn pkg_job(&mut self, label: &str, job: impl FnOnce(&dyn Fn(u64, u64)) -> Done + Send + 'static) {
+    fn pkg_job(&mut self, on: Option<&str>, label: &str, job: impl FnOnce(&dyn Fn(u64, u64)) -> Done + Send + 'static) {
         let mut ui = self.pkg.borrow_mut();
         if ui.busy.is_some() {
             return;
         }
         ui.busy = Some(label.to_string());
+        ui.busy_on = on.map(str::to_string);
         ui.status = None;
         *ui.progress.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         let (progress, done) = (ui.progress.clone(), ui.done.clone());
@@ -694,11 +586,12 @@ impl Settings {
         });
     }
 
-    fn pkg_say(&mut self, text: String, wrong: bool) {
-        self.pkg.borrow_mut().status = Some((text, wrong));
+    /// Says what happened, on package `on`'s row (or Add your own).
+    fn pkg_say(&mut self, on: Option<&str>, text: String, wrong: bool) {
+        self.pkg.borrow_mut().status = Some(Status { text, wrong, on: on.map(str::to_string) });
     }
 
-    /// A button of the Packages page was pressed (a role package's switch
+    /// A button for a package was pressed (a role package's switch
     /// is its setting, which comes back as a change to save).
     pub(super) fn pkg_press(&mut self, part: PkgPart, get: &dyn Fn(&str) -> String) -> Option<Change> {
         let (list, off) = self.pkg_list();
@@ -711,14 +604,14 @@ impl Settings {
             PkgPart::Install => {
                 let link = self.pkg_edit().map(edit_text).unwrap_or_default();
                 if link.trim().is_empty() {
-                    self.pkg_say("Paste a GitHub repo (owner/repo) or a link to a package's zip first.".into(), true);
+                    self.pkg_say(None, "Paste a GitHub repo (owner/repo) or a link to a package's zip first.".into(), true);
                 } else {
-                    self.pkg_job("Installing\u{2026}", move |progress| {
+                    self.pkg_job(None, "Installing\u{2026}", move |progress| {
                         Done::Installed(Box::new(install::from_link(&link, progress)))
                     });
                 }
             }
-            PkgPart::File => self.pkg_job("Installing from a file\u{2026}", |_| {
+            PkgPart::File => self.pkg_job(None, "Installing from a file\u{2026}", |_| {
                 let _ = unsafe {
                     windows::Win32::System::Com::CoInitializeEx(
                         None,
@@ -731,8 +624,8 @@ impl Settings {
                 }
             }),
             PkgPart::Get(k) => {
-                let m = packages::catalog::all().into_iter().nth(k)?;
-                self.pkg_job(&format!("Installing {}\u{2026}", m.name), move |progress| {
+                let m = packages::catalog::all().get(k)?;
+                self.pkg_job(Some(&m.id), &format!("Installing {}\u{2026}", m.name), move |progress| {
                     Done::Installed(Box::new(install::from_catalog(&m.id, progress)))
                 });
             }
@@ -742,7 +635,7 @@ impl Settings {
             }
             PkgPart::Switch(k) => {
                 let pk = pick(k)?;
-                let on = Self::pkg_on(&pk, &off, get);
+                let on = pkg_on(&pk, &off, get);
                 let name = pk.m.name.clone();
                 match packages::role(&pk.m.role) {
                     // Saved (and acted on: capture stops, Start and Apps & gaming
@@ -755,6 +648,7 @@ impl Settings {
                     }
                 }
                 self.pkg_say(
+                    Some(&pk.m.id),
                     if on {
                         format!(
                             "{name} is off: it doesn't run, and Start and Settings don't show it until it's on again."
@@ -769,7 +663,7 @@ impl Settings {
             PkgPart::Settings(k) => packages::open_settings(&pick(k)?.m.id),
             PkgPart::Update(k) => {
                 let pk = pick(k)?;
-                self.pkg_job(&format!("Updating {}\u{2026}", pk.m.name), move |progress| {
+                self.pkg_job(Some(&pk.m.id.clone()), &format!("Updating {}\u{2026}", pk.m.name), move |progress| {
                     Done::Installed(Box::new(install::update(&pk, progress)))
                 });
             }
@@ -779,6 +673,7 @@ impl Settings {
                 packages::changed();
                 self.pkg.borrow_mut().list = None;
                 self.pkg_say(
+                    None,
                     if on {
                         "Developer mode is on: Load a folder\u{2026} runs a package straight from where you build it."
                             .into()
@@ -791,13 +686,14 @@ impl Settings {
             PkgPart::CopyPrompt => {
                 crate::shell::copy_text(PROMPT);
                 self.pkg_say(
+                    None,
                     "Copied the AI prompt. Paste it into any AI chat (Claude, ChatGPT, \u{2026}) and say what the package should do."
                         .into(),
                     false,
                 );
             }
             PkgPart::Guide => crate::shell::open(GUIDE),
-            PkgPart::LoadFolder => self.pkg_job("Loading a folder\u{2026}", |_| {
+            PkgPart::LoadFolder => self.pkg_job(None, "Loading a folder\u{2026}", |_| {
                 let _ = unsafe {
                     windows::Win32::System::Com::CoInitializeEx(
                         None,
@@ -812,14 +708,14 @@ impl Settings {
             PkgPart::Reload(k) => {
                 let pk = pick(k)?;
                 packages::dev::reload(Some(&pk));
-                self.pkg_say(format!("Restarting {} from its newest build.", pk.m.name), false);
+                self.pkg_say(Some(&pk.m.id), format!("Restarting {} from its newest build.", pk.m.name), false);
             }
             PkgPart::Unload(k) => {
                 let pk = pick(k)?;
                 packages::dev::unload(&pk);
                 packages::changed();
                 self.pkg.borrow_mut().list = None;
-                self.pkg_say(format!("{} is unloaded. Its folder is left as it is.", pk.m.name), false);
+                self.pkg_say(Some(&pk.m.id), format!("{} is unloaded. Its folder is left as it is.", pk.m.name), false);
             }
             PkgPart::Remove(k) => {
                 let pk = pick(k)?;
@@ -832,7 +728,7 @@ impl Settings {
                 if armed {
                     self.pkg.borrow_mut().confirm = None;
                     let name = pk.m.name.clone();
-                    self.pkg_job(&format!("Removing {name}\u{2026}"), move |_| {
+                    self.pkg_job(Some(&pk.m.id.clone()), &format!("Removing {name}\u{2026}"), move |_| {
                         Done::Removed(name, install::remove(&pk))
                     });
                 } else {
@@ -902,35 +798,24 @@ impl Settings {
         {
             let mut ui = self.pkg.borrow_mut();
             ui.busy = None;
-            ui.status = status;
+            let on = ui.busy_on.take();
+            ui.status = status.map(|(text, wrong)| Status { text, wrong, on });
             ui.list = None;
         }
         self.fit.borrow_mut().section = None;
         self.invalidate();
     }
 
-    /// The page needs frames: a job running (wherever Settings is, so its
-    /// end is picked up), a card outlined, Remove waiting.
+    /// The pages need frames: a job running (wherever Settings is, so its
+    /// end is picked up), a row outlined, Remove waiting.
     pub(super) fn pkg_moving(&self) -> bool {
         let ui = self.pkg.borrow();
         if ui.busy.is_some() {
             return true;
         }
-        self.section == tree::PACKAGES
+        self.section == tree::FEATURES
             && (ui.lit.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f32() < LIT_S + 0.2)
                 || ui.confirm.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() <= CONFIRM_S))
-    }
-
-    /// Settings opened on the Packages page for package `n` of
-    /// `packages::all()`: its card is outlined for a moment.
-    pub fn light_package(&mut self, n: usize) {
-        if let Some(p) = packages::all().get(n) {
-            let mut ui = self.pkg.borrow_mut();
-            ui.lit = Some((p.m.id.clone(), Instant::now()));
-            ui.list = None;
-        }
-        self.fit.borrow_mut().section = None;
-        self.invalidate();
     }
 
     /// Packages or their settings changed elsewhere: read them again. A
@@ -942,6 +827,14 @@ impl Settings {
         }
         self.fit.borrow_mut().section = None;
         self.invalidate();
+    }
+}
+
+/// Whether `p` is on: a role's setting, or not in the list of those off.
+pub(super) fn pkg_on(p: &Package, off: &[String], get: &dyn Fn(&str) -> String) -> bool {
+    match packages::role(&p.m.role) {
+        Some(r) => get(r.switch) == "true",
+        None => !off.contains(&p.m.id),
     }
 }
 

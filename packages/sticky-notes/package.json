@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Notes that stay on top of your desktop, with a list of them in the widgets panel and Start. Kept on this PC only.",
   "icon": "E70B",
+  "tag": "Productivity",
   "entry": "sticky-notes.exe",
   "host": { "args": [] },
   "start": [{ "name": "New sticky note", "icon": "E70B", "args": ["--new"] }],

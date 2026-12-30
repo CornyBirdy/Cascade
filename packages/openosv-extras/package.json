@@ -5,6 +5,7 @@
   "publisher": "CornyBirdy",
   "description": "DJI Osmo 360 clips (.osv): open one to look around it, see their pictures in Files, and export a 360 MP4.",
   "icon": "E774",
+  "tag": "Sound & devices",
   "entry": "openosv-extras.exe",
   "host": { "args": ["--host"] },
   "start": [{ "name": "OpenOSV Viewer", "icon": "E774", "args": ["--open"] }],

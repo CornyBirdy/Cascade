@@ -50,6 +50,8 @@ One look styles everything Cascade draws: the notch's lip, the taskbar, the Star
 | **Acrylic** (default) | Frosted dark glass with a fine edge, lit along the top, like Windows 11. Neutral grey: any colour in it is your accent's, if you want it. |
 | **Liquid Glass** | Apple's liquid glass: clear rather than frosted (what's behind is seen sharp, through a dark tint the Tint slider sets), a fine lit rim, a faint sheen, and an edge that bends what's around it like a lens, its colours split. |
 
+**The mouse pointer** can match (Settings > Personalisation > Mouse pointer, `cursor_style`): Cascade draws all seventeen of Windows' pointers in four shapes and any colour, solid, glass or outlined, or uses a cursor pack you've downloaded. They go on through Windows' own pointer setting, so every app has them; picking Windows puts back the ones you had.
+
 **Refraction** (Settings > Personalisation, `refraction`, Liquid Glass only): within 22 px of a pane's rim, what's around it is bent in by up to 35 px, falling off with the square of the distance from the rim, as the web recipe's displacement map does, with its colours split very slightly. Windows can't show what's under a pane to the pane itself, so Cascade reads the screen just outside each pane's edge and folds it in, in a click-through window between the blur and the pane: a few times a second, only the strips round the edge, only redrawn when what's there changed, less and less often while it keeps still, and never more than a few milliseconds at a time. Where a pane sits against the edge of the screen it fades out. Off, the edge is drawn as a band of light instead, which costs no more than Acrylic. Settings > Personalisation > Edge sets how far it bends.
 
 Everything about the look is on that one page:
@@ -139,6 +141,10 @@ Cascade's own versions of Windows' shortcut menus, in the current theme and wher
 ## Screens
 
 Turn on **Match the pointer across screens** (Settings → Screens) if you have monitors of different sizes. Windows lines screens up by pixels, so the pointer comes out at a different real-world height after crossing from, say, a 27" screen to a 24" one. Cascade reads each screen's real size (or you can type the diagonal sizes in inches, left to right, like `27,24`) and moves the pointer to where it would be if the screens were lined up the way they sit on your desk. Choose whether they line up at the top, middle or bottom, or leave it on Auto to read it from the Windows arrangement.
+
+**Match wallpaper across screens** (same page, `wallpaper_match`, off by default) makes the wallpaper one picture across all your screens, at the same real size on each, so it carries on from one to the next. It works from the same screen sizes, needs Cascade as the shell, and follows Windows' Fit setting (Tile stays as it is). Wallpaper apps such as Wallpaper Engine draw their own window, so it doesn't change theirs.
+
+**Match window size while dragging** (same page, `drag_match`, off by default) is a **work in progress**. A window has one size in pixels, so its two halves come out different sizes on two different screens. With this on, the half on the other screen is drawn over with a live picture at the matching size while you drag. Once you let go it's back to normal. It needs Cascade as the shell and **Snap by dragging** on, and doesn't work together with Wobbly windows.
 
 It doesn't watch the mouse at all: thin invisible strips along the shared edges let every click through, and Windows only asks them anything while the pointer is inside one. There's nothing running in between, even with a very fast mouse. If the pointer is blocked where your screens really do overlap, drag them so they overlap more in Windows' display settings.
 
@@ -285,6 +291,7 @@ Cascade also never injects code into Explorer or patches Windows files, unlike E
 | `src/backdrop.rs` | Acrylic blur behind the taskbar and Start menu |
 | `src/systray.rs` | Tray icons from apps, and the hidden-icons flyout |
 | `src/mouseedge.rs` | Pointer matching across screens of different sizes |
+| `src/dragmatch.rs` | A dragged window's two halves at one real size (work in progress) |
 | `src/usage.rs` | Cascade's own memory and CPU use, for Settings → About |
 | `src/helper.rs` | Optional admin helper for the Win key over admin apps |
 | `src/sysmon.rs` | CPU, memory, network, GPU and disk readings for the stats widgets |

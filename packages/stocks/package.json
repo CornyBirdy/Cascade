@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "A watchlist of shares and indexes, from Yahoo Finance's public charts. No account needed.",
   "icon": "E9D2",
+  "tag": "Money",
   "entry": "stocks.exe",
   "host": { "args": [] },
   "widgets": [
