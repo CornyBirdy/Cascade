@@ -7,6 +7,11 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-30
 
 **Added**
+- **Highlights in Clips** (off by default, not tried in a real match yet): your kills, deaths, round wins, MVPs and match wins are marked on the timeline by themselves, as Steam does, and in the clips and recordings you save. Only **Counter-Strike 2** for now, through Valve's own Game State Integration: nothing is read from the game's memory or its picture.
+  - Turn on **Highlights** in Clips' settings, then restart Counter-Strike 2 if it's open. A small file in its cfg folder asks it to tell Cascade; turning Highlights off takes the file away.
+  - Each is a small icon on a thin line at its moment. A kill is a crosshair (a second, third or fourth in the round is its number), an ace a crown, a death a skull, a round won a tick, MVP a star and a match won a trophy. Point at one to see what it was, click it to play from 3 seconds before, right-click to take it away. The bookmark arrows step through them too.
+  - The crosshair button beside the bookmarks hides them and brings them back, and Clips remembers which.
+  - Where they'd overlap, the best one stands for the rest until you zoom in.
 - **Features and Packages are one page** (not tried on a PC yet): **Settings > Cascade > Features** now lists everything Cascade can do in one place, so there's no guessing which of the two something is under. What's built in has a switch, and a package has **Install** until you have it, then a switch too.
   - **Search** by name or by what it does, show **All**, only what's **On** or what's **Not installed**, and pick a **tag**: Windows, Taskbar & Start, Notch, Productivity, Sound & devices, Gaming, Phone & chat, Developer or Money. Clicking the tag on a feature does the same.
   - **Preview** on a feature opens the picture from its old card under it, and plays it. A package without a picture has **Details** instead: its cards, its version, and **Open** and **Remove**. **Update** shows on the row when a newer version is out.

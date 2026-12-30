@@ -274,9 +274,14 @@ impl Clips {
 
     /// The Sound button on the bar, left of Edit or Done (which starts at
     /// `right`): lit while its panel's open. Returns where it starts.
-    pub(super) fn draw_sound_button(&mut self, p: &Painter, f: &Fonts, right: f32, y: f32, kit: &mut Kit) -> f32 {
-        let label = self.sound_label();
-        let bw = (p.measure(&label, &f.body) + 56.0).clamp(112.0, 180.0);
+    /// Only its icon where the bar's other buttons (up to `left`) need the room.
+    pub(super) fn draw_sound_button(&mut self, p: &Painter, f: &Fonts, left: f32, right: f32, y: f32, kit: &mut Kit) -> f32 {
+        let mut label = self.sound_label();
+        let mut bw = (p.measure(&label, &f.body) + 56.0).clamp(112.0, 180.0);
+        if right - bw - 8.0 - left < 44.0 {
+            label.clear();
+            bw = 36.0;
+        }
         let x = right - 8.0 - bw;
         let look = if self.mixer.open { Look::Chosen } else { Look::Soft };
         let all_off = self.apps().len() > 1 && self.apps().iter().all(|(_, n)| self.vol(n) <= 0.0);

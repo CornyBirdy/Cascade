@@ -2,7 +2,8 @@
 //! game capture saved (see `capture`) and its screenshots (`shots`), as a
 //! gallery of thumbnails: both or either, all of them or a game's, grouped by
 //! game or time (`pick`). A clip (or a timeline session) opens in a viewer: play it, move along
-//! its timeline (with the bookmarks set while playing on it), rename it, show
+//! its timeline (with the bookmarks set while playing on it, and what the game
+//! said happened: `moments`), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
 //! clip down to it, bookmark more, and choose which sound tracks to keep.
@@ -36,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 mod eyes;
 mod mix;
 mod mixer;
+mod moments;
 mod pick;
 mod rail;
 mod share;
@@ -123,6 +125,8 @@ const TAB_TIMELINE: u32 = 21;
 const EDIT: u32 = 24;
 /// Back to watching, with the part picked put back as it was before.
 const CANCEL: u32 = 27;
+/// Shows the highlights on the timeline, or hides them.
+const HIGHLIGHTS: u32 = 28;
 /// How loud, muted, and which track to hear (the speaker button).
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
@@ -593,6 +597,10 @@ struct Clips {
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
+    /// The highlight pointed at there (see `moments`).
+    hover_mark: Option<usize>,
+    /// Highlights are shown on the timeline (`clips_highlights_shown`).
+    marks_shown: bool,
     /// Dragging along the timeline: where the picture should go next (see
     /// `SCRUB_GAP`), when the last seek was, and whether to play on after.
     scrub: Option<f64>,
@@ -941,6 +949,7 @@ impl Clips {
         self.anim.track_fresh = true;
         self.anim.marks_seen.clear();
         self.hover_h = None;
+        self.hover_mark = None;
         // Each one opens to watch at normal speed; Edit brings in the tools
         // (a recording is only ever opened to edit it).
         self.speed = 1.0;
@@ -1290,6 +1299,15 @@ impl Clips {
                     .map(move |b| g.at + b - g.first)
             })
             .collect();
+        let highlights: Vec<crate::highlight::Highlight> = segs
+            .iter()
+            .flat_map(|g| {
+                crate::highlight::cut(&g.sess.highlights, g.first, g.first + g.end - g.at)
+                    .into_iter()
+                    .map(|h| crate::highlight::Highlight { at: g.at + h.at, ..h })
+            })
+            .collect();
+        self.hover_mark = None;
         let last = segs.last().cloned();
         self.pieces = segs.iter().flat_map(|g| g.pieces.clone()).collect();
         self.len = len;
@@ -1299,6 +1317,7 @@ impl Clips {
             codec: last.as_ref().map(|g| g.sess.codec.clone()).unwrap_or_default(),
             audio_tracks: crate::clips::Piece { tracks: apps, ..Default::default() }.sound_names(),
             bookmarks: marks,
+            highlights,
             ..Default::default()
         };
         let fresh = self.tl.is_none();
@@ -1717,8 +1736,14 @@ impl Clips {
         self.say(format!("Bookmark at {}", hms(t)));
     }
 
+    /// To the next bookmark or highlight, or the one before (a highlight: a
+    /// little before it, to see it happen).
     fn jump_mark(&mut self, forward: bool) {
-        let marks = self.marks();
+        let mut marks = self.marks();
+        if self.marks_shown {
+            marks.extend(self.highlights().iter().map(|h| h.lead_in()));
+        }
+        marks.sort_by(|a, b| a.total_cmp(b));
         let next = if forward {
             marks.iter().copied().find(|&m| m > self.pos + 0.3)
         } else {
@@ -1745,9 +1770,10 @@ impl Clips {
             let pieces: Vec<(PathBuf, f64)> = g.pieces.iter().map(|(p, at)| (p.clone(), at - g.at)).collect();
             let marks: Vec<f64> =
                 clip.side.bookmarks.iter().filter(|m| **m >= g.at && **m <= g.end).map(|m| m - g.at).collect();
+            let highlights = crate::highlight::cut(&clip.side.highlights, g.at, g.end);
             from -= g.at;
             to -= g.at;
-            from_session = Some((g.sess.clone(), pieces, marks));
+            from_session = Some((g.sess.clone(), pieces, marks, highlights));
         }
         if self.busy {
             return;
@@ -1784,7 +1810,7 @@ impl Clips {
         let root = self.root.clone();
         let places: HashMap<PathBuf, Vec<(usize, f32)>> = from_session
             .as_ref()
-            .map(|(_, pieces, _)| pieces.iter().map(|(p, _)| (p.clone(), self.places_for(p))).collect())
+            .map(|(_, pieces, ..)| pieces.iter().map(|(p, _)| (p.clone(), self.places_for(p))).collect())
             .unwrap_or_default();
         let (hwnd, progress) = (self.hwnd.0 as isize, self.cut_progress.clone());
         crate::named("clips cut", move || {
@@ -1797,7 +1823,7 @@ impl Clips {
             let owner = HWND(hwnd as *mut _);
             let said = |f: f32| progress.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Release);
             let began = Instant::now();
-            let done: Done = if let Some((s, pieces, marks)) = from_session {
+            let done: Done = if let Some((s, pieces, marks, highlights)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
                 // One track, the same in every piece and as loud as it is (the
                 // Mix, mostly): copied, with nothing to make again.
@@ -1820,6 +1846,7 @@ impl Clips {
                             codec: s.codec.clone(),
                             audio_tracks: vec!["Mix".into()],
                             bookmarks: marks,
+                            highlights,
                             ..Default::default()
                         };
                         side.cut(real, real + len).save(&dst);
@@ -2769,7 +2796,8 @@ impl Clips {
                 p.rrect(x0 + gap, ty, (x1 - x0 - gap).max(0.0), th, 6.0, c.alpha(0.22));
                 p.rrect(x0 + gap, ty + th - 3.0, (x1 - x0 - gap).max(0.0), 3.0, 1.5, c.alpha(0.85));
                 let nw = p.measure(&g.game, &f.small);
-                if x1 - x0 > nw + 16.0 {
+                // (An icon over the name would make both hard to read; the row above names it too.)
+                if x1 - x0 > nw + 16.0 && !self.highlight_over(w, h, x0 + 8.0, x0 + 8.0 + nw) {
                     p.text(&g.game, &f.small, x0 + 8.0, ty, x1 - x0 - 12.0, th - 2.0, Align::Left, st.ink(0.8));
                 }
             }
@@ -2827,6 +2855,7 @@ impl Clips {
                 p.rrect(x - 0.75, ty, 1.5, th, 0.5, amber.alpha(0.8));
             });
         }
+        self.draw_highlights(p, w, h);
         let g = self
             .anim
             .glow(GL_HEAD, (drag == Some(Drag::Head) || self.hover_h == Some(Drag::Head)) as u32 as f32)
@@ -2868,6 +2897,7 @@ impl Clips {
             });
         }
         kit.quiet(false);
+        self.draw_highlight_words(p, f, w, h);
     }
 
     /// A group of controls: a faint inset plate, so what belongs together
@@ -2937,12 +2967,17 @@ impl Clips {
         if self.solo {
             return x;
         }
-        // Bookmarks: back, add (just the flag), forward.
-        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0;
+        // Bookmarks: back, add (just the flag), forward; and, where there are
+        // any, whether highlights are shown.
+        let lit = !self.highlights().is_empty();
+        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0 + if lit { 34.0 } else { 0.0 };
         self.well(p, x, y, marks_w);
         kit.button(p, f, x + 4.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76B), Look::Plain, PREV_MARK);
         kit.button(p, f, x + 38.0, cy - 16.0, 32.0, 32.0, "", Some(0xE7C1), Look::Plain, MARK);
         kit.button(p, f, x + 72.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76C), Look::Plain, NEXT_MARK);
+        if lit {
+            self.draw_highlights_button(p, f, x + 106.0, cy - 16.0, kit);
+        }
         x + marks_w + WELL_GAP
     }
 
@@ -2953,7 +2988,7 @@ impl Clips {
         let edit_x = w - SIDE - 120.0;
         let (label, icon) = if self.tl.is_some() { ("Clip", 0xE8C6) } else { ("Edit", 0xE70F) };
         kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, label, Some(icon), Look::Accent, EDIT);
-        let edit_x = self.draw_sound_button(p, f, edit_x, y, kit);
+        let edit_x = self.draw_sound_button(p, f, x, edit_x, y, kit);
         let edit_x = self.draw_bar_share(p, f, x, edit_x, y, kit);
         // (A save goes on with its button out of sight.)
         let saving = self.save_words(self.save_by).filter(|_| self.busy).unwrap_or_default();
@@ -2987,7 +3022,7 @@ impl Clips {
         let right = if self.solo {
             w - SIDE
         } else {
-            let sound_x = self.draw_sound_button(p, f, w - SIDE + 8.0, y, kit);
+            let sound_x = self.draw_sound_button(p, f, x, w - SIDE + 8.0, y, kit);
             self.draw_bar_share(p, f, x, sound_x, y, kit)
         };
         let (s, e) = (self.sel.0, self.sel_end());
@@ -3191,6 +3226,7 @@ impl App for Clips {
             MARK => self.add_mark(),
             PREV_MARK => self.jump_mark(false),
             NEXT_MARK => self.jump_mark(true),
+            HIGHLIGHTS => self.show_highlights(!self.marks_shown),
             SAVE_NEW => self.cut(false),
             TRIM => self.cut(true),
             RENAME if self.tl.is_some() => {}
@@ -3270,7 +3306,12 @@ impl App for Clips {
         let (vx, vy, vw) = self.volume_track(h);
         let on_volume = y >= vy - 14.0 && y <= vy + 14.0 && x >= vx - 8.0 && x <= vx + vw + 8.0;
         let level = |x: f32| ((x - vx) / vw).clamp(0.0, 1.0);
-        let hover_changed = matches!(ev, Mouse::Move) && std::mem::replace(&mut self.hover_vol, on_volume) != on_volume;
+        // A highlight's icon (editing, a handle over it comes first).
+        let near = |t: f64| editing && (x - x_of(t)).abs() <= 8.0;
+        let mark = if on_track && !near(self.sel.0) && !near(self.sel_end()) { self.highlight_at(x, y, w, h) } else { None };
+        let hover_changed = matches!(ev, Mouse::Move)
+            && ((std::mem::replace(&mut self.hover_vol, on_volume) != on_volume)
+                | (std::mem::replace(&mut self.hover_mark, mark) != mark));
         if self.vol_drag {
             match ev {
                 Mouse::Move => self.set_volume(level(x)),
@@ -3296,6 +3337,13 @@ impl App for Clips {
             Mouse::Down if on_volume => {
                 self.vol_drag = true;
                 self.set_volume(level(x));
+                true
+            }
+            // A click on a highlight goes to just before it.
+            Mouse::Down if mark.is_some() => {
+                if let Some(to) = mark.and_then(|i| self.highlights().get(i)).map(|h| h.lead_in()) {
+                    self.seek(to);
+                }
                 true
             }
             Mouse::Down if on_track => {
@@ -3365,7 +3413,13 @@ impl App for Clips {
                 }
                 true
             }
-            // Right-click on a bookmark takes it away.
+            // Right-click on a highlight or a bookmark takes it away.
+            Mouse::RightDown if mark.is_some() => {
+                if let Some(i) = mark {
+                    self.drop_highlight(i);
+                }
+                true
+            }
             Mouse::RightDown if on_track => {
                 let near = self.marks().into_iter().find(|&m| (x_of(m) - x).abs() <= 6.0);
                 let Some(m) = near else { return false };
@@ -3401,7 +3455,7 @@ impl App for Clips {
 
     fn leave(&mut self) -> bool {
         self.mixer.over = false;
-        self.rail_left() | std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some()
+        self.rail_left() | std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some() | self.hover_mark.take().is_some()
     }
 
     fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
@@ -3643,6 +3697,8 @@ impl App for Clips {
         match m {
             #[cfg(test)]
             tests::PRESS => self.press(wp.0 as u32, _c),
+            #[cfg(test)]
+            tests::WHERE => tests::AT.store(self.pos.to_bits(), Ordering::Release),
             VIDEO_PAINT => {
                 for v in self.player.iter().chain(&self.held) {
                     v.fit();
@@ -3869,6 +3925,8 @@ impl Clips {
                 timeline: (s.timeline && s.background(), s.timeline_seconds),
                 anim: Anim::new(),
                 hover_h: None,
+                hover_mark: None,
+                marks_shown: s.highlights_shown,
                 volume: 1.0,
                 muted: false,
                 vols: std::collections::BTreeMap::new(),
@@ -3988,10 +4046,124 @@ mod tests {
     /// A press of the button in `wparam`, for the tests that open a window.
     pub(super) const PRESS: u32 = WM_APP + 99;
 
+    /// Asks where it's playing, answered in `AT` (an f64's bits).
+    pub(super) const WHERE: u32 = WM_APP + 98;
+    pub(super) static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// What a game said happened, on the Timeline tab: a click on one goes to
+    /// just before it, and a right-click takes it away (from the disk too).
+    #[test]
+    fn a_highlight_is_clicked_and_taken_away() {
+        let _alone = playback::tests::alone();
+        use crate::highlight::Highlight;
+        unsafe {
+            let root = std::env::temp_dir().join(format!("cascade-hl-{}", std::process::id()));
+            let dir = crate::clips::timeline_root(&root).join("one");
+            std::fs::create_dir_all(&dir).unwrap();
+            let made = crate::clips::tests::movie("hl", 1280, 720, 30, 5, 1);
+            let pieces = (0..24)
+                .map(|i| {
+                    let file = format!("{i}.mp4");
+                    std::fs::copy(&made, dir.join(&file)).unwrap();
+                    let bytes = made.metadata().unwrap().len();
+                    // (The first minute's gone already: the session starts at 60 s.)
+                    crate::clips::Piece { file, start: 60.0 + i as f64 * 5.0, len: 5.0, bytes, tracks: Vec::new() }
+                })
+                .collect();
+            let _ = std::fs::remove_file(&made);
+            let at = |at: f64, kind: &str, title: &str, count| Highlight { at, count, ..Highlight::new(kind, title) };
+            let highlights = vec![
+                at(20.0, "kill", "Kill", 0),
+                at(75.0, "kill", "Headshot", 0),
+                at(88.0, "death", "Death", 0),
+                at(110.0, "multi", "Triple kill", 3),
+                at(111.0, "win", "Round won", 0),
+                at(150.0, "ace", "Ace (headshot)", 5),
+                at(170.0, "match", "Match won 13\u{2013}9", 0),
+            ];
+            Session { game: "Test".into(), started: 1, codec: "H.264".into(), pieces, highlights, ..Default::default() }
+                .save(&dir);
+            let folder = root.clone();
+            std::thread::spawn(move || {
+                super::super::run(w!("CascadeMomentsTest"), "Moments test", "Cascade.MomentsTest", 1180, 780, |ctx| {
+                    let mut app = Clips::new(ctx, &Default::default(), folder, false);
+                    app.timeline = (true, 3600);
+                    app.refresh_now();
+                    app.press(TAB_TIMELINE, ctx);
+                    Box::new(app)
+                });
+            });
+            let mut hwnd = HWND::default();
+            for _ in 0..200 {
+                if let Ok(h) = FindWindowW(w!("CascadeMomentsTest"), PCWSTR::null()) {
+                    hwnd = h;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!hwnd.0.is_null());
+            // Asked in its turn, after whatever was posted before it.
+            let playing = || {
+                AT.store(f64::NAN.to_bits(), Ordering::Release);
+                let _ = PostMessageW(Some(hwnd), WHERE, WPARAM(0), LPARAM(0));
+                let asked = Instant::now();
+                loop {
+                    let at = f64::from_bits(AT.load(Ordering::Acquire));
+                    if !at.is_nan() || asked.elapsed() > Duration::from_secs(10) {
+                        return at;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // It opens a minute from the end (60 s), and plays.
+            let opened = Instant::now();
+            while !matches!(playing(), t if t > 60.2) && opened.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Where the timeline shows `t` seconds along, as a mouse message has it.
+            let k = crate::appwin::scale(hwnd);
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r).unwrap();
+            let (w, h) = (r.right as f32 / k, r.bottom as f32 / k);
+            let spot = |t: f32| {
+                let (x, y) = (88.0 + (w - 176.0) * t / 120.0, h - PANEL + 24.0 + 15.0);
+                LPARAM((((y * k) as isize) << 16) | (x * k) as isize)
+            };
+            // Posted, as the mouse's own are: one sent from another thread can
+            // arrive in the middle of a player being opened, and be dropped.
+            let send = |m: u32, t: f32| {
+                let _ = PostMessageW(Some(hwnd), m, WPARAM(0), spot(t));
+            };
+            // The triple kill, 50 s into what's kept (it stands for the round won beside it).
+            send(WM_MOUSEMOVE, 50.0);
+            send(WM_LBUTTONDOWN, 50.0);
+            send(WM_LBUTTONUP, 50.0);
+            let clicked = playing();
+            // Anywhere else on the track is where it says.
+            send(WM_LBUTTONDOWN, 70.0);
+            send(WM_LBUTTONUP, 70.0);
+            let elsewhere = playing();
+            // The ace is taken away.
+            send(WM_MOUSEMOVE, 90.0);
+            send(WM_RBUTTONDOWN, 90.0);
+            playing();
+            let left = Session::load(&dir).unwrap().highlights;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = std::fs::remove_dir_all(&root);
+            assert!((46.9..48.5).contains(&clicked), "clicked {clicked}, elsewhere {elsewhere}");
+            assert!((69.5..71.5).contains(&elsewhere), "{elsewhere}");
+            // (The one before what's kept stays too.)
+            let left: Vec<&str> = left.iter().map(|h| h.kind.as_str()).collect();
+            assert_eq!(left, ["kill", "kill", "death", "multi", "win", "match"]);
+        }
+    }
+
     /// In and out of editing on the Timeline tab while it plays, and a part
     /// saved: the window goes on answering all along, and the clip's there.
     #[test]
     fn editing_on_the_timeline_keeps_answering() {
+        let _alone = playback::tests::alone();
         unsafe {
             let root = std::env::temp_dir().join(format!("cascade-tl-{}", std::process::id()));
             let dir = crate::clips::timeline_root(&root).join("one");

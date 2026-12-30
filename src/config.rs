@@ -534,6 +534,10 @@ clips_ram_mb = 1024
 # nearly full).
 clips_timeline = true
 clips_timeline_seconds = 3600
+# Highlights: your kills, deaths and rounds won are marked on the timeline (and
+# in clips), for games that say when they happen. Only Counter-Strike 2 for now:
+# a small file in its cfg folder asks it to tell Cascade, from its next start.
+clips_highlights = false
 # The picture: low, balanced, high or ultra; custom uses clips_quality,
 # clips_fps and clips_resolution below.
 clips_preset = balanced
@@ -577,7 +581,8 @@ clips_cursor = false
 # What its gallery shows is kept in clips_show (both,
 # clips or screenshots), what they're grouped by in clips_group (none, game or time),
 # and their order in clips_sort (newest, oldest, name or largest). clips_eye is the eye
-# shown of a VR screenshot that has both (right or left).
+# shown of a VR screenshot that has both (right or left), and clips_highlights_shown
+# whether highlights are shown on the timeline (true or false).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).

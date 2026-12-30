@@ -688,12 +688,20 @@ unsafe fn engine_rate(me: &IMFMediaEngine, rate: f32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// Held by each test that plays a video for real: one at a time, as they'd
+    /// slow each other down (and one times how fast it plays).
+    pub(in crate::apps) fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static PLAYING: Mutex<()> = Mutex::new(());
+        PLAYING.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     /// The Media Engine hears the track asked for, whichever way it lists them.
     #[test]
     fn the_engine_hears_the_track_asked_for() {
+        let _alone = alone();
         unsafe {
             let file = crate::clips::tests::tracks_file("engine", 4);
             let window = CreateWindowExW(
@@ -738,6 +746,7 @@ mod tests {
     /// says when its picture is there: the one before stays up until then.
     #[test]
     fn says_when_its_picture_is_there() {
+        let _alone = alone();
         unsafe {
             let file = crate::clips::tests::tracks_file("shown", 2);
             let make = |parent: Option<HWND>, style| {
@@ -787,6 +796,7 @@ mod tests {
     /// opening (a timeline's next minute): what it says, and what it plays at.
     #[test]
     fn keeps_its_speed_when_it_plays_on() {
+        let _alone = alone();
         unsafe {
             let file = crate::clips::tests::tracks_file("speed", 6);
             let make = |parent: Option<HWND>, style| {

@@ -25,6 +25,7 @@
 pub mod cue;
 pub mod games;
 pub mod helper;
+pub mod highlights;
 pub mod keys;
 pub mod settings;
 pub mod shot;
@@ -279,6 +280,11 @@ impl Watch {
     /// The settings changed (or were first read).
     pub fn configure(&mut self, s: &Settings) {
         let old = std::mem::replace(&mut self.settings, s.clone());
+        // The games' files that ask them to say what happens (see `highlights`).
+        let tell = highlights::wanted(s);
+        if tell != highlights::wanted(&old) {
+            crate::named("clips highlights", move || highlights::set_up(tell));
+        }
         if !s.on {
             self.stop();
             self.set_this_key(false);
@@ -334,8 +340,12 @@ impl Watch {
             group: s.group.clone(),
             sort: s.sort.clone(),
             eye: s.eye.clone(),
+            highlights_shown: s.highlights_shown,
             export_copy: s.export_copy,
             two_games: s.two_games.clone(),
+            // (A game only hears it's wanted as it starts, so the next one played
+            // has them; the whole screen's helper starts again to listen.)
+            highlights: if self.everything() { old.highlights } else { s.highlights },
             ..old.clone()
         } == *s;
         if !(lists_only && loaded) {

@@ -9,6 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::highlight::Highlight;
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, Result, GUID, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
@@ -31,6 +32,9 @@ pub struct Side {
     /// Bookmarks, in seconds from the start.
     #[serde(default)]
     pub bookmarks: Vec<f64>,
+    /// What the game said happened in it (see `highlight`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<Highlight>,
     /// Starred in Clips (the Favourites chip).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
@@ -55,7 +59,7 @@ impl Side {
         }
     }
 
-    /// The bookmarks of the part from `from` to `to` seconds, counted from `from`.
+    /// The bookmarks and highlights of the part from `from` to `to` seconds, counted from `from`.
     pub fn cut(&self, from: f64, to: f64) -> Side {
         let mut s = self.clone();
         s.bookmarks = self
@@ -64,6 +68,7 @@ impl Side {
             .filter(|&&b| b >= from && b <= to)
             .map(|&b| ((b - from) * 10.0).round() / 10.0)
             .collect();
+        s.highlights = crate::highlight::cut(&self.highlights, from, to);
         s
     }
 }
@@ -1234,6 +1239,9 @@ pub struct Session {
     /// Bookmarks, in seconds from the session's start.
     #[serde(default)]
     pub bookmarks: Vec<f64>,
+    /// What the game said happened, counted as the bookmarks are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<Highlight>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1649,8 +1657,12 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"game":"Hades","codec":"hevc","audio_tracks":["Mix","Game"]}"#).unwrap();
         assert_eq!(old.game, "Hades");
         assert!(old.bookmarks.is_empty());
-        let s = Side { bookmarks: vec![2.0, 10.5, 30.0], ..old };
+        assert!(old.highlights.is_empty());
+        let kill = Highlight { at: 11.0, ..Highlight::new("kill", "Kill") };
+        let s = Side { bookmarks: vec![2.0, 10.5, 30.0], highlights: vec![kill.clone()], ..old };
         assert_eq!(s.cut(10.0, 20.0).bookmarks, vec![0.5]);
+        assert_eq!(s.cut(10.0, 20.0).highlights, vec![Highlight { at: 1.0, ..kill }]);
+        assert!(s.cut(12.0, 20.0).highlights.is_empty());
     }
 
     #[test]
