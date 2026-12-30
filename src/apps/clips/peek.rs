@@ -702,40 +702,6 @@ mod tests {
                 s.iter().max().unwrap() - s.iter().min().unwrap() > 12
             });
             ReleaseDC(None, screen);
-            // SHOW
-            std::thread::sleep(Duration::from_millis(800));
-            {
-                let mut wr = RECT::default();
-                GetWindowRect(hwnd, &mut wr).unwrap();
-                let (sw, sh) = (wr.right - wr.left, wr.bottom - wr.top);
-                let screen = GetDC(None);
-                let dc = CreateCompatibleDC(Some(screen));
-                let bmp = CreateCompatibleBitmap(screen, sw, sh);
-                SelectObject(dc, bmp.into());
-                BitBlt(dc, 0, 0, sw, sh, Some(screen), wr.left, wr.top, SRCCOPY | CAPTUREBLT).unwrap();
-                let mut bi = BITMAPINFO::default();
-                bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bi.bmiHeader.biWidth = sw;
-                bi.bmiHeader.biHeight = -sh;
-                bi.bmiHeader.biPlanes = 1;
-                bi.bmiHeader.biBitCount = 32;
-                let mut px = vec![0u8; (sw * sh * 4) as usize];
-                GetDIBits(dc, bmp, 0, sh as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
-                // The lower part, 4 bits a channel, as hex.
-                let from = (sh - 380).max(0);
-                let mut out = format!("SHOT {sw} {}\n", sh - from);
-                for y in from..sh {
-                    out.push_str("ROW ");
-                    for x in 0..sw {
-                        let i = ((y * sw + x) * 4) as usize;
-                        for c in [2, 1, 0] {
-                            out.push(char::from_digit((px[i + c] >> 4) as u32, 16).unwrap());
-                        }
-                    }
-                    out.push('\n');
-                }
-                let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
-            }
             point(w * 0.5, h * 0.3);
             wait("no bubble", &|| bubble().is_none());
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
