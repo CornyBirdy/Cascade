@@ -8,6 +8,7 @@
 //! keys, timers and the mouse. An app only says what it draws and what its
 //! buttons do (`App`).
 
+pub mod applist;
 pub mod calc;
 pub mod camera;
 pub mod clipimport;

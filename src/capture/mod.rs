@@ -1052,9 +1052,9 @@ impl Drop for Watch {
     }
 }
 
-/// The apps with a window open now (not Cascade's or the shell's), to pick
-/// one to add to the games list; its exe name, without ".exe".
-pub fn pick_running(owner: HWND) -> Option<String> {
+/// The apps with a window open now (not Cascade's or the shell's), as (exe
+/// name without ".exe", what to call it).
+pub fn running_apps() -> Vec<(String, String)> {
     use windows::Win32::Foundation::{LPARAM, TRUE};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowTextLengthW, GW_OWNER};
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> windows::core::BOOL {
@@ -1076,19 +1076,12 @@ pub fn pick_running(owner: HWND) -> Option<String> {
     for (pid, _) in wins {
         let Some(path) = crate::dock::process_path(pid) else { continue };
         let exe = games::stem(&path);
-        if exe == "explorer" || apps.iter().any(|(_, e)| *e == exe) {
+        if exe == "explorer" || apps.iter().any(|(e, _)| *e == exe) {
             continue;
         }
-        apps.push((app_name(&path), exe));
+        apps.push((exe, app_name(&path)));
     }
-    if apps.is_empty() {
-        crate::winset::tell("No apps are open. Start the game, then pick it here.".into());
-        return None;
-    }
-    apps.sort_by_key(|(n, _)| n.to_lowercase());
-    let labels: Vec<String> = apps.iter().map(|(n, e)| format!("{n} ({e}.exe)")).collect();
-    let i = crate::winset::pick(owner, &labels, None)?;
-    apps.get(i).map(|(_, e)| e.clone())
+    apps
 }
 
 /// Hands an event (and the game's name) to Cascade's window.
