@@ -1074,12 +1074,13 @@ fn clean_opts(o: &Value) -> Option<Value> {
                     Value::Bool(_) => true,
                     Value::Number(n) => n.as_f64().is_some_and(|f| f.abs() < 1e6),
                     // (A deck key's app can be a long path.)
-                    Value::String(s) => s.len() <= 260,
+                    // (An empty one is the same as none.)
+                    Value::String(s) => !s.is_empty() && s.len() <= 260,
                     _ => false,
                 }
         })
-        // A deck has four for each of its 12 keys.
-        .take(64)
+        // A deck has up to six for each of its 12 keys.
+        .take(96)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     (!kept.is_empty()).then_some(Value::Object(kept))

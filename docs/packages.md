@@ -389,8 +389,9 @@ seconds while it can be seen, and passes `/cam` on at its own
 
 The **button deck** has up to 12 keys. Its `opts` say what each does
 (`b1` to `b12`), what with (`p1`…: an app, file or folder, a website, a
-shortcut such as `Ctrl+Shift+M`, a layout's name), a game's key (`g1`…)
-and a name of its own (`l1`…). The page only posts `{"do": "key", "tile":
+shortcut such as `Ctrl+Shift+M`, a layout's name), a game's key (`g1`…),
+a name of its own (`l1`…), an icon (`i1`…, one of `DECK_ICONS` in
+dash.html) and a colour (`c1`…, one of `DECK_COLOURS`). The page only posts `{"do": "key", "tile":
 <place among the tiles showing>, "n": <key>}`: what's done is read from
 the saved layout (`deck.rs`). Save a clip, screenshot, record, bookmark
 and mute the mic go to Cascade with the `controls` event; play/pause, next

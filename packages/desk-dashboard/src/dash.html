@@ -302,7 +302,20 @@ body.pc #phoneline { display: block; }
 .deck .key span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .deck .key:active { transform: scale(.95); background: var(--line); }
 .deck .key.on { background: var(--bad); color: #fff; }
-.deck .key.hit { background: var(--accent); color: #000; }
+.deck .key.hit { background: var(--accent) !important; color: #000; }
+.deck .key.tinted { color: #fff; }
+.opt.tall { flex-direction: column; align-items: stretch; gap: 8px; }
+.look summary { display: flex; align-items: center; justify-content: space-between; min-height: 40px; cursor: pointer; list-style: none; }
+.look summary::-webkit-details-marker { display: none; }
+.look small { color: var(--dim); font-size: 13px; }
+.look .swatch { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); display: grid; place-items: center; color: var(--text); }
+.look .swatch svg { width: 20px; height: 20px; }
+.iconpick { display: grid; grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); gap: 6px; }
+.iconpick button { aspect-ratio: 1; border: 0; border-radius: 10px; background: var(--bg); color: var(--text); display: grid; place-items: center; padding: 0; }
+.iconpick button svg { width: 22px; height: 22px; }
+.iconpick button.on { outline: 2px solid var(--accent); outline-offset: 1px; }
+.iconpick.colours { grid-template-columns: repeat(auto-fill, minmax(32px, 1fr)); }
+.iconpick.colours button { border-radius: 50%; border: 2px solid var(--line); }
 .deck .empty { color: var(--dim); margin: auto; text-align: center; font-size: max(12px, 6cqmin); padding: 0 10px; }
 select.pickone { font: inherit; font-size: 15px; color: var(--text); background: var(--bg); border: 0; border-radius: 10px; min-height: 40px; padding: 0 10px; max-width: 55%; }
 input.name { font: inherit; font-size: 15px; color: var(--text); background: var(--bg); border: 0; border-radius: 10px; min-height: 40px; padding: 0 12px; width: 55%; user-select: text; -webkit-user-select: text; }
@@ -415,6 +428,24 @@ Object.assign(ICONS, {
   voldown: '<path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.2a4 4 0 0 1 0 5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   volmute: '<path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.5l5 5M20 9.5l-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   grid: '<rect x="4" y="4" width="16" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4v16M4 12h8" stroke="currentColor" stroke-width="1.8"/>',
+  star: '<path d="M12 3.8l2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  heart: '<path d="M12 19.5s-7.5-4.4-7.5-9.6A4.1 4.1 0 0 1 12 7.6a4.1 4.1 0 0 1 7.5 2.3c0 5.2-7.5 9.6-7.5 9.6z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  home: '<path d="M4 11l8-6.5 8 6.5M6.5 9.2V19.5h11V9.2M10 19.5v-5h4v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  chat: '<path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-8l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  bolt: '<path d="M13.5 3L5.5 13.5h6L10.5 21l8-10.5h-6z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  bulb: '<path d="M9 17.5h6M10 20.5h4M12 3.5a6 6 0 0 0-3.6 10.8c.6.5 1 1.3 1 2.2h5.2c0-.9.4-1.7 1-2.2A6 6 0 0 0 12 3.5z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  folder: '<path d="M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4.2l2 2.2H19a1.5 1.5 0 0 1 1.5 1.5v8.3A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  terminal: '<rect x="3.5" y="5" width="17" height="14" rx="2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7.5 10l2.5 2-2.5 2M12 14.5h4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  moon: '<path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  timer: '<circle cx="12" cy="13.5" r="7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 13.5V10M10 3.5h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  power: '<path d="M12 3.5v8M7.3 6.4a7.5 7.5 0 1 0 9.4 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="10" rx="2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  gear: '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M6 18l1.6-1.6M16.4 7.6L18 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  fire: '<path d="M12 20.5c-3.6 0-6-2.4-6-5.6 0-3.4 3-5.4 3.6-9.4 2.4 1.4 3.6 3.6 3.6 5.6 1-.6 1.6-1.8 1.8-3 1.8 1.8 3 4 3 6.6 0 3.4-2.4 5.8-6 5.8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  code: '<path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5l-3 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  smile: '<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 14a4.2 4.2 0 0 0 7 0M9.3 9.6h.01M14.7 9.6h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="2"/>',
+  cam: '<rect x="3.5" y="6.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M15.5 10.5l5-3v9l-5-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  phone: '<rect x="7" y="3" width="10" height="18" rx="2.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M11 17.5h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
   pad: '<path d="M7.6 7h8.8a4.4 4.4 0 0 1 4.3 5.3l-.8 4.1a2.4 2.4 0 0 1-4.2 1.1L14 15.6h-4l-1.7 1.9a2.4 2.4 0 0 1-4.2-1.1l-.8-4.1A4.4 4.4 0 0 1 7.6 7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.2 9.8v3.2M6.6 11.4h3.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.4" cy="10.6" r="1.1" fill="currentColor"/><circle cx="17.2" cy="12.8" r="1.1" fill="currentColor"/>',
 });
 function icon(name, cls) { return svg("0 0 24 24", ICONS[name], cls); }
@@ -850,7 +881,8 @@ const DRAW = {
     const box = h("div", { class: "keys", style: `grid-template-columns: repeat(${cols}, minmax(0, 1fr))` });
     for (const k of keys) {
       const muted = k.what === "mic" && S.mic === true;
-      const b = h("button", { class: "key" + (muted ? " on" : ""), "aria-label": k.label }, icon(muted ? "micoff" : k.icon), h("span", {}, muted ? "Mic muted" : k.label));
+      const b = h("button", { class: "key" + (muted ? " on" : "") + (k.colour ? " tinted" : ""), "aria-label": k.label, style: k.colour && !muted ? `background: ${k.colour}` : null },
+        icon(muted ? "micoff" : k.icon), h("span", {}, muted ? "Mic muted" : k.label));
       b.addEventListener("click", () => {
         if (editing) return;
         // Which key of which tile: the PC reads what it does from the saved layout.
@@ -882,6 +914,13 @@ const DECK = [null,
   { what: "layout", label: "Switch layout", icon: "grid" }];
 const DECK_DEFAULT = [1, 2, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0];
 const DECK_MAX = 12;
+// Icons and colours a key can have instead of its own (i1…, c1…).
+const DECK_ICONS = ["clip", "shot", "record", "mark", "mic", "play", "next", "prev", "note", "pad", "app", "web", "keys",
+  "volup", "voldown", "volmute", "grid", "star", "heart", "home", "chat", "bolt", "bulb", "folder", "terminal", "moon",
+  "timer", "power", "lock", "gear", "fire", "code", "smile", "cam", "phone"];
+const lookOpen = new Set();   // the keys whose icon and colour are unfolded in the editor
+const DECK_COLOURS = { red: "#d13438", orange: "#ca5010", yellow: "#c19c00", green: "#107c10", teal: "#038387",
+  blue: "#0063b1", purple: "#8764b8", pink: "#c239b3", grey: "#5d5a58" };
 // A key's own name: what it works on, shortly.
 function deckName(d, p) {
   if (!p) return d.label;
@@ -902,6 +941,9 @@ function deckKeys(t) {
       out.push({ n, what: "game", label: own || (found ? found.name : "Game"), icon: "pad" });
     } else if ((d.ask || d.what === "layout") && !p) continue;
     else out.push({ n, what: d.what, label: own || deckName(d, p), icon: d.icon });
+    const k = out[out.length - 1], ic = opt(t, "i" + n, ""), c = opt(t, "c" + n, "");
+    if (DECK_ICONS.includes(ic)) k.icon = ic;
+    if (DECK_COLOURS[c]) k.colour = DECK_COLOURS[c];
   }
   return out;
 }
@@ -1305,7 +1347,33 @@ function openTile(i) {
           which.addEventListener("change", () => { setOpt(t, "p" + n, which.value); changed(); });
           kids.push(optRow("Layout", which, names.length > 1 ? null : "Add layouts in the Dashboard settings"));
         }
-        if (d) kids.push(text(n, "l", "Name", "Its own name (optional)"));
+        if (d) {
+          kids.push(text(n, "l", "Name", "Its own name (optional)"));
+          // Its icon and colour: the first of each is the key's own.
+          const ic = opt(t, "i" + n, ""), c = opt(t, "c" + n, "");
+          const own = d.what === "game" ? "pad" : d.icon;
+          const icons = h("div", { class: "iconpick", role: "radiogroup", "aria-label": `Button ${n}'s icon` },
+            ["", ...DECK_ICONS.filter(x => x !== own)].map(x => {
+              const on = x === ic || (!x && !DECK_ICONS.includes(ic));
+              const b = h("button", { class: on ? "on" : "", role: "radio", "aria-checked": on ? "true" : "false", "aria-label": x || "Its own", title: x || "Its own" }, icon(x || own));
+              b.addEventListener("click", () => { setOpt(t, "i" + n, x); changed(); });
+              return b;
+            }));
+          const cols = h("div", { class: "iconpick colours", role: "radiogroup", "aria-label": `Button ${n}'s colour` },
+            ["", ...Object.keys(DECK_COLOURS)].map(x => {
+              const on = x === c || (!x && !DECK_COLOURS[c]);
+              const b = h("button", { class: on ? "on" : "", role: "radio", "aria-checked": on ? "true" : "false", "aria-label": x || "Plain", title: x || "Plain", style: x ? `background: ${DECK_COLOURS[x]}` : null });
+              b.addEventListener("click", () => { setOpt(t, "c" + n, x); changed(); });
+              return b;
+            }));
+          // Folded away, so twelve keys don't make a long list (and kept open while picking).
+          const look = h("details", { class: "opt tall look", open: lookOpen.has(n) ? "" : null },
+            h("summary", {}, h("span", {}, "Icon and colour"),
+              h("i", { class: "swatch", style: DECK_COLOURS[c] ? `background: ${DECK_COLOURS[c]}` : null }, icon(DECK_ICONS.includes(ic) ? ic : own))),
+            h("small", {}, "Icon"), icons, h("small", {}, "Colour"), cols);
+          look.addEventListener("toggle", () => { look.open ? lookOpen.add(n) : lookOpen.delete(n); });
+          kids.push(look);
+        }
       }
     }
     const list = SETTINGS[t.kind] || [];
