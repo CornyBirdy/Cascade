@@ -245,6 +245,7 @@ impl Clips {
             let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
         });
         self.picks.clear();
+        self.forget_files(&picked);
         self.say(format!("{} moved to the Recycle Bin", items_words(picked.len())));
     }
 

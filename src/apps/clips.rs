@@ -523,6 +523,9 @@ struct Clips {
     drawn: Vec<PathBuf>,
     /// Those of them picked, to act on together (see `select`).
     picks: select::Picks,
+    /// Files on their way to the Recycle Bin: a reading of the folder that
+    /// still has them leaves them out (see `forget_files`).
+    deleting: HashSet<PathBuf>,
     /// How many times the folder's been asked to be read (see `Read`).
     reads: u32,
     scroll: f32,
@@ -837,6 +840,8 @@ impl Clips {
         }
         self.clips = read.clips;
         self.shots = read.shots;
+        self.clips.retain(|c| !self.deleting.contains(&c.path));
+        self.shots.retain(|s| !self.deleting.contains(&s.path));
         self.rank();
         self.drop_gone_picks();
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
@@ -2054,7 +2059,17 @@ impl Clips {
             return;
         }
         self.say(format!("\u{201C}{}\u{201D} moved to the Recycle Bin", clip.name()));
+        self.forget_files(std::slice::from_ref(&clip.path));
         self.close_editor();
+    }
+
+    /// Takes files being deleted out of the gallery at once, until the
+    /// delete's done (see `LOADED`) and the folder's read again.
+    fn forget_files(&mut self, paths: &[PathBuf]) {
+        self.deleting.extend(paths.iter().cloned());
+        self.clips.retain(|c| !self.deleting.contains(&c.path));
+        self.shots.retain(|s| !self.deleting.contains(&s.path));
+        self.rank();
     }
 
     /// The files behind the gallery, clips and screenshots together, the newest first.
@@ -3462,7 +3477,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.shot_loading() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() || self.busy {
             // An export's progress, or a save's.
@@ -3525,7 +3540,10 @@ impl App for Clips {
             }
         }
         self.check_speed();
-        let Some(v) = &self.player else { return animated || exporting || self.status.is_some() };
+        let Some(v) = &self.player else {
+            // (A screenshot's busy ring turns while its picture's read.)
+            return animated || exporting || self.status.is_some() || self.shot_loading();
+        };
         let before = (self.len, self.pos);
         // Where it is along the whole (a timeline's pieces laid end to end).
         let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
@@ -3702,8 +3720,12 @@ impl App for Clips {
                 }
             }
             LOADED => {
-                if wp.0 == 1 && self.open.is_none() {
-                    self.refresh();
+                // (A delete's done, whether it all went or not.)
+                if wp.0 == 1 {
+                    self.deleting.clear();
+                    if self.open.is_none() {
+                        self.refresh();
+                    }
                 }
                 if let Some(c) = &self.open {
                     if self.len <= 0.0 {
@@ -3870,6 +3892,7 @@ impl Clips {
                 view: View::of(&s.show),
                 drawn: Vec::new(),
                 picks: Default::default(),
+                deleting: HashSet::new(),
                 reads: 0,
                 scroll: 0.0,
                 max_scroll: 0.0,
