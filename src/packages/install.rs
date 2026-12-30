@@ -233,13 +233,25 @@ pub fn remove(p: &Package) -> Result<(), String> {
         return Err("It's loaded from a folder in Developer mode: Unload it instead".into());
     }
     let Some(d) = &p.dir else { return Err("It's part of Cascade: it can only be turned off".into()) };
+    // Turned off first, so it hears `off` and takes out what it set up in
+    // Windows (a role's switch is a setting, which outlives its package).
+    let was_on = p.m.role.is_empty() && p.on();
+    if was_on {
+        super::set_on(p, false);
+        super::changed();
+    }
     stop_in(d);
     let gone = dir().join(format!(".old-{}", p.m.id));
     let _ = std::fs::remove_dir_all(&gone);
     if let Err(e) = std::fs::rename(d, &gone) {
         // Held as another program's working folder (see `swap`): empty it,
         // and the folder itself goes once that program ends.
-        std::fs::remove_dir_all(d).or_else(|_| empty_dir(d)).map_err(|_| format!("It's in use ({e})"))?;
+        if std::fs::remove_dir_all(d).or_else(|_| empty_dir(d)).is_err() {
+            if was_on {
+                super::set_on(p, true);
+            }
+            return Err(format!("It's in use ({e})"));
+        }
     }
     let _ = std::fs::remove_dir_all(&gone);
     let mut s = super::State::load();

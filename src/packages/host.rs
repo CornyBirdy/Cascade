@@ -26,6 +26,8 @@
 //! - `noted <id>\t<what>`: what was done with one of its notifications.
 //! - `foreground <pid>\t<exe path>`: a window came to the front (only if
 //!   its `host.events` has "foreground").
+//! - `off`: it's being turned off or removed, not just stopped, so it can
+//!   take out what it set up in Windows. `quit` comes next.
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
 //!
 //! Lines either side doesn't know are ignored, so more can be added later.
@@ -195,6 +197,10 @@ impl Hosts {
         let stale: Vec<String> =
             self.running.iter().filter(|r| !wanted.iter().any(|p| p.m.id == r.id)).map(|r| r.id.clone()).collect();
         for id in stale {
+            // Turned off, or gone: not only stopped for an update.
+            if super::get(&id).is_none_or(|p| !p.on()) {
+                self.tell(&id, "off");
+            }
             self.stop(&id);
         }
         for p in wanted {
