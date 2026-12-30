@@ -12,6 +12,7 @@ use windows::Win32::Media::MediaFoundation::*;
 
 use super::{say, Chunk, Format, Packet, Shared, RATE, SECOND};
 use crate::config;
+use crate::highlight::Highlight;
 
 /// AAC at 192 kbit/s (24000 bytes a second).
 const AAC_BYTES: u32 = 24_000;
@@ -232,16 +233,31 @@ pub fn marks_within(marks: &[i64], t0: i64, t_end: i64) -> Vec<f64> {
     marks.iter().filter(|&&m| m >= t0 && m <= t_end).map(|&m| ((m - t0) as f64 / SECOND as f64 * 10.0).round() / 10.0).collect()
 }
 
+/// The highlights between `t0` and `t_end`, in order, in seconds from `t0`.
+pub fn highlights_within(all: &[(i64, Highlight)], t0: i64, t_end: i64) -> Vec<Highlight> {
+    let mut out: Vec<Highlight> = all
+        .iter()
+        .filter(|(t, _)| *t >= t0 && *t <= t_end)
+        .map(|(t, h)| Highlight { at: ((t - t0) as f64 / SECOND as f64 * 10.0).round() / 10.0, ..h.clone() })
+        .collect();
+    // (One can be told a while after it happened.)
+    out.sort_by(|a, b| a.at.total_cmp(&b.at));
+    out
+}
+
 /// The small file beside a clip or recording (see `crate::clips::Side`): the
-/// game, what it is, the tracks' names in order, and its bookmarks.
+/// game, what it is, the tracks' names in order, its bookmarks and highlights.
 pub(super) fn side_file(shared: &Shared, path: &std::path::Path, kind: &str, codec: &str, tracks: &[String], t0: i64, t_end: i64) {
     let marks = marks_within(&shared.marks.lock().unwrap_or_else(|e| e.into_inner()), t0, t_end);
+    let highlights =
+        highlights_within(&shared.highlights.lock().unwrap_or_else(|e| e.into_inner()), t0, t_end);
     let side = crate::clips::Side {
         game: shared.name(),
         kind: kind.to_string(),
         codec: codec.to_string(),
         audio_tracks: tracks.to_vec(),
         bookmarks: marks,
+        highlights,
         ..Default::default()
     };
     side.save(path);
@@ -295,5 +311,15 @@ mod tests {
     fn bookmarks_inside_the_clip() {
         let marks = [SECOND, 5 * SECOND, 12 * SECOND + SECOND / 4];
         assert_eq!(marks_within(&marks, 4 * SECOND, 20 * SECOND), vec![1.0, 8.3]);
+    }
+
+    #[test]
+    fn highlights_inside_the_clip() {
+        let at = |s: i64, kind: &str| (s * SECOND, Highlight::new(kind, kind));
+        // The MVP is told last, but was won before the kill.
+        let all = [at(1, "death"), at(9, "win"), at(12, "kill"), at(9, "mvp"), at(30, "kill")];
+        let got: Vec<(f64, String)> =
+            highlights_within(&all, 4 * SECOND, 20 * SECOND).into_iter().map(|h| (h.at, h.kind)).collect();
+        assert_eq!(got, [(5.0, "win".into()), (5.0, "mvp".into()), (8.0, "kill".into())]);
     }
 }

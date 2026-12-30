@@ -534,6 +534,10 @@ clips_ram_mb = 1024
 # nearly full).
 clips_timeline = true
 clips_timeline_seconds = 3600
+# Highlights: your kills, deaths and rounds won are marked on the timeline (and
+# in clips), for games that say when they happen. Only Counter-Strike 2 for now:
+# a small file in its cfg folder asks it to tell Cascade, from its next start.
+clips_highlights = false
 # The picture: low, balanced, high or ultra; custom uses clips_quality,
 # clips_fps and clips_resolution below.
 clips_preset = balanced

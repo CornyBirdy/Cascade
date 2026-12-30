@@ -58,6 +58,9 @@ pub struct Settings {
     /// whatever it takes on disk (only a nearly full drive cuts it short);
     /// an old config's `clips_timeline_gb` is no longer read.
     pub timeline_seconds: u32,
+    /// `clips_highlights`: what the game says happened (kills, rounds won) is
+    /// marked on the timeline, for games that tell (see `capture::highlights`).
+    pub highlights: bool,
     /// `clips_ram_mb`: the most memory the buffer may hold (video and sound),
     /// when `limits` is manual.
     pub ram_mb: u32,
@@ -129,6 +132,7 @@ impl Default for Settings {
             seconds: 60,
             timeline: true,
             timeline_seconds: 3600,
+            highlights: false,
             ram_mb: 1024,
             limits: "auto".into(),
             preset: "balanced".into(),
@@ -199,6 +203,7 @@ impl Settings {
                 self.timeline_seconds =
                     num(MIN_TIMELINE as f32, MAX_TIMELINE as f32).unwrap_or(self.timeline_seconds)
             }
+            "clips_highlights" => self.highlights = parse_bool(v).unwrap_or(self.highlights),
             "clips_preset" => {
                 self.preset = one_of(&["low", "balanced", "high", "ultra", "custom"]).unwrap_or(self.preset.clone())
             }
@@ -253,6 +258,7 @@ impl Settings {
             "clips_limits" => self.limits.clone(),
             "clips_timeline" => self.timeline.to_string(),
             "clips_timeline_seconds" => self.timeline_seconds.to_string(),
+            "clips_highlights" => self.highlights.to_string(),
             "clips_preset" => self.preset.clone(),
             "clips_quality" => self.quality.clone(),
             "clips_codec" => self.codec.clone(),

@@ -133,7 +133,7 @@ fn launcher_folders() -> Vec<String> {
 }
 
 /// Steam's libraries: `libraryfolders.vdf` lists each one's path.
-fn steam() -> Vec<String> {
+pub(super) fn steam() -> Vec<String> {
     let mut out = Vec::new();
     let Some(base) = reg_text(HKEY_CURRENT_USER, "Software\\Valve\\Steam", "SteamPath") else { return out };
     let base = base.replace('/', "\\");
