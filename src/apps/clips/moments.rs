@@ -129,6 +129,14 @@ impl Clips {
             // Quiet until it's pointed at.
             let over = self.hover_mark == Some(s.show);
             let c = st.ink(if over { 0.95 } else { 0.58 });
+            // A line down the track at its moment, broken for the icon.
+            let lw = p.px(1.0);
+            let left = p.snap(x - lw / 2.0);
+            let x = left + lw / 2.0;
+            let line = st.ink(if over { 0.8 } else { 0.4 });
+            let gap = SIZE / 2.0 + 2.0;
+            p.rrect(left, ty, lw, cy - gap - ty, 0.0, line);
+            p.rrect(left, cy + gap, lw, ty + th - cy - gap, 0.0, line);
             p.scaled(if over { 1.15 } else { 1.0 }, x, cy, || draw_face(p, face(&all[s.show]), x, cy, c));
         }
     }
