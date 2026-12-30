@@ -1159,6 +1159,11 @@ impl Painter<'_> {
         }) else {
             return;
         };
+        self.stroke_round(&g, c, width);
+    }
+
+    /// `stroke_geometry` with round joins and ends.
+    pub fn stroke_round(&self, g: &ID2D1PathGeometry, c: Color, width: f32) {
         let props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
             endCap: D2D1_CAP_STYLE_ROUND,
@@ -1170,7 +1175,7 @@ impl Painter<'_> {
         };
         unsafe {
             let style = self.gfx.factory.CreateStrokeStyle(&props, None).ok();
-            self.rt.DrawGeometry(&g, self.brush(c), width, style.as_ref());
+            self.rt.DrawGeometry(g, self.brush(c), width, style.as_ref());
         }
     }
 

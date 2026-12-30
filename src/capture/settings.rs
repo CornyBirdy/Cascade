@@ -43,6 +43,11 @@ pub struct Settings {
     pub sort: String,
     /// `clips_eye`: the eye shown of a VR screenshot that has both: right or left.
     pub eye: String,
+    /// `clips_highlights_shown`: highlights are shown on the timeline (the
+    /// button beside the bookmarks). Remembered there, not set in Clips' settings.
+    pub highlights_shown: bool,
+    /// `clips_size`: how big the gallery's cards are: small, medium, large or huge.
+    pub size: String,
     /// `clips_export_copy`: an export goes on the clipboard once it's made.
     pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
@@ -58,6 +63,9 @@ pub struct Settings {
     /// whatever it takes on disk (only a nearly full drive cuts it short);
     /// an old config's `clips_timeline_gb` is no longer read.
     pub timeline_seconds: u32,
+    /// `clips_highlights`: what the game says happened (kills, rounds won) is
+    /// marked on the timeline, for games that tell (see `capture::highlights`).
+    pub highlights: bool,
     /// `clips_ram_mb`: the most memory the buffer may hold (video and sound),
     /// when `limits` is manual.
     pub ram_mb: u32,
@@ -123,12 +131,15 @@ impl Default for Settings {
             group: "none".into(),
             sort: "newest".into(),
             eye: "right".into(),
+            highlights_shown: true,
+            size: "medium".into(),
             export_copy: true,
             target: "games".into(),
             two_games: "front".into(),
             seconds: 60,
             timeline: true,
             timeline_seconds: 3600,
+            highlights: false,
             ram_mb: 1024,
             limits: "auto".into(),
             preset: "balanced".into(),
@@ -185,7 +196,9 @@ impl Settings {
             "clips_group" => self.group = one_of(&["none", "game", "time"]).unwrap_or(self.group.clone()),
             "clips_sort" => self.sort = one_of(&["newest", "oldest", "name", "largest"]).unwrap_or(self.sort.clone()),
             "clips_eye" => self.eye = one_of(&["right", "left"]).unwrap_or(self.eye.clone()),
+            "clips_size" => self.size = one_of(&["small", "medium", "large", "huge"]).unwrap_or(self.size.clone()),
             "clips_show" => self.show = one_of(&["both", "clips", "screenshots"]).unwrap_or(self.show.clone()),
+            "clips_highlights_shown" => self.highlights_shown = parse_bool(v).unwrap_or(self.highlights_shown),
             "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
                 self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
@@ -199,6 +212,7 @@ impl Settings {
                 self.timeline_seconds =
                     num(MIN_TIMELINE as f32, MAX_TIMELINE as f32).unwrap_or(self.timeline_seconds)
             }
+            "clips_highlights" => self.highlights = parse_bool(v).unwrap_or(self.highlights),
             "clips_preset" => {
                 self.preset = one_of(&["low", "balanced", "high", "ultra", "custom"]).unwrap_or(self.preset.clone())
             }
@@ -244,7 +258,9 @@ impl Settings {
             "clips_group" => self.group.clone(),
             "clips_sort" => self.sort.clone(),
             "clips_eye" => self.eye.clone(),
+            "clips_highlights_shown" => self.highlights_shown.to_string(),
             "clips_show" => self.show.clone(),
+            "clips_size" => self.size.clone(),
             "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),
             "clips_two_games" => self.two_games.clone(),
@@ -253,6 +269,7 @@ impl Settings {
             "clips_limits" => self.limits.clone(),
             "clips_timeline" => self.timeline.to_string(),
             "clips_timeline_seconds" => self.timeline_seconds.to_string(),
+            "clips_highlights" => self.highlights.to_string(),
             "clips_preset" => self.preset.clone(),
             "clips_quality" => self.quality.clone(),
             "clips_codec" => self.codec.clone(),

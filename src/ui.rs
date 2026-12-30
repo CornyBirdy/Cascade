@@ -1212,6 +1212,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
                         with_app(move |a| a.scene_picked(scene));
                     }
+                } else if key == crate::settings::TAG_PICK {
+                    // The Features page's drop-down.
+                    if let Some(tag) = crate::settings::pick_tag(owner) {
+                        with_app(|a| a.settings.as_mut().map(|s| s.tag_picked(tag)));
+                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
@@ -2231,9 +2236,6 @@ impl App {
             self.cfg.alt_tab,
             keyhook::shortcuts(&self.cfg),
         );
-        if !self.cfg.shortcut_win_x {
-            self.quick.hide();
-        }
         if !self.cfg.alt_tab {
             self.switcher.hide_now();
         }
@@ -5533,7 +5535,7 @@ impl App {
                 return RightClick::Nothing;
             }
             // Right-clicking Start opens the Win+X menu, as in Windows.
-            if hovered == Some(dock::Hot::Start) && self.cfg.shortcut_win_x {
+            if hovered == Some(dock::Hot::Start) {
                 self.open_quick(false);
                 return RightClick::Nothing;
             }

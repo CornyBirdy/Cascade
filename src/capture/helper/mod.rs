@@ -108,6 +108,8 @@ pub(crate) struct Shared {
     pub stop: AtomicBool,
     /// Bookmarks (times, on `now`'s clock) set this session.
     pub marks: Mutex<Vec<i64>>,
+    /// What the game said happened, and when (on `clock`; see `capture::highlights`).
+    pub highlights: Mutex<Vec<(i64, crate::highlight::Highlight)>>,
     pub settings: Settings,
     /// How long the ring keeps, with a little over for the keyframe before it.
     pub keep: i64,
@@ -286,6 +288,7 @@ pub fn run(args: &[String]) {
         tracks: Mutex::new(Vec::new()),
         stop: AtomicBool::new(false),
         marks: Mutex::new(Vec::new()),
+        highlights: Mutex::new(Vec::new()),
         keep: (kept + 3) * SECOND,
         cap: AtomicUsize::new(settings.ram_cap_mb() as usize * 1024 * 1024),
         cap_noted: AtomicBool::new(false),
@@ -308,6 +311,8 @@ pub fn run(args: &[String]) {
         let t = shared.clone();
         std::thread::spawn(move || timeline::run(&t))
     });
+
+    super::highlights::listen(&shared);
 
     // Cascade's lines, read on a thread so the game can be watched here too.
     let (tx, rx) = std::sync::mpsc::channel::<String>();

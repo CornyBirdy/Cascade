@@ -25,7 +25,7 @@ Game capture and clipping, in the spirit of Segra: instant replay and clips with
 
 ## Built: live-service widgets as packages
 
-Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Features (**Not installed** lists them) (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes, Discord, Steam, Desk dashboard and Phone alerts. They only go online while the widgets panel is open.
+Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Features (**Not installed** lists them) (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes, Discord, Steam, Desk dashboard and Phone alerts. They only go online while the widgets panel is open. OpenOSV Extras (DJI Osmo 360 clips) is a package too, and never goes online.
 
 Still to come: other AI usage meters (ChatGPT and the like, which have no local logs or public usage API), and social feeds and follower counts.
 

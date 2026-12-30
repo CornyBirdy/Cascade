@@ -1,0 +1,13 @@
+[package]
+name = "bambu-printer"
+version = "1.0.0"
+description = "A Bambu Lab 3D printer on your own network in Cascade: progress on a card and in the notch, and its camera for the Desk dashboard"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit.workspace = true
+serde_json.workspace = true
+# The printer's MQTT is TLS only (ring: no C toolchain beyond MSVC's).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

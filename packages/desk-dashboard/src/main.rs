@@ -11,8 +11,8 @@
 //! - shows a card in the widgets panel to turn the screen on or off, open
 //!   the dashboard on the phone or change its layout.
 //!
-//! - shows a Bambu Lab printer's progress and camera (`printer`, `camera`),
-//!   and has deck buttons that save clips, take screenshots, mute the
+//! - shows a Bambu Lab printer's progress and camera from the 3D printer
+//!   package (`bambu`), and has deck buttons that save clips, take screenshots, mute the
 //!   microphone (Cascade's `controls`) or start a game (`games`).
 //!
 //! Run with `--on`, `--off` or `--edit` (its Start entries), or `--layout
@@ -22,10 +22,10 @@
 #![windows_subsystem = "windows"]
 
 mod adb;
-mod camera;
+mod bambu;
+mod deck;
 mod games;
 mod png;
-mod printer;
 mod server;
 
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ enum Ev {
     /// The phone's screen: on, off, or couldn't tell.
     Screen(String, Option<bool>),
     CpuTemp(Option<f32>),
-    /// The printer, as the page shows it (`printer::summary`, or why not).
+    /// The printer, as the 3D printer package says (or why not).
     Printer(Value),
     /// The games found (`games::scan`).
     Games(Vec<games::Game>),
@@ -98,6 +98,10 @@ enum WifiJob {
 }
 
 fn main() {
+    // Not the package's own folder: adb's server, started from here, stays
+    // running and would keep that folder busy, and Cascade couldn't update it.
+    let _ = std::fs::create_dir_all(adb::home());
+    let _ = std::env::set_current_dir(adb::home());
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--on") => return ask_running(json!({"do": "screen", "on": true})),
@@ -151,13 +155,10 @@ struct App {
     adb_alive: Arc<AtomicBool>,
     /// The panel's card as last sent (so it's only sent on a change).
     sent: String,
-    /// The printer's thread, what it was last told, and the games found
-    /// (looked for again when a page opens, at most once a minute).
-    printer: Sender<printer::Want>,
-    printer_told: (Option<printer::Printer>, bool),
-    printer_tile: bool,
-    /// The print under way, in Cascade's notch.
-    prints: kit::Jobs,
+    /// A printer tile can be seen: the 3D printer package is asked how it's
+    /// doing (`bambu::watch`).
+    printer_on: Arc<AtomicBool>,
+    /// The games found (looked for again when a page opens, at most once a minute).
     games: Vec<games::Game>,
     games_at: Option<Instant>,
     /// The last tap sent for the page to go full screen.
@@ -197,9 +198,9 @@ impl App {
             }
         });
         let wifi_busy = Arc::new(AtomicBool::new(false));
-        let (ptx, prx) = mpsc::channel();
+        let printer_on = Arc::new(AtomicBool::new(false));
         let fwd = tx.clone();
-        printer::run(prx, 8883, move |v| {
+        bambu::watch(printer_on.clone(), move |v| {
             let _ = fwd.send(Ev::Printer(v));
         });
         let mut app = App {
@@ -227,10 +228,7 @@ impl App {
             temp_at: Instant::now(),
             adb_alive: Arc::new(AtomicBool::new(false)),
             sent: String::new(),
-            printer: ptx,
-            printer_told: (None, false),
-            printer_tile: false,
-            prints: kit::Jobs::default(),
+            printer_on,
             games: Vec::new(),
             games_at: None,
             tapped_at: None,
@@ -243,7 +241,7 @@ impl App {
         }
         app.hub.state.lock().unwrap().layout = app.layout.clone();
         app.watch_layout();
-        app.set_printer();
+        app.show_printer();
         app.find_games();
         kit::say("do mic-state");
         app.start_adb();
@@ -320,20 +318,14 @@ impl App {
                 }
             }
             Ev::CpuTemp(t) => self.cpu_temp = t,
-            Ev::Printer(mut v) => {
-                let print = printer::job_of(&v).filter(|_| self.prints_in_notch());
-                self.prints.show(print.map(|j| ("print".to_string(), j)).into_iter().collect());
-                // The camera's word goes with it.
-                if let Some(o) = v.as_object_mut() {
-                    let cam = if !self.hub.camera.ready() {
-                        json!(if camera::find_ffmpeg(self.opt("ffmpeg")).is_none() { "ffmpeg" } else { "off" })
-                    } else {
-                        json!(self.hub.camera.problem.lock().unwrap().clone())
-                    };
-                    o.insert("camera".into(), cam);
+            Ev::Printer(v) => {
+                // Only a change goes to the page (it's asked every 2 seconds).
+                let mut st = self.hub.state.lock().unwrap();
+                if st.printer != v {
+                    st.printer = v.clone();
+                    drop(st);
+                    self.hub.tell("printer", &v);
                 }
-                self.hub.state.lock().unwrap().printer = v.clone();
-                self.hub.tell("printer", &v);
             }
             Ev::Games(list) => {
                 let v: Value = list.iter().map(games::Game::json).collect();
@@ -354,19 +346,11 @@ impl App {
                 let was = (self.opt("model").to_string(), self.port);
                 let adb = k == "adb" && self.opt("adb") != v.trim();
                 let wifi_was = self.wifi();
-                let printer = ["printer_ip", "printer_serial", "printer_code", "ffmpeg"].contains(&k.as_str());
                 let pair = (k == "pair" && !v.trim().is_empty()).then(|| v.trim().to_string());
                 self.opts.insert(k, v);
                 if let Some(code) = pair {
                     let _ = self.wifi_jobs.send(WifiJob::Pair(code));
                 }
-                if printer {
-                    self.set_printer();
-                }
-                if !self.prints_in_notch() {
-                    self.prints.show(Vec::new());
-                }
-                self.show_printer();
                 if wifi_was != self.wifi() {
                     let wired = self.phone.as_ref().filter(|p| !p.wireless()).map(|p| p.serial.clone());
                     let _ = self.wifi_jobs.send(match (self.wifi(), wired) {
@@ -442,7 +426,12 @@ impl App {
                 self.hub.state.lock().unwrap().cards.insert(id.clone(), card.clone());
                 self.hub.tell("card", &json!({"id": id, "card": card}));
             }
-            Said::Foreground(..) | Said::JobStop(_) | Said::JobOpen(_) | Said::Noted(..) | Said::Quit => {}
+            Said::Foreground(..)
+            | Said::JobStop(_)
+            | Said::JobOpen(_)
+            | Said::Noted(..)
+            | Said::Off
+            | Said::Quit => {}
         }
     }
 
@@ -513,6 +502,25 @@ impl App {
             }
             Cmd::Open => self.open_on_phone(),
             Cmd::Layout(l) => self.set_layout(clean_layout(&l)),
+            Cmd::Key(tile, n) => {
+                let tiles = shown_tiles(&self.layout);
+                let press = tiles.get(tile).filter(|t| t["kind"] == "deck").and_then(|t| deck::press_of(t, n));
+                match press {
+                    Some(deck::Press::Cascade(what)) => kit::say(&format!("do {what}")),
+                    Some(deck::Press::Media(key)) => kit::media(key),
+                    Some(deck::Press::Game(key)) => {
+                        // Only games found on this PC.
+                        if let Some(g) = self.games.iter().find(|g| g.key == key) {
+                            kit::log(&format!("starting {}", g.name));
+                            games::launch(g);
+                        }
+                    }
+                    Some(deck::Press::Open(path) | deck::Press::Web(path)) => games::shell::open(&path),
+                    Some(deck::Press::Keys(vks)) => deck::send_keys(&vks),
+                    Some(deck::Press::Layout(name)) => self.on_cmd(Cmd::Use(name)),
+                    None => {}
+                }
+            }
             Cmd::Use(name) => {
                 // An unknown name changes nothing (a routine's old name, say).
                 let known = name.eq_ignore_ascii_case("main")
@@ -551,34 +559,11 @@ impl App {
         self.show_printer();
     }
 
-    fn prints_in_notch(&self) -> bool {
-        self.toggle("prints", true)
-    }
-
-    /// The printer from the options, to its thread and the camera.
-    fn set_printer(&mut self) {
-        let p = printer::Printer::from(self.opt("printer_ip"), self.opt("printer_serial"), self.opt("printer_code"));
-        let ff = camera::find_ffmpeg(self.opt("ffmpeg"));
-        self.hub.camera.set_source(p.as_ref().zip(ff).map(|(p, f)| (p.camera_url(), f)));
-        if p != self.printer_told.0 {
-            self.printer_told.0 = p.clone();
-            let _ = self.printer.send(printer::Want::Printer(p));
-        }
-        self.show_printer();
-    }
-
-    /// The printer's connected while a printer tile can be seen, or all the
-    /// time it's set up if prints go in the notch.
+    /// The 3D printer package is asked how the printer's doing while a
+    /// printer tile can be seen (it keeps the printer connected meanwhile).
     fn show_printer(&mut self) {
         let tile = self.showing && shown_tiles(&self.layout).iter().any(|t| t["kind"] == "printer");
-        let on = tile || self.prints_in_notch();
-        // (A tile that's just come on show is said again: it cuts a wait
-        // before the next try short.)
-        let new_tile = tile && !std::mem::replace(&mut self.printer_tile, tile);
-        if on != self.printer_told.1 || new_tile {
-            self.printer_told.1 = on;
-            let _ = self.printer.send(printer::Want::Shown(on));
-        }
+        self.printer_on.store(tile, Ordering::Relaxed);
     }
 
     /// Looks for games again (on a thread), unless it did a minute ago.
@@ -1093,11 +1078,14 @@ fn clean_opts(o: &Value) -> Option<Value> {
                 && match v {
                     Value::Bool(_) => true,
                     Value::Number(n) => n.as_f64().is_some_and(|f| f.abs() < 1e6),
-                    Value::String(s) => s.len() <= 80,
+                    // (A deck key's app can be a long path.)
+                    // (An empty one is the same as none.)
+                    Value::String(s) => !s.is_empty() && s.len() <= 260,
                     _ => false,
                 }
         })
-        .take(16)
+        // A deck has up to six for each of its 12 keys.
+        .take(96)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     (!kept.is_empty()).then_some(Value::Object(kept))

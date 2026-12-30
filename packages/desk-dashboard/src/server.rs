@@ -11,7 +11,7 @@
 //!   `media`, `stats`, `weather`, `card`, `list`, `layout`, `phone` as they
 //!   change. While at least one page listens, the dashboard is showing.
 //! - `GET /art/<key>.png`: the album art.
-//! - `GET /printer/cam`: the printer's camera, as MJPEG (see `camera`).
+//! - `GET /printer/cam`: the printer's camera, as MJPEG, from the 3D printer package (`bambu`).
 //! - `POST /do`: `{"do": "media", "key": "next"}`, `{"do": "press", "card":
 //!   "discord.voice", "action": "mute"}`, `{"do": "screen", "on": true}`,
 //!   `{"do": "open"}`, `{"do": "layout", "layout": {…}}`, `{"do": "deck",
@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::camera::Camera;
 
 const PAGE: &str = include_str!("dash.html");
 
@@ -45,6 +44,8 @@ pub enum Cmd {
     Deck(String, Option<String>),
     /// Show this layout ("main" or one of `layouts`).
     Use(String),
+    /// Key `n` of the deck tile at this place among the tiles showing.
+    Key(usize, usize),
     /// A tap on the phone's screen at this point (its pixels, as it's
     /// turned now): the page asks for one to go full screen by itself, as a
     /// browser only goes full screen after a touch.
@@ -94,12 +95,11 @@ pub struct Hub {
     clients: Mutex<Vec<Sender<String>>>,
     notes: Sender<Note>,
     port: u16,
-    pub camera: Arc<Camera>,
 }
 
 impl Hub {
     pub fn new(notes: Sender<Note>, port: u16) -> Arc<Hub> {
-        Arc::new(Hub { state: Mutex::default(), clients: Mutex::default(), notes, port, camera: Arc::default() })
+        Arc::new(Hub { state: Mutex::default(), clients: Mutex::default(), notes, port })
     }
 
     /// Changes the state and tells every page (`event` with `data`).
@@ -197,7 +197,7 @@ fn serve(hub: &Hub, mut s: TcpStream) -> std::io::Result<()> {
         }
         ("GET", "/icon.svg") => reply(&mut s, "200 OK", "image/svg+xml", ICON.as_bytes()),
         ("GET", "/events") => events(hub, s),
-        ("GET", "/printer/cam") => hub.camera.serve(s),
+        ("GET", "/printer/cam") => crate::bambu::camera(s),
         ("GET", p) if p.starts_with("/art/") => {
             let key = p.trim_start_matches("/art/").trim_end_matches(".png");
             let png = hub.state.lock().unwrap().art.as_ref().filter(|(k, _)| k == key).map(|(_, png)| png.clone());
@@ -257,6 +257,10 @@ pub fn parse_cmd(v: &Value) -> Option<Cmd> {
                 return None;
             }
             Cmd::Deck(what, game)
+        }
+        "key" => {
+            let num = |k: &str| v.get(k)?.as_u64().map(|n| n as usize);
+            Cmd::Key(num("tile").filter(|&t| t < 64)?, num("n").filter(|n| (1..=12).contains(n))?)
         }
         "use" => Cmd::Use(str_of("layout").filter(|n| !n.trim().is_empty() && n.len() <= 32)?),
         _ => return None,
@@ -336,6 +340,8 @@ mod tests {
         assert_eq!(parse_cmd(&json!({"do": "tap", "x": 800.4, "y": 360})), Some(Cmd::Tap(800, 360)));
         assert_eq!(parse_cmd(&json!({"do": "tap", "x": -5, "y": 360})), None);
         assert_eq!(parse_cmd(&json!({"do": "tap", "x": 800})), None);
+        assert_eq!(parse_cmd(&json!({"do": "key", "tile": 2, "n": 12})), Some(Cmd::Key(2, 12)));
+        assert_eq!(parse_cmd(&json!({"do": "key", "tile": 2, "n": 13})), None);
         assert_eq!(parse_cmd(&json!({"do": "layout", "layout": []})), None);
         assert_eq!(parse_cmd(&json!({"do": "format c:"})), None);
         assert_eq!(parse_cmd(&json!({"do": "deck", "what": "clip"})), Some(Cmd::Deck("clip".into(), None)));

@@ -205,6 +205,11 @@ const DECK: &[(i64, &str)] = &[
     (6, "Play/pause"),
     (7, "Next"),
     (8, "Previous"),
+    // Games, apps, websites, shortcuts and layouts need more than a pick:
+    // they're set on the phone (or at localhost:8777/?edit), as are keys 7 to 12.
+    (13, "Volume up"),
+    (14, "Volume down"),
+    (15, "Mute sound"),
 ];
 
 /// The settings the dashboard's page knows for widget `id` (the board's

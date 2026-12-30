@@ -156,8 +156,9 @@ fn write(shared: &Shared) -> windows::core::Result<()> {
             continue;
         }
         w.sound(shared, at, false)?;
-        // A bookmark: saved with the session straight away.
-        let count = shared.marks.lock().map(|m| m.len()).unwrap_or(0);
+        // A bookmark or a highlight: saved with the session straight away.
+        let count = shared.marks.lock().map(|m| m.len()).unwrap_or(0)
+            + shared.highlights.lock().map(|h| h.len()).unwrap_or(0);
         if count != marks {
             marks = count;
             if !session.pieces.is_empty() {
@@ -187,9 +188,11 @@ fn streams(apps: &[String]) -> usize {
     }
 }
 
-/// The session's bookmarks, from the helper's (in seconds from its start).
+/// The session's bookmarks and highlights, from the helper's (in seconds from its start).
 fn save_marks(shared: &Shared, session: &mut Session, t0: i64) {
     let marks = shared.marks.lock().unwrap_or_else(|e| e.into_inner());
     session.bookmarks =
         marks.iter().filter(|&&m| m >= t0).map(|&m| ((m - t0) as f64 / SECOND as f64 * 10.0).round() / 10.0).collect();
+    let all = shared.highlights.lock().unwrap_or_else(|e| e.into_inner());
+    session.highlights = super::clip::highlights_within(&all, t0, i64::MAX);
 }

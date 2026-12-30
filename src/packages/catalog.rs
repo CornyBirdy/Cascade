@@ -20,6 +20,8 @@ const LIST: &[&str] = &[
     include_str!("../../packages/steam/package.json"),
     include_str!("../../packages/desk-dashboard/package.json"),
     include_str!("../../packages/phone-alerts/package.json"),
+    include_str!("../../packages/bambu-printer/package.json"),
+    include_str!("../../packages/openosv-extras/package.json"),
 ];
 
 /// Every package on offer, in the order they're listed (read the first time).
@@ -45,9 +47,9 @@ mod tests {
     fn every_listed_package_reads() {
         let all = all();
         assert_eq!(all.len(), LIST.len());
-        // Each has widgets fed by a host, and an id of its own.
+        // Each runs in the background, and has an id of its own.
         for (i, m) in all.iter().enumerate() {
-            assert!(m.host.is_some() && !m.widgets.is_empty(), "{}", m.id);
+            assert!(m.host.is_some(), "{}", m.id);
             assert!(!all[..i].iter().any(|o| o.id == m.id));
         }
     }

@@ -163,7 +163,16 @@ fn swap(from: &Path, id: &str) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&old);
     if to.exists() {
         stop_in(&to);
-        std::fs::rename(&to, &old).map_err(|e| format!("The installed copy is in use ({e})"))?;
+        if let Err(e) = std::fs::rename(&to, &old) {
+            // The folder itself can be held while nothing in it is: a
+            // program the package started and left running (adb's server,
+            // say) keeps it as its working folder, and Windows won't rename
+            // a folder that's any program's working folder. What's in it
+            // can still be moved, so the new copy goes in that way.
+            swap_contents(from, &to, &old).map_err(|_| format!("The installed copy is in use ({e})"))?;
+            let _ = std::fs::remove_dir_all(&old);
+            return Ok(());
+        }
     }
     if let Err(e) = std::fs::rename(from, &to) {
         if old.exists() {
@@ -175,6 +184,48 @@ fn swap(from: &Path, id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Deletes what's in `d`, leaving the folder.
+fn empty_dir(d: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(d)? {
+        let p = e?.path();
+        if p.is_dir() { std::fs::remove_dir_all(&p)? } else { std::fs::remove_file(&p)? }
+    }
+    Ok(())
+}
+
+/// `swap` one level down: what's in `to` is moved to `old`, then what's in
+/// `from` into `to`. Anything that won't move puts it all back as it was.
+fn swap_contents(from: &Path, to: &Path, old: &Path) -> std::io::Result<()> {
+    let names = |d: &Path| -> std::io::Result<Vec<std::ffi::OsString>> {
+        std::fs::read_dir(d)?.map(|e| e.map(|e| e.file_name())).collect()
+    };
+    std::fs::create_dir_all(old)?;
+    let mut moved_out = Vec::new();
+    for n in names(to)? {
+        if let Err(e) = std::fs::rename(to.join(&n), old.join(&n)) {
+            for n in moved_out.iter().rev() {
+                let _ = std::fs::rename(old.join(n), to.join(n));
+            }
+            return Err(e);
+        }
+        moved_out.push(n);
+    }
+    let mut moved_in = Vec::new();
+    for n in names(from)? {
+        if let Err(e) = std::fs::rename(from.join(&n), to.join(&n)) {
+            for n in moved_in.iter().rev() {
+                let _ = std::fs::rename(to.join(n), from.join(n));
+            }
+            for n in moved_out.iter().rev() {
+                let _ = std::fs::rename(old.join(n), to.join(n));
+            }
+            return Err(e);
+        }
+        moved_in.push(n);
+    }
+    Ok(())
+}
+
 /// Removes an installed package: stops it, deletes its folder and forgets its switch.
 pub fn remove(p: &Package) -> Result<(), String> {
     // A developer's folder is never deleted: it's only unloaded.
@@ -182,10 +233,26 @@ pub fn remove(p: &Package) -> Result<(), String> {
         return Err("It's loaded from a folder in Developer mode: Unload it instead".into());
     }
     let Some(d) = &p.dir else { return Err("It's part of Cascade: it can only be turned off".into()) };
+    // Turned off first, so it hears `off` and takes out what it set up in
+    // Windows (a role's switch is a setting, which outlives its package).
+    let was_on = p.m.role.is_empty() && p.on();
+    if was_on {
+        super::set_on(p, false);
+        super::changed();
+    }
     stop_in(d);
     let gone = dir().join(format!(".old-{}", p.m.id));
     let _ = std::fs::remove_dir_all(&gone);
-    std::fs::rename(d, &gone).map_err(|e| format!("It's in use ({e})"))?;
+    if let Err(e) = std::fs::rename(d, &gone) {
+        // Held as another program's working folder (see `swap`): empty it,
+        // and the folder itself goes once that program ends.
+        if std::fs::remove_dir_all(d).or_else(|_| empty_dir(d)).is_err() {
+            if was_on {
+                super::set_on(p, true);
+            }
+            return Err(format!("It's in use ({e})"));
+        }
+    }
     let _ = std::fs::remove_dir_all(&gone);
     let mut s = super::State::load();
     s.off.retain(|o| *o != p.m.id);
@@ -256,6 +323,25 @@ pub fn stop_in(pkg: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swaps_what_is_inside() {
+        let base = std::env::temp_dir().join(format!("cascade-swap-{}", std::process::id()));
+        let (from, to, old) = (base.join("new"), base.join("pkg"), base.join(".old-pkg"));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(from.join("sub")).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("a.exe"), "new").unwrap();
+        std::fs::write(from.join("sub").join("b"), "new").unwrap();
+        std::fs::write(to.join("a.exe"), "old").unwrap();
+        std::fs::write(to.join("gone.txt"), "old").unwrap();
+        swap_contents(&from, &to, &old).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("a.exe")).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(to.join("sub").join("b")).unwrap(), "new");
+        assert!(!to.join("gone.txt").exists());
+        assert!(old.join("gone.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn reads_links() {

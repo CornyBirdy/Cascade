@@ -137,6 +137,12 @@ pub const ROWS: &[Row] = &[
         Kind::Choice(&[("front", "Follow the one in front"), ("first", "Stay on the first")]),
     ),
     row("clips_seconds", "Clip length", "", Kind::Calc { min: MIN_SECONDS, max: MAX_SECONDS, disk: false }),
+    row(
+        "clips_highlights",
+        "Highlights",
+        "Marks your kills, deaths and round wins on the timeline. Counter-Strike 2 only for now; restart it after turning this on.",
+        Kind::Toggle,
+    ),
     head("h_clips_timeline", "Timeline"),
     row(
         "clips_timeline",

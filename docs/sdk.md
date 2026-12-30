@@ -136,6 +136,7 @@ Then type what Cascade would do:
 | `noted <id> <what> [<text>]` | Something was done with a notification: `open`, `dismiss`, `reply <text>` or `action <button>` |
 | `option <key> <value>` | An option changed (kept in `.cascade-dev.json`, which git leaves out) |
 | `fg <exe path>` | A window of that program came to the front |
+| `off` | It's turned off or removed (`off`, then `quit`) |
 | `say <line>` | Sends a line as it is |
 | `r` | Stops it, builds it again and starts it |
 | `q` | Quits |
