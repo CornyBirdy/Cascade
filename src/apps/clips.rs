@@ -1,7 +1,8 @@
 //! Clips (`cascade.exe --clips [clip]`): the game clips and recordings that
 //! game capture saved (see `capture`) and its screenshots (`shots`), as a
 //! gallery of thumbnails: both or either, all of them or a game's, grouped by
-//! game or time (`pick`). A clip (or a timeline session) opens in a viewer: play it, move along
+//! game or time (`pick`), and several can be picked to copy, favourite or
+//! delete together (`select`). A clip (or a timeline session) opens in a viewer: play it, move along
 //! its timeline (with the bookmarks set while playing on it), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
@@ -38,6 +39,7 @@ mod mix;
 mod mixer;
 mod pick;
 mod rail;
+mod select;
 mod share;
 mod shots;
 mod thumbs;
@@ -519,6 +521,8 @@ struct Clips {
     /// The cards as last drawn, by their files: what a click on one means,
     /// whatever has been read since.
     drawn: Vec<PathBuf>,
+    /// Those of them picked, to act on together (see `select`).
+    picks: select::Picks,
     /// How many times the folder's been asked to be read (see `Read`).
     reads: u32,
     scroll: f32,
@@ -834,6 +838,7 @@ impl Clips {
         self.clips = read.clips;
         self.shots = read.shots;
         self.rank();
+        self.drop_gone_picks();
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
             self.filter = None;
         }
@@ -2364,7 +2369,11 @@ impl Clips {
         let cards = self.cards();
         self.draw_header(p, f, w, kit);
         if !self.timeline_tab {
-            self.draw_row(p, f, w, kit);
+            if self.picks.any() {
+                self.draw_pick_row(p, f, w, kit);
+            } else {
+                self.draw_row(p, f, w, kit);
+            }
         }
 
         let y0 = TOP + CHIPS;
@@ -2425,6 +2434,7 @@ impl Clips {
             self.max_scroll = 0.0;
             self.scroll = 0.0;
             self.rail = rail::Rail::default();
+            self.picks.clear();
             return;
         }
         // The cards, as many across as fit, under their headings if they're
@@ -2495,7 +2505,12 @@ impl Clips {
                 continue;
             }
             let card = self.card(n, item);
-            let (hot, down) = kit.lit(card.id);
+            let tick = select::TICK + n as u32;
+            let (on_card, down) = kit.lit(card.id);
+            // (The tick is a button of its own: the card stays lit under it.)
+            let hot = on_card || kit.lit(tick).0;
+            let picked = self.picks.has(self.path_of(item));
+            let picking = self.picks.any();
             let hv = self.anim.glow(card.id, hot as u32 as f32).min(1.0);
             let pv = self.anim.glow(PRESSED | card.id, down as u32 as f32).min(1.0);
             let born = *self.anim.born.entry(card.thumb.clone()).or_insert_with(|| {
@@ -2535,6 +2550,10 @@ impl Clips {
                             st.accent.alpha((0.9 - 0.3 * pv) * hv),
                             1.5,
                         );
+                    }
+                    if picked {
+                        p.rrect(cx, cy, cw, ch, r, st.accent.alpha(0.16));
+                        p.stroke_rrect(cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0, r, st.accent, 2.0);
                     }
                     // The thumbnail (the picture fills its 16:9; it comes fitted in a square).
                     let (tx, ty, tw) = (cx + 6.0, cy + 6.0, cw - 12.0);
@@ -2592,6 +2611,7 @@ impl Clips {
                         p.circle(tx + 18.0, ty + 18.0, 13.0, Color(0.0, 0.0, 0.0, 0.62));
                         glyph(p, f, 0xE735, tx + 10.0, ty + 10.0, 16.0, Color(1.0, 0.76, 0.2, 1.0));
                     }
+                    Clips::draw_tick(p, f, tx + tw, ty, picked, if picked || picking { 1.0 } else { hv });
                     // Its name, then the game, when and how big.
                     p.text(&card.title, &f.body, cx + 12.0, ty + tth + 6.0, cw - 24.0, 22.0, Align::Left, st.ink(0.92));
                     p.text(
@@ -2612,7 +2632,7 @@ impl Clips {
                 // costs a frame its time, a picture is one copy.
                 use std::hash::{Hash, Hasher};
                 let mut key = std::collections::hash_map::DefaultHasher::new();
-                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav)
+                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav, picked, picking)
                     .hash(&mut key);
                 (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), read, gen, cw.to_bits(), ch.to_bits())
                     .hash(&mut key);
@@ -2632,10 +2652,16 @@ impl Clips {
                 let top = cy.max(y0);
                 kit.hit(cx, top, cw, ((cy + ch).min(sy + sh) - top).max(0.0), card.id);
             }
+            // The tick's own corner, over the card's, while it's in view.
+            let (a, b) = ((cy + 8.0).max(y0), (cy + 40.0).min(sy + sh));
+            if b > a {
+                kit.hit(cx + cw - 40.0, a, 32.0, b - a, tick);
+            }
         }
         p.unclip();
         self.draw_rail(p, f, w, h, &groups, &heads, &spots);
         self.drawn = spots.iter().map(|s| self.path_of(s.0).clone()).collect();
+        self.keep_picked();
     }
 
     fn draw_editor(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
@@ -3165,7 +3191,7 @@ impl App for Clips {
             ctx.redraw();
             return;
         }
-        if self.menu_press(id) {
+        if self.menu_press(id) || self.pick_press(id) {
             ctx.redraw();
             return;
         }
@@ -3230,7 +3256,7 @@ impl App for Clips {
                 }
             }
             id if (JUMP..JUMP + 1000).contains(&id) => self.jump_game((id - JUMP) as usize),
-            id if id >= CARD => self.open_card((id - CARD) as usize),
+            id if id >= CARD => self.card_press(id),
             id if (VIEW..VIEW + View::ALL.len() as u32).contains(&id) => {
                 self.show(View::ALL[(id - VIEW) as usize].0);
             }
@@ -3443,7 +3469,7 @@ impl App for Clips {
             100
         } else if self.open.is_some() {
             250
-        } else if self.status.is_some() {
+        } else if self.status.is_some() || self.picks.asking() {
             500
         } else {
             0
@@ -3479,6 +3505,10 @@ impl App for Clips {
             self.let_go_held();
         }
         self.menu_gone();
+        // Delete wasn't pressed again.
+        if self.picks.forget_sure() {
+            return true;
+        }
         // The gallery's there: the players left behind go.
         if !self.leaving.is_empty() && (!moving || self.left.elapsed() >= LEFT) {
             self.let_leave();
@@ -3554,6 +3584,10 @@ impl App for Clips {
         }
         if self.open.is_none() {
             if self.menu_key(vk) {
+                ctx.redraw();
+                return true;
+            }
+            if self.pick_key(vk) {
                 ctx.redraw();
                 return true;
             }
@@ -3835,6 +3869,7 @@ impl Clips {
                 eye: eyes::Eye::of(&s.eye),
                 view: View::of(&s.show),
                 drawn: Vec::new(),
+                picks: Default::default(),
                 reads: 0,
                 scroll: 0.0,
                 max_scroll: 0.0,

@@ -765,10 +765,17 @@ fn draw_preview(pv: &mut Preview) -> bool {
 
 /// Puts `path` on the clipboard as a file (as Explorer's Copy does).
 pub(crate) fn copy_file(owner: HWND, path: &std::path::Path) -> bool {
+    copy_files(owner, std::slice::from_ref(&path.to_path_buf()))
+}
+
+/// The same for several files at once.
+pub(crate) fn copy_files(owner: HWND, paths: &[std::path::PathBuf]) -> bool {
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_HDROP: u32 = 15;
-    let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain([0, 0]).collect();
+    // Each name ends in a zero, and the list in one more.
+    let wide: Vec<u16> =
+        paths.iter().flat_map(|p| p.to_string_lossy().encode_utf16().chain([0]).collect::<Vec<_>>()).chain([0]).collect();
     // DROPFILES: the offset of the names, a point, two flags (the names are wide).
     let head: [u32; 5] = [20, 0, 0, 0, 1];
     let size = 20 + wide.len() * 2;

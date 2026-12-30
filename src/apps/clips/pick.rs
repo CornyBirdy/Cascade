@@ -341,6 +341,7 @@ impl Clips {
                 let group = self.groups(self.cards()).into_iter().nth((id - FOLD) as usize);
                 if let Some(g) = group {
                     if !self.folded.remove(&g.title) {
+                        self.unpick(&g.items);
                         self.folded.insert(g.title);
                     }
                 }
@@ -362,7 +363,7 @@ impl Clips {
     pub(super) fn menu_key(&mut self, vk: u16) -> bool {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         if !self.menu_open() {
-            if ctrl && VIRTUAL_KEY(vk) == VK_F && !self.timeline_tab && self.shot.is_none() {
+            if ctrl && VIRTUAL_KEY(vk) == VK_F && !self.timeline_tab && self.shot.is_none() && !self.picks.any() {
                 self.open_menu(true);
                 return true;
             }

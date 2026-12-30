@@ -7,6 +7,7 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-30
 
 **Added**
+- **Pick several clips and screenshots at once in Clips** (untested on Windows): tick the circle in a card's corner, or **Ctrl+click**. **Shift+click** picks everything from the last one, and **Ctrl+A** picks everything shown. While any are picked, a click picks more, and the bar over the gallery has **Select all**, **Favourite**, **Copy** (the files, to paste into a folder or a chat) and **Delete** (to the Recycle Bin, pressed twice when it's more than one). **Esc** lets go.
 - **Features and Packages are one page** (not tried on a PC yet): **Settings > Cascade > Features** now lists everything Cascade can do in one place, so there's no guessing which of the two something is under. What's built in has a switch, and a package has **Install** until you have it, then a switch too.
   - **Search** by name or by what it does, show **All**, only what's **On** or what's **Not installed**, and pick a **tag**: Windows, Taskbar & Start, Notch, Productivity, Sound & devices, Gaming, Phone & chat, Developer or Money. Clicking the tag on a feature does the same.
   - **Preview** on a feature opens the picture from its old card under it, and plays it. A package without a picture has **Details** instead: its cards, its version, and **Open** and **Remove**. **Update** shows on the row when a newer version is out.
