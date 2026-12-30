@@ -13,20 +13,22 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Instant;
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
 
 use super::packages::{knob_key, pkg_on, PkgPart, LIT_S};
 use super::{
-    aliases, draw_switch, ease, edit_text, hash_of, mix, page_icon, shown, tree, Change, Ctl, Hit, Settings, CHIP_H,
-    FADE_KNOB, LINE_H, PLAY_S,
+    aliases, draw_switch, ease, edit_text, hash_of, mix, page_icon, shown, tree, Change, Ctl, Hit, Settings, FADE_KNOB, LINE_H, PLAY_S,
 };
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::library::{self, Art};
+use crate::menu::{self, Entry, Place};
 use crate::packages::{self, catalog, Package};
 use crate::theme;
 
@@ -46,8 +48,8 @@ pub(super) enum FtPart {
     Clear,
     /// All, On, Not installed or Updates.
     Show(Show),
-    /// A tag among the filters, and the tag on row `0`.
-    Tag(usize),
+    /// The tags' drop-down, and the tag on row `0`.
+    Tags,
     RowTag(usize),
     /// Add your own.
     Own,
@@ -212,10 +214,52 @@ impl FtUi {
     }
 }
 
+/// The queued action (`winset::queue`) that drops the tags down: a menu
+/// waits for its answer, so it opens once this window's handler has returned.
+pub const TAG_PICK: &str = "features_tag";
+
+/// The menu to open, and the box it drops down from (screen pixels).
+static ASKED: Mutex<Option<(Vec<Entry>, RECT)>> = Mutex::new(None);
+
+/// Opens the menu asked for: the tag picked (`Some(None)`: all of them).
+pub fn pick_tag(owner: HWND) -> Option<Option<usize>> {
+    let (list, at) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    menu::set_anchor(at);
+    picked_tag(menu::show(owner, list, Place::Cursor))
+}
+
+/// The tags' menu: every one, then each of `tags`, with what `count` gives
+/// for it. Item 1 is all of them, and tag `t` is `t + 2` (see `picked_tag`).
+fn tag_menu(tags: &[usize], now: Option<usize>, count: &dyn Fn(Option<usize>) -> usize) -> Vec<Entry> {
+    let entry = |t: Option<usize>| {
+        Entry::Item(menu::Item {
+            id: t.map_or(1, |t| t + 2),
+            text: t.map_or(EVERY_TAG, tag_name).into(),
+            hint: count(t).to_string(),
+            checked: t == now,
+            enabled: true,
+            ..Default::default()
+        })
+    };
+    let mut out = vec![entry(None), Entry::Separator];
+    out.extend(tags.iter().map(|&t| entry(Some(t))));
+    out
+}
+
+fn picked_tag(id: usize) -> Option<Option<usize>> {
+    Some(id.checked_sub(1)?.checked_sub(1))
+}
+
+/// What the drop-down says when no tag's picked, and the button beside the count.
+const EVERY_TAG: &str = "All categories";
+const OWN: &str = "Add your own";
+
 /// How long a panel takes to open.
 const OPEN_S: f32 = 0.2;
 const GAP: f32 = 4.0;
 const BAR_H: f32 = 36.0;
+/// Between things side by side over the list.
+const GAP_X: f32 = 8.0;
 /// A row, closed, with one line about it.
 const ROW_H: f32 = 62.0;
 /// Where a row's text starts, and the room at its right.
@@ -228,11 +272,10 @@ const PIC_K: f32 = 0.44;
 /// A part of the page, top to bottom.
 #[derive(Clone, Copy, PartialEq)]
 enum Block {
-    /// The search box and All / On / Not installed.
+    /// The search box and the tags' drop-down.
     Bar,
-    Tags,
-    /// How many there are, and Add your own.
-    Count,
+    /// All / On / Not installed, how many there are, and Add your own.
+    Filters,
     /// What's being done, or happened, to a package that has no row now (just removed, or filtered out).
     Status,
     /// Row `0` of the items.
@@ -290,21 +333,12 @@ fn brightness(c: Color) -> f32 {
 /// Accent `c` as text on the dark page: a dark accent (grey, black) is
 /// lightened until it can be read.
 fn readable(c: Color) -> Color {
-    const LEAST: f32 = 0.5;
+    const LEAST: f32 = 0.6;
     let b = brightness(c);
     if b < LEAST {
         theme::lighten(c, (LEAST - b) / (1.0 - b))
     } else {
         c
-    }
-}
-
-/// The colour of text on accent `c`: dark, or white on a dark accent.
-fn on_accent(c: Color) -> Color {
-    if brightness(c) < 0.4 {
-        Color::white(0.95)
-    } else {
-        Color(0.03, 0.08, 0.14, 1.0)
     }
 }
 
@@ -387,11 +421,18 @@ impl Settings {
 
     /// The rows the filters leave.
     fn ft_listed(&self, items: &[Item], get: &dyn Fn(&str) -> String) -> Vec<usize> {
+        let tag = self.ft.borrow().tag;
+        let mut list = self.ft_untagged(items, get);
+        list.retain(|&k| tag.is_none_or(|t| items[k].tag == t));
+        list
+    }
+
+    /// The rows the filters leave, whatever their tag.
+    fn ft_untagged(&self, items: &[Item], get: &dyn Fn(&str) -> String) -> Vec<usize> {
         let ui = self.ft.borrow();
         items
             .iter()
             .enumerate()
-            .filter(|(_, it)| ui.tag.is_none_or(|t| it.tag == t))
             .filter(|(_, it)| match ui.show {
                 Show::All => true,
                 Show::On => it.on(get),
@@ -433,18 +474,23 @@ impl Settings {
         self.ft.borrow().size(hash_of((s, w.to_bits())), || m.lines(s, &m.small, w) as f32) as usize
     }
 
-    /// Where All / On / Not installed go in the bar (at the right), and the search box.
-    fn ft_bar(&self, items: &[Item], x: f32, y: f32, w: f32) -> (Rect, Vec<(Show, String, Rect)>) {
-        let shows = self.ft_shows(items);
-        let widths: Vec<f32> = shows.iter().map(|(_, l)| (self.ft_width(l, false) + 28.0).ceil()).collect();
-        let total: f32 = widths.iter().sum();
-        let mut sx = x + w - total;
-        let mut segs = Vec::new();
-        for ((show, label), sw) in shows.into_iter().zip(widths) {
-            segs.push((show, label, (sx, y, sw, BAR_H)));
+    /// Where the search box and, at its right, the tags' drop-down go.
+    fn ft_bar(&self, x: f32, y: f32, w: f32) -> (Rect, Rect) {
+        // (As wide as its longest choice, so it stays put whatever's picked.)
+        let longest = (0..=TAGS.len()).map(tag_name).chain([EVERY_TAG]).map(|t| self.ft_width(t, false));
+        let tw = (longest.fold(0.0, f32::max) + 52.0).ceil();
+        ((x, y, (w - tw - GAP_X).max(80.0), BAR_H), (x + w - tw, y, tw, BAR_H))
+    }
+
+    /// Where All / On / Not installed go on the line under it.
+    fn ft_segs(&self, items: &[Item], x: f32, y: f32) -> Vec<(Show, String, Rect)> {
+        let mut sx = x;
+        let place = |(show, label): (Show, String)| {
+            let sw = (self.ft_width(&label, false) + 28.0).ceil();
             sx += sw;
-        }
-        ((x, y, (w - total - 12.0).max(80.0), BAR_H), segs)
+            (show, label, (sx - sw, y, sw, BAR_H))
+        };
+        self.ft_shows(items).into_iter().map(place).collect()
     }
 
     /// The line about a row: what it does, or (in its colour) what's being
@@ -648,10 +694,8 @@ impl Settings {
             blocks.push((b, y, h));
             y += h + gap;
         };
-        add(Block::Bar, BAR_H, 12.0);
-        let tags: Vec<&str> = Self::ft_tags(&items).into_iter().map(tag_name).collect();
-        add(Block::Tags, self.pills(&tags, 0.0, 0.0, w).last().map_or(0.0, |&(_, y, _)| y + CHIP_H), 6.0);
-        add(Block::Count, 28.0, 4.0);
+        add(Block::Bar, BAR_H, 8.0);
+        add(Block::Filters, BAR_H, 12.0);
         let orphan = {
             let ui = self.pkg.borrow();
             let on = ui.busy_on.as_deref().or(ui.status.as_ref().and_then(|s| s.on.as_deref()));
@@ -672,7 +716,7 @@ impl Settings {
             add(Block::None, 110.0, 0.0);
         }
         let placed = Rc::new(Placed { blocks, h: y });
-        let find = self.ft_bar(&items, 0.0, 0.0, w).0;
+        let find = self.ft_bar(0.0, 0.0, w).0;
         let mut ui = self.ft.borrow_mut();
         ui.find = find;
         ui.placed = Some((w.to_bits(), known, placed.clone()));
@@ -784,32 +828,15 @@ impl Settings {
                 continue;
             }
             match b {
-                Block::Bar => self.ft_paint_bar(p, f, i, &items, x, y, w),
-                Block::Tags => {
-                    let tags = Self::ft_tags(&items);
-                    let labels: Vec<&str> = tags.iter().map(|t| tag_name(*t)).collect();
-                    let picked = self.ft.borrow().tag;
-                    for ((px, py, pw), t) in self.pills(&labels, x, y, w).into_iter().zip(&tags) {
-                        let on = self.fade(ROW, *t, picked == Some(*t));
-                        let lit = self.glow(Hit::Ft(i, FtPart::Tag(*t)));
-                        p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, Color::white((0.06 + 0.04 * lit) * (1.0 - on)));
-                        if on > 0.0 {
-                            p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, theme::accent().alpha(on));
-                        }
-                        let ink = mix(Color::white(0.8), on_accent(theme::accent()), on);
-                        p.text(tag_name(*t), &f.body, px, py, pw, CHIP_H, Align::Center, ink);
-                    }
-                }
-                Block::Count => {
+                Block::Bar => self.ft_paint_bar(p, f, i, x, y, w),
+                Block::Filters => {
                     let n = placed.blocks.iter().filter(|(b, ..)| matches!(b, Block::Item(_))).count();
                     let text = if n == items.len() {
                         format!("{n} features, {} on", items.iter().filter(|it| it.on(get)).count())
                     } else {
-                        format!("{n} of {} features", items.len())
+                        format!("{n} of {}", items.len())
                     };
-                    p.text(&text, &f.small, x + 2.0, y, w * 0.6, h, Align::Left, Color::white(0.55));
-                    let (ox, oy, ow, oh) = self.ft_own(x, y, w, h);
-                    self.ft_word(p, f, Hit::Ft(i, FtPart::Own), "Add your own", (ox, oy, ow, oh));
+                    self.ft_paint_filters(p, f, i, &items, &text, (x, y, w));
                 }
                 Block::Status => {
                     let said = self.pkg.borrow().status.clone();
@@ -831,10 +858,10 @@ impl Settings {
         }
     }
 
-    /// Where Add your own is on the count's line.
-    fn ft_own(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
-        let ow = (self.ft_width("Add your own", false) + 16.0).ceil();
-        (x + w - ow, y, ow, h)
+    /// Where Add your own is, at the right of the line under the search box.
+    fn ft_own(&self, x: f32, y: f32, w: f32) -> Rect {
+        let ow = (self.ft_width(OWN, false) + 28.0).ceil();
+        (x + w - ow, y, ow, BAR_H)
     }
 
     /// Where Show everything is when nothing matches.
@@ -852,12 +879,12 @@ impl Settings {
         p.text(label, &f.body, x, y, w, h, Align::Center, readable(theme::accent()).alpha(held));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ft_paint_bar(&self, p: &Painter, f: &Fonts, i: usize, items: &[Item], x: f32, y: f32, w: f32) {
-        let ((bx, by, bw, bh), segs) = self.ft_bar(items, x, y, w);
-        let (query, typing, show) = {
+    /// The search box and the tags' drop-down.
+    fn ft_paint_bar(&self, p: &Painter, f: &Fonts, i: usize, x: f32, y: f32, w: f32) {
+        let ((bx, by, bw, bh), tags) = self.ft_bar(x, y, w);
+        let (query, typing, tag) = {
             let ui = self.ft.borrow();
-            (ui.query.clone(), ui.typing, ui.show)
+            (ui.query.clone(), ui.typing, ui.tag)
         };
         // The search box, as the one over the sidebar (its text box sits on it while it's in use).
         p.rrect(bx, by, bw, bh, 5.0, super::BOX_BG);
@@ -877,11 +904,30 @@ impl Settings {
             p.line(cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, c, 1.4);
             p.line(cx - 4.0, cy + 4.0, cx + 4.0, cy - 4.0, c, 1.4);
         }
+        // The tag listed, in a drop-down box like Windows' (lit up while it leaves anything out).
+        let (cx, cy, cw, ch) = tags;
+        let hit = Hit::Ft(i, FtPart::Tags);
+        let lit = self.glow(hit);
+        p.rrect(cx, cy, cw, ch, 5.0, Color::white(if self.pressed == Some(hit) { 0.035 } else { 0.06 + 0.035 * lit }));
+        let on = self.fade(ROW, 0, tag.is_some());
+        let line = mix(Color::white(0.08), readable(theme::accent()), on);
+        p.stroke_rrect(cx + 0.5, cy + 0.5, cw - 1.0, ch - 1.0, 5.0, line, 1.0);
+        let label = tag.map_or(EVERY_TAG, tag_name);
+        p.text(label, &f.body, cx + 12.0, cy, cw - 40.0, ch, Align::Left, Color::white(0.9));
+        let (vx, vy) = (cx + cw - 18.0, cy + ch / 2.0);
+        p.line(vx - 4.0, vy - 2.0, vx, vy + 2.0, Color::white(0.6), 1.5);
+        p.line(vx, vy + 2.0, vx + 4.0, vy - 2.0, Color::white(0.6), 1.5);
+    }
+
+    /// The line under the search box; `count` is how many are listed.
+    fn ft_paint_filters(&self, p: &Painter, f: &Fonts, i: usize, items: &[Item], count: &str, (x, y, w): (f32, f32, f32)) {
+        let show = self.ft.borrow().show;
         // All / On / Not installed, as Settings' segmented buttons are.
+        let segs = self.ft_segs(items, x, y);
         let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return };
         let (sx, sw) = (first.2 .0, last.2 .0 + last.2 .2 - first.2 .0);
-        p.rrect(sx, by, sw, bh, 6.0, Color::white(0.06));
-        p.stroke_rrect(sx + 0.5, by + 0.5, sw - 1.0, bh - 1.0, 6.0, Color::white(0.10), 1.0);
+        p.rrect(sx, y, sw, BAR_H, 6.0, Color::white(0.06));
+        p.stroke_rrect(sx + 0.5, y + 0.5, sw - 1.0, BAR_H - 1.0, 6.0, Color::white(0.10), 1.0);
         for (k, (s, label, (gx, gy, gw, gh))) in segs.iter().enumerate() {
             let on = self.fade(FIND, 1 + k, *s == show);
             let lit = self.glow(Hit::Ft(i, FtPart::Show(*s)));
@@ -891,6 +937,14 @@ impl Settings {
             let c = Color::white((0.75 + 0.15 * lit).max(on));
             p.text(label, &f.body, *gx, *gy, *gw, *gh, Align::Center, c);
         }
+        let own = self.ft_own(x, y, w);
+        let left = sx + sw + 14.0;
+        // (A narrow window has no room for the count.)
+        if left + self.ft_width(count, true) + 8.0 <= own.0 {
+            p.text(count, &f.small, left, y, own.0 - left, BAR_H, Align::Left, Color::white(0.55));
+        }
+        let hit = Hit::Ft(i, FtPart::Own);
+        self.ft_paint_button(p, f, &Button { hit, at: own, label: OWN.into(), look: Look::Plain });
     }
 
     /// Where row `it`'s tag goes, after its name (None: no room for it).
@@ -1034,26 +1088,24 @@ impl Settings {
             return None;
         }
         let placed = self.ft_placed(w, get);
-        let &(b, at, h) = placed.blocks.iter().find(|&&(_, at, h)| ly >= area.1 + at && ly < area.1 + at + h)?;
+        let &(b, at, _) = placed.blocks.iter().find(|&&(_, at, h)| ly >= area.1 + at && ly < area.1 + at + h)?;
         let y = area.1 + at;
         let items = self.ft_items(get);
         let part = match b {
             Block::Bar => {
-                let (find, segs) = self.ft_bar(&items, x, y, w);
+                let (find, tags) = self.ft_bar(x, y, w);
                 if inside(find, lx, ly) {
                     let clear = !self.ft.borrow().query.is_empty() && lx >= find.0 + find.2 - 30.0;
                     Some(if clear { FtPart::Clear } else { FtPart::Find })
                 } else {
-                    segs.iter().find(|(.., r)| inside(*r, lx, ly)).map(|(s, ..)| FtPart::Show(*s))
+                    inside(tags, lx, ly).then_some(FtPart::Tags)
                 }
             }
-            Block::Tags => {
-                let tags = Self::ft_tags(&items);
-                let labels: Vec<&str> = tags.iter().map(|t| tag_name(*t)).collect();
-                let pills = self.pills(&labels, x, y, w);
-                pills.iter().position(|&(px, py, pw)| inside((px, py, pw, CHIP_H), lx, ly)).map(|k| FtPart::Tag(tags[k]))
+            Block::Filters => {
+                let segs = self.ft_segs(&items, x, y);
+                let show = segs.iter().find(|(.., r)| inside(*r, lx, ly)).map(|(s, ..)| FtPart::Show(*s));
+                show.or_else(|| inside(self.ft_own(x, y, w), lx, ly).then_some(FtPart::Own))
             }
-            Block::Count => inside(self.ft_own(x, y, w, h), lx, ly).then_some(FtPart::Own),
             Block::None => inside(self.ft_all(x, y, w), lx, ly).then_some(FtPart::All),
             Block::Status => None,
             Block::Item(k) => {
@@ -1109,10 +1161,9 @@ impl Settings {
                 self.ft_said();
                 self.ft.borrow_mut().show = s;
             }
-            FtPart::Tag(t) => {
-                self.ft_said();
-                let mut ui = self.ft.borrow_mut();
-                ui.tag = (ui.tag != Some(t)).then_some(t);
+            FtPart::Tags => {
+                self.ft_ask(i, &items, get);
+                return None;
             }
             FtPart::RowTag(k) => {
                 self.ft_said();
@@ -1150,6 +1201,33 @@ impl Settings {
         debug_assert!(matches!(self.rows().get(i).map(|r| r.ctl.clone()), Some(Ctl::Features)));
         self.invalidate();
         change
+    }
+
+    /// Has the tags drop down from their box, each with how many it would list.
+    fn ft_ask(&self, i: usize, items: &[Item], get: &dyn Fn(&str) -> String) {
+        let (x, y, w, _) = self.ctl_rect(i, &Ctl::Features);
+        let (bx, by, bw, bh) = self.ft_bar(x, y, w).1;
+        let k = self.k;
+        let mut a = POINT { x: (bx * k) as i32, y: (by * k) as i32 };
+        let mut b = POINT { x: ((bx + bw) * k) as i32, y: ((by + bh) * k) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut a);
+            let _ = ClientToScreen(self.hwnd, &mut b);
+        }
+        let list = tag_menu(&Self::ft_tags(items), self.ft.borrow().tag, &|t| {
+            self.ft_untagged(items, get).iter().filter(|&&k| t.is_none_or(|t| items[k].tag == t)).count()
+        });
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((list, RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }));
+        crate::winset::queue(TAG_PICK);
+    }
+
+    /// Tag `t` was picked from the drop-down (None: all of them).
+    pub fn tag_picked(&mut self, t: Option<usize>) {
+        self.ft_said();
+        self.ft.borrow_mut().tag = t;
+        self.hovered = None;
+        self.invalidate();
     }
 
     /// Another list was asked for: what just happened to a package is old news.
@@ -1276,11 +1354,22 @@ mod tests {
     #[test]
     fn words_can_be_read_with_a_dark_accent() {
         for c in [Color(0.3, 0.3, 0.3, 1.0), Color(0.0, 0.0, 0.0, 1.0), Color(0.3, 0.3, 0.9, 1.0)] {
-            assert!(brightness(readable(c)) > 0.49);
+            assert!(brightness(readable(c)) > 0.59);
         }
         let light = Color(0.4, 0.8, 0.9, 1.0);
         assert_eq!(brightness(readable(light)), brightness(light));
-        assert!(brightness(on_accent(Color(0.3, 0.3, 0.3, 1.0))) > 0.9 && brightness(on_accent(light)) < 0.2);
+    }
+
+    #[test]
+    fn the_tags_menu_gives_back_the_tag_picked() {
+        let list = tag_menu(&[0, 3], Some(3), &|t| t.map_or(9, |t| t + 1));
+        let items: Vec<&menu::Item> =
+            list.iter().filter_map(|e| if let Entry::Item(i) = e { Some(i) } else { None }).collect();
+        assert_eq!(items.iter().map(|i| picked_tag(i.id)).collect::<Vec<_>>(), [Some(None), Some(Some(0)), Some(Some(3))]);
+        assert_eq!(items.iter().map(|i| i.checked).collect::<Vec<_>>(), [false, false, true]);
+        assert_eq!(items[2].hint, "4");
+        // Left without a pick: nothing changes.
+        assert_eq!(picked_tag(0), None);
     }
 
     #[test]

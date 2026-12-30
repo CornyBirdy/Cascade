@@ -44,6 +44,7 @@ mod winrows;
 
 use features::FtPart;
 use packages::PkgPart;
+pub use features::{pick_tag, TAG_PICK};
 pub use scenepick::{run as pick_for_scene, SCENE_PICK};
 use scenes::ScPart;
 

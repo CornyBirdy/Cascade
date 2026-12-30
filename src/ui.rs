@@ -1212,6 +1212,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
                         with_app(move |a| a.scene_picked(scene));
                     }
+                } else if key == crate::settings::TAG_PICK {
+                    // The Features page's drop-down.
+                    if let Some(tag) = crate::settings::pick_tag(owner) {
+                        with_app(|a| a.settings.as_mut().map(|s| s.tag_picked(tag)));
+                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
