@@ -82,6 +82,22 @@ pub fn leave_out(hwnd: HWND, out: bool) {
     }
 }
 
+/// Where a window waits while there's nothing to show: far off every screen
+/// (where Windows itself puts minimised ones). DWM has been seen drawing one
+/// that was hidden and had never been shown. Empty, but with DWM's round
+/// corners and shadow, it was a small grey disc in the corner of the screen,
+/// over every app. Out here nobody sees it.
+pub const PARKED: i32 = -32000;
+
+/// Hides a window and moves it off the screens (see `PARKED`), in one go.
+/// Showing it again has to place it.
+pub fn park(hwnd: HWND) {
+    let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, PARKED, PARKED, 0, 0, flags);
+    }
+}
+
 /// Registers the window class (once, from the UI thread).
 pub fn register(instance: HINSTANCE) {
     unsafe {
@@ -135,8 +151,8 @@ impl Backdrop {
                 w!("CascadeBackdrop"),
                 w!(""),
                 WS_POPUP,
-                0,
-                0,
+                PARKED,
+                PARKED,
                 1,
                 1,
                 None,
@@ -406,9 +422,7 @@ impl Backdrop {
                     // DWM's blur and the ring step aside.
                     self.shown = false;
                     self.hide_ring();
-                    unsafe {
-                        let _ = ShowWindow(self.hwnd, SW_HIDE);
-                    }
+                    park(self.hwnd);
                 }
                 self.rect = r;
                 self.content.set(content);
@@ -454,6 +468,8 @@ impl Backdrop {
     /// true while the blur is pulled in: draw one more frame, so it ends up
     /// exactly at `r`.
     pub fn track(&mut self, r: RECT, shape: Option<(RECT, i32)>, content: HWND) -> bool {
+        // Known before `corner_px` asks for the panel's scaling.
+        self.content.set(content);
         let last = self.last.unwrap_or(r);
         self.last = Some(r);
         // A side that moved d pixels may move about d more by the next frame.
@@ -504,9 +520,43 @@ impl Backdrop {
         if self.shown {
             self.shown = false;
             self.hide_ring();
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
+            park(self.hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+
+    fn on_a_screen(h: HWND) -> bool {
+        !unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONULL) }.is_invalid()
+    }
+
+    /// A blur with nothing to blur must not sit on a screen, hidden or not:
+    /// it showed as a grey disc in the corner (see `PARKED`).
+    #[test]
+    fn waits_off_the_screens() {
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }.unwrap().into();
+        register(instance);
+        let mut b = Backdrop::create(instance).unwrap();
+        b.style(Glass::Blur, 0, 8.0);
+        assert!(!on_a_screen(b.hwnd), "never shown");
+
+        let r = RECT { left: 40, top: 40, right: 240, bottom: 140 };
+        for _ in 0..2 {
+            b.place(r, HWND::default());
+            let mut at = RECT::default();
+            unsafe { GetWindowRect(b.hwnd, &mut at) }.unwrap();
+            assert_eq!(at, r);
+            assert!(unsafe { IsWindowVisible(b.hwnd) }.as_bool());
+            b.hide();
+            assert!(!unsafe { IsWindowVisible(b.hwnd) }.as_bool());
+            assert!(!on_a_screen(b.hwnd), "hidden again");
+        }
+        unsafe {
+            let _ = DestroyWindow(b.hwnd);
         }
     }
 }

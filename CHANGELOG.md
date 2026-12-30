@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-31
+
+**Fixed**
+- **The small grey dot in the top-left corner of the screen**, on top of every app, was Cascade's: one of the see-through windows that blur what's behind a panel. It was waiting there, hidden and one pixel big, and Windows drew its round corners and shadow anyway. Those windows now wait off the screen.
+
 ## 2026-12-30
 
 **Added**
