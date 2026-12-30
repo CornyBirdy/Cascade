@@ -6,9 +6,6 @@ Settings > Cascade > What's new shows the latest.
 
 ## 2026-12-30
 
-**Fixed**
-- **Start search learns what you open** (not tried on a PC yet): if you always click iCUE after typing "icue" but it never came first, that's fixed. A file or program found by name (not just the apps list) is now remembered for what you typed, and comes before the apps next time. A newer pick also outweighs an older one for the same words, so a wrong one from long ago doesn't keep the top place.
-
 **Added**
 - **Highlights in Clips** (off by default, not tried in a real match yet): your kills, deaths, round wins, MVPs and match wins are marked on the timeline by themselves, as Steam does, and in the clips and recordings you save. Only **Counter-Strike 2** for now, through Valve's own Game State Integration: nothing is read from the game's memory or its picture.
   - Turn on **Highlights** in Clips' settings, then restart Counter-Strike 2 if it's open. A small file in its cfg folder asks it to tell Cascade; turning Highlights off takes the file away.
@@ -60,6 +57,7 @@ Settings > Cascade > What's new shows the latest.
 - **Clips saves much quicker** (untested on Windows), above all longer parts of the timeline: the video is copied straight from file to file, where Windows used to hand it over a frame at a time. Five minutes of it took 4 to 6 seconds on the test machine and now mostly takes under 2. With changed sound volumes the sound still has to be made again, which takes about two thirds as long as it did.
 
 **Fixed**
+- **Start search learns what you open** (not tried on a PC yet): if you always click iCUE after typing "icue" but it never came first, that's fixed. A file or program found by name (not just the apps list) is now remembered for what you typed, and comes before the apps next time. A newer pick also outweighs an older one for the same words, so a wrong one from long ago doesn't keep the top place.
 - **A screenshot stuck loading in Clips** (untested on Windows), usually after deleting one: a deleted screenshot stayed in the list for a moment and the arrows could land on it. It leaves the list at once now, and a picture that can't be read says so instead of spinning.
 - **Preview and Settings on the Features page** can be read with a dark accent colour (grey or black): they were nearly the colour of the page.
 - **Match window size while dragging** (still a work in progress): ordinary windows behind the one you drag no longer shift sideways by a few pixels where they're drawn again.
