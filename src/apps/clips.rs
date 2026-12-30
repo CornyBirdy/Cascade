@@ -4087,7 +4087,24 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
             assert!(!hwnd.0.is_null());
-            std::thread::sleep(Duration::from_secs(3));
+            // Asked in its turn, after whatever was posted before it.
+            let playing = || {
+                AT.store(f64::NAN.to_bits(), Ordering::Release);
+                let _ = PostMessageW(Some(hwnd), WHERE, WPARAM(0), LPARAM(0));
+                let asked = Instant::now();
+                loop {
+                    let at = f64::from_bits(AT.load(Ordering::Acquire));
+                    if !at.is_nan() || asked.elapsed() > Duration::from_secs(10) {
+                        return at;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // It opens a minute from the end (60 s), and plays.
+            let opened = Instant::now();
+            while !matches!(playing(), t if t > 60.2) && opened.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             // Where the timeline shows `t` seconds along, as a mouse message has it.
             let k = crate::appwin::scale(hwnd);
             let mut r = RECT::default();
@@ -4097,12 +4114,10 @@ mod tests {
                 let (x, y) = (88.0 + (w - 176.0) * t / 120.0, h - PANEL + 24.0 + 15.0);
                 LPARAM((((y * k) as isize) << 16) | (x * k) as isize)
             };
+            // Posted, as the mouse's own are: one sent from another thread can
+            // arrive in the middle of a player being opened, and be dropped.
             let send = |m: u32, t: f32| {
-                SendMessageTimeoutW(hwnd, m, WPARAM(0), spot(t), SMTO_NORMAL, 10_000, None);
-            };
-            let playing = || {
-                SendMessageTimeoutW(hwnd, WHERE, WPARAM(0), LPARAM(0), SMTO_NORMAL, 10_000, None);
-                f64::from_bits(AT.load(Ordering::Acquire))
+                let _ = PostMessageW(Some(hwnd), m, WPARAM(0), spot(t));
             };
             // The triple kill, 50 s into what's kept (it stands for the round won beside it).
             send(WM_MOUSEMOVE, 50.0);
@@ -4116,11 +4131,12 @@ mod tests {
             // The ace is taken away.
             send(WM_MOUSEMOVE, 90.0);
             send(WM_RBUTTONDOWN, 90.0);
+            playing();
             let left = Session::load(&dir).unwrap().highlights;
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             std::thread::sleep(Duration::from_secs(1));
             let _ = std::fs::remove_dir_all(&root);
-            assert!((46.9..48.5).contains(&clicked), "{clicked}");
+            assert!((46.9..48.5).contains(&clicked), "clicked {clicked}, elsewhere {elsewhere}");
             assert!((69.5..71.5).contains(&elsewhere), "{elsewhere}");
             // (The one before what's kept stays too.)
             let left: Vec<&str> = left.iter().map(|h| h.kind.as_str()).collect();
