@@ -282,6 +282,32 @@ fn inside((x, y, w, h): Rect, lx: f32, ly: f32) -> bool {
     lx >= x && lx < x + w && ly >= y && ly < y + h
 }
 
+/// How bright `c` looks, 0 to 1.
+fn brightness(c: Color) -> f32 {
+    0.3 * c.0 + 0.59 * c.1 + 0.11 * c.2
+}
+
+/// Accent `c` as text on the dark page: a dark accent (grey, black) is
+/// lightened until it can be read.
+fn readable(c: Color) -> Color {
+    const LEAST: f32 = 0.5;
+    let b = brightness(c);
+    if b < LEAST {
+        theme::lighten(c, (LEAST - b) / (1.0 - b))
+    } else {
+        c
+    }
+}
+
+/// The colour of text on accent `c`: dark, or white on a dark accent.
+fn on_accent(c: Color) -> Color {
+    if brightness(c) < 0.4 {
+        Color::white(0.95)
+    } else {
+        Color(0.03, 0.08, 0.14, 1.0)
+    }
+}
+
 /// The page a built-in feature's own settings are on.
 fn home(c: &library::Card) -> usize {
     tree::home_of(c.key).unwrap_or(tree::page_for(c.page))
@@ -432,7 +458,7 @@ impl Settings {
                 (ui.busy_on.as_deref() == Some(id), ui.status.clone().filter(|s| s.on.as_deref() == Some(id)))
             };
             if let Some(text) = self.pkg_progress().filter(|_| busy) {
-                return (text, theme::accent(), 1);
+                return (text, readable(theme::accent()), 1);
             }
             if let Some(s) = said {
                 return (s.text, if s.wrong { bad } else { Color::white(0.8) }, 2);
@@ -770,7 +796,7 @@ impl Settings {
                         if on > 0.0 {
                             p.rrect(px, py, pw, CHIP_H, CHIP_H / 2.0, theme::accent().alpha(on));
                         }
-                        let ink = mix(Color::white(0.8), Color(0.03, 0.08, 0.14, 1.0), on);
+                        let ink = mix(Color::white(0.8), on_accent(theme::accent()), on);
                         p.text(tag_name(*t), &f.body, px, py, pw, CHIP_H, Align::Center, ink);
                     }
                 }
@@ -788,7 +814,7 @@ impl Settings {
                 Block::Status => {
                     let said = self.pkg.borrow().status.clone();
                     if let Some(text) = self.pkg_progress() {
-                        p.text(&text, &f.small, x + 2.0, y, w - 4.0, h, Align::Left, theme::accent());
+                        p.text(&text, &f.small, x + 2.0, y, w - 4.0, h, Align::Left, readable(theme::accent()));
                     } else if let Some(s) = said {
                         let c = if s.wrong { Color(1.0, 0.6, 0.5, 1.0) } else { Color::white(0.8) };
                         p.text(&s.text, &f.small, x + 2.0, y, w - 4.0, h, Align::Left, c);
@@ -823,7 +849,7 @@ impl Settings {
             p.rrect(x, y, w, h, 5.0, Color::white(0.06 * lit));
         }
         let held = if self.pressed == Some(hit) { 0.7 } else { 0.9 + 0.1 * lit };
-        p.text(label, &f.body, x, y, w, h, Align::Center, theme::accent().alpha(held));
+        p.text(label, &f.body, x, y, w, h, Align::Center, readable(theme::accent()).alpha(held));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -901,7 +927,7 @@ impl Settings {
         if lit_up {
             p.stroke_rrect(x + 1.0, y + 1.0, w - 2.0, h - 2.0, 6.0, accent, 2.0);
         }
-        let ink = if on { accent } else { Color::white(0.6) };
+        let ink = if on { readable(accent) } else { Color::white(0.6) };
         let (cx, cy) = (x + 30.0, y + row_h / 2.0);
         let glyph = match &it.what {
             What::Built(c) => library::glyph(c.art),
@@ -1245,6 +1271,16 @@ mod tests {
         assert!(found("wishlist").contains(&"Steam".to_string()));
         assert!(found("zzzzqq").is_empty());
         assert_eq!(found("  ").len(), all.len());
+    }
+
+    #[test]
+    fn words_can_be_read_with_a_dark_accent() {
+        for c in [Color(0.3, 0.3, 0.3, 1.0), Color(0.0, 0.0, 0.0, 1.0), Color(0.3, 0.3, 0.9, 1.0)] {
+            assert!(brightness(readable(c)) > 0.49);
+        }
+        let light = Color(0.4, 0.8, 0.9, 1.0);
+        assert_eq!(brightness(readable(light)), brightness(light));
+        assert!(brightness(on_accent(Color(0.3, 0.3, 0.3, 1.0))) > 0.9 && brightness(on_accent(light)) < 0.2);
     }
 
     #[test]

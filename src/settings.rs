@@ -1581,12 +1581,6 @@ fn rows(section: usize) -> Vec<Row> {
             row("alt_tab_look", "Alt+Tab look", "Cards with live previews, larger previews, big app icons, or a list of titles.", Tiles(Picker::AltTab)),
             heading("h_menus", "Windows' shortcut menus, in Cascade's look"),
             row(
-                "shortcut_win_x",
-                "Win+X",
-                "The quick links menu (Device Manager, Terminal, Task Manager, shut down...) above Start. Right-clicking Start opens it too.",
-                Toggle,
-            ),
-            row(
                 "shortcut_win_n",
                 "Win+N",
                 "The widgets panel, with your notifications and the calendar.",

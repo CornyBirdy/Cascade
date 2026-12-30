@@ -289,8 +289,7 @@ pub const PAGES: &[Page] = &[
         "alt_tab",
         "alt_tab_look",
     ]),
-    part("pg_win_keys", "Win+key menus", "Win+X, Win+N, Win+A, Win+V, Win+Tab and Win+R in Cascade's look", 0xE765, "pg_keys", &[
-        "shortcut_win_x",
+    part("pg_win_keys", "Win+key menus", "Win+N, Win+A, Win+V, Win+Tab and Win+R in Cascade's look", 0xE765, "pg_keys", &[
         "shortcut_win_n",
         "shortcut_win_a",
         "shortcut_win_v",

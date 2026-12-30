@@ -2231,9 +2231,6 @@ impl App {
             self.cfg.alt_tab,
             keyhook::shortcuts(&self.cfg),
         );
-        if !self.cfg.shortcut_win_x {
-            self.quick.hide();
-        }
         if !self.cfg.alt_tab {
             self.switcher.hide_now();
         }
@@ -5533,7 +5530,7 @@ impl App {
                 return RightClick::Nothing;
             }
             // Right-clicking Start opens the Win+X menu, as in Windows.
-            if hovered == Some(dock::Hot::Start) && self.cfg.shortcut_win_x {
+            if hovered == Some(dock::Hot::Start) {
                 self.open_quick(false);
                 return RightClick::Nothing;
             }
