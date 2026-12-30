@@ -77,6 +77,8 @@ pub struct State {
     pub games: Value,
     /// The microphone: true muted, false on, null not known.
     pub mic: Value,
+    /// Cascade's game clips can save clips, record and bookmark: null not known.
+    pub clips: Value,
 }
 
 impl State {
@@ -84,7 +86,7 @@ impl State {
         json!({
             "media": self.media, "stats": self.stats, "weather": self.weather, "list": self.list,
             "cards": self.cards, "layout": self.layout, "phone": self.phone,
-            "printer": self.printer, "games": self.games, "mic": self.mic,
+            "printer": self.printer, "games": self.games, "mic": self.mic, "clips": self.clips,
         })
     }
 }

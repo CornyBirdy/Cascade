@@ -192,11 +192,13 @@ body.editing .tile.target { box-shadow: 0 0 0 3px var(--accent); }
 body.editing .tile.sizing { box-shadow: 0 0 0 2px var(--accent); }
 .ed { display: none; }
 body.editing .ed { display: grid; place-items: center; position: absolute; z-index: 3; }
-.ed.rm { top: 0; left: 0; width: 44px; height: 44px; place-items: start !important; padding: 6px; }
-body.editing .tile .label { padding-left: 24px; }
+.ed.rm { top: 0; right: 0; width: 44px; height: 44px; place-items: start end !important; padding: 6px; }
+body.editing .tile .label { padding-right: 24px; }
 .ed.rm i { width: 26px; height: 26px; border-radius: 50%; background: var(--bad); color: #fff; display: grid; place-items: center; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
 .ed.rm svg { width: 14px; height: 14px; }
 .ed.rs { right: 0; bottom: 0; width: 48px; height: 48px; cursor: nwse-resize; }
+.ed.rs0 { left: 0; top: 0; width: 48px; height: 48px; cursor: nwse-resize; }
+.ed.rs0 i { width: 22px; height: 22px; border-left: 4px solid var(--accent); border-top: 4px solid var(--accent); border-radius: 10px 0 0 0; margin: 6px 0 0 6px; justify-self: start; align-self: start; }
 .ed.rs i { width: 22px; height: 22px; border-right: 4px solid var(--accent); border-bottom: 4px solid var(--accent); border-radius: 0 0 10px 0; margin: 0 6px 6px 0; justify-self: end; align-self: end; }
 .ed.sz { left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--accent); color: #000; font-weight: 700;
   border-radius: 99px; padding: 6px 14px; font-size: 15px; display: none !important; }
@@ -339,7 +341,7 @@ input.name { font: inherit; font-size: 15px; color: var(--text); background: var
 <script>
 "use strict";
 const PC = new URLSearchParams(location.search).has("edit");   // the editor on the PC
-const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null };
+const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null, clips: null };
 let draft = null;          // the layout being edited
 let editing = false, dirty = false;
 const hist = { cpu: [], down: [], up: [], ram: [] };   // and gpu0, gpu1... a graphics card each
@@ -377,6 +379,44 @@ const opt = (t, k, d) => (t.opts && t.opts[k] !== undefined ? t.opts[k] : d);
 function setOpt(t, k, v) { t.opts = Object.assign({}, t.opts || {}, { [k]: v }); }
 // Biggest a tile can be: the screen is 4 cells by 2 (or 2 by 4 standing up).
 function maxSize() { return layout().orientation === "portrait" ? [2, 4] : [4, 2]; }
+// A tile can be put in a cell of its own ("at": [column, row], counted from
+// 0 across every page). Those go first, the rest fill the cells left, in
+// order. One that doesn't fit, or covers one before it, flows with the rest.
+// Kept the same in Settings (widgetboard.rs, dash_pack).
+function fixedOf(L) {
+  const [mw, mh] = maxSize(), taken = new Set();
+  return (L || []).map(t => {
+    const a = t.at, w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
+    if (!Array.isArray(a) || a.length !== 2 || !a.every(n => Number.isInteger(n) && n >= 0 && n < 64)) return null;
+    if (port() ? a[0] + w > 2 : a[1] + hh > 2) return null;
+    const cells = [];
+    for (let x = a[0]; x < a[0] + w; x++) for (let y = a[1]; y < a[1] + hh; y++) cells.push(x + "," + y);
+    if (cells.some(c => taken.has(c))) return null;
+    cells.forEach(c => taken.add(c));
+    return a;
+  });
+}
+// A tile's grid place: its own cell, or where the others leave room.
+function gridPlace(a, w, hh) {
+  return a ? `grid-column: ${a[0] + 1} / span ${w}; grid-row: ${a[1] + 1} / span ${hh}` : `grid-column: span ${w}; grid-row: span ${hh}`;
+}
+// The cell a point on the screen is in (columns across every page).
+function cellAt(px, py) {
+  const g = grid.getBoundingClientRect(), cs = getComputedStyle(grid), pad = parseFloat(cs.paddingLeft) || 0, [cw, ch] = cell();
+  return [Math.max(0, Math.floor((px - g.left - pad + grid.scrollLeft) / cw)), Math.max(0, Math.floor((py - g.top - pad + grid.scrollTop) / ch))];
+}
+// Puts tile `t` at `a` (made to fit the screen), and lets any other tile
+// there flow again.
+function putAt(t, a) {
+  const [mw, mh] = maxSize(), w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
+  a = port() ? [Math.min(a[0], 2 - w), a[1]] : [a[0], Math.min(a[1], 2 - hh)];
+  t.at = [Math.max(0, a[0]), Math.max(0, a[1])];
+  for (const o of shown(draft)) {
+    if (o === t || !Array.isArray(o.at)) continue;
+    const ow = Math.min(o.w || 1, mw), oh = Math.min(o.h || 1, mh);
+    if (o.at[0] < t.at[0] + w && t.at[0] < o.at[0] + ow && o.at[1] < t.at[1] + hh && t.at[1] < o.at[1] + oh) delete o.at;
+  }
+}
 // Which tiles show: the main ones, or a named layout's. "using" picks it, and
 // Cascade's routines switch it (a gaming layout while a game runs, say).
 // Editing changes the one showing.
@@ -533,6 +573,7 @@ function connect() {
   on("printer", d => { S.printer = d; update("printer"); });
   on("games", d => { S.games = d || []; update("deck"); refreshSheet(); });
   on("mic", d => { S.mic = d; update("deck"); });
+  on("clips", d => { S.clips = d; update("deck"); });
   es.onerror = () => status(true);
 }
 function status(bad) { document.getElementById("status").classList.toggle("on", bad); }
@@ -581,12 +622,12 @@ function applyLayout() {
   for (const k in seen) delete seen[k];
   g.textContent = "";
   tiles.length = 0;
-  const [mw, mh] = maxSize();
+  const [mw, mh] = maxSize(), fixed = fixedOf(shown(L));
   shown(L).forEach((t, i) => {
     const w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
     const gaugeKind = ["cpu", "gpu", "ram"].includes(t.kind) ? " gauge" : "";
     const cls = cardOf(t) ? " card" : "";
-    const el = h("div", { class: "tile " + t.kind + gaugeKind + cls, style: `grid-column: span ${w}; grid-row: span ${hh}` });
+    const el = h("div", { class: "tile " + t.kind + gaugeKind + cls, style: gridPlace(fixed[i], w, hh) });
     if (w === 1 && hh === 1) el.classList.add("small");
     el.dataset.i = i;
     el.dataset.key = keyOf(t);
@@ -693,6 +734,7 @@ function editBits(x) {
   return [
     h("div", { class: "ed rm", "data-ed": "rm", "aria-label": "Remove" }, h("i", {}, icon("x"))),
     h("div", { class: "ed rs", "data-ed": "rs", "aria-label": "Resize" }, h("i")),
+    h("div", { class: "ed rs0", "data-ed": "rs0", "aria-label": "Resize from the top-left corner" }, h("i")),
     h("div", { class: "ed sz" }, `${x.t.w || 1} × ${x.t.h || 1}`),
   ];
 }
@@ -911,7 +953,10 @@ const DECK = [null,
   { what: "keys", label: "Shortcut", icon: "keys", ask: ["Keys", "Ctrl+Shift+M"] },
   { what: "vol-up", label: "Volume up", icon: "volup" }, { what: "vol-down", label: "Volume down", icon: "voldown" },
   { what: "mute", label: "Mute sound", icon: "volmute" },
-  { what: "layout", label: "Switch layout", icon: "grid" }];
+  { what: "layout", label: "Switch layout", icon: "grid" },
+  { what: "command", label: "Run a command", icon: "terminal", ask: ["Command", "notepad C:\\notes.txt"] }];
+// What game clips does: hidden while Clips is off, or clipping in it is.
+const CLIPS_KEYS = ["clip", "record", "mark"];
 const DECK_DEFAULT = [1, 2, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0];
 const DECK_MAX = 12;
 // Icons and colours a key can have instead of its own (i1…, c1…).
@@ -932,7 +977,7 @@ function deckKeys(t) {
   const out = [];
   for (let n = 1; n <= DECK_MAX; n++) {
     const d = DECK[opt(t, "b" + n, DECK_DEFAULT[n - 1])];
-    if (!d) continue;
+    if (!d || (S.clips === false && CLIPS_KEYS.includes(d.what))) continue;
     const own = String(opt(t, "l" + n, "") || "").trim(), p = String(opt(t, "p" + n, "") || "").trim();
     if (d.what === "game") {
       const g = opt(t, "g" + n, "");
@@ -1163,6 +1208,11 @@ stage.addEventListener("pointerdown", e => {
   const what = ed ? ed.dataset.ed : "tile";
   drag = { i, x, el, what, sx: e.clientX, sy: e.clientY, px: e.clientX, py: e.clientY, moved: false,
     scroll0: port() ? grid.scrollTop : grid.scrollLeft, w0: x.t.w || 1, h0: x.t.h || 1, cell: cell(), edgeT: null, target: null };
+  if (what === "rs0") {
+    // Its bottom-right corner stays where it is: the cell it starts in.
+    const r = el.getBoundingClientRect();
+    drag.at0 = cellAt(r.left + 2, r.top + 2);
+  }
   try { el.setPointerCapture(e.pointerId); } catch (_) {}
   el.addEventListener("pointermove", onDragMove);
   el.addEventListener("pointerup", onDragEnd);
@@ -1178,15 +1228,30 @@ function onDragMove(e) {
   if (!d.moved) {
     d.moved = true;
     if (d.what === "tile") d.el.classList.add("lift");
-    if (d.what === "rs") d.el.classList.add("sizing");
+    if (d.what === "rs" || d.what === "rs0") d.el.classList.add("sizing");
   }
-  if (d.what === "rs") {
-    const [mw, mh] = maxSize();
-    const w = Math.max(1, Math.min(mw, Math.round(d.w0 + dx / d.cell[0])));
-    const hh = Math.max(1, Math.min(mh, Math.round(d.h0 + dy / d.cell[1])));
-    if (w !== (d.x.t.w || 1) || hh !== (d.x.t.h || 1)) {
+  if (d.what === "rs" || d.what === "rs0") {
+    const [mw, mh] = maxSize(), tl = d.what === "rs0", sign = tl ? -1 : 1;
+    let w = Math.max(1, Math.min(mw, Math.round(d.w0 + sign * dx / d.cell[0])));
+    let hh = Math.max(1, Math.min(mh, Math.round(d.h0 + sign * dy / d.cell[1])));
+    let a = null;
+    if (tl) {
+      // Grows up and to the left, as far as the screen's first row and column.
+      const [x0, y0] = d.at0, right = x0 + Math.min(d.w0, mw), bottom = y0 + Math.min(d.h0, mh);
+      w = Math.min(w, right); hh = Math.min(hh, bottom);
+      a = [right - w, bottom - hh];
+    } else if (Array.isArray(d.x.t.at)) {
+      // In a cell of its own: no further than the screen's edge.
+      const at = d.x.t.at;
+      if (port()) w = Math.min(w, 2 - at[0]); else hh = Math.min(hh, 2 - at[1]);
+      a = at;
+    }
+    const same = w === (d.x.t.w || 1) && hh === (d.x.t.h || 1) && (!a || String(a) === String(d.x.t.at));
+    if (!same) {
       d.x.t.w = w; d.x.t.h = hh;
-      d.el.style.gridColumn = `span ${w}`; d.el.style.gridRow = `span ${hh}`;
+      if (a) d.x.t.at = a;
+      const st = gridPlace(a, w, hh).split("; ");
+      d.el.style.gridColumn = st[0].replace("grid-column: ", ""); d.el.style.gridRow = st[1].replace("grid-row: ", "");
       d.el.classList.toggle("small", w === 1 && hh === 1);
       const sz = d.el.querySelector(".ed.sz");
       if (sz) sz.textContent = `${w} × ${hh}`;
@@ -1207,7 +1272,8 @@ function onDragMove(e) {
     d.target = target;
     if (target) target.classList.add("target");
   }
-  const r = stage.getBoundingClientRect(), edge = 36;
+  // (Narrow, so a tile can still be put in the last column.)
+  const r = stage.getBoundingClientRect(), edge = 22;
   const dir = port() ? (e.clientY < r.top + edge ? -1 : e.clientY > r.bottom - edge ? 1 : 0)
                      : (e.clientX < r.left + edge ? -1 : e.clientX > r.right - edge ? 1 : 0);
   if (dir && !d.edgeT) {
@@ -1242,13 +1308,24 @@ function onDragEnd(e) {
     else openTile(d.i);
     return;
   }
-  if (d.what === "rs") { changed(); return; }
+  if (d.what === "rs" || d.what === "rs0") {
+    if (Array.isArray(d.x.t.at)) putAt(d.x.t, d.x.t.at);
+    changed();
+    return;
+  }
   if (d.what === "tile") {
-    if (d.target) moveTile(d.i, +d.target.dataset.i);
-    else {
-      // Let go on an empty part of the grid: it goes last.
-      const under = document.elementFromPoint(d.px, d.py);
-      if (under && (under === grid || under === stage)) moveTile(d.i, shown(draft).length - 1);
+    const t = d.x.t;
+    if (d.target) {
+      // On another tile: it takes that one's place (a tile in a cell of its
+      // own gives the cell up and flows with the rest).
+      const o = shown(draft)[+d.target.dataset.i];
+      if (o && Array.isArray(o.at)) { const a = o.at; delete o.at; putAt(t, a); changed(); }
+      else { delete t.at; moveTile(d.i, +d.target.dataset.i); changed(); }
+    } else {
+      // On an empty cell, the edges too: it stays there, by its top-left corner.
+      const r = dropped.rect, [cw, ch] = cell();
+      putAt(t, cellAt(r.left + cw / 2 - 4, r.top + ch / 2 - 4));
+      changed();
     }
   }
 }
@@ -1337,7 +1414,9 @@ function openTile(i) {
           kids.push(optRow("Game", which, "Steam and Epic games on the PC"));
         }
         const d = DECK[b];
-        if (d && d.ask) kids.push(text(n, "p", d.ask[0], d.ask[1], d.what === "keys" ? "Ctrl, Shift, Alt or Win, then a key" : null));
+        const askSub = { keys: "Ctrl, Shift, Alt or Win, then a key", command: "Run by cmd.exe, with no window", open: "Or the name of a program, such as notepad" };
+        if (d && d.ask) kids.push(text(n, "p", d.ask[0], d.ask[1], askSub[d.what] || null));
+        if (d && S.clips === false && CLIPS_KEYS.includes(d.what)) kids.push(h("div", { class: "opt" }, h("span", {}, h("small", {}, "Hidden while Clips is off: turn it on in Cascade's Settings > Cascade > Features"))));
         if (d && d.what === "layout") {
           const p = opt(t, "p" + n, "");
           const names = ["main", ...((draft.layouts || []).map(x => x.name))];

@@ -414,7 +414,16 @@ the saved layout (`deck.rs`). Save a clip, screenshot, record, bookmark
 and mute the mic go to Cascade with the `controls` event; play/pause, next
 and previous are media keys; volume and shortcuts are key presses; a game
 is one of the Steam or Epic games found on the PC, started by its own
-launcher; a website must be http or https.
+launcher; a website must be http or https; a command (`17`) is run by
+`cmd /c` with no window, in the user's folder. Cascade says `clips on` or
+`clips off` to packages with `controls`; the deck hides its clip, record
+and bookmark keys while it's off.
+
+A tile can be put in a cell of its own: `"at": [column, row]`, counted
+from 0 across every page. Those are placed first and the rest fill the
+cells left, in order (CSS grid's own rule; Settings' picture packs them
+the same way, `widgetboard::dash_pack`). One that doesn't fit across the
+screen, or covers one placed before it, flows with the rest.
 
 A host package starts in its own folder. One that starts a program which
 keeps running (adb's server, say) should move to another folder first

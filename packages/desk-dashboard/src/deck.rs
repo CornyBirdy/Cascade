@@ -25,6 +25,8 @@ pub enum Press {
     Keys(Vec<u16>),
     /// Show one of the dashboard's layouts.
     Layout(String),
+    /// A command line, run by cmd.exe with no window.
+    Command(String),
 }
 
 /// The keys' defaults: save a clip, screenshot, mute the mic, play/pause.
@@ -58,8 +60,37 @@ pub fn press_of(tile: &Value, n: usize) -> Option<Press> {
         14 => Press::Keys(vec![0xAE]), // volume down
         15 => Press::Keys(vec![0xAD]), // mute the PC's sound
         16 => Press::Layout(param()?),
+        // As typed: quotes can matter to a command line.
+        17 => Press::Command(o[format!("p{n}")].as_str().map(str::trim).filter(|c| !c.is_empty())?.to_string()),
         _ => return None,
     })
+}
+
+/// Runs `line` as cmd.exe would (`cmd /c`), with no window, in the user's
+/// own folder (not the dashboard's).
+pub fn run_command(line: &str) {
+    let mut c = std::process::Command::new("cmd");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.raw_arg(format!("/c {line}")).creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    c.arg("/c").arg(line);
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        c.current_dir(home);
+    }
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match c.spawn() {
+        // Not waited on here: a thread reaps it, so it leaves no zombie behind.
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => kit::log(&format!("couldn't run the command: {e}")),
+    }
 }
 
 /// "Ctrl+Shift+M" as virtual-key codes: any of Ctrl, Shift, Alt and Win,
@@ -170,7 +201,8 @@ mod tests {
     #[test]
     fn reads_keys() {
         let t = json!({"kind": "deck", "opts": {"b1": 11, "p1": "https://example.com", "b2": 11, "p2": "file:///c:/x",
-            "b3": 10, "p3": "\"C:\\Games\\a.exe\"", "b4": 16, "p4": "Gaming", "b5": 9, "b7": 13}});
+            "b3": 10, "p3": "\"C:\\Games\\a.exe\"", "b4": 16, "p4": "Gaming", "b5": 9, "b7": 13,
+            "b8": 17, "p8": " \"C:\\My Tools\\x.exe\" --go ", "b9": 17, "p9": "  "}});
         assert_eq!(press_of(&t, 1), Some(Press::Web("https://example.com".into())));
         assert_eq!(press_of(&t, 2), None);
         assert_eq!(press_of(&t, 3), Some(Press::Open("C:\\Games\\a.exe".into())));
@@ -179,6 +211,8 @@ mod tests {
         assert_eq!(press_of(&t, 6), None); // off by default
         assert_eq!(press_of(&t, 7), Some(Press::Keys(vec![0xAF])));
         assert_eq!(press_of(&json!({"kind": "deck"}), 1), Some(Press::Cascade("clip")));
+        assert_eq!(press_of(&t, 8), Some(Press::Command("\"C:\\My Tools\\x.exe\" --go".into())));
+        assert_eq!(press_of(&t, 9), None);
         assert_eq!(press_of(&t, 13), None);
     }
 }

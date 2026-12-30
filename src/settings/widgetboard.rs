@@ -23,6 +23,8 @@
 //! dashboard's layout.json (see `deskdash`). The layout sums are pure, so
 //! they're tested without a window.
 
+use windows::Win32::Foundation::{POINT, RECT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 
 use super::deskdash::{self, Tile};
@@ -460,6 +462,48 @@ enum Do {
     Set(&'static str, serde_json::Value),
     /// The widget's settings elsewhere in Settings (or its package's).
     More,
+    /// A drop-down of one of many (`key`, its choices and which it is now).
+    Menu(&'static str, &'static [(i64, &'static str)], i64),
+}
+
+/// The queued action (`winset::queue`) that opens a tile setting's
+/// drop-down: a menu waits for its answer, so it opens once this window's
+/// handler has returned.
+pub const OPT_PICK: &str = "widgets_opt_pick";
+
+/// The drop-down to open: its items, the box it drops from (screen pixels),
+/// the setting and the value each item stands for.
+type Asked = (Vec<crate::menu::Entry>, RECT, &'static str, Vec<i64>);
+static ASKED: std::sync::Mutex<Option<Asked>> = std::sync::Mutex::new(None);
+
+/// Opens the drop-down asked for: the setting and what was picked.
+pub fn pick_opt(owner: windows::Win32::Foundation::HWND) -> Option<(&'static str, i64)> {
+    let (list, at, key, values) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    crate::menu::set_anchor(at);
+    let id = crate::menu::show(owner, list, crate::menu::Place::Cursor);
+    Some((key, *values.get(id.checked_sub(1)?)?))
+}
+
+/// A pick has more choices than fit as chips: it drops down instead.
+const MANY: usize = 6;
+
+/// The drop-down's items for `choices` with `is` ticked: one the phone set
+/// (that Settings can't) shows ticked and greyed, under them.
+fn opt_menu(choices: &[(i64, &str)], is: i64, phone: &[(i64, &str)]) -> Vec<crate::menu::Entry> {
+    use crate::menu::{Entry, Item};
+    let mut out: Vec<Entry> = choices
+        .iter()
+        .enumerate()
+        .map(|(k, &(v, l))| Entry::Item(Item { id: k + 1, text: l.into(), checked: v == is, enabled: true, ..Default::default() }))
+        .collect();
+    if !phone.is_empty() {
+        out.push(Entry::Separator);
+        out.push(Entry::Header("Set on the phone".into()));
+        out.extend(phone.iter().map(|&(v, l)| {
+            Entry::Item(Item { id: 0, text: l.into(), checked: v == is, enabled: false, ..Default::default() })
+        }));
+    }
+    out
 }
 
 /// One thing in a tile's settings: its words, whether it's on (None: a
@@ -487,12 +531,25 @@ struct Inspect {
 fn chips_for(s: &Slot, gpus: &[String], more: bool) -> Vec<Chip> {
     let chip = |label: &str, on: Option<bool>, act: Do| Chip { label: label.into(), on, act, at: Rect::default() };
     let mut out = Vec::new();
+    let deck = s.id == "deck";
+    let keys = if deck { deskdash::deck_shown(&s.extra) } else { 0 };
     for &(key, label, kind) in deskdash::options(&s.id) {
         let now = deskdash::opt(&s.extra, key);
+        // A deck's buttons past the last in use and one more stay out of the way.
+        if deck && key.strip_prefix('b').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > keys) {
+            continue;
+        }
         match kind {
             deskdash::Kind::Switch(def) => {
                 let on = now.and_then(|v| v.as_bool()).or(def).unwrap_or(s.w > 1 || s.h > 1);
                 out.push(chip(label, Some(on), Do::Set(key, (!on).into())));
+            }
+            deskdash::Kind::Pick(choices, def) if choices.len() > MANY => {
+                let is = now.and_then(|v| v.as_i64()).unwrap_or(def);
+                let phone = if deck { deskdash::DECK_PHONE } else { &[] };
+                let name = choices.iter().chain(phone).find(|c| c.0 == is).map_or("Other", |c| c.1);
+                out.push(chip(label, None, Do::Name));
+                out.push(chip(&format!("{name}  \u{25BE}"), None, Do::Menu(key, choices, is)));
             }
             deskdash::Kind::Pick(choices, def) => {
                 let is = now.and_then(|v| v.as_i64()).unwrap_or(def);
@@ -648,18 +705,44 @@ fn pills(labels: &[f32], w: f32) -> (Vec<(f32, usize, f32)>, bool, usize) {
 /// (landscape, columns of pages four wide) or two columns down (portrait).
 /// Each tile's (column, row) and the columns and rows used.
 pub fn dash_pack(tiles: &[Slot], portrait: bool) -> (Vec<(usize, usize)>, usize, usize) {
+    // A tile put in a cell of its own ("at": [column, row]) stays there,
+    // as on the phone (`fixedOf` in dash.html).
+    let fixed: Vec<Option<(usize, usize)>> = tiles.iter().map(|t| dash_at(&t.extra)).collect();
     if portrait {
         let sizes: Vec<grid::Cells> = tiles.iter().map(|t| (t.w.min(2), t.h)).collect();
-        let at = grid::pack(&sizes, 2);
+        let at = grid::pack_around(&sizes, &fixed, 2);
         let rows = grid::rows_used(&sizes, &at);
         (at, 2, rows)
     } else {
         // Across is down, turned: pack the tiles on their sides into two "columns".
         let sizes: Vec<grid::Cells> = tiles.iter().map(|t| (t.h.min(2), t.w)).collect();
-        let at = grid::pack(&sizes, 2);
+        let turned: Vec<Option<(usize, usize)>> = fixed.iter().map(|a| a.map(|(c, r)| (r, c))).collect();
+        let at = grid::pack_around(&sizes, &turned, 2);
         let cols = grid::rows_used(&sizes, &at);
         (at.into_iter().map(|(r, c)| (c, r)).collect(), cols, 2)
     }
+}
+
+/// A dashboard tile's cell of its own, if it has one: (column, row).
+pub fn dash_at(extra: &Option<serde_json::Value>) -> Option<(usize, usize)> {
+    let a = extra.as_ref()?.get("at")?.as_array()?;
+    let n = |k: usize| a.get(k)?.as_u64().filter(|n| *n < 64).map(|n| n as usize);
+    (a.len() == 2).then_some((n(0)?, n(1)?))
+}
+
+/// A dashboard tile's extra fields with its cell set (None: it flows).
+fn with_at(extra: &Option<serde_json::Value>, at: Option<(usize, usize)>) -> Option<serde_json::Value> {
+    let mut e = extra.clone().filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    let map = e.as_object_mut()?;
+    match at {
+        Some((c, r)) => {
+            map.insert("at".into(), serde_json::json!([c, r]));
+        }
+        None => {
+            map.remove("at");
+        }
+    }
+    (!map.is_empty()).then_some(e)
 }
 
 /// Where the dashboard's tiles go on the phone's `screen`: each one's box,
@@ -684,6 +767,37 @@ pub fn dash_rects(screen: Rect, tiles: &[Slot], portrait: bool) -> (Vec<Rect>, (
         })
         .collect();
     (rects, (cols, rows))
+}
+
+/// The cell of the phone's `screen` at (x, y), as `dash_rects` lays
+/// `tiles` out (None: not on the screen).
+pub fn dash_cell_at(screen: Rect, tiles: &[Slot], portrait: bool, x: f32, y: f32) -> Option<(usize, usize)> {
+    let (_, (cols, rows)) = dash_rects(screen, tiles, portrait);
+    let (sx, sy, sw, sh) = screen;
+    if !inside(screen, x, y, 0.0) {
+        return None;
+    }
+    let pitch_w = (sw - 2.0 * DASH_PAD + DASH_GAP) / cols as f32;
+    let pitch_h = (sh - 2.0 * DASH_PAD + DASH_GAP) / rows as f32;
+    let c = ((x - sx - DASH_PAD) / pitch_w).floor().clamp(0.0, cols as f32 - 1.0) as usize;
+    let r = ((y - sy - DASH_PAD) / pitch_h).floor().clamp(0.0, rows as f32 - 1.0) as usize;
+    Some((c, r))
+}
+
+/// `s` put in cell `at` of the dashboard (made to fit across), and any of
+/// `others` there let go of their cells.
+fn dash_put(s: &mut Slot, others: &mut [Slot], at: (usize, usize), portrait: bool) {
+    let (w, h) = (s.w.max(1) as usize, s.h.max(1) as usize);
+    let at = if portrait { (at.0.min(2usize.saturating_sub(w)), at.1) } else { (at.0, at.1.min(2usize.saturating_sub(h))) };
+    s.extra = with_at(&s.extra, Some(at));
+    for o in others {
+        if let Some(b) = dash_at(&o.extra) {
+            let (ow, oh) = (o.w.max(1) as usize, o.h.max(1) as usize);
+            if b.0 < at.0 + w && at.0 < b.0 + ow && b.1 < at.1 + h && at.1 < b.1 + oh {
+                o.extra = with_at(&o.extra, None);
+            }
+        }
+    }
 }
 
 /// Where in the dashboard's `tiles` a tile `s` dropped at (x, y) goes: the
@@ -890,8 +1004,8 @@ pub enum WPart {
     Placed(Dest, usize),
     /// A placed widget's ×.
     Remove(Dest, usize),
-    /// A placed widget's corner, dragged to resize it.
-    Size(Dest, usize),
+    /// A placed widget's corner, dragged to resize it (true: its top-left one).
+    Size(Dest, usize, bool),
     /// One of the dashboard's settings by the phone (see `LOOKS`).
     Look(usize, usize),
     /// Something in the clicked tile's settings, by its place there, and
@@ -909,6 +1023,12 @@ struct Sizing {
     limits: grid::Limits,
     /// How many cells across its place is.
     across: u8,
+    /// Held by its top-left corner (that grows up and left).
+    tl: bool,
+    /// On the phone: the cell past its bottom-right corner (column, row),
+    /// and which way up the phone is.
+    br: Option<(usize, usize)>,
+    portrait: bool,
 }
 
 impl Sizing {
@@ -944,6 +1064,12 @@ fn remove_dot(r: Rect) -> (f32, f32, f32) {
 fn grip(r: Rect) -> Rect {
     let (w, h) = (GRIP.min(r.2 * 0.45), GRIP.min(r.3 * 0.6));
     (r.0 + r.2 - w, r.1 + r.3 - h, w, h)
+}
+
+/// Its top-left corner, which resizes it too (growing up and left).
+fn grip_tl(r: Rect) -> Rect {
+    let (w, h) = (GRIP.min(r.2 * 0.45), GRIP.min(r.3 * 0.4));
+    (r.0, r.1, w, h)
 }
 
 /// The setting a placed widget's click opens: a page ("pg_…") or a row.
@@ -1054,7 +1180,7 @@ impl Settings {
                 .map(|k| Hit::Wb(i, WPart::Chip(k)));
         }
         let on = |d: Dest, k: usize| {
-            [WPart::Placed(d, k), WPart::Remove(d, k), WPart::Size(d, k)]
+            [WPart::Placed(d, k), WPart::Remove(d, k), WPart::Size(d, k, false), WPart::Size(d, k, true)]
                 .iter()
                 .any(|&part| self.hovered == Some(Hit::Wb(i, part)))
         };
@@ -1066,8 +1192,14 @@ impl Settings {
         }
         for &(d, k, r, _) in &l.items {
             if inside(r, lx, ly, 0.0) {
-                let sized = matches!(d, Dest::Panel | Dest::Dash) && inside(grip(r), lx, ly, 0.0);
-                return Some(Hit::Wb(i, if sized { WPart::Size(d, k) } else { WPart::Placed(d, k) }));
+                let sizes = matches!(d, Dest::Panel | Dest::Dash);
+                if sizes && inside(grip(r), lx, ly, 0.0) {
+                    return Some(Hit::Wb(i, WPart::Size(d, k, false)));
+                }
+                if sizes && inside(grip_tl(r), lx, ly, 0.0) {
+                    return Some(Hit::Wb(i, WPart::Size(d, k, true)));
+                }
+                return Some(Hit::Wb(i, WPart::Placed(d, k)));
             }
         }
         l.bank.iter().find(|(_, r)| inside(*r, lx, ly, 0.0)).map(|&(k, _)| Hit::Wb(i, WPart::Bank(k)))
@@ -1118,10 +1250,28 @@ impl Settings {
                         self.wb_open(&w, Dest::Dash, get);
                         return None;
                     }
+                    &Do::Menu(key, choices, is) => {
+                        // Drops down from the chip, once this click's handler is done.
+                        let c = n.chips.get(k)?;
+                        let (cx, cy) = (l.inspect.0 + INSPECT_PAD + c.at.0, l.inspect.1 + INSPECT_HEAD + c.at.1);
+                        let kk = self.k;
+                        let mut a = POINT { x: (cx * kk) as i32, y: (cy * kk) as i32 };
+                        let mut b = POINT { x: ((cx + c.at.2) * kk) as i32, y: ((cy + c.at.3) * kk) as i32 };
+                        unsafe {
+                            let _ = ClientToScreen(self.hwnd, &mut a);
+                            let _ = ClientToScreen(self.hwnd, &mut b);
+                        }
+                        let phone = if placed.list(Dest::Dash)[n.tile].id == "deck" { deskdash::DECK_PHONE } else { &[] };
+                        let at = RECT { left: a.x, top: a.y, right: b.x, bottom: b.y };
+                        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((opt_menu(choices, is, phone), at, key, choices.iter().map(|c| c.0).collect()));
+                        crate::winset::queue(OPT_PICK);
+                        return None;
+                    }
                 }
                 self.wb_commit(&placed, &now, get)
             }
-            WPart::Size(d, k) => {
+            WPart::Size(d, k, tl) => {
                 let s = placed.list(d).get(k)?;
                 let b = bank.iter().position(|w| w.id == s.id)?;
                 let (pitch, limits, across) = match d {
@@ -1133,7 +1283,13 @@ impl Settings {
                 };
                 // As it's drawn: no bigger than its place.
                 let cells = limits.clamp((s.w, s.h), across);
-                let sizing = Some(Sizing { cells, pitch, limits, across });
+                // On the phone, the corner across from the one held stays put.
+                let br = (d == Dest::Dash).then(|| {
+                    let (at, _, _) = dash_pack(placed.list(Dest::Dash), look.dash.portrait);
+                    let (c, r) = at.get(k).copied().unwrap_or_default();
+                    (c + cells.0 as usize, r + cells.1 as usize)
+                });
+                let sizing = Some(Sizing { cells, pitch, limits, across, tl, br, portrait: look.dash.portrait });
                 self.wb_start(WbDrag {
                     row: i,
                     from: Some((d, k)),
@@ -1218,7 +1374,29 @@ impl Settings {
         get: &dyn Fn(&str) -> String,
     ) -> (Placed, Option<(Dest, usize)>) {
         if let (Some(s), Some(from)) = (d.sizing, d.from) {
-            return (placed.resized(from, s.at(d.at.0 - d.start.0, d.at.1 - d.start.1)), Some(from));
+            let (dx, dy) = (d.at.0 - d.start.0, d.at.1 - d.start.1);
+            let mut size = if s.tl { s.at(-dx, -dy) } else { s.at(dx, dy) };
+            let list = &placed.list(from.0);
+            let fixed = list.get(from.1).and_then(|t| dash_at(&t.extra));
+            // Where it goes on the phone: grown from the top-left, its
+            // bottom-right stays; a tile in a cell of its own keeps it.
+            let cell = match (s.br, s.tl) {
+                (Some((bx, by)), true) => {
+                    size = (size.0.min(bx.max(1) as u8), size.1.min(by.max(1) as u8));
+                    Some((bx - size.0 as usize, by - size.1 as usize))
+                }
+                (Some(_), false) => fixed,
+                _ => None,
+            };
+            let mut now = placed.resized(from, size);
+            if let Some(cell) = cell {
+                let tiles = &mut now.lists[Dest::Dash.n()];
+                if let Some(mut me) = tiles.get(from.1).cloned() {
+                    dash_put(&mut me, tiles, cell, s.portrait);
+                    tiles[from.1] = me;
+                }
+            }
+            return (now, Some(from));
         }
         let w = &bank[d.bank];
         let area = self.ctl_rect(d.row, &super::Ctl::Widgets);
@@ -1245,8 +1423,36 @@ impl Settings {
                 slot(&w.id, size)
             }
         };
+        let mut moved = moved;
+        let mut base = base;
         let k = match dest {
             Dest::Dash => {
+                let portrait = look.dash.portrait;
+                let tiles = base.list(Dest::Dash).to_vec();
+                let (rects, _) = dash_rects(l.screen, &tiles, portrait);
+                let over = rects.iter().position(|r| inside(*r, d.at.0, d.at.1, 0.0));
+                let empty = over.is_none().then(|| dash_cell_at(l.screen, &tiles, portrait, d.at.0, d.at.1)).flatten();
+                let list = &mut base.lists[Dest::Dash.n()];
+                match (over, empty) {
+                    // On an empty cell, at the edges too: it stays there (last in the list).
+                    (None, Some(cell)) => {
+                        dash_put(&mut moved, list, cell, portrait);
+                        let n = list.len();
+                        let (now, k) = base.with(dest, n, moved);
+                        return (now, Some((dest, k)));
+                    }
+                    // On a tile in a cell of its own: it takes that cell.
+                    (Some(o), _) if dash_at(&list[o].extra).is_some() => {
+                        let cell = dash_at(&list[o].extra).unwrap_or_default();
+                        list[o].extra = with_at(&list[o].extra, None);
+                        dash_put(&mut moved, list, cell, portrait);
+                        let n = list.len();
+                        let (now, k) = base.with(dest, n, moved);
+                        return (now, Some((dest, k)));
+                    }
+                    // Otherwise it flows with the rest.
+                    _ => moved.extra = with_at(&moved.extra, None),
+                }
                 // A widget already there moves: it's placed among the others.
                 let others: Vec<Slot> =
                     base.list(Dest::Dash).iter().filter(|t| t.id != moved.id || t.id == "blank").cloned().collect();
@@ -1357,6 +1563,17 @@ impl Settings {
 
     /// Keeps `now`: the settings that changed, and the dashboard's tiles
     /// (sent to the package) if they did.
+    /// `v` was picked from the drop-down of the clicked tile's setting `key`.
+    pub fn opt_picked(&mut self, key: &'static str, v: i64, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        let (bank, placed, _) = self.wb_state(get);
+        let n = self.wb_inspect(&bank, &placed)?;
+        let mut now = placed.clone();
+        let s = now.lists[Dest::Dash.n()].get_mut(n.tile)?;
+        s.extra = deskdash::with_opt(&s.extra, key, v.into());
+        self.hovered = None;
+        self.wb_commit(&placed, &now, get)
+    }
+
     fn wb_commit(&mut self, was: &Placed, now: &Placed, get: &dyn Fn(&str) -> String) -> Option<Change> {
         if now.dash && now.dash_tiles() != was.dash_tiles() {
             deskdash::save(&now.dash_tiles());
@@ -1577,7 +1794,10 @@ impl Settings {
         for (&(d, k, _, compact), &r) in l.items.iter().zip(&eased) {
             let Some(s) = shown.list(d).get(k) else { continue };
             let ghosted = is_ghost(d, k);
-            let hot = hovered(WPart::Placed(d, k)) || hovered(WPart::Remove(d, k)) || hovered(WPart::Size(d, k));
+            let hot = hovered(WPart::Placed(d, k))
+                || hovered(WPart::Remove(d, k))
+                || hovered(WPart::Size(d, k, false))
+                || hovered(WPart::Size(d, k, true));
             // On a light dashboard, white tiles with dark writing.
             let paper = light && d == Dest::Dash;
             let (fill, radius) = match d {
@@ -1634,11 +1854,19 @@ impl Settings {
             }
             // Its corner, to drag: hugging it, inside.
             if (hot || (ghosted && sizing)) && matches!(d, Dest::Panel | Dest::Dash) {
-                let (gx, gy) = (r.0 + r.2 - 3.0, r.1 + r.3 - 3.0);
-                let on = sizing || hovered(WPart::Size(d, k));
-                let (arm, c) = if on { (9.0_f32, accent) } else { (7.0, shade(0.65)) };
-                let (ax, ay) = (arm.min(r.2 / 2.0), arm.min(r.3 / 2.0));
-                p.polyline(&[(gx - ax, gy), (gx - 1.0, gy), (gx, gy - 1.0), (gx, gy - ay)], false, c, 2.0);
+                let held_tl = self.wb_drag.as_ref().and_then(|w| w.sizing).is_some_and(|z| z.tl);
+                for tl in [false, true] {
+                    let on = (sizing && held_tl == tl) || hovered(WPart::Size(d, k, tl));
+                    let (arm, c) = if on { (9.0_f32, accent) } else { (7.0, shade(0.65)) };
+                    let (ax, ay) = (arm.min(r.2 / 2.0), arm.min(r.3 / 2.0));
+                    if tl {
+                        let (gx, gy) = (r.0 + 3.0, r.1 + 3.0);
+                        p.polyline(&[(gx + ax, gy), (gx + 1.0, gy), (gx, gy + 1.0), (gx, gy + ay)], false, c, 2.0);
+                    } else {
+                        let (gx, gy) = (r.0 + r.2 - 3.0, r.1 + r.3 - 3.0);
+                        p.polyline(&[(gx - ax, gy), (gx - 1.0, gy), (gx, gy - 1.0), (gx, gy - ay)], false, c, 2.0);
+                    }
+                }
             }
             if ghosted && sizing {
                 // How big it'd be.
@@ -1806,7 +2034,7 @@ impl Settings {
                     _ => format!("{} is on {}. It can go on {} too.", b.label, places(on), places(left)),
                 }
             }
-            Some(Hit::Wb(row, WPart::Size(..))) if row == i => "Drag the corner to resize it.".into(),
+            Some(Hit::Wb(row, WPart::Size(..))) if row == i => "Drag a corner to resize it.".into(),
             Some(Hit::Wb(row, WPart::Placed(d, k) | WPart::Remove(d, k))) if row == i => {
                 let id = placed.list(d).get(k).map_or("", |s| s.id.as_str());
                 let opens = d == Dest::Dash && !deskdash::options(id).is_empty()
@@ -2016,9 +2244,32 @@ mod tests {
     }
 
     #[test]
+    fn dash_tiles_can_have_cells_of_their_own() {
+        // Landscape: a clock put in the last column of the first page, the
+        // others filling in from the left.
+        let mut clock = slot("clock", (1, 1));
+        clock.extra = with_at(&None, Some((3, 0)));
+        let tiles = vec![slot("cpu", (1, 1)), clock, slot("ram", (2, 1))];
+        let (at, cols, rows) = dash_pack(&tiles, false);
+        assert_eq!(at, vec![(0, 0), (3, 0), (0, 1)]);
+        assert_eq!((cols, rows), (4, 2));
+        assert_eq!(dash_at(&tiles[1].extra), Some((3, 0)));
+        assert_eq!(dash_at(&with_at(&tiles[1].extra, None)), None);
+        // The cell under a point of the picture.
+        let screen = (0.0, 0.0, 400.0 + 2.0 * DASH_PAD + 3.0 * DASH_GAP, 200.0 + 2.0 * DASH_PAD + DASH_GAP);
+        assert_eq!(dash_cell_at(screen, &tiles, false, screen.2 - 2.0, 2.0), Some((3, 0)));
+        // Put over it, the other gives its cell up.
+        let mut ram = tiles[2].clone();
+        let mut others = tiles.clone();
+        dash_put(&mut ram, &mut others, (3, 0), false);
+        assert_eq!(dash_at(&ram.extra), Some((3, 0)));
+        assert_eq!(dash_at(&others[1].extra), None);
+    }
+
+    #[test]
     fn a_dragged_corner_resizes_in_whole_cells() {
         let s =
-            Sizing { cells: (2, 1), pitch: (50.0, 40.0), limits: grid::Limits { min: (1, 1), max: (4, 2) }, across: 4 };
+            Sizing { cells: (2, 1), pitch: (50.0, 40.0), limits: grid::Limits { min: (1, 1), max: (4, 2) }, across: 4, tl: false, br: None, portrait: false };
         assert_eq!(s.at(10.0, 10.0), (2, 1));
         assert_eq!(s.at(55.0, 38.0), (3, 2));
         assert_eq!(s.at(-300.0, 900.0), (1, 2));
