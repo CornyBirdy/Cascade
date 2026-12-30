@@ -164,7 +164,7 @@ impl Pop {
         self.style = style();
         // The classic notch is solid black: no blur behind it.
         self.blurred = self.style.lip
-            && theme::style_backdrop(&self.backdrop, self.style.acrylic, self.style.opacity, self.style.radius);
+            && theme::style_lip(&self.backdrop, self.style.acrylic, self.style.opacity, self.style.radius);
         if !self.style.lip {
             self.backdrop.hide();
         }

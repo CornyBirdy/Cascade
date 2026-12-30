@@ -270,10 +270,10 @@ taskbar_tile = 6
 # round, small or square
 taskbar_corners = round
 # Blur what's behind the taskbar, Start menu, panels and the notch's lip (the
-# kind of blur comes from the theme).
+# kind of blur comes from the theme; the acrylic theme's lip is always blurred).
 acrylic = true
 # Tint strength over the blur (0 = clear glass, 1 = solid). Also used by the
-# panels and the notch's lip.
+# panels and the notch's lip (at least 0.5 there in the acrylic theme).
 taskbar_opacity = 0.55
 show_search = true
 show_status = true

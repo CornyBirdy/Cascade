@@ -24,6 +24,7 @@ Settings > Cascade > What's new shows the latest.
 - **A timeline down the side of Clips' gallery** (untested on Windows): with more than fits in the window, the right side shows the days and months your clips are from (or games or letters, going by how the gallery is grouped and sorted). Drag along it to fly through them, with the exact day beside the pointer, or click a name to go there.
 
 **Changed**
+- **The notch is frosted in the Acrylic theme** (untested on Windows): with **Blur** off, the lip and the pop-ups that look like it were an almost solid grey, even beside a see-through taskbar. They now always blur what's behind them, with enough tint for the text to read. **Tint** makes it stronger, and Blur still decides for the taskbar and the other panels. Liquid Glass and the classic black notch are as they were.
 - **Pointer shadow** and Windows' pointer schemes moved from the Mouse page to the new Mouse pointer page.
 - **Shortcut boxes take the keys you press** (untested on Windows): in Settings (tablet and pen buttons) and in Clips' shortcuts, click a box and press the combination instead of typing it. **Esc** cancels and **Backspace** clears. Win, Alt, F10 and Cascade's own hotkeys are caught too.
 - **Press a tablet button to pick it** (untested on Windows): on the Tablet buttons page, pressing a button on the tablet scrolls to its row and waits for the keys, without running its current shortcut.
