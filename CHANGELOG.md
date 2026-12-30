@@ -4,6 +4,19 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-31
+
+**Added**
+- **Put desktop icons anywhere** (untested on Windows by hand): drag an icon, or several selected ones, to any place on any screen, and it stays there. It used to be columns down the left only.
+  - They line up on a grid. Turn off **View > Align icons to grid** in the desktop's right-click menu to leave them exactly where you let go.
+  - **View > Auto arrange icons** (off) keeps them in columns by themselves, as before.
+  - **Sort by** puts them all back in columns, in that order.
+  - Files you drop on the desktop, and folders and text documents made from its menu, go where you put them. Anything else new takes the first free place.
+  - A place is kept when you rename an icon, when a game changes the resolution, and while a screen is unplugged.
+
+**Changed**
+- **The arrow keys on the desktop** go to the nearest icon that way, and **Shift+click** selects everything in the box between two icons, now that icons can be anywhere.
+
 ## 2026-12-30
 
 **Added**

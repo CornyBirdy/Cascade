@@ -48,7 +48,8 @@ Tried once on a real PC (taskbar, Start, shortcuts and tray worked). Fixed since
 Built (untested on a real PC so far): Windows' settings on Cascade's pages, notification pop-ups and Do Not Disturb, snapping by dragging, Win+P, Start searching files and settings, keyboard language (Win+Space and a taskbar widget), Controls' quick toggles, desktop icons, the emoji panel, Alt+F4 on the desktop, dictation (Win+H).
 
 Still to do:
-- [ ] **Desktop icons where you drag them** (they're arranged by name), and renaming in place (F2).
+- [x] **Desktop icons where you drag them**, and renaming in place (F2).
+- [ ] **Dragging desktop icons out** into apps and folders.
 - [ ] **Keyboard on desktop icons** (Enter, Delete, arrows).
 - [ ] **Emoji search by name**.
 - [ ] **Screen recording**: a microphone track, and recording games in exclusive fullscreen (Windows' capture API instead of copying the screen).
