@@ -7,6 +7,7 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-30
 
 **Added**
+- **Macros** (a new package, not tried on a PC yet): steps done one after another: press keys, type text, wait, open an app, file, folder or website, run a command, media and volume keys, and Cascade's own clip keys. Turn it on in **Settings > Cascade > Features**, then make them in **Start > Edit macros**. Start one with a hotkey of its own, from its widgets panel card, or from a **Run a macro** key on the Desk dashboard's button deck (Desk dashboard 1.8.0).
 - **Desk dashboard: put a widget anywhere** (not tried on a PC yet): drop a widget on an empty part of the phone, the far right included, and it stays there; the others fill in around it. The same works on the phone's picture in **Settings > Personalisation > Widgets**.
 - **Resize widgets from their top-left corner too** (not tried on a PC yet), on the phone and in Settings' Widgets page. On the phone the red × moved to the top-right corner to make room.
 - **Button deck** (not tried on a PC yet): a key can run a command of your own (run by cmd.exe, with no window), and the Clips keys (save a clip, record, bookmark) hide while Clips is off. In Settings, each button is one drop-down now instead of a row of every choice, and all 12 buttons are there. Desk dashboard is version 1.7.0.

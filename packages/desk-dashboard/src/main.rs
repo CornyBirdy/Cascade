@@ -25,6 +25,7 @@ mod adb;
 mod bambu;
 mod deck;
 mod games;
+mod macros;
 mod png;
 mod server;
 
@@ -64,6 +65,8 @@ enum Ev {
     Mic(bool),
     /// Whether Cascade's game clips can clip (`clips on` / `clips off`).
     Clips(bool),
+    /// The Macros package's macros, by name (None: it isn't on).
+    Macros(Option<Vec<String>>),
 }
 
 /// Jobs for the phone's thread (adb commands, one at a time).
@@ -290,6 +293,11 @@ impl App {
             Ev::Server(Note::Listening(n)) => {
                 if n > self.listening {
                     self.find_games();
+                    // The deck's macros, for its settings (on a thread: it asks another package).
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Ev::Macros(macros::names()));
+                    });
                 }
                 self.listening = n;
                 let showing = n > 0;
@@ -338,6 +346,15 @@ impl App {
             Ev::Mic(muted) => {
                 self.hub.state.lock().unwrap().mic = json!(muted);
                 self.hub.tell("mic", &json!(muted));
+            }
+            Ev::Macros(names) => {
+                let v = json!(names);
+                let mut st = self.hub.state.lock().unwrap();
+                if st.macros != v {
+                    st.macros = v.clone();
+                    drop(st);
+                    self.hub.tell("macros", &v);
+                }
             }
             Ev::Clips(on) => {
                 self.hub.state.lock().unwrap().clips = json!(on);
@@ -524,6 +541,13 @@ impl App {
                     Some(deck::Press::Open(path) | deck::Press::Web(path)) => games::shell::open(&path),
                     Some(deck::Press::Keys(vks)) => deck::send_keys(&vks),
                     Some(deck::Press::Layout(name)) => self.on_cmd(Cmd::Use(name)),
+                    Some(deck::Press::Macro(name)) => {
+                        std::thread::spawn(move || {
+                            if !macros::run(&name) {
+                                kit::log("couldn't run a macro: is Macros on?");
+                            }
+                        });
+                    }
                     Some(deck::Press::Command(line)) => {
                         kit::log("running a deck key's command");
                         deck::run_command(&line);

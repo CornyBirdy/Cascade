@@ -341,7 +341,7 @@ input.name { font: inherit; font-size: 15px; color: var(--text); background: var
 <script>
 "use strict";
 const PC = new URLSearchParams(location.search).has("edit");   // the editor on the PC
-const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null, clips: null };
+const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null, clips: null, macros: null };
 let draft = null;          // the layout being edited
 let editing = false, dirty = false;
 const hist = { cpu: [], down: [], up: [], ram: [] };   // and gpu0, gpu1... a graphics card each
@@ -574,6 +574,7 @@ function connect() {
   on("games", d => { S.games = d || []; update("deck"); refreshSheet(); });
   on("mic", d => { S.mic = d; update("deck"); });
   on("clips", d => { S.clips = d; update("deck"); });
+  on("macros", d => { S.macros = d; refreshSheet(); });
   es.onerror = () => status(true);
 }
 function status(bad) { document.getElementById("status").classList.toggle("on", bad); }
@@ -954,7 +955,8 @@ const DECK = [null,
   { what: "vol-up", label: "Volume up", icon: "volup" }, { what: "vol-down", label: "Volume down", icon: "voldown" },
   { what: "mute", label: "Mute sound", icon: "volmute" },
   { what: "layout", label: "Switch layout", icon: "grid" },
-  { what: "command", label: "Run a command", icon: "terminal", ask: ["Command", "notepad C:\\notes.txt"] }];
+  { what: "command", label: "Run a command", icon: "terminal", ask: ["Command", "notepad C:\\notes.txt"] },
+  { what: "macro", label: "Run a macro", icon: "bolt" }];
 // What game clips does: hidden while Clips is off, or clipping in it is.
 const CLIPS_KEYS = ["clip", "record", "mark"];
 const DECK_DEFAULT = [1, 2, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -984,7 +986,7 @@ function deckKeys(t) {
       if (!g) continue;
       const found = (S.games || []).find(x => x.key === g);
       out.push({ n, what: "game", label: own || (found ? found.name : "Game"), icon: "pad" });
-    } else if ((d.ask || d.what === "layout") && !p) continue;
+    } else if ((d.ask || d.what === "layout" || d.what === "macro") && !p) continue;
     else out.push({ n, what: d.what, label: own || deckName(d, p), icon: d.icon });
     const k = out[out.length - 1], ic = opt(t, "i" + n, ""), c = opt(t, "c" + n, "");
     if (DECK_ICONS.includes(ic)) k.icon = ic;
@@ -1425,6 +1427,15 @@ function openTile(i) {
             names.map(x => h("option", { value: x, selected: x === p ? "" : null }, x === "main" ? "Main" : x)));
           which.addEventListener("change", () => { setOpt(t, "p" + n, which.value); changed(); });
           kids.push(optRow("Layout", which, names.length > 1 ? null : "Add layouts in the Dashboard settings"));
+        }
+        if (d && d.what === "macro") {
+          const p = opt(t, "p" + n, ""), names = S.macros || [];
+          const which = h("select", { class: "pickone", "aria-label": `Button ${n}'s macro` },
+            h("option", { value: "", selected: p ? null : "" }, names.length ? "Pick a macro" : "No macros found"),
+            names.map(x => h("option", { value: x, selected: x === p ? "" : null }, x)),
+            p && !names.includes(p) ? h("option", { value: p, selected: "" }, p) : null);
+          which.addEventListener("change", () => { setOpt(t, "p" + n, which.value); changed(); });
+          kids.push(optRow("Macro", which, S.macros ? (names.length ? null : "Make one from Start's Edit macros") : "Turn on Macros in Cascade's Settings > Cascade > Features"));
         }
         if (d) {
           kids.push(text(n, "l", "Name", "Its own name (optional)"));

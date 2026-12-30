@@ -27,6 +27,8 @@ pub enum Press {
     Layout(String),
     /// A command line, run by cmd.exe with no window.
     Command(String),
+    /// One of the Macros package's macros, by name.
+    Macro(String),
 }
 
 /// The keys' defaults: save a clip, screenshot, mute the mic, play/pause.
@@ -61,6 +63,7 @@ pub fn press_of(tile: &Value, n: usize) -> Option<Press> {
         15 => Press::Keys(vec![0xAD]), // mute the PC's sound
         16 => Press::Layout(param()?),
         // As typed: quotes can matter to a command line.
+        18 => Press::Macro(param()?),
         17 => Press::Command(o[format!("p{n}")].as_str().map(str::trim).filter(|c| !c.is_empty())?.to_string()),
         _ => return None,
     })
@@ -213,6 +216,9 @@ mod tests {
         assert_eq!(press_of(&json!({"kind": "deck"}), 1), Some(Press::Cascade("clip")));
         assert_eq!(press_of(&t, 8), Some(Press::Command("\"C:\\My Tools\\x.exe\" --go".into())));
         assert_eq!(press_of(&t, 9), None);
+        let m = json!({"kind": "deck", "opts": {"b1": 18, "p1": "Start streaming", "b2": 18}});
+        assert_eq!(press_of(&m, 1), Some(Press::Macro("Start streaming".into())));
+        assert_eq!(press_of(&m, 2), None);
         assert_eq!(press_of(&t, 13), None);
     }
 }

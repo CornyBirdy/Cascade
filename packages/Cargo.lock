@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "desk-dashboard"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "cascade-kit",
  "serde_json",
@@ -1393,6 +1393,15 @@ name = "mac"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c41e0c4fef86961ac6d6f8a82609f55f31b05e4fce149ac5710e439df7619ba4"
+
+[[package]]
+name = "macros"
+version = "1.0.0"
+dependencies = [
+ "cascade-kit",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "malloc_buf"

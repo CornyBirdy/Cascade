@@ -1,6 +1,6 @@
 [package]
 name = "desk-dashboard"
-version = "1.7.0"
+version = "1.8.0"
 description = "An Android phone beside the PC as a dashboard fed by Cascade, its screen following the PC"
 edition.workspace = true
 license.workspace = true

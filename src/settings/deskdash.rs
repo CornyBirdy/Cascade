@@ -211,10 +211,10 @@ const DECK: &[(i64, &str)] = &[
 ];
 
 /// What a deck button can do that needs more than a pick (a game, an app,
-/// an address, keys, a layout, a command): set on the phone, or at
+/// an address, keys, a layout, a command, a macro): set on the phone, or at
 /// localhost:8777/?edit, and only named here.
 pub const DECK_PHONE: &[(i64, &str)] =
-    &[(9, "Game"), (10, "Open an app"), (11, "Website"), (12, "Shortcut"), (16, "Switch layout"), (17, "Run a command")];
+    &[(9, "Game"), (10, "Open an app"), (11, "Website"), (12, "Shortcut"), (16, "Switch layout"), (17, "Run a command"), (18, "Run a macro")];
 
 /// A deck shows its buttons in use and one more (six at least).
 pub fn deck_shown(extra: &Option<Value>) -> usize {
