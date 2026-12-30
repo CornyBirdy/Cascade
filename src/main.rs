@@ -254,6 +254,8 @@ pub mod msg {
     pub const GESTURE: u32 = WM_APP + 63;
     /// A process with tray icons ended (wParam: its id): drop its icons.
     pub const TRAY_GONE: u32 = WM_APP + 64;
+    /// An accent colour was picked in Windows' colour box (wparam: 0xRRGGBB).
+    pub const ACCENT: u32 = WM_APP + 65;
     /// Clock (another process) changed clock.json, or wants the focus timer
     /// played, reset or skipped (wParam: one of `clockdata::POKE_*`).
     pub const CLOCK: u32 = WM_APP + 70;

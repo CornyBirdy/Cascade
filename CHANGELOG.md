@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-31
+
+**Fixed**
+- **Changing the accent colour is quick** (not tried on a PC yet): Cascade froze after each colour while it waited for every open window to take it up, one at a time, and set itself up again from scratch. Now Cascade's own colours change straight away, and other windows follow in the background. Trying several in a row only tells them about the last one.
+
 ## 2026-12-30
 
 **Added**

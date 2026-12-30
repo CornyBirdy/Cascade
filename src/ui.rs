@@ -3752,6 +3752,7 @@ impl App {
                     s.invalidate();
                 }
             }
+            msg::ACCENT => self.apply_change(Change::Set("accent", format!("#{:06X}", wp.0 & 0xFF_FFFF))),
             msg::CLIP_FRONT => {
                 if let Some(c) = self.clips.as_ref().filter(|c| c.open) {
                     crate::launcher::force_foreground(c.hwnd);
@@ -5781,6 +5782,40 @@ impl App {
         }
     }
 
+    /// Takes up the accent colour in the config, and nothing else: a full
+    /// `reload_config` for each colour tried made picking one drag.
+    fn recolour(&mut self) {
+        theme::set_accent(&self.cfg.accent, self.cfg.accent_glass);
+        theme::refresh_accent();
+        crate::cursors::configure(&self.cfg);
+        if self.cfg.accent_glass {
+            // The glass itself is tinted with it.
+            self.apply_dock();
+        }
+        self.restyle();
+        for d in self.screens.iter_mut().chain(self.top_bar.as_mut()) {
+            d.dirty = true;
+        }
+        if let Some(d) = &mut self.deskicons {
+            d.dirty = true;
+        }
+        self.quick.dirty = true;
+        self.switcher.dirty = true;
+        self.deskosd.dirty = true;
+        if let Some(b) = &mut self.banner {
+            b.dirty = true;
+        }
+        if let Some(c) = &mut self.clips {
+            c.dirty = true;
+        }
+        if let Some(e) = &mut self.emoji {
+            e.dirty = true;
+        }
+        if let Some(s) = &self.settings {
+            s.invalidate();
+        }
+    }
+
     /// Redraws every surface, e.g. after the theme changed.
     fn restyle(&mut self) {
         self.gfx.clear_cache();
@@ -6015,14 +6050,20 @@ impl App {
     }
 
     fn apply_change(&mut self, change: Change) {
-        // One accent colour: a colour picked for Cascade is Windows' too
-        // (Windows' own windows; "follow Windows" leaves Windows as it is).
-        if let Change::Set("accent", v) = &change {
-            if let Some(rgb) = theme::parse_accent(v) {
-                crate::winset::set("win_accent", &format!("#{rgb:06X}"));
-            }
-        }
         match change {
+            // One accent colour: a colour picked for Cascade is Windows' too
+            // (Windows' own windows; "follow Windows" leaves Windows as it is).
+            // Kept in the config first: Cascade's apps read it when Windows tells them.
+            Change::Set("accent", v) => {
+                if self.cfg.accent != v {
+                    Config::set("accent", &v);
+                    self.cfg.accent = v;
+                    self.recolour();
+                }
+                if let Some(rgb) = theme::parse_accent(&self.cfg.accent) {
+                    crate::winset::set("win_accent", &format!("#{rgb:06X}"));
+                }
+            }
             Change::Set("autostart", v) => shell::set_autostart(v == "true"),
             // Settings > Display's slider: through the notch's own setter (laptop panel and DDC/CI screens).
             Change::Set("win_brightness", v) => {
@@ -6116,9 +6157,7 @@ impl App {
                 let start = theme::parse_accent(&self.cfg.accent).unwrap_or(0x0078D4);
                 std::thread::spawn(move || {
                     if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
-                        Config::set("accent", &format!("#{c:06X}"));
-                        crate::winset::set("win_accent", &format!("#{c:06X}"));
-                        msg::post(msg::RELOAD, 0, 0);
+                        msg::post(msg::ACCENT, c as usize, 0);
                     }
                 });
             }
