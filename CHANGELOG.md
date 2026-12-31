@@ -4,6 +4,11 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-31
+
+**Fixed**
+- **Some apps' small icons sat inside a frame** (untested on Windows) on the dock and in Start: older apps whose icon comes only in small sizes, where Windows didn't say which file it's in (some under Program Files (x86), or with a `%ProgramFiles%` style path). Cascade now also looks in the program itself, and tries the next place when one gives no icon.
+
 ## 2026-12-30
 
 **Added**
