@@ -20,6 +20,9 @@ Settings > Cascade > What's new shows the latest.
 - **The small grey dot in the top-left corner of the screen**, on top of every app, was Cascade's: one of the see-through windows that blur what's behind a panel. It was waiting there, hidden and one pixel big, and Windows drew its round corners and shadow anyway. Those windows now wait off the screen.
 **Fixed**
 - **Changing the accent colour is quick** (not tried on a PC yet): Cascade froze after each colour while it waited for every open window to take it up, one at a time, and set itself up again from scratch. Now Cascade's own colours change straight away, and other windows follow in the background. Trying several in a row only tells them about the last one.
+**Fixed**
+- **Clips opens straight away** (not timed on a PC yet), also with thousands of clips and screenshots on a hard disk. It used to go to every single one on the disk before showing anything, which could take half a minute the first time after starting the PC. Now the window comes up at once and the list is read behind it, from the folders' own listings. The first time after this update takes a little longer than the ones after it.
+  - Thumbnails show as soon as they're read, without waiting for each clip's length.
 
 ## 2026-12-30
 

@@ -6,6 +6,8 @@
 //! before the start (a keyframe comes every second), so it takes a moment
 //! and loses nothing.
 
+use std::collections::HashMap;
+use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -85,6 +87,17 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// The clip at `path`, in the game's folder `folder`.
+    pub fn of(path: PathBuf, folder: &str, m: &Metadata, side: Side) -> Clip {
+        Clip {
+            path,
+            game: if side.game.is_empty() { folder.to_string() } else { side.game.clone() },
+            side,
+            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            bytes: m.len(),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -98,41 +111,114 @@ fn is_video(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
-/// Every clip in `root` and its games' folders, the newest first.
-pub fn list(root: &Path) -> Vec<Clip> {
-    let mut out = Vec::new();
-    let mut add = |p: PathBuf, game: &str| {
-        let Ok(m) = std::fs::metadata(&p) else { return };
-        let side = Side::load(&p).unwrap_or_default();
-        let game = if side.game.is_empty() { game.to_string() } else { side.game.clone() };
-        out.push(Clip {
-            path: p,
-            game,
-            side,
-            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            bytes: m.len(),
-        });
-    };
-    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
-            continue; // the timeline (`.timeline`)
-        }
-        // Screenshots and exports have folders of their own (not games).
-        if p.file_name().is_some_and(|n| n == SHOTS || n == EXPORTS) {
-            continue;
-        }
-        if p.is_dir() {
-            let game = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                if is_video(&f.path()) {
-                    add(f.path(), &game);
-                }
-            }
-        } else if is_video(&p) {
-            add(p, "");
+/// What a folder's own listing says of one of its files. Asking the file
+/// itself means going to it on the disk, and a hard disk takes about 10 ms to
+/// get to each: with thousands of them, half a minute.
+fn meta(e: &DirEntry) -> Option<Metadata> {
+    let m = e.metadata().ok()?;
+    if m.file_type().is_symlink() {
+        return std::fs::metadata(e.path()).ok();
+    }
+    Some(m)
+}
+
+/// The files and folders in `dir`, each with what the listing says of it.
+fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, Metadata)> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.path(), meta(&e)?)))
+}
+
+/// The clips' side files as they were last read, so that only new and changed
+/// ones are opened. Kept in Cascade's folder.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Sides {
+    /// By the side file's path: when it was changed, how big it was, what's in it.
+    seen: HashMap<PathBuf, (u64, u64, Side)>,
+    /// How many were opened in the last reading.
+    #[serde(skip)]
+    pub opened: usize,
+}
+
+impl Sides {
+    fn file() -> PathBuf {
+        crate::config::dir().join("clips-seen.json")
+    }
+
+    pub fn load() -> Sides {
+        std::fs::read(Self::file()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn save(&self) {
+        // Written beside it, then put in its place: another Clips may be reading it.
+        let to = Self::file();
+        let part = to.with_extension(format!("{}.part", std::process::id()));
+        let written = serde_json::to_vec(self).is_ok_and(|t| std::fs::write(&part, t).is_ok());
+        if !written || std::fs::rename(&part, &to).is_err() {
+            let _ = std::fs::remove_file(&part);
         }
     }
+
+    /// The side file `path`, which its folder's listing has as `m`.
+    fn get(&mut self, path: PathBuf, m: &Metadata, was: &mut HashMap<PathBuf, (u64, u64, Side)>) -> Side {
+        let changed = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let (changed, bytes) = (changed.map_or(0, |d| d.as_nanos() as u64), m.len());
+        let side = match was.remove(&path) {
+            Some((c, b, side)) if (c, b) == (changed, bytes) => side,
+            _ => {
+                self.opened += 1;
+                match std::fs::read_to_string(&path) {
+                    Ok(t) => serde_json::from_str(&t).unwrap_or_default(),
+                    // (In use just now, say: asked again next time.)
+                    Err(_) => return Side::default(),
+                }
+            }
+        };
+        self.seen.insert(path, (changed, bytes, side.clone()));
+        side
+    }
+}
+
+/// Every clip in `root` and its games' folders, the newest first.
+#[cfg(test)]
+pub fn list(root: &Path) -> Vec<Clip> {
+    list_with(root, &mut Sides::default())
+}
+
+/// The same, with the side files read before in `sides` (which has those
+/// there now when it's done).
+pub fn list_with(root: &Path, sides: &mut Sides) -> Vec<Clip> {
+    let mut out = Vec::new();
+    let mut was = std::mem::take(&mut sides.seen);
+    sides.opened = 0;
+    let mut folder = |files: Vec<(PathBuf, Metadata)>, game: &str| {
+        // (Windows' names are the same in capitals or not.)
+        let key = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (videos, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, _)| is_video(p));
+        let beside: HashMap<String, (PathBuf, Metadata)> = others.into_iter().map(|f| (key(&f.0), f)).collect();
+        for (p, m) in videos {
+            let side = beside.get(&key(&Side::path_for(&p)));
+            let side = side.map(|(s, m)| sides.get(s.clone(), m, &mut was)).unwrap_or_default();
+            out.push(Clip::of(p, game, &m, side));
+        }
+    };
+    let mut loose = Vec::new();
+    for (p, m) in entries(root) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The timeline (`.timeline`); screenshots and exports have folders of
+        // their own (not games).
+        if name.starts_with('.') || name == SHOTS || name == EXPORTS {
+            continue;
+        }
+        if m.is_dir() {
+            folder(entries(&p).filter(|(_, m)| m.is_file()).collect(), &name);
+        } else {
+            loose.push((p, m));
+        }
+    }
+    folder(loose, "");
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     out
 }
@@ -204,7 +290,14 @@ impl Shot {
         if !is_picture(p) {
             return None;
         }
-        let m = std::fs::metadata(p).ok()?;
+        Self::with(p, &std::fs::metadata(p).ok()?)
+    }
+
+    /// The same, `m` being what's known of the file.
+    fn with(p: &Path, m: &Metadata) -> Option<Shot> {
+        if !is_picture(p) {
+            return None;
+        }
         let game = p
             .parent()
             .filter(|d| d.file_name().is_some_and(|n| n != SHOTS))
@@ -227,12 +320,11 @@ fn is_picture(p: &Path) -> bool {
 /// Every screenshot in the clips folder's Screenshots (and its games' folders), the newest first.
 pub fn shots(root: &Path) -> Vec<Shot> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(root.join(SHOTS)).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().filter_map(|f| Shot::of(&f.path())));
+    for (p, m) in entries(&root.join(SHOTS)) {
+        if m.is_dir() {
+            out.extend(entries(&p).filter_map(|(p, m)| Shot::with(&p, &m)));
         } else {
-            out.extend(Shot::of(&p));
+            out.extend(Shot::with(&p, &m));
         }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.modified));
@@ -1543,6 +1635,47 @@ pub(crate) mod tests {
         assert_eq!(day_words(today, today), "Today");
         assert_eq!(day_words(day(2026, 12, 31), today), "Yesterday");
         assert_eq!(day_words(day(2026, 11, 14), today), "14 November 2026");
+    }
+
+    /// Listing the clips again opens only the side files that changed.
+    #[test]
+    fn side_files_are_read_once() {
+        let root = std::env::temp_dir().join(format!("cascade-sides-{}", std::process::id()));
+        let game = root.join("Some game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(root.join(SHOTS).join("Some game")).unwrap();
+        for f in [game.join("a.mp4"), game.join("b.MP4"), root.join("c.mp4"), root.join(EXPORTS)] {
+            std::fs::write(f, "x").unwrap();
+        }
+        std::fs::write(root.join(SHOTS).join("Some game").join("s.png"), "xyz").unwrap();
+        let star = |favorite| Side { game: "Its real name".into(), favorite, ..Default::default() };
+        star(false).save(&game.join("a.mp4"));
+        star(true).save(&game.join("b.MP4"));
+        let find = |all: &[Clip], name: &str| all.iter().find(|c| c.name() == name).cloned().unwrap();
+
+        let mut sides = Sides::default();
+        let all = list_with(&root, &mut sides);
+        assert_eq!((all.len(), sides.opened), (3, 2));
+        assert_eq!((find(&all, "a").game.as_str(), find(&all, "c").game.as_str()), ("Its real name", ""));
+        assert!(find(&all, "b").side.favorite && !find(&all, "a").side.favorite);
+        assert_eq!(find(&all, "a").bytes, 1);
+        let shots = shots(&root);
+        assert_eq!((shots.len(), shots[0].game.as_str(), shots[0].bytes), (1, "Some game", 3));
+
+        // As the next Clips has them, from the disk.
+        let text = serde_json::to_vec(&sides).unwrap();
+        let mut sides: Sides = serde_json::from_slice(&text).unwrap();
+        let again = list_with(&root, &mut sides);
+        assert_eq!((again.len(), sides.opened), (3, 0));
+        assert!(find(&again, "b").side.favorite);
+
+        // One changed, one deleted.
+        Side { bookmarks: vec![1.0], ..star(true) }.save(&game.join("a.mp4"));
+        std::fs::remove_file(game.join("b.MP4")).unwrap();
+        let all = list_with(&root, &mut sides);
+        assert_eq!((all.len(), sides.opened, sides.seen.len()), (2, 1, 1));
+        assert!(find(&all, "a").side.favorite);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
