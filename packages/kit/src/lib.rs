@@ -385,6 +385,9 @@ pub enum Said {
     CardOf(String, String),
     /// Something was done with a notification you sent (`notify`).
     Noted(String, Did),
+    /// It's being turned off or removed, not just stopped (`Quit` comes
+    /// next): put back anything you set up in Windows.
+    Off,
     Quit,
 }
 
@@ -392,6 +395,9 @@ pub fn parse(line: &str) -> Option<Said> {
     let line = line.trim_end_matches(['\r', '\n']);
     if line == "quit" {
         return Some(Said::Quit);
+    }
+    if line == "off" {
+        return Some(Said::Off);
     }
     if line == "refresh" {
         return Some(Said::Refresh(None));
@@ -587,6 +593,7 @@ pub fn run<S: Service>(mut s: S) {
             | Ok(Said::CardsList(_))
             | Ok(Said::CardOf(..))
             | Ok(Said::Noted(..))
+            | Ok(Said::Off)
             | Err(RecvTimeoutError::Timeout) => {}
         }
         if opts_dirty {
@@ -645,6 +652,7 @@ mod tests {
         assert_eq!(parse("job-stop 620"), Some(Said::JobStop("620".into())));
         assert_eq!(parse("job-open 620"), Some(Said::JobOpen("620".into())));
         assert_eq!(parse("quit"), Some(Said::Quit));
+        assert_eq!(parse("off"), Some(Said::Off));
         assert_eq!(parse("foreground 12\tC:\\x.exe"), Some(Said::Foreground(12, "C:\\x.exe".into())));
         assert_eq!(parse("hello"), None);
         assert_eq!(parse("power sleep"), Some(Said::Power("sleep".into())));

@@ -1,16 +1,17 @@
 {
   "id": "desk-dashboard",
   "name": "Desk dashboard",
-  "version": "1.4.0",
+  "version": "1.8.0",
   "publisher": "Cascade",
-  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, a Bambu Lab printer with its camera, a button deck, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB or Wi-Fi with adb: no app on the phone, no root.",
+  "description": "Turns an Android phone plugged into this PC into a dashboard beside it: what's playing, the time, PC stats, the weather, a 3D printer with its camera (with the 3D printer feature), a button deck, every widgets panel card and other packages' cards, edited right on the phone by touch, with its screen going on and off with the PC. Over USB or Wi-Fi with adb: no app on the phone, no root.",
   "icon": "E8EA",
+  "tag": "Phone & chat",
   "entry": "desk-dashboard.exe",
   "host": { "args": [], "events": ["power", "media", "stats", "weather", "cards", "controls"] },
   "start": [
+    { "name": "Edit desk dashboard", "icon": "E70F", "args": ["--edit"] },
     { "name": "Phone screen on", "icon": "E7E8", "args": ["--on"] },
-    { "name": "Phone screen off", "icon": "E708", "args": ["--off"] },
-    { "name": "Edit desk dashboard", "icon": "E70F", "args": ["--edit"] }
+    { "name": "Phone screen off", "icon": "E708", "args": ["--off"] }
   ],
   "widgets": [
     { "id": "phone", "name": "Desk dashboard", "icon": "E8EA", "description": "The phone's screen: on, off, open the dashboard, edit it", "min": [2, 1], "max": [4, 3] }
@@ -70,37 +71,6 @@
       "description": "The dashboard is served at http://localhost:<port> on this PC only, and passed to the phone over USB or Wi-Fi (adb reverse).",
       "kind": "text",
       "default": "8777"
-    },
-    {
-      "key": "printer_ip",
-      "label": "3D printer's IP address",
-      "description": "For the 3D printer widget: a Bambu Lab printer on this network, such as a P2S. On the printer's screen, open Settings > Network (WLAN) for its IP address. Giving it a fixed address in your router keeps it from changing.",
-      "kind": "text"
-    },
-    {
-      "key": "printer_serial",
-      "label": "3D printer's serial number",
-      "description": "On the printer's screen under Settings > Device (or on the sticker on the back, or in Bambu Studio's Device tab). Letters and numbers only.",
-      "kind": "text"
-    },
-    {
-      "key": "printer_code",
-      "label": "3D printer's access code",
-      "description": "The LAN access code, under Settings > Network (WLAN) on the printer's screen. For the camera, also turn on LAN Only Liveview there. Newer firmware may also need LAN Only Mode with Developer Mode on before other programs can read the printer.",
-      "kind": "secret"
-    },
-    {
-      "key": "prints",
-      "label": "Prints in the notch",
-      "description": "While something prints, open Cascade's notch to see how far it is and the time left. With the printer set up above, this keeps one quiet connection to it on your own network (never the internet), even with the dashboard closed. Off: it's only connected while the 3D printer widget is on show.",
-      "kind": "toggle",
-      "default": "true"
-    },
-    {
-      "key": "ffmpeg",
-      "label": "ffmpeg.exe",
-      "description": "The printer's camera is turned into pictures the phone can show by FFmpeg. Leave empty: Cascade's own (Start > Tools) or one on your PATH. Or give the full path to an ffmpeg.exe.",
-      "kind": "text"
     },
     {
       "key": "lhm",

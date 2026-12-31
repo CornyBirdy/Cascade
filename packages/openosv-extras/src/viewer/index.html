@@ -1,0 +1,831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OpenOSV Viewer</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { color-scheme: dark; --bg:#0d0f12; --panel:rgba(18,21,26,.86); --line:#2a2f37; --fg:#e8eaed; --dim:#9aa1ab; --accent:#4cc2ff; }
+  * { box-sizing: border-box; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:14px/1.4 "Segoe UI",system-ui,sans-serif; overflow:hidden; user-select:none; }
+  canvas { position:absolute; inset:0; width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
+  canvas.drag { cursor:grabbing; }
+  #top { position:absolute; left:0; right:0; top:0; padding:10px 14px; display:flex; gap:12px; align-items:center;
+         background:linear-gradient(var(--panel),transparent); pointer-events:none; }
+  #name { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:45vw; }
+  #state { color:var(--dim); font-size:13px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; flex:1; }
+  #stats { color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  #bar { position:absolute; left:0; right:0; bottom:0; padding:10px 14px 12px; display:flex; gap:10px; align-items:center;
+         background:linear-gradient(transparent,var(--panel)); }
+  button { font:inherit; color:var(--fg); background:#1b2027; border:1px solid var(--line); border-radius:6px; padding:6px 12px; cursor:pointer; }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button:disabled { opacity:.4; cursor:default; }
+  #seek { accent-color:var(--accent); }
+  #ver { color:var(--dim); font-size:11px; }
+  #time { color:var(--dim); font-variant-numeric:tabular-nums; min-width:92px; text-align:right; }
+  #poster { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:var(--bg); }
+  #poster .msg { color:var(--dim); text-align:center; max-width:80vw; white-space:pre-wrap; }
+  #poster .err { color:#ff8b8b; }
+  .spin { width:22px; height:22px; border:3px solid var(--line); border-top-color:var(--accent); border-radius:50%; animation:s 1s linear infinite; }
+  @keyframes s { to { transform:rotate(360deg); } }
+  #toast { position:absolute; left:50%; bottom:64px; transform:translateX(-50%); background:var(--panel); border:1px solid var(--line);
+           padding:8px 14px; border-radius:6px; max-width:80vw; opacity:0; transition:opacity .2s; pointer-events:none; word-break:break-all; }
+  #toast.on { opacity:1; }
+  .hidden { display:none !important; }
+  #top button { pointer-events:auto; padding:2px 10px; }
+  #clipn { color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums; }
+  button.on { border-color:var(--accent); color:var(--accent); }
+  #exp { color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  /* ---- tidy controls ---- */
+  #bar { gap:6px; padding:14px 12px 10px; }
+  button.ic { width:36px; height:36px; padding:0; display:inline-flex; align-items:center; justify-content:center; border:none; background:transparent; border-radius:8px; color:var(--fg); }
+  button.ic svg { width:22px; height:22px; }
+  button.ic:hover:not(:disabled) { background:rgba(255,255,255,.08); }
+  button.ic.on { color:var(--accent); }
+  #time { min-width:0; text-align:left; font-size:13px; padding:0 6px; }
+  #seek { margin:0 6px; width:calc(100% - 12px); }
+  #seekwrap { position:relative; flex:1; display:flex; align-items:center; min-width:80px; }
+  #spv { position:absolute; bottom:30px; width:240px; transform:translateX(-50%); pointer-events:none; border-radius:9px; overflow:hidden;
+         border:1px solid rgba(255,255,255,.14); background:#000; box-shadow:0 10px 26px rgba(0,0,0,.5); }
+  #spv canvas { position:static; inset:auto; display:block; width:240px; height:135px; cursor:default; }
+  #spvt { position:absolute; left:50%; bottom:6px; transform:translateX(-50%); font-size:12px; font-variant-numeric:tabular-nums;
+          background:rgba(0,0,0,.6); border-radius:5px; padding:1px 7px; }
+  #spv.loading canvas { opacity:.55; }
+  #spv, #spv.hidden { display:block !important; transition: opacity .12s, transform .16s var(--ease); }
+  #spv.hidden { opacity:0; transform:translateX(-50%) translateY(6px); }
+  .pop { position:relative; display:inline-flex; }
+  #volpop { position:absolute; bottom:40px; left:50%; transform:translateX(-50%); background:var(--panel); border:1px solid var(--line); border-radius:10px;
+            padding:12px 0 10px; width:40px; display:none; flex-direction:column; align-items:center; gap:6px; }
+  #volwrap:hover #volpop, #volwrap.open #volpop { display:flex; }
+  #volwrap::before { content:''; position:absolute; left:-6px; right:-6px; bottom:30px; height:14px; }   /* hover bridge */
+  #vol { writing-mode:vertical-lr; direction:rtl; width:20px; height:110px; accent-color:var(--accent); margin:0; }
+  #volpct { font-size:11px; color:var(--dim); font-variant-numeric:tabular-nums; }
+  #menu { position:absolute; right:0; bottom:44px; min-width:300px; background:rgba(22,25,31,.97); border:1px solid var(--line); border-radius:10px; padding:6px; box-shadow:0 12px 30px rgba(0,0,0,.45); }
+  .mi { display:flex; width:100%; align-items:center; gap:10px; text-align:left; background:transparent; border:none; border-radius:6px; padding:8px 10px; color:var(--fg); }
+  .mi:hover:not(:disabled) { background:rgba(255,255,255,.07); }
+  .mi kbd { margin-left:auto; font:11px/1 inherit; color:var(--dim); border:1px solid var(--line); border-radius:4px; padding:3px 5px; }
+  .mi.chk::before { content:''; width:14px; text-align:center; color:var(--accent); }
+  .mi.chk.on::before { content:'✓'; }
+  .mi.on { color:var(--fg); border:none; }
+  #exp { display:block; padding:0 10px 6px 10px; }
+  #menu hr { border:none; border-top:1px solid var(--line); margin:6px 4px; }
+  .mfoot { color:var(--dim); font-size:11.5px; line-height:1.55; padding:6px 10px 4px; }
+  #exppill { font-size:12px; color:var(--accent); border:1px solid rgba(76,194,255,.4); border-radius:999px; padding:3px 10px; background:transparent; white-space:nowrap; }
+  #stats, #ver { display:none; }
+  body.showstats #stats { display:block; }
+  #busy { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); display:flex; align-items:center; gap:10px;
+          background:rgba(13,15,18,.72); border:1px solid var(--line); border-radius:999px; padding:9px 16px 9px 12px; pointer-events:none;
+          font-size:13px; color:var(--fg); backdrop-filter:blur(6px); }
+  #busy .spin { width:18px; height:18px; border-width:2.5px; }
+  /* fade the controls out while playing */
+  #top, #bar { transition:opacity .35s; }
+  body.idle #top, body.idle #bar { opacity:0; pointer-events:none; }
+  body.idle canvas { cursor:none; }
+
+  /* ---------------- animations ---------------- */
+  :root { --ease: cubic-bezier(.2,.8,.2,1); --spring: cubic-bezier(.34,1.45,.64,1); }
+  /* menu: springs out of the ☰ button; items follow one after another */
+  #menu, #menu.hidden { display:block !important; transform-origin: calc(100% - 18px) calc(100% + 22px);
+    transition: opacity .16s var(--ease), transform .26s var(--spring), visibility 0s; }
+  #menu.hidden { opacity:0; transform: translateY(8px) scale(.92); visibility:hidden; pointer-events:none;
+    transition: opacity .12s ease-in, transform .14s ease-in, visibility 0s .14s; }
+  #menu > * { transition: opacity .2s var(--ease), transform .26s var(--ease); }
+  #menu.hidden > * { opacity:0; transform: translateY(5px); transition:none; }
+  #menu > *:nth-child(1) { transition-delay: .02s } #menu > *:nth-child(2) { transition-delay: .035s }
+  #menu > *:nth-child(3) { transition-delay: .05s } #menu > *:nth-child(4) { transition-delay: .065s }
+  #menu > *:nth-child(5) { transition-delay: .08s } #menu > *:nth-child(6) { transition-delay: .095s }
+  #menu > *:nth-child(7) { transition-delay: .11s } #menu > *:nth-child(8) { transition-delay: .125s }
+  #menu > *:nth-child(9) { transition-delay: .14s } #menu > *:nth-child(10) { transition-delay: .155s }
+  #menu > *:nth-child(n+11) { transition-delay: .17s }
+  #menubtn svg { transition: transform .3s var(--spring); }
+  #menubtn.on svg { transform: rotate(90deg); }
+  .mi { transition: background-color .12s; }
+  .mi.chk::before { transition: transform .2s var(--spring); }
+  .mi.chk.on::before { animation: tick .3s var(--spring); }
+  @keyframes tick { from { transform: scale(0); } to { transform: scale(1); } }
+  /* volume pop-up grows upward */
+  #volpop, #volwrap:hover #volpop, #volwrap.open #volpop { display:flex; }
+  #volpop { opacity:0; visibility:hidden; transform: translateX(-50%) translateY(6px) scale(.9); transform-origin: 50% 100%;
+    transition: opacity .14s ease-in, transform .16s ease-in, visibility 0s .16s; }
+  #volwrap:hover #volpop, #volwrap.open #volpop { opacity:1; visibility:visible; transform: translateX(-50%) translateY(0) scale(1);
+    transition: opacity .16s var(--ease), transform .24s var(--spring), visibility 0s; }
+  /* buttons give a little when pressed; icons pop when they change */
+  button { transition: background-color .12s, border-color .12s, color .15s, transform .1s; }
+  button:active:not(:disabled) { transform: scale(.9); }
+  .mi:active:not(:disabled) { transform: scale(.98); }
+  .popin svg { animation: popin .28s var(--spring); }
+  @keyframes popin { from { transform: scale(.55); opacity:.4; } to { transform: scale(1); opacity:1; } }
+  /* notifications slide up, the loading pill fades */
+  #toast { transition: opacity .2s var(--ease), transform .25s var(--spring); transform: translateX(-50%) translateY(10px); }
+  #toast.on { transform: translateX(-50%) translateY(0); }
+  #busy, #busy.hidden { display:flex !important; transition: opacity .2s var(--ease), transform .25s var(--ease), visibility 0s; }
+  #busy.hidden { opacity:0; visibility:hidden; transform: translate(-50%,-50%) scale(.94); transition: opacity .2s, transform .2s, visibility 0s .2s; }
+  #exppill:not(.hidden) { animation: slidein .3s var(--spring); }
+  @keyframes slidein { from { opacity:0; transform: translateX(8px) scale(.9); } to { opacity:1; transform:none; } }
+  /* the picture fades in when it first appears */
+  #poster { transition: opacity .35s var(--ease), visibility 0s; }
+  #poster.hidden { display:flex !important; opacity:0; visibility:hidden; pointer-events:none; transition: opacity .35s var(--ease), visibility 0s .35s; }
+  #bar, #top { transition: opacity .35s var(--ease), transform .35s var(--ease); }
+  body.idle #bar { transform: translateY(8px); }
+  body.idle #top { transform: translateY(-8px); }
+  @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="poster"><div class="spin" id="spin"></div><div class="msg" id="pmsg">Opening…</div></div>
+<div id="top"><button id="prev" title="Previous clip (PageUp)" class="hidden">‹</button><div id="name"></div><button id="next" title="Next clip (PageDown)" class="hidden">›</button><div id="clipn"></div><div id="state"></div><div id="stats"></div><div id="ver"></div></div>
+<div id="bar" class="hidden">
+  <button id="play" class="ic" title="Play / pause (Space)"><svg viewBox="0 0 24 24"><rect x="6.5" y="5.5" width="3.8" height="13" rx="1" fill="currentColor"/><rect x="13.7" y="5.5" width="3.8" height="13" rx="1" fill="currentColor"/></svg></button>
+  <div id="time">0:00 / 0:00</div>
+  <div id="seekwrap"><input id="seek" type="range" min="0" max="1000" value="0">
+    <div id="spv" class="hidden"><canvas id="pvc" width="320" height="180"></canvas><div id="spvt">0:00</div></div></div>
+  <button id="exppill" class="hidden" title="Export progress"></button>
+  <button id="level" class="ic hidden on" title="Level horizon (H)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 13h18"/><path d="M7 9l2-3 2 2.5 2-3.5 4 6"/><path d="M5 17h3M10 17h4M16 17h3"/></svg></button>
+  <button id="lock" class="ic hidden" title="Lock view to the room (L)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7.5"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/><path d="M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3"/></svg></button>
+  <div class="pop" id="volwrap">
+    <button id="volbtn" class="ic" title="Mute (M) · volume ↑/↓"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" stroke="none"/><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18 6.5a7.5 7.5 0 0 1 0 11"/></svg></button>
+    <div id="volpop"><input id="vol" type="range" min="0" max="100" value="100" title="Volume"><div id="volpct">100</div></div>
+  </div>
+  <button id="fs" class="ic" title="Fullscreen (F)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg></button>
+  <div class="pop">
+    <button id="menubtn" class="ic" title="More"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4.5 7h15M4.5 12h15M4.5 17h15"/></svg></button>
+    <div id="menu" class="hidden">
+      <button id="openclip" class="mi hidden">Open clip… <kbd>Ctrl+O</kbd></button>
+      <button id="export" class="mi">Export 360 MP4</button>
+      <span id="exp" class="hidden"></span>
+      <button id="studio" class="mi">Open in OpenOSV Studio</button>
+      <button id="reveal" class="mi">Show in folder</button>
+      <hr>
+      <button id="tSeam" class="mi chk on">Seam correction <kbd>S</kbd></button>
+      <button id="tExpo" class="mi chk on">Exposure matching <kbd>E</kbd></button>
+      <button id="tStats" class="mi chk">Show playback stats</button>
+      <hr>
+      <div class="mfoot">Drag to look · scroll to zoom · R resets view<br>Space play · ←/→ 5 s · , . one frame · PgUp/PgDn clip<br>H level horizon · L lock view<br>OpenOSV Extras v<span id="appver"></span></div>
+    </div>
+  </div>
+</div>
+<div id="busy" class="hidden"><div class="spin"></div><span id="busytxt">Loading…</span></div>
+<div id="toast"></div>
+<audio id="audio" preload="auto"></audio>
+
+<script src="/stitch.js"></script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const ICON = {"play": "<svg viewBox=\"0 0 24 24\"><path d=\"M8 5.5v13l10.5-6.5z\" fill=\"currentColor\"/></svg>", "pause": "<svg viewBox=\"0 0 24 24\"><rect x=\"6.5\" y=\"5.5\" width=\"3.8\" height=\"13\" rx=\"1\" fill=\"currentColor\"/><rect x=\"13.7\" y=\"5.5\" width=\"3.8\" height=\"13\" rx=\"1\" fill=\"currentColor\"/></svg>", "vol0": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 9.5h3.5L12 5.5v13l-4.5-4H4z\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M16 9.5l5 5M21 9.5l-5 5\"/></svg>", "vol1": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 9.5h3.5L12 5.5v13l-4.5-4H4z\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M15.5 9a4 4 0 0 1 0 6\"/></svg>", "vol2": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 9.5h3.5L12 5.5v13l-4.5-4H4z\" fill=\"currentColor\" stroke=\"none\"/><path d=\"M15.5 9a4 4 0 0 1 0 6\"/><path d=\"M18 6.5a7.5 7.5 0 0 1 0 11\"/></svg>"};
+const canvas = $('gl');
+const gl = canvas.getContext('webgl2', { antialias:false, alpha:false, powerPreference:'high-performance', desynchronized:true });
+const audio = $('audio');
+let yaw = 0, pitch = 0, fov = 85, dirty = true;
+let mode = null;            // 'cover' | 'still' | 'video' (pre-rendered equirect)  |  'live'
+const fmt = s => { s = Math.max(0, Math.floor(s || 0)); return Math.floor(s/60) + ':' + String(s%60).padStart(2,'0'); };
+function toast(t, ms=4000){ const el = $('toast'); el.textContent = t; el.classList.add('on'); clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.remove('on'), ms); }
+function slog(obj){ fetch('/log', { method:'POST', body: JSON.stringify(obj) }).catch(() => {}); }
+window.addEventListener('error', e => slog({ jsError: String(e.message), at: e.filename + ':' + e.lineno }));
+function showUI(video){
+  $('poster').classList.add('hidden'); $('bar').classList.remove('hidden');
+  for (const id of ['play','seek','time','volwrap']) $(id).classList.toggle('hidden', !video);
+}
+
+// ---------------------------------------------------------------- equirect renderer (cover / fallback)
+const EQ = (() => {
+  const vs = `#version 300 es
+in vec2 p; out vec2 uv; void main(){ uv=p; gl_Position=vec4(p,0.,1.); }`;
+  const fs = `#version 300 es
+precision highp float;
+in vec2 uv; out vec4 o;
+uniform sampler2D tex; uniform float yaw, pitch, tf, aspect;
+const float PI = 3.14159265358979;
+void main(){
+  vec3 d = normalize(vec3(uv.x*tf*aspect, uv.y*tf, -1.0));
+  float cp = cos(pitch), sp = sin(pitch);
+  d = vec3(d.x, d.y*cp - d.z*sp, d.y*sp + d.z*cp);
+  float cy = cos(yaw), sy = sin(yaw);
+  d = vec3(d.x*cy + d.z*sy, d.y, -d.x*sy + d.z*cy);
+  float lon = atan(d.x, -d.z), lat = asin(clamp(d.y,-1.,1.));
+  o = vec4(texture(tex, vec2(lon/(2.*PI)+.5, .5 - lat/PI)).rgb, 1.);
+}`;
+  const sh = (t,s) => { const x = gl.createShader(t); gl.shaderSource(x,s); gl.compileShader(x); return x; };
+  const prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(prog);
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+  const a = gl.getAttribLocation(prog, 'p'); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+  const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  const U = n => gl.getUniformLocation(prog, n);
+  return {
+    upload(src){ gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src); },
+    draw(){ gl.useProgram(prog); gl.bindVertexArray(vao); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(U('tex'), 0);
+      gl.uniform1f(U('yaw'), yaw); gl.uniform1f(U('pitch'), pitch); gl.uniform1f(U('tf'), Math.tan(fov*Math.PI/360)); gl.uniform1f(U('aspect'), canvas.width/canvas.height);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4); }
+  };
+})();
+
+// ---------------------------------------------------------------- live dual-lens engine
+const L = {
+  ready:false, info:null, fps:50, count:0, keys:[], cfg:[], dec:[null,null], q:[[],[]],
+  buf:[], fetching:false, nextFetch:0, gen:0, target:0, shown:-1,
+  playing:true, t0:0, pausedIdx:0, behind:false, stitch:null, errors:0,
+  nDecoded:0, nShown:0, lastStat:performance.now(), decFps:0, showFps:0,
+  att:null, attSeen:false, logical:null, calibRev:0, placeholder:false,
+  level:null, levelOn:true, lockOn:false, lockPsi:null, lockBuf:new Float32Array(9), sinceAnalysis:0, settle:0,
+};
+const idxOf = f => Math.round(f.timestamp * L.fps / 1e6);
+function b64ToBytes(s){ const bin = atob(s); const u = new Uint8Array(bin.length); for (let i=0;i<bin.length;i++) u[i] = bin.charCodeAt(i); return u; }
+// where the viewer is: the frame asked for while a seek is loading, otherwise the frame on screen
+function pos(){ return L.shown >= L.target ? L.shown : L.target; }
+// camera orientation for frame f: smoothed once the whole clip has been scanned, raw from the frame stream before that
+function orient(f){
+  if (L.level) return { bw: L.level.bw.subarray(f*9, f*9 + 9), psi: L.level.psi[f], smooth: true };
+  if (L.att && !Number.isNaN(L.att[f*4])) { const o = Stitch.orientFromQuat(L.att.subarray(f*4, f*4 + 4)); return { bw: o.bw, psi: o.heading, smooth: false }; }
+  return null;
+}
+const hasAtt = () => !!(L.level || L.attSeen);
+function levelFor(f, out){
+  if (!L.levelOn || f < 0) return null;
+  const o = orient(f); if (!o) return null;
+  if (L.lockOn) { if (L.lockPsi == null) L.lockPsi = o.psi; return Stitch.composeLevel(o.bw, L.lockPsi, out); }
+  return Stitch.composeLevel(o.bw, o.psi, out);
+}
+function clockIdx(){ return L.playing ? Math.floor((performance.now() - L.t0) * L.fps / 1000) : L.pausedIdx; }
+
+async function liveSupported(info){
+  if (!('VideoDecoder' in window)) return 'WebCodecs is not available';
+  for (const t of info.tracks) {
+    let ok = null;
+    for (const hw of ['prefer-hardware', 'no-preference']) {
+      const cfg = { codec:t.codec, description:b64ToBytes(t.description), codedWidth:t.width, codedHeight:t.height, hardwareAcceleration:hw, optimizeForLatency:true };
+      let r; try { r = await VideoDecoder.isConfigSupported(cfg); } catch (e) { return 'isConfigSupported threw: ' + e; }
+      if (r.supported) { ok = cfg; break; }
+    }
+    if (!ok) return 'decoder does not support ' + t.codec + ' ' + t.width + 'x' + t.height;
+    L.cfg.push(ok);
+  }
+  return null;
+}
+function makeDecoder(i){
+  const d = new VideoDecoder({
+    output: f => {
+      const n = idxOf(f);
+      if (n < L.target) { f.close(); return; }
+      L.q[i].push(f); L.nDecoded += (i === 0 ? 1 : 0); pump();
+    },
+    error: e => { L.errors++; slog({ decoderError: String(e), lens: i }); if (L.errors <= 2) { toast('Decoder error, retrying…'); seek(Math.max(L.shown, 0)); } else liveFailed('decoder error: ' + e); }
+  });
+  d.configure(L.cfg[i]);
+  return d;
+}
+async function fetchMore(){
+  if (L.fetching || L.nextFetch >= L.count) return;
+  L.fetching = true;
+  const gen = L.gen, from = L.nextFetch, to = Math.min(L.count - 1, from + 24);
+  try {
+    const ab = await fetch(`/live/frames?from=${from}&to=${to}`).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); });
+    if (gen !== L.gen) return;
+    const dv = new DataView(ab); const n = dv.getUint32(0);
+    let p = 4 + n*8;
+    for (let k = 0; k < n; k++) {
+      const ss = dv.getUint32(4 + k*8), ms = dv.getUint32(8 + k*8);
+      const s = new Uint8Array(ab, p, ss); p += ss;
+      const m = new Uint8Array(ab, p, ms); p += ms;
+      L.buf.push({ idx: from + k, s, m });
+    }
+    if (p + 4 <= ab.byteLength) {
+      const na = dv.getUint32(p); p += 4;
+      if (na && p + na * 16 <= ab.byteLength) {
+        if (!L.att) L.att = new Float32Array(L.count * 4).fill(NaN);
+        for (let k = 0; k < na; k++) for (let c = 0; c < 4; c++) L.att[(from + k)*4 + c] = dv.getFloat32(p + (k*4 + c)*4, true);
+        if (!L.attSeen && !Number.isNaN(L.att[from*4])) { L.attSeen = true; $('level').classList.remove('hidden'); $('lock').classList.remove('hidden'); syncLock(); dirty = true; }
+      }
+    }
+    L.nextFetch = from + n;
+  } catch (e) { slog({ fetchError: String(e), from }); await new Promise(r => setTimeout(r, 300)); }
+  finally { if (gen === L.gen) L.fetching = false; pump(); }
+}
+const MAXQ = 6;
+function pump(){
+  if (!L.ready) return;
+  while (L.buf.length && L.dec[0].decodeQueueSize < 6 && L.dec[1].decodeQueueSize < 6 && L.q[0].length < MAXQ && L.q[1].length < MAXQ) {
+    const x = L.buf.shift();
+    const type = L.keySet.has(x.idx) ? 'key' : 'delta';
+    const ts = Math.round(x.idx * 1e6 / L.fps);
+    L.dec[0].decode(new EncodedVideoChunk({ type, timestamp:ts, data:x.s }));
+    L.dec[1].decode(new EncodedVideoChunk({ type, timestamp:ts, data:x.m }));
+  }
+  if (L.buf.length < 20) fetchMore();
+}
+function keyBefore(i){ let k = 0; for (const v of L.keys) { if (v <= i) k = v; else break; } return k; }
+function seek(i){
+  i = Math.max(0, Math.min(L.count - 1, i|0));
+  L.gen++;
+  for (let k = 0; k < 2; k++) { for (const f of L.q[k]) f.close(); L.q[k] = []; try { L.dec[k].reset(); L.dec[k].configure(L.cfg[k]); } catch { L.dec[k] = makeDecoder(k); } }
+  L.buf = []; L.fetching = false; L.settle = 6;
+  L.nextFetch = keyBefore(i); L.target = i; L.pausedIdx = i; L.shown = -1;
+  L.t0 = performance.now() - i * 1000 / L.fps;
+  if (L.audioOk) audio.currentTime = i / L.fps;
+  // something to look at while the real frames decode: the nearest keyframe we already have
+  const k = nearestKey(i), e = (Math.abs(k - i) <= L.fps) ? PV.cache.get(k) : null;
+  if (e && L.stitch && L.logical) { L.stitch.upload('S', e.S, L.logical[0]); L.stitch.upload('M', e.M, L.logical[1]); L.placeholder = true; dirty = true; }
+  pump();
+}
+function liveFailed(why){
+  slog({ liveFailed: why });
+  if (L.ready) { L.ready = false; for (const k of [0,1]) { for (const f of L.q[k]) f.close(); try { L.dec[k].close(); } catch {} } }
+  toast('Live playback unavailable (' + why + '). Rendering a preview instead…', 7000);
+  startFallback();
+}
+function liveTick(now){
+  // while a seek is still decoding, hold the clock at the target so playback starts exactly there
+  if (L.playing && L.shown < L.target) L.t0 = now - L.target * 1000 / L.fps;
+  let want = clockIdx();
+  if (want >= L.count) { if (L.playing) { seek(0); return; } want = L.count - 1; }
+  // drop frames that are already in the past (keep the newest one that is due)
+  for (const k of [0,1]) { const q = L.q[k]; while (q.length > 1 && idxOf(q[1]) <= want) q.shift().close(); }
+  let a = L.q[0][0], b = L.q[1][0];
+  while (a && b && idxOf(a) !== idxOf(b)) {   // keep the two lenses on the same frame
+    if (idxOf(a) < idxOf(b)) { L.q[0].shift().close(); } else { L.q[1].shift().close(); }
+    a = L.q[0][0]; b = L.q[1][0];
+  }
+  if (a && b && idxOf(a) <= want && idxOf(a) !== L.shown) {
+    harvestKey(idxOf(a), a, b);
+    L.stitch.upload('S', a); L.stitch.upload('M', b); L.placeholder = false;
+    L.shown = idxOf(a); L.q[0].shift().close(); L.q[1].shift().close();
+    L.nShown++; L.everShown = true; dirty = true;
+    if (++L.sinceAnalysis >= 15 || L.settle > 0) { try { L.lastA = L.stitch.analyse(); } catch (e) { slog({ analyseError: String(e) }); } L.sinceAnalysis = 0; if (L.settle > 0) L.settle--; }
+    if (mode !== 'live') { mode = 'live'; showUI(true); }
+  }
+  if (L.settle > 0 && L.shown >= 0 && !(a && b)) { try { L.lastA = L.stitch.analyse(); } catch {} L.settle--; dirty = true; }
+  // decoding can't keep up: hold the clock instead of skipping (every frame has to be decoded anyway)
+  L.behind = L.playing && L.shown >= 0 && want - L.shown > 3;
+  if (L.behind) L.t0 = now - (L.shown + 1) * 1000 / L.fps;
+  if (L.audioOk) {
+    const t = (L.shown >= 0 ? L.shown : want) / L.fps;
+    if (!L.playing || L.behind) { if (!audio.paused) audio.pause(); }
+    else { if (audio.paused) audio.play().catch(() => {}); if (Math.abs(audio.currentTime - t) > 0.15) audio.currentTime = t; }
+  }
+  pump();
+  if (!L.lastUi || now - L.lastUi > 120) {
+    L.lastUi = now;
+    if (!seeking) $('seek').value = pos() / Math.max(1, L.count - 1) * 1000;
+    $('time').textContent = fmt(pos() / L.fps) + ' / ' + fmt(L.count / L.fps);
+  }
+  if (now - L.lastStat > 1000) {
+    const dt = (now - L.lastStat) / 1000;
+    L.decFps = L.nDecoded / dt; L.showFps = L.nShown / dt; L.nDecoded = 0; L.nShown = 0; L.lastStat = now;
+    $('stats').textContent = `${L.info.tracks[0].width}×${L.info.tracks[0].height}×2 · decode ${L.decFps.toFixed(0)} fps · shown ${L.showFps.toFixed(0)} fps`;
+    $('state').textContent = L.behind ? 'Decoder catching up…' : '';
+    if ((L.statN = (L.statN || 0) + 1) % 5 === 0) slog({ live: { dec: +L.decFps.toFixed(1), shown: +L.showFps.toFixed(1), behind: L.behind, at: L.shown, q: [L.q[0].length, L.q[1].length], dq: [L.dec[0].decodeQueueSize, L.dec[1].decodeQueueSize] }, stitch: L.lastA, level: !!(L.level && L.levelOn) });
+  }
+}
+async function startLive(info){
+  const why = await liveSupported(info);
+  if (why) { slog({ liveUnsupported: why, codec: info.tracks[0].codec }); return liveFailed(why); }
+  if (!info.calib) {
+    let waited = 0;
+    while (!info.calibDone && waited < 240000) {
+      if (waited > 1500) showBusy('Reading lens calibration… (only the first time for each clip)', true);
+      await new Promise(r => setTimeout(r, 300)); waited += 300;
+      info = await fetch('/live/info').then(r => r.json()).catch(() => info);
+    }
+    hideBusy(true);
+    if (!info.calib) return liveFailed(info.calibError || 'no calibration');
+  }
+  L.info = info; L.fps = info.fps; L.count = info.count; L.calibRev = info.calibRev || 0;
+  L.logical = info.tracks.map(t => [t.width, t.height]); L.keys = info.keyframes; L.keySet = new Set(info.keyframes);
+  try { L.stitch = Stitch.create(gl, info.calib); } catch (e) { return liveFailed('shader: ' + e); }
+  syncToggles();
+  L.dec = [makeDecoder(0), makeDecoder(1)];
+  L.ready = true;
+  // the background osvtool check may pick a different calibration set: apply it in place
+  if (info.calibSource !== 'osvtool') {
+    const t = setInterval(async () => {
+      const i2 = await fetch('/live/info').then(r => r.json()).catch(() => null);
+      if (!i2 || !i2.calib) return;
+      if (i2.calibRev !== L.calibRev) {
+        L.calibRev = i2.calibRev;
+        for (const side of ['master','slave']) Object.assign(L.info.calib[side], i2.calib[side]);
+        dirty = true; slog({ calibUpdated: i2.calibSource });
+      }
+      if (i2.calibSource === 'osvtool') clearInterval(t);
+    }, 5000);
+    setTimeout(() => clearInterval(t), 240000);
+  }
+  slog({ liveStart: { calib: info.calibSource, version: '1.1', hw: L.cfg[0].hardwareAcceleration, codec: info.tracks[0].codec, size: info.tracks[0].width, fps: info.fps, frames: info.count, colorMode: info.calib.colorMode } });
+  seek(0);
+  (async () => {
+    let gotAudio = false, gotAtt = false;
+    for (let i = 0; i < 120 && !(gotAudio && gotAtt); i++) {
+      if (info.audio && !gotAudio) { audio.src = '/live/audio.m4a'; L.audioOk = true; gotAudio = true; }
+      if (info.attitude && !gotAtt) {
+        gotAtt = true;
+        try {
+          const ab = await fetch('/live/attitude').then(r => r.arrayBuffer());
+          const att = new Float32Array(ab);
+          if (att.length >= L.count * 4) {
+            const f = Math.max(L.shown, 0), before = orient(f);
+            L.level = Stitch.levelMatrices(att, 15);
+            if (before && !L.lockOn) yaw += L.level.psi[f] - before.psi;      // raw -> smoothed heading, same picture
+            $('level').classList.remove('hidden'); $('lock').classList.remove('hidden'); syncLock(); dirty = true;
+          }
+        } catch (e) { slog({ attitudeError: String(e) }); }
+      }
+      if (gotAudio && gotAtt) break;
+      await new Promise(r => setTimeout(r, 500)); info = await fetch('/live/info').then(r => r.json());
+    }
+  })();
+}
+
+// ---------------------------------------------------------------- pre-rendered fallback
+let fbVideo = null, fallbackOn = false;
+function startFallback(){ if (fallbackOn) return; fallbackOn = true; fetch('/fallback', { method:'POST' }).catch(() => {}); pollFallback(); }
+async function pollFallback(){
+  let s; try { s = await fetch('/status', { cache:'no-store' }).then(r => r.json()); } catch { return setTimeout(pollFallback, 1500); }
+  if (s.phase === 'error' && !mode) { $('spin').classList.add('hidden'); $('pmsg').textContent = s.message; $('pmsg').classList.add('err'); }
+  if (s.still && (mode === null || mode === 'cover')) loadImage('/still.png?t=' + Date.now(), 'still');
+  const src = s.video ? '/preview.mp4' : (s.head ? '/head.mp4' : null);
+  if (src && (!fbVideo || (fbVideo.dataset.src !== src && fbVideo.dataset.src !== '/preview.mp4'))) playFallbackVideo(src);
+  if (mode !== 'video') $('state').textContent = s.phase === 'error' ? s.message : (s.message || '') + (s.log ? ' ' + s.log : '');
+  else $('state').textContent = s.video ? (s.message || '') : 'Playing what is rendered so far… ' + (s.log || '');
+  setTimeout(pollFallback, s.phase === 'done' || s.phase === 'error' ? 3000 : 700);
+}
+function loadImage(src, as){
+  const img = new Image();
+  img.onload = () => { if (mode === 'live' || mode === 'video') return; EQ.upload(img); mode = as; dirty = true; showUI(false); };
+  img.src = src;
+}
+function playFallbackVideo(src){
+  const resume = fbVideo ? fbVideo.currentTime : 0;
+  if (!fbVideo) { fbVideo = document.createElement('video'); fbVideo.loop = true; fbVideo.playsInline = true; fbVideo.volume = audio.volume; fbVideo.muted = audio.muted; }
+  fbVideo.dataset.src = src; fbVideo.src = src;
+  fbVideo.addEventListener('loadedmetadata', () => { if (resume && resume < fbVideo.duration) fbVideo.currentTime = resume; }, { once:true });
+  fbVideo.addEventListener('canplay', () => { mode = 'video'; showUI(true); fbVideo.play().catch(() => {}); }, { once:true });
+}
+
+// ---------------------------------------------------------------- timeline preview
+// Keyframes (one a second) decoded on their own decoders, kept as small bitmaps, stitched in your view direction.
+const PV = { st:null, gl:null, dec:[null,null], res:[null,null], cache:new Map(), busy:false, want:null, shownKey:-1, broken:false };
+const PV_MAX = 48, PV_SIZE = 640;
+function nearestKey(f){ let best = 0, d = Infinity; for (const k of L.keys) { const e = Math.abs(k - f); if (e < d) { d = e; best = k; } else if (k > f) break; } return best; }
+function pvInit(){
+  if (PV.st || PV.broken || !L.ready) return !!PV.st;
+  try {
+    PV.gl = $('pvc').getContext('webgl2', { antialias:false, alpha:false, powerPreference:'high-performance' });
+    PV.st = Stitch.create(PV.gl, L.info.calib); PV.st.st.seamOn = false; PV.st.st.exposureOn = false;
+    for (const i of [0,1]) {
+      PV.dec[i] = new VideoDecoder({
+        output: f => { const r = PV.res[i]; PV.res[i] = null;
+          createImageBitmap(f, { resizeWidth:PV_SIZE, resizeHeight:PV_SIZE, resizeQuality:'medium' }).then(b => { f.close(); r ? r(b) : b.close(); }).catch(() => { f.close(); r && r(null); }); },
+        error: e => { PV.broken = true; slog({ previewError: String(e) }); }
+      });
+      PV.dec[i].configure(L.cfg[i]);
+    }
+  } catch (e) { PV.broken = true; slog({ previewInit: String(e) }); }
+  return !!PV.st;
+}
+function pvPut(k, e){
+  if (PV.cache.has(k)) { const o = PV.cache.get(k); if (o !== e) { o.S.close(); o.M.close(); } PV.cache.delete(k); }
+  PV.cache.set(k, e);
+  while (PV.cache.size > PV_MAX) { const [k0, o] = PV.cache.entries().next().value; PV.cache.delete(k0); o.S.close(); o.M.close(); }
+}
+function pvGet(k){ const e = PV.cache.get(k); if (e) { PV.cache.delete(k); PV.cache.set(k, e); } return e; }   // keep recently used
+async function pvLoad(k){
+  const ab = await fetch(`/live/frames?from=${k}&to=${k}`).then(r => r.arrayBuffer());
+  const dv = new DataView(ab); if (dv.getUint32(0) < 1) return null;
+  const ss = dv.getUint32(4), ms = dv.getUint32(8);
+  const parts = [new Uint8Array(ab, 12, ss), new Uint8Array(ab, 12 + ss, ms)];
+  const got = await Promise.all([0,1].map(i => new Promise(res => {
+    PV.res[i] = res;
+    PV.dec[i].decode(new EncodedVideoChunk({ type:'key', timestamp: Math.round(k * 1e6 / L.fps), data: parts[i] }));
+    PV.dec[i].flush().catch(() => res(null));
+  })));
+  if (!got[0] || !got[1]) { got.forEach(b => b && b.close()); return null; }
+  return { S: got[0], M: got[1] };
+}
+function pvRender(k){
+  const e = pvGet(k); if (!e) return;
+  PV.st.upload('S', e.S, L.logical[0]); PV.st.upload('M', e.M, L.logical[1]);
+  PV.gl.viewport(0, 0, 320, 180);
+  PV.st.draw({ mode:0, yaw, pitch, fov, aspect: 320/180, level: levelFor(k, new Float32Array(9)) });
+  PV.shownKey = k; $('spv').classList.remove('loading');
+}
+async function pvRequest(f){
+  if (!pvInit()) return;
+  const k = nearestKey(f); PV.want = k;
+  if (PV.cache.has(k)) { if (PV.shownKey !== k || dirtyPv) { pvRender(k); dirtyPv = false; } return; }
+  $('spv').classList.add('loading');
+  if (PV.busy) return;
+  PV.busy = true;
+  try {
+    while (PV.want != null && !PV.cache.has(PV.want) && !PV.broken) {
+      const kk = PV.want, e = await pvLoad(kk);
+      if (e) pvPut(kk, e);
+      if (PV.want != null && PV.cache.has(PV.want)) pvRender(PV.want);
+      if (!e) break;
+    }
+  } catch (err) { slog({ previewLoad: String(err) }); }
+  PV.busy = false;
+}
+let dirtyPv = false, pvOn = false;
+function pvShow(clientX){
+  if (mode !== 'live' || !L.ready) return;
+  const r = $('seek').getBoundingClientRect(), wr = $('seekwrap').getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (clientX - r.left - 8) / Math.max(1, r.width - 16)));
+  const f = Math.round(frac * (L.count - 1));
+  const x = Math.max(122, Math.min(wr.width - 122, clientX - wr.left));
+  $('spv').style.left = x + 'px'; $('spvt').textContent = fmt(f / L.fps);
+  $('spv').classList.remove('hidden'); pvOn = true;
+  pvRequest(f);
+}
+function pvHide(){ if (seeking) return; $('spv').classList.add('hidden'); pvOn = false; PV.want = null; }
+$('seek').addEventListener('pointermove', e => pvShow(e.clientX));
+$('seek').addEventListener('pointerdown', e => pvShow(e.clientX));
+$('seek').addEventListener('pointerleave', () => pvHide());
+window.addEventListener('pointerup', () => { if (!$('seek').matches(':hover')) setTimeout(pvHide, 0); });
+// keyframes that play past feed the preview cache, so hovering over what you've watched is instant
+function harvestKey(i, a, b){
+  if (!L.keySet.has(i) || PV.cache.has(i) || !L.logical) return;
+  let ca, cb; try { ca = a.clone(); cb = b.clone(); } catch { return; }
+  Promise.all([createImageBitmap(ca, { resizeWidth:PV_SIZE, resizeHeight:PV_SIZE, resizeQuality:'medium' }),
+               createImageBitmap(cb, { resizeWidth:PV_SIZE, resizeHeight:PV_SIZE, resizeQuality:'medium' })])
+    .then(([S, M]) => pvPut(i, { S, M })).catch(() => {}).finally(() => { ca.close(); cb.close(); });
+}
+
+// ---------------------------------------------------------------- loading indicator
+let busyHard = false, busySince = 0;
+function showBusy(text, hard){ $('busytxt').textContent = text; $('busy').classList.remove('hidden'); if (hard) busyHard = true; }
+function hideBusy(hard){ if (hard) busyHard = false; if (!busyHard) $('busy').classList.add('hidden'); }
+function updateBusy(now){
+  if (busyHard) return;
+  let want = null;
+  if (mode === 'cover' || mode === 'still') want = fallbackOn ? 'Preparing preview…' : 'Loading video…';
+  else if (mode === 'live' && L.ready) {
+    if (L.shown < L.target) want = L.everShown ? 'Seeking…' : 'Loading video…';
+    else if (L.behind) want = 'Buffering…';
+  }
+  if (want) { if (!busySince) busySince = now; if (now - busySince > 250) showBusy(want); }
+  else { busySince = 0; hideBusy(); }
+}
+
+// ---------------------------------------------------------------- render loop
+function resize(){
+  const r = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(canvas.clientWidth * r)), h = Math.max(1, Math.round(canvas.clientHeight * r));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; dirty = true; }
+}
+function frame(now){
+  requestAnimationFrame(frame);
+  if (!gl) return;
+  resize();
+  if (L.ready) liveTick(now);
+  updateBusy(now);
+  if (mode === 'video' && fbVideo && fbVideo.readyState >= 2 && !fbVideo.paused) { EQ.upload(fbVideo); dirty = true;
+    if (!seeking) $('seek').value = fbVideo.currentTime / (fbVideo.duration || 1) * 1000;
+    $('time').textContent = fmt(fbVideo.currentTime) + ' / ' + fmt(fbVideo.duration); }
+  if (!dirty || !mode) return;
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  if (mode === 'live') {
+    const lv = levelFor(L.shown, L.lockBuf);
+    L.stitch.draw({ mode:0, yaw, pitch, fov, aspect: canvas.width / canvas.height, level: lv });
+  }
+  else EQ.draw();
+  dirty = false;
+}
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- controls
+let drag = null, seeking = false;
+canvas.addEventListener('pointerdown', e => { drag = { x:e.clientX, y:e.clientY }; canvas.setPointerCapture(e.pointerId); canvas.classList.add('drag'); });
+canvas.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const k = fov / canvas.clientHeight * Math.PI / 180;
+  yaw += (e.clientX - drag.x) * k; pitch = Math.max(-1.55, Math.min(1.55, pitch + (e.clientY - drag.y) * k));
+  drag = { x:e.clientX, y:e.clientY }; dirty = true; dirtyPv = true;
+});
+const endDrag = () => { drag = null; canvas.classList.remove('drag'); };
+canvas.addEventListener('pointerup', endDrag); canvas.addEventListener('pointercancel', endDrag);
+canvas.addEventListener('wheel', e => { e.preventDefault(); fov = Math.max(25, Math.min(120, fov * (e.deltaY > 0 ? 1.07 : 0.93))); dirty = true; }, { passive:false });
+canvas.addEventListener('dblclick', () => toggleFs());
+window.addEventListener('resize', () => { dirty = true; });
+
+function setPlaying(p){
+  if (mode === 'live') {
+    if (p === L.playing) return;
+    if (p) { L.t0 = performance.now() - pos() * 1000 / L.fps; L.playing = true; }
+    else { L.pausedIdx = pos(); L.playing = false; }
+  } else if (fbVideo) { p ? fbVideo.play() : fbVideo.pause(); }
+  $('play').innerHTML = p ? ICON.pause : ICON.play; pop($('play'));
+  wake();
+}
+const isPlaying = () => mode === 'live' ? L.playing : (fbVideo ? !fbVideo.paused : false);
+$('play').onclick = () => setPlaying(!isPlaying());
+function step(sec){
+  if (mode === 'live') seek(pos() + Math.round(sec * L.fps));
+  else if (fbVideo) fbVideo.currentTime = Math.max(0, fbVideo.currentTime + sec);
+}
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); setPlaying(!isPlaying()); }
+  else if (e.code === 'ArrowRight') step(5);
+  else if (e.code === 'ArrowLeft') step(-5);
+  else if (e.code === 'Period' && mode === 'live') { setPlaying(false); seek(pos() + 1); }
+  else if (e.code === 'Comma' && mode === 'live') { setPlaying(false); seek(pos() - 1); }
+  else if (e.code === 'ArrowUp') { e.preventDefault(); setVolume(audio.volume + 0.1); toast('Volume ' + Math.round(audio.volume*100) + '%', 900); }
+  else if (e.code === 'ArrowDown') { e.preventDefault(); setVolume(audio.volume - 0.1); toast('Volume ' + Math.round(audio.volume*100) + '%', 900); }
+  else if (e.code === 'KeyM') toggleMute();
+  else if (e.code === 'KeyL') toggleLock();
+  else if (e.code === 'Escape') { closeMenu(); if (HOST && hostFs) window.ipc.postMessage('fsoff'); }
+  else if (e.code === 'KeyO' && e.ctrlKey && HOST) { e.preventDefault(); window.ipc.postMessage('open'); }
+  else if (e.code === 'KeyR') { yaw = 0; pitch = 0; fov = 85; dirty = true; }
+  else if (e.code === 'KeyH') toggleLevel();
+  else if (e.code === 'KeyS') toggleSeam();
+  else if (e.code === 'KeyE') toggleExpo();
+  else if (e.code === 'PageUp') gotoClip(-1);
+  else if (e.code === 'PageDown') gotoClip(1);
+  else if (e.code === 'KeyF') toggleFs();
+});
+let seekTimer = null;
+$('seek').addEventListener('input', () => {
+  seeking = true;
+  const frac = $('seek').value / 1000;
+  if (mode === 'live') { $('time').textContent = fmt(frac * L.count / L.fps) + ' / ' + fmt(L.count / L.fps);
+    clearTimeout(seekTimer); seekTimer = setTimeout(() => seek(Math.round(frac * (L.count - 1))), 120); }
+  else if (fbVideo && fbVideo.duration) fbVideo.currentTime = frac * fbVideo.duration;
+});
+$('seek').addEventListener('change', () => { seeking = false; });
+function pop(el){ el.classList.remove('popin'); void el.offsetWidth; el.classList.add('popin'); }
+function updVolIcon(){
+  const v = audio.muted ? 0 : audio.volume;
+  const icon = v === 0 ? ICON.vol0 : v < 0.5 ? ICON.vol1 : ICON.vol2;
+  if ($('volbtn').dataset.icon !== icon) { $('volbtn').innerHTML = icon; $('volbtn').dataset.icon = icon; pop($('volbtn')); }
+  $('vol').value = Math.round((audio.muted ? 0 : audio.volume) * 100); $('volpct').textContent = $('vol').value;
+}
+function setVolume(v){
+  v = Math.max(0, Math.min(1, v)); audio.volume = v; if (fbVideo) fbVideo.volume = v;
+  const m = v === 0; audio.muted = m; if (fbVideo) fbVideo.muted = m;
+  updVolIcon(); saveView();
+}
+function toggleMute(){
+  const m = !audio.muted; audio.muted = m; if (fbVideo) fbVideo.muted = m;
+  if (!m && audio.volume === 0) { audio.volume = 0.5; if (fbVideo) fbVideo.volume = 0.5; }
+  updVolIcon(); saveView();
+}
+$('vol').addEventListener('input', () => setVolume($('vol').value / 100));
+$('volbtn').onclick = toggleMute;
+$('volwrap').addEventListener('wheel', e => { e.preventDefault(); e.stopPropagation(); setVolume(audio.volume + (e.deltaY < 0 ? 0.05 : -0.05)); }, { passive:false });
+const HOST = !!(window.ipc && window.ipc.postMessage);
+let hostFs = false;
+window.__fsState = on => { hostFs = !!on; };
+function toggleFs(){ if (HOST) window.ipc.postMessage('fs'); else document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); }
+if (HOST) $('openclip').classList.remove('hidden');
+$('openclip').onclick = () => { closeMenu(); window.ipc.postMessage('open'); };
+// it's an app, not a web page
+window.addEventListener('contextmenu', e => e.preventDefault());
+window.addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive:false });
+// the host switched clips (drag and drop, Open, another double-click)
+window.__clipChanged = () => { saveView(); showBusy('Opening clip…', true); location.reload(); };
+$('fs').onclick = toggleFs;
+// ---- menu
+function closeMenu(){ $('menu').classList.add('hidden'); $('menubtn').classList.remove('on'); }
+$('menubtn').onclick = e => { e.stopPropagation(); const h = $('menu').classList.toggle('hidden'); $('menubtn').classList.toggle('on', !h); wake(); };
+document.addEventListener('pointerdown', e => { if (!e.target.closest('#menu') && !e.target.closest('#menubtn')) closeMenu(); });
+for (const id of ['studio','reveal']) $(id).addEventListener('click', closeMenu);
+function syncToggles(){
+  if (L.stitch) { $('tSeam').classList.toggle('on', !!L.stitch.st.seamOn); $('tExpo').classList.toggle('on', !!L.stitch.st.exposureOn); }
+  $('tSeam').disabled = $('tExpo').disabled = !L.stitch;
+  $('tStats').classList.toggle('on', document.body.classList.contains('showstats'));
+}
+function toggleSeam(){ if (!L.stitch) return; L.stitch.st.seamOn = !L.stitch.st.seamOn; toast('Seam (parallax) correction ' + (L.stitch.st.seamOn ? 'on' : 'off')); L.settle = 6; dirty = true; syncToggles(); }
+function toggleExpo(){ if (!L.stitch) return; L.stitch.st.exposureOn = !L.stitch.st.exposureOn; toast('Exposure matching ' + (L.stitch.st.exposureOn ? 'on' : 'off')); L.settle = 6; dirty = true; syncToggles(); }
+$('exppill').onclick = e => { e.stopPropagation(); $('menu').classList.remove('hidden'); $('menubtn').classList.add('on'); };
+$('tSeam').onclick = toggleSeam; $('tExpo').onclick = toggleExpo;
+$('tStats').onclick = () => { document.body.classList.toggle('showstats'); syncToggles(); };
+// ---- auto-hide controls while playing
+let idleTimer = null;
+function wake(){
+  document.body.classList.remove('idle'); clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => {
+    const busy = !isPlaying() || !$('menu').classList.contains('hidden') || $('volwrap').matches(':hover') || $('bar').matches(':hover') || drag || seeking;
+    if (busy) wake(); else document.body.classList.add('idle');
+  }, 2500);
+}
+for (const ev of ['pointermove','pointerdown','keydown','wheel']) window.addEventListener(ev, wake, { passive:true });
+document.addEventListener('pointerleave', () => { if (isPlaying()) { clearTimeout(idleTimer); idleTimer = setTimeout(() => document.body.classList.add('idle'), 600); } });
+$('studio').onclick = async () => {
+  const r = await fetch('/open-studio', { method:'POST' }).then(r => r.json()).catch(() => ({ ok:false }));
+  toast(r.ok ? 'Opening OpenOSV Studio… press Start there to export.' : 'Couldn\'t find OpenOSV Studio (osvgui.exe).', 6000);
+};
+$('reveal').onclick = () => fetch('/reveal', { method:'POST' });
+
+// ---------------------------------------------------------------- level / export / clip navigation
+function syncLock(){ $('lock').classList.toggle('on', L.lockOn && L.levelOn); }
+function toggleLevel(){
+  if (!hasAtt()) return;
+  if (L.lockOn && L.levelOn) setLock(false, true);           // the lock is built on levelling
+  L.levelOn = !L.levelOn; $('level').classList.toggle('on', L.levelOn); syncLock(); dirty = true; saveView();
+}
+function setLock(on, quiet){
+  if (!hasAtt()) return;
+  const f = Math.max(L.shown, 0), o = orient(f);
+  if (on) {
+    if (!L.levelOn) { L.levelOn = true; $('level').classList.add('on'); }
+    L.lockPsi = o ? o.psi : null;                               // lock to whatever is in front of you now
+  } else if (L.lockOn && L.lockPsi != null) {
+    if (o) yaw += o.psi - L.lockPsi;                            // hand back to follow mode without the view jumping
+    L.lockPsi = null;
+  }
+  L.lockOn = on; syncLock(); dirty = true; saveView();
+  if (!quiet) toast(on ? 'View locked to the room: it stays put when the camera turns' : 'View follows the camera again', 2500);
+}
+function toggleLock(){ setLock(!L.lockOn); }
+$('lock').onclick = toggleLock;
+$('level').onclick = toggleLevel;
+
+let expTimer = null;
+function fmtDur(s){ s = Math.round(s); return s >= 3600 ? Math.floor(s/3600) + 'h ' + Math.floor(s%3600/60) + 'm' : s >= 60 ? Math.floor(s/60) + 'm ' + (s%60) + 's' : s + 's'; }
+async function pollExport(){
+  clearTimeout(expTimer);
+  const s = await fetch('/export/status').then(r => r.json()).catch(() => null);
+  if (!s) { expTimer = setTimeout(pollExport, 2000); return; }
+  const btn = $('export'), lab = $('exp');
+  if (s.state === 'running') {
+    lab.classList.remove('hidden');
+    lab.textContent = s.total ? `Exporting ${Math.floor(s.done / s.total * 100)}% · ${s.fps.toFixed(1)} fps · ${s.fps > 0 ? fmtDur((s.total - s.done) / s.fps) + ' left' : ''}` : 'Export starting…';
+    btn.textContent = 'Cancel export'; btn.dataset.state = 'running';
+    $('exppill').classList.remove('hidden'); $('exppill').textContent = s.total ? `Exporting ${Math.floor(s.done / s.total * 100)}%` : 'Exporting…';
+    expTimer = setTimeout(pollExport, 1000);
+  } else {
+    btn.dataset.state = '';
+    btn.textContent = 'Export 360 MP4';
+    $('exppill').classList.add('hidden');
+    if (s.state === 'done') { lab.classList.remove('hidden'); lab.textContent = 'Saved ' + s.out.split(/[\\/]/).pop(); btn.textContent = 'Show export'; btn.dataset.state = 'done'; }
+    else if (s.state === 'failed') { lab.classList.remove('hidden'); lab.textContent = 'Export failed'; toast('Export failed: ' + (s.error || ''), 9000); slog({ exportFailed: s }); }
+    else lab.classList.add('hidden');
+  }
+}
+$('export').onclick = async () => {
+  const b = $('export');
+  if (b.dataset.state === 'running') { if (confirm('Cancel the export? The partial file will be deleted.')) { await fetch('/export/cancel', { method:'POST' }); pollExport(); } return; }
+  if (b.dataset.state === 'done') { closeMenu(); fetch('/reveal?export=1', { method:'POST' }); return; }
+  const r = await fetch('/export', { method:'POST' }).then(r => r.json()).catch(() => ({ ok:false, error:'viewer not responding' }));
+  if (!r.ok) { toast('Couldn\'t start the export: ' + r.error, 8000); return; }
+  closeMenu();
+  toast('Exporting a full-quality 360 MP4 next to the clip. It keeps going if you close this window.', 6000);
+  pollExport();
+};
+
+let sib = null;
+async function loadSiblings(){
+  sib = await fetch('/siblings').then(r => r.json()).catch(() => null);
+  if (!sib || sib.index == null || sib.names.length < 2) return;
+  $('prev').classList.remove('hidden'); $('next').classList.remove('hidden');
+  $('prev').disabled = sib.index <= 0; $('next').disabled = sib.index >= sib.names.length - 1;
+  $('clipn').textContent = (sib.index + 1) + ' / ' + sib.names.length;
+}
+let switching = false;
+async function gotoClip(d){
+  if (!sib || sib.index == null || switching) return;
+  const i = sib.index + d; if (i < 0 || i >= sib.names.length) return;
+  switching = true; showBusy('Opening ' + sib.names[i] + '…', true);
+  const r = await fetch('/open?i=' + i, { method:'POST' }).then(r => r.json()).catch(() => ({ ok:false }));
+  if (!r.ok) { switching = false; hideBusy(true); toast('Couldn\'t open that clip.'); return; }
+  saveView();
+  location.reload();
+}
+$('prev').onclick = () => gotoClip(-1);
+$('next').onclick = () => gotoClip(1);
+
+// view state survives clip switches (the page reloads in place) via the URL hash
+function saveView(){
+  const h = new URLSearchParams({ yaw: yaw.toFixed(3), pitch: pitch.toFixed(3), fov: fov.toFixed(1), level: L.levelOn ? 1 : 0, lock: L.lockOn ? 1 : 0, muted: audio.muted ? 1 : 0, vol: audio.volume.toFixed(2) });
+  history.replaceState(null, '', '#' + h.toString());
+}
+(function restoreView(){
+  const h = new URLSearchParams(location.hash.slice(1));
+  if (h.has('yaw')) { yaw = +h.get('yaw') || 0; pitch = +h.get('pitch') || 0; fov = +h.get('fov') || 85; }
+  if (h.get('level') === '0') { L.levelOn = false; $('level').classList.remove('on'); }
+  if (h.get('lock') === '1' && L.levelOn) { L.lockOn = true; L.lockPsi = null; }
+  if (h.has('vol')) { const v = +h.get('vol'); if (v >= 0 && v <= 1) { audio.volume = v; $('vol').value = Math.round(v*100); } }
+  if (h.get('muted') === '1') { audio.muted = true; }
+})();
+setInterval(saveView, 2000);
+
+// ---------------------------------------------------------------- start
+setInterval(() => fetch('/ping', { method:'POST' }).catch(() => {}), 5000);
+fetch('/ping', { method:'POST' }).catch(() => {});
+updVolIcon();
+(async () => {
+  if (!gl) { $('pmsg').textContent = 'WebGL2 isn\'t available in this window.'; $('spin').classList.add('hidden'); return; }
+  const s = await fetch('/status').then(r => r.json()).catch(() => ({}));
+  $('name').textContent = s.name || ''; document.title = (s.name || 'OpenOSV') + ' – OpenOSV Viewer';
+  $('studio').disabled = !s.studio; $('appver').textContent = s.version || '';
+  if (s.hasCover) loadImage('/cover.jpg', 'cover');       // instant low-res sphere
+  loadSiblings(); pollExport();
+  const info = await fetch('/live/info').then(r => r.json()).catch(() => ({ ok:false }));
+  if (info.ok) startLive(info).catch(e => liveFailed(String(e)));
+  else startFallback();
+})();
+</script>
+</body>
+</html>

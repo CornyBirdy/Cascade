@@ -438,7 +438,7 @@ impl App for Setup {
 /// `cascade.exe --package-setup <id>`.
 pub fn run(id: &str) {
     let Some(pkg) = packages::get(id) else { return };
-    // Off is as good as uninstalled: its settings are on the Packages page.
+    // Off is as good as uninstalled: its settings are on the Features page.
     if !pkg.on() {
         packages::open_page(id);
         return;

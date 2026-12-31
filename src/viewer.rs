@@ -7,8 +7,8 @@
 //!
 //! Wheel or +/- to zoom (at the pointer), drag to move around, double-click
 //! or 0 / 1 for fit and 100%; Left / Right (or Page Up / Down, Home, End)
-//! for the other pictures in the folder; R / Shift+R to rotate; F11 for
-//! fullscreen; Delete to recycle; Ctrl+C to copy the picture; right-click
+//! for the other pictures in the folder, sliding in from that side; R / Shift+R to rotate; F11 for
+//! fullscreen; Delete to recycle (Ctrl+Z brings it back); Ctrl+C to copy the picture; right-click
 //! for Open with, Show in Files, Set as wallpaper, Save rotation and more.
 //!
 //! A 360° photo (equirectangular: tagged as one, or twice as wide as it's
@@ -31,9 +31,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::appwin::{self, size_text};
-use crate::gfx::{Align, Color, Gfx};
+use crate::gfx::{Align, Color, Gfx, Painter};
 use crate::pano::{self, Sphere, Upload};
 use crate::panomath::{self, Cover};
+use crate::slide::{after, Slide};
+use crate::undelete::{After, Back, Deletes, Undo};
 
 const BAR_H: f32 = 34.0;
 /// The biggest side a picture is kept at (Direct2D's limit, and memory).
@@ -188,6 +190,19 @@ struct State {
     fullscreen: Option<(WINDOW_STYLE, RECT)>,
     bytes: u64,
     generation: u32,
+    /// Going from one picture to the next (Windows' animations on), the one
+    /// on its way out (it stays until the next is read), both as they're
+    /// drawn, and the way they were last gone through.
+    motion: bool,
+    slide: Slide,
+    old: Option<Shown>,
+    flat: Option<(FlatKey, ID2D1Bitmap, ID2D1Bitmap)>,
+    moved: Instant,
+    forward: bool,
+    /// What's been deleted here, to bring back (Ctrl+Z), and what the bar
+    /// says about it for a while.
+    deletes: Deletes,
+    said: Option<(String, Instant)>,
     /// When the file in view was last written (to show it again once edited).
     modified: Option<std::time::SystemTime>,
     /// The 360° view while it's on, and the child window it draws in (made the first time).
@@ -202,6 +217,40 @@ struct State {
     button: Option<(f32, f32, f32, f32)>,
     hot: bool,
 }
+
+/// A picture as it was in the window: its bitmap and size, and how it was
+/// zoomed, moved and turned.
+#[derive(Clone)]
+struct Shown {
+    bmp: ID2D1Bitmap,
+    size: (f32, f32),
+    scale: f32,
+    pan: (f32, f32),
+    turns: u8,
+}
+
+impl Shown {
+    /// Draws it in an area `w` by `h`.
+    fn draw(&self, p: &Painter, w: f32, h: f32) {
+        let (dw, dh) = (self.size.0 * self.scale, self.size.1 * self.scale);
+        let (cx, cy) = (w / 2.0 + self.pan.0, h / 2.0 + self.pan.1);
+        p.rotated(self.turns as f32 * 90.0, cx, cy, || {
+            p.image(&self.bmp, cx - dw / 2.0, cy - dh / 2.0, dw, dh, 1.0)
+        });
+    }
+}
+
+/// What a slide's pictures were drawn for: the area's size, and the new
+/// one's scale, place and turn (zoomed as it slides, they're drawn again).
+type FlatKey = (u32, u32, f32, (f32, f32), u8);
+
+/// The timer that moves a slide on.
+const SLIDE: usize = 1;
+/// The timer that ends what the bar says, and how long that's there (ms).
+const SAID: usize = 2;
+const SAY: u32 = 10_000;
+/// The gap between two pictures that slide by.
+const BETWEEN: f32 = 24.0;
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -245,9 +294,13 @@ impl WideNull for std::ffi::OsStr {
 }
 
 const LOADED: u32 = WM_APP + 1;
+/// A delete has finished, and what was deleted is back (lparam: a boxed `Back`).
+const DELETED: u32 = WM_APP + 2;
+const RESTORED: u32 = WM_APP + 3;
+
 static DECODED: std::sync::Mutex<Option<(u32, Option<Picture>)>> = std::sync::Mutex::new(None);
 /// The 360° photo in view at its full size is on the graphics card (see `State::sharpen`).
-const SHARPER: u32 = WM_APP + 2;
+const SHARPER: u32 = WM_APP + 4;
 static SHARP: std::sync::Mutex<Option<(u32, Upload)>> = std::sync::Mutex::new(None);
 
 impl State {
@@ -287,6 +340,52 @@ impl State {
         appwin::redraw(self.hwnd);
     }
 
+    /// The picture in the window now, as it's drawn there.
+    fn shown(&self) -> Option<Shown> {
+        let (bmp, pic) = (self.bmp.clone()?, self.pic.as_ref()?);
+        let (w, h) = appwin::client(self.hwnd);
+        let h = if self.fullscreen.is_some() { h + BAR_H } else { h };
+        let scale = self.scale(w, h);
+        Some(Shown { bmp, size: (pic.w as f32, pic.h as f32), scale, pan: self.pan, turns: self.turns })
+    }
+
+    /// Shows the picture at `at`, coming in from the right (`forward`) or the left.
+    fn slide_to(&mut self, at: usize, forward: bool) {
+        // (In 360° the old one stays round you until the next is read.)
+        if self.motion && self.sphere.is_none() {
+            // (Not read yet: the one before it is still the one that leaves.)
+            let shown = self.shown();
+            if self.old.is_some() || shown.is_some() {
+                self.slide.leave(forward, shown.is_some());
+                self.old = shown.or(self.old.take());
+                self.pic = None;
+                self.bmp = None;
+            }
+            self.flat = None;
+        }
+        self.show(at);
+    }
+
+    /// Moves a slide on by the time since the last step.
+    fn slid(&mut self) {
+        let dt = self.moved.elapsed().as_secs_f32().min(0.05);
+        self.moved = Instant::now();
+        self.slide.step(dt);
+        if self.slide.done() {
+            self.slide_ends();
+        }
+        appwin::redraw(self.hwnd);
+    }
+
+    fn slide_ends(&mut self) {
+        self.slide.rest();
+        self.old = None;
+        self.flat = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), SLIDE);
+        }
+    }
+
     fn decoded(&mut self) {
         let Some((generation, pic)) = DECODED.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
         if generation != self.generation {
@@ -295,6 +394,18 @@ impl State {
         self.failed = pic.is_none();
         self.bmp = pic.as_ref().and_then(|p| self.gfx.as_ref()?.bitmap(p.w, p.h, &p.pixels).ok());
         self.pic = pic;
+        if self.old.is_some() {
+            if self.failed {
+                self.slide_ends();
+            } else {
+                self.slide.start();
+                self.moved = Instant::now();
+                unsafe {
+                    // (The shortest there is: about one a frame at 60 Hz.)
+                    SetTimer(Some(self.hwnd), SLIDE, USER_TIMER_MINIMUM, None);
+                }
+            }
+        }
         // From one 360° photo to the next it stays wrapped round you.
         if self.sphere.is_some() {
             self.wrap();
@@ -306,7 +417,7 @@ impl State {
     fn wrap(&mut self) {
         let Some((pic, cover)) = self.pic.as_ref().and_then(|p| Some((p, p.pano?))) else { return self.flatten() };
         let flat = (pic.w, pic.h, pic.pixels.as_slice());
-        let moves = crate::snapanim::windows_animates();
+        let moves = self.motion;
         let made = match self.sphere.as_mut() {
             Some(s) => s.set(flat, cover, moves),
             None => self.make_stage().and_then(|stage| {
@@ -320,6 +431,8 @@ impl State {
             return self.flatten();
         }
         self.wraps = self.wraps.wrapping_add(1);
+        // (Turned on as a picture was still sliding in.)
+        self.slide_ends();
         self.drag = None;
         self.trail.clear();
         // Its first frame's there before its window is.
@@ -395,7 +508,13 @@ impl State {
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut r);
         }
-        let bar = if self.fullscreen.is_some() { 0 } else { (BAR_H * appwin::scale(self.hwnd)).round() as i32 };
+        let bar = match (self.fullscreen.is_some(), &self.said) {
+            (false, _) => BAR_H,
+            // Room at the foot for what there's no bar to say in.
+            (true, Some(_)) => 60.0,
+            (true, None) => 0.0,
+        };
+        let bar = (bar * appwin::scale(self.hwnd)).round() as i32;
         let (w, h) = (r.right, r.bottom - bar);
         if w <= 0 || h <= 0 {
             return;
@@ -492,7 +611,7 @@ impl State {
             return;
         };
         let dt = last.0.duration_since(first.0).as_secs_f32();
-        if dt > 0.005 && recent(&last) && crate::snapanim::windows_animates() {
+        if dt > 0.005 && recent(&last) && self.motion {
             let short = self.short_side();
             self.look(|l| l.fling((last.1 - first.1) / dt, (last.2 - first.2) / dt, short));
         }
@@ -515,6 +634,9 @@ impl State {
     }
 
     fn zoom_at(&mut self, factor: f32, cx: f32, cy: f32) {
+        if self.pic.is_none() {
+            return;
+        }
         let (w, h) = appwin::client(self.hwnd);
         let k = appwin::scale(self.hwnd);
         let old = self.scale(w, h);
@@ -531,22 +653,71 @@ impl State {
     fn step(&mut self, by: isize) {
         let n = self.files.len() as isize;
         if n > 0 {
-            self.show(((self.at as isize + by).rem_euclid(n)) as usize);
+            self.forward = by > 0;
+            let to = (self.at as isize + by).rem_euclid(n) as usize;
+            if n == 1 {
+                self.show(to);
+            } else {
+                self.slide_to(to, by > 0);
+            }
         }
     }
 
     fn delete(&mut self) {
         let Some(path) = self.path().cloned() else { return };
-        crate::deskicons::delete(self.hwnd, &[path.to_string_lossy().into_owned()], false);
+        self.deletes.delete(self.hwnd, &[path.to_string_lossy().into_owned()], DELETED);
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.say(format!("{name} moved to the Recycle Bin    Ctrl+Z brings it back"));
+        // On to the next, the way they were being gone through.
+        let next = after(self.at, self.files.len(), self.forward);
         self.files.remove(self.at);
-        if self.files.is_empty() {
+        let Some((at, forward)) = next else {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
             return;
+        };
+        self.slide_to(if forward { at - 1 } else { at }, forward);
+    }
+
+    /// Says `text` in the bar for a while.
+    fn say(&mut self, text: String) {
+        self.said = Some((text, Instant::now()));
+        unsafe {
+            SetTimer(Some(self.hwnd), SAID, SAY, None);
         }
-        let at = self.at.min(self.files.len() - 1);
-        self.show(at);
+        self.draw_sphere();
+        appwin::redraw(self.hwnd);
+    }
+
+    /// Ctrl+Z: the last one deleted comes back, and is shown.
+    fn undo(&mut self) {
+        match self.deletes.undo(self.hwnd, RESTORED) {
+            Undo::Started => self.say("Bringing it back\u{2026}".into()),
+            Undo::Nothing => self.say("Nothing to undo".into()),
+        }
+    }
+
+    fn deleted(&mut self) {
+        if self.deletes.gone(self.hwnd, RESTORED) == After::ForGood {
+            self.say("Deleted for good: the Recycle Bin couldn't take it".into());
+        }
+    }
+
+    fn restored(&mut self, back: Back) {
+        let Some(path) = back.files.first().map(PathBuf::from) else {
+            self.say("Couldn't bring it back: it's no longer in the Recycle Bin, or its name is taken".into());
+            return;
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.say(format!("{name} is back"));
+        // Its place among the others, as the folder has them now.
+        let cur = self.path().cloned();
+        self.files = siblings(&path);
+        let place = |p: &Path| self.files.iter().position(|f| f == p);
+        let (at, was) = (place(&path).unwrap_or(0), cur.and_then(|c| place(&c)));
+        self.at = was.unwrap_or(at);
+        self.slide_to(at, was.is_none_or(|w| at > w));
     }
 
     fn copy(&self) {
@@ -750,24 +921,48 @@ impl State {
                 p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 1.0));
             }
             let area_h = if full { h } else { h - BAR_H };
-            match (&self.bmp, &self.pic) {
+            match (&self.old, self.shown()) {
                 // The 360° view's own window covers it.
                 _ if self.sphere.is_some() => {}
-                (Some(b), Some(pic)) => {
-                    let s = self.scale(w, if full { h + BAR_H } else { h });
-                    let (dw, dh) = (pic.w as f32 * s, pic.h as f32 * s);
-                    let (cx, cy) = (w / 2.0 + self.pan.0, area_h / 2.0 + self.pan.1);
-                    p.rotated(self.turns as f32 * 90.0, cx, cy, || {
-                        p.image(b, cx - dw / 2.0, cy - dh / 2.0, dw, dh, 1.0)
-                    });
+                // Not read yet: the last one stays until it is.
+                (Some(old), None) => old.draw(p, w, area_h),
+                (Some(old), Some(new)) => {
+                    // Both as they're drawn, once: shrinking them again for
+                    // every frame would be too slow for a big screen.
+                    let k = p.scale();
+                    let (pw, ph) = ((w * k).round().max(1.0) as u32, (area_h * k).round().max(1.0) as u32);
+                    let key = (pw, ph, new.scale, new.pan, new.turns);
+                    if self.flat.as_ref().is_none_or(|f| f.0 != key) {
+                        let flat = |s: &Shown| p.snapshot(pw, ph, |p| s.draw(p, w, area_h));
+                        self.flat = flat(old).zip(flat(&new)).map(|(a, b)| (key, a, b));
+                    }
+                    let (a, b) = self.slide.places();
+                    p.clip(0.0, 0.0, w, area_h);
+                    match &self.flat {
+                        Some((_, fa, fb)) => {
+                            p.image_px(fa, a * (w + BETWEEN), 0.0, 1.0);
+                            p.image_px(fb, b * (w + BETWEEN), 0.0, 1.0);
+                        }
+                        None => new.draw(p, w, area_h),
+                    }
+                    p.unclip();
                 }
-                _ => {
+                (None, Some(new)) => new.draw(p, w, area_h),
+                (None, None) => {
                     let msg =
                         if self.failed { "Windows can't read this picture (a codec may be missing)." } else { "" };
                     p.text(msg, &f.body, 0.0, area_h / 2.0 - 10.0, w, 20.0, Align::Center, st.ink(0.6));
                 }
             }
+            let said = self.said.as_ref().filter(|s| s.1.elapsed().as_millis() < SAY as u128).map(|s| s.0.clone());
             if full {
+                // No bar to say it in: on a plate of its own, at the foot.
+                if let Some(s) = &said {
+                    let tw = p.measure(s, &f.small).min(w - 64.0) + 32.0;
+                    let x = (w - tw) / 2.0;
+                    p.rrect(x, h - 52.0, tw, 34.0, 8.0, st.popup);
+                    p.text(s, &f.small, x + 16.0, h - 52.0, tw - 28.0, 34.0, Align::Left, st.ink(0.95));
+                }
                 return;
             }
             // The bar: name, size, where in the folder, zoom.
@@ -776,13 +971,16 @@ impl State {
             let name =
                 self.path().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let dims = self.pic.as_ref().map(|p| format!("{} \u{d7} {}", p.full.0, p.full.1)).unwrap_or_default();
-            let zoom = match &self.sphere {
+            let zoom = match (&self.sphere, &self.pic) {
                 // How much is in view, up and down (or across, if the window's taller).
-                Some(s) => format!("{:.0}\u{b0} in view", s.look.now.fov.to_degrees()),
-                None => format!("{:.0}%", self.scale(w, h) * appwin::scale(self.hwnd) * 100.0),
+                (Some(s), _) => format!("{:.0}\u{b0} in view", s.look.now.fov.to_degrees()),
+                (None, Some(_)) => format!("{:.0}%", self.scale(w, h) * appwin::scale(self.hwnd) * 100.0),
+                (None, None) => String::new(),
             };
-            let info =
-                format!("{name}    {dims}    {}    {} of {}", size_text(self.bytes), self.at + 1, self.files.len());
+            let (info, ink) = match said {
+                Some(s) => (s, 0.95),
+                None => (format!("{name}    {dims}    {}    {} of {}", size_text(self.bytes), self.at + 1, self.files.len()), 0.7),
+            };
             let mut right = w - 106.0;
             if self.sphere.is_some() || self.pic.as_ref().is_some_and(|p| p.sure) {
                 let (icon, label) =
@@ -803,7 +1001,7 @@ impl State {
                 button = Some((bx, by, bw, bh));
                 right = bx - 12.0;
             }
-            p.text(&info, &f.small, 14.0, h - BAR_H, (right - 14.0).max(0.0), BAR_H, Align::Left, st.ink(0.7));
+            p.text(&info, &f.small, 14.0, h - BAR_H, (right - 14.0).max(0.0), BAR_H, Align::Left, st.ink(ink));
             p.text(&zoom, &f.small, w - 100.0, h - BAR_H, 86.0, BAR_H, Align::Right, st.ink(0.7));
         });
         self.button = button;
@@ -889,11 +1087,29 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             appwin::redraw(hwnd);
             with(|s| s.draw_sphere());
         }
+        WM_TIMER if wp.0 == SLIDE => {
+            with(|s| s.slid());
+        }
+        WM_TIMER if wp.0 == SAID => {
+            with(|s| {
+                s.said = None;
+                let _ = KillTimer(Some(hwnd), SAID);
+                appwin::redraw(hwnd);
+                s.draw_sphere();
+            });
+        }
         LOADED => {
             with(|s| s.decoded());
         }
         SHARPER => {
             with(|s| s.sharpened());
+        }
+        DELETED => {
+            with(|s| s.deleted());
+        }
+        RESTORED => {
+            let back = Box::from_raw(lp.0 as *mut Back);
+            with(|s| s.restored(*back));
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
@@ -1020,10 +1236,12 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 k if k.0 == b'3' as u16 => s.toggle_sphere(),
                 VK_LEFT | VK_PRIOR => s.step(-1),
                 VK_RIGHT | VK_NEXT | VK_SPACE => s.step(1),
-                VK_HOME => s.show(0),
+                VK_HOME if s.at > 0 => s.slide_to(0, false),
                 VK_END => {
-                    let n = s.files.len();
-                    s.show(n.saturating_sub(1));
+                    let last = s.files.len().saturating_sub(1);
+                    if s.at < last {
+                        s.slide_to(last, true);
+                    }
                 }
                 VK_DELETE => s.delete(),
                 VK_F11 => s.toggle_fullscreen(),
@@ -1050,6 +1268,7 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 k if k.0 == b'R' as u16 => s.turns = (s.turns + if shift { 3 } else { 1 }) % 4,
                 k if k.0 == b'F' as u16 => s.toggle_fullscreen(),
                 k if k.0 == b'C' as u16 && ctrl => s.copy(),
+                k if k.0 == b'Z' as u16 && ctrl => s.undo(),
                 _ => {}
             });
             appwin::redraw(hwnd);
@@ -1099,6 +1318,14 @@ fn open(path: PathBuf) -> Option<HWND> {
             fullscreen: None,
             bytes: 0,
             generation: 0,
+            motion: crate::config::Config::load().animations && crate::snapanim::windows_animates(),
+            slide: Slide::default(),
+            old: None,
+            flat: None,
+            moved: Instant::now(),
+            forward: true,
+            deletes: Deletes::default(),
+            said: None,
             modified: None,
             sphere: None,
             stage: HWND::default(),
@@ -1152,6 +1379,8 @@ mod tests {
 
     #[test]
     fn a_360_photo_opens_as_a_sphere() {
+        // (Its window would cover those of the tests that read the screen.)
+        let _alone = crate::apps::playback::tests::alone();
         appwin::init();
         let dir = std::env::temp_dir().join(format!("cascade-pano-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

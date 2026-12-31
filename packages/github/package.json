@@ -5,6 +5,7 @@
   "publisher": "Cascade",
   "description": "Pull requests waiting on you, your own, and your notifications.",
   "icon": "E943",
+  "tag": "Developer",
   "entry": "github.exe",
   "host": { "args": [] },
   "widgets": [

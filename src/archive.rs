@@ -70,7 +70,7 @@ pub fn add_to_menu(entries: &mut Vec<Entry>, paths: &[String]) {
     }
 }
 
-fn tar() -> PathBuf {
+pub(crate) fn tar() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     Path::new(&root).join("System32").join("tar.exe")
 }

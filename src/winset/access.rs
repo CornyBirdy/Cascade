@@ -121,7 +121,7 @@ pub fn get(key: &str) -> Option<String> {
             let pct = reg_dword(HKEY_CURRENT_USER, ACCESSIBILITY, "TextScaleFactor").unwrap_or(100);
             (pct as f32 / 100.0).to_string()
         }
-        "win_acc_pointer" => pointer_step().to_string(),
+        "win_acc_pointer" | "win_cursor_size" => pointer_step().to_string(),
         "win_acc_caret" => get_u32(SPI_GETCARETWIDTH).max(1).to_string(),
         "win_acc_anim" => b(get_u32(SPI_GETCLIENTAREAANIMATION) != 0),
         "win_acc_scrollbars" => b(reg_dword(HKEY_CURRENT_USER, SCROLLBARS, "DynamicScrollbars") == Some(0)),
@@ -155,7 +155,7 @@ pub fn set(key: &str, v: &str) -> Option<()> {
                 set_reg_dword(HKEY_CURRENT_USER, ACCESSIBILITY, "TextScaleFactor", pct);
                 broadcast("WindowMetrics");
             }
-            "win_acc_pointer" => {
+            "win_acc_pointer" | "win_cursor_size" => {
                 let step = (num()?.round() as u32).clamp(1, 15);
                 let base = 32 + (step - 1) * 16;
                 set_reg_dword(HKEY_CURRENT_USER, "Control Panel\\Cursors", "CursorBaseSize", base);

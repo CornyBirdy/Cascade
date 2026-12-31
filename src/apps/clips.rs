@@ -1,8 +1,11 @@
 //! Clips (`cascade.exe --clips [clip]`): the game clips and recordings that
 //! game capture saved (see `capture`) and its screenshots (`shots`), as a
 //! gallery of thumbnails: both or either, all of them or a game's, grouped by
-//! game or time (`pick`). A clip (or a timeline session) opens in a viewer: play it, move along
-//! its timeline (with the bookmarks set while playing on it), rename it, show
+//! game or time (`pick`), and several can be picked to copy, favourite or
+//! delete together (`select`). A clip (or a timeline session) opens in a viewer: play it, move along
+//! its timeline (with the bookmarks set while playing on it, and what the game
+//! said happened: `moments`, and a small picture of wherever the pointer is
+//! over it: `peek`), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
 //! clip down to it, bookmark more, and choose which sound tracks to keep.
@@ -10,7 +13,7 @@
 //! Cutting copies the picture and sound as they are (see `crate::clips::cut`),
 //! from the keyframe at or before the start (one comes every second).
 //!
-//! Share (by Edit) slides a panel in at the right: copy the clip or the
+//! Share (in a clip's header, or by Clip on the timeline) slides a panel in at the right: copy the clip or the
 //! frame showing, save the frame as a screenshot, or export an MP4 that fits
 //! a size limit (`share`).
 //!
@@ -23,22 +26,29 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+mod draw;
+mod eyes;
 mod mix;
 mod mixer;
+mod moments;
+mod peek;
 mod pick;
+mod rail;
+mod select;
 mod share;
 mod shots;
+mod thumbs;
+mod zoom;
 
 use super::playback::{self, Said, Video};
 use super::{App, Ctx, Kit, Look, Mouse, FRAME};
@@ -46,6 +56,8 @@ use crate::clips::{Clip, Item, Session, Shot, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::spring::Spring;
 use crate::theme::Depth;
+use self::select::items_words;
+use crate::undelete::{After, Back, Deletes, Undo};
 
 /// The header, the game filter's row, and the panel under the picture: for
 /// watching (the timeline and one row of grouped controls), and taller for
@@ -75,18 +87,22 @@ const SOUND_MIN_SPEED: f32 = 0.5;
 /// How long after a new speed is asked for the player is asked what it's at.
 const SPEED_CHECK: Duration = Duration::from_millis(500);
 /// The gallery's cards: their least width and the gaps between them.
-const CARD_MIN: f32 = 250.0;
 const GAP: f32 = 16.0;
 /// Thumbnails are fetched this big (square, the picture fitted inside).
 const THUMB_PX: u32 = 384;
+/// How long what just happened is said for (seconds), and when it's something to undo.
+const SAY: f32 = 6.0;
+const SAY_UNDO: f32 = 12.0;
 
-/// From the picture: repaint it, toggle play, toggle fullscreen.
+/// From the picture: repaint it (what the mouse does on it: see `zoom`).
 const VIDEO_PAINT: u32 = WM_APP + 5;
-const VIDEO_CLICK: u32 = WM_APP + 6;
 /// A thumbnail (and length) arrived.
 pub(super) const LOADED: u32 = WM_APP + 10;
 /// A cut finished (lparam: a boxed `Done`).
 const CUT_DONE: u32 = WM_APP + 11;
+/// A delete has finished, and what was deleted is back (lparam: a boxed `Back`).
+const DELETED: u32 = WM_APP + 22;
+const RESTORED: u32 = WM_APP + 23;
 /// The clips folder has been read (lparam: a `Read`).
 const READ_DONE: u32 = WM_APP + 18;
 /// Open the settings (from `--clips --settings` while Clips is open; wparam:
@@ -117,11 +133,12 @@ const SKIP_BACK: u32 = 17;
 const SKIP_FWD: u32 = 18;
 const TAB_CLIPS: u32 = 20;
 const TAB_TIMELINE: u32 = 21;
-/// Into editing, and back to watching.
+/// Into editing.
 const EDIT: u32 = 24;
-const DONE: u32 = 25;
-/// Out of editing, with the part picked put back as it was before.
+/// Back to watching, with the part picked put back as it was before.
 const CANCEL: u32 = 27;
+/// Shows the highlights on the timeline, or hides them.
+const HIGHLIGHTS: u32 = 28;
 /// How loud, muted, and which track to hear (the speaker button).
 const VOLUME: u32 = 26;
 /// The playback speed chips (`SPEED + n`, `n` the place in `SPEEDS`).
@@ -133,6 +150,10 @@ const VIEW: u32 = 90;
 const CARD: u32 = 10_000;
 /// The Timeline tab's row: jump to a game (by its place in `tl_games`), or to the latest moment.
 const JUMP: u32 = 5000;
+/// Beside the games in that row, where they scroll out of sight: a click there does nothing.
+const JUMP_EDGE: u32 = 4998;
+/// Where the row's games start.
+const JUMP_X: f32 = 88.0;
 const LATEST: u32 = 4999;
 
 // Ids of the fades that aren't buttons (see `Anim::glow`): the handles and
@@ -140,6 +161,7 @@ const LATEST: u32 = 4999;
 const GL_START: u32 = 30;
 const GL_END: u32 = 31;
 const GL_HEAD: u32 = 32;
+const GL_RAIL: u32 = 40;
 const GL_VOL: u32 = 29;
 /// Added to a button's id for how far it's held down, or picked.
 const PRESSED: u32 = 1 << 29;
@@ -210,12 +232,20 @@ struct Anim {
     /// The Share panel sliding in (1) or out (0), and the Sound mixer.
     share: Spring,
     mixer: Spring,
+    /// The drawing tools under a screenshot, in (1) or out (0).
+    draw: Spring,
+    /// How close what's open big is looked at (see `zoom`).
+    near: zoom::Zoom,
+    /// From one screenshot open big to the next.
+    slide: crate::slide::Slide,
     /// The Sound mixer's list: how far it's scrolled, and where each app's
     /// row is in it (they glide when the apps playing change), in pixels.
     mixer_scroll: Spring,
     /// The gallery's drop-down coming in (1) or going (0), and its list's scroll.
     menu: Spring,
     menu_scroll: Spring,
+    /// How far the Timeline tab's row of games is scrolled along, in pixels.
+    jump: Spring,
     mixer_rows: HashMap<String, Spring>,
     /// The bar under the picked tab (its middle, in pixels), and whether
     /// it's yet to be drawn (it starts where it goes).
@@ -256,9 +286,13 @@ impl Anim {
             edit: Spring::reveal(0.0),
             share: Spring::reveal(0.0),
             mixer: Spring::reveal(0.0),
+            draw: Spring::reveal(0.0),
+            near: Default::default(),
+            slide: Default::default(),
             mixer_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
             menu: Spring::reveal(0.0),
             menu_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
+            jump: Spring::new(0.0, 420.0, 40.0).pixels(),
             mixer_rows: HashMap::new(),
             tab_x: Spring::new(0.0, 520.0, 42.0).pixels(),
             tab_new: true,
@@ -322,8 +356,10 @@ impl Anim {
 
     fn busy(&self) -> bool {
         let springs =
-            [&self.scene, &self.edit, &self.share, &self.mixer, &self.mixer_scroll, &self.menu, &self.menu_scroll, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
+            [&self.scene, &self.edit, &self.share, &self.mixer, &self.draw, &self.mixer_scroll, &self.menu, &self.menu_scroll, &self.jump, &self.tab_x, &self.scroll, &self.head, &self.a, &self.b, &self.say, &self.toast];
         springs.iter().any(|s| !s.settled())
+            || self.near.moving()
+            || self.slide.moving()
             || self.glow.values().chain(self.mixer_rows.values()).any(|s| !s.settled())
             || self.timed()
     }
@@ -341,9 +377,11 @@ impl Anim {
             &mut self.edit,
             &mut self.share,
             &mut self.mixer,
+            &mut self.draw,
             &mut self.mixer_scroll,
             &mut self.menu,
             &mut self.menu_scroll,
+            &mut self.jump,
             &mut self.tab_x,
             &mut self.scroll,
             &mut self.head,
@@ -354,6 +392,8 @@ impl Anim {
         ] {
             s.step(dt);
         }
+        self.near.step(dt);
+        self.slide.step(dt);
         for s in self.glow.values_mut().chain(self.mixer_rows.values_mut()) {
             s.step(dt);
         }
@@ -379,14 +419,6 @@ struct Card {
     shot: bool,
 }
 
-/// A clip's thumbnail (premultiplied BGRA, `THUMB_PX` square) and length.
-struct Thumb {
-    px: Option<Vec<u8>>,
-    secs: Option<f64>,
-}
-
-type Loaded = Arc<Mutex<HashMap<PathBuf, Thumb>>>;
-
 /// What a cut came to: the new clip, or what went wrong.
 type Done = Result<(PathBuf, f64, bool), String>;
 
@@ -402,6 +434,9 @@ enum Drag {
 /// Zooming into the timeline: the least it shows, and how much each turn of the wheel zooms.
 const ZOOM_MIN: f64 = 10.0;
 const ZOOM_STEP: f64 = 0.8;
+
+/// How long the button that saved says it did.
+const SAID: Duration = Duration::from_secs(4);
 
 /// One play session's part of the Timeline tab's timeline: its game, where
 /// it sits along the whole (`at` to `end`, sessions laid end to end, the
@@ -428,6 +463,28 @@ impl Seg {
     /// When `t` along the whole was played (the clock).
     fn wall(&self, t: f64) -> std::time::SystemTime {
         std::time::UNIX_EPOCH + Duration::from_secs_f64(self.sess.started as f64 + self.own(t).max(0.0))
+    }
+}
+
+/// How much room the Timeline tab's row has for games, before Latest.
+fn jump_room(w: f32) -> f32 {
+    (w - 24.0 - 104.0 - 8.0 - JUMP_X).max(40.0)
+}
+
+/// That row's scroll bar, `scroll` of `max` along: where it starts and how long it is.
+fn jump_bar(room: f32, max: f32, scroll: f32) -> (f32, f32) {
+    let len = (room * room / (room + max)).max(24.0);
+    ((room - len) * (scroll / max.max(0.001)).clamp(0.0, 1.0), len)
+}
+
+/// How far down the gallery to be for a card `high` tall at `top` to be in
+/// a view `view` tall: where it is (`at`) if the card's all in sight there,
+/// else with the card in the middle.
+fn scroll_to_show(top: f32, high: f32, at: f32, view: f32, max: f32) -> f32 {
+    if top >= at && top + high <= at + view {
+        at.clamp(0.0, max)
+    } else {
+        (top - (view - high) / 2.0).clamp(0.0, max)
     }
 }
 
@@ -487,22 +544,46 @@ struct Clips {
     /// What the cards are grouped by, the groups folded away (by heading),
     /// and the drop-down that's open (see `pick`).
     group: pick::GroupBy,
+    /// The cards' order, and each one's place in it by name or size (see
+    /// `pick::ranks`), worked out once: they're sorted for every frame.
+    sort: pick::SortBy,
+    ranks: pick::Ranks,
     folded: HashSet<String>,
     menu: Option<pick::Menu>,
     /// Where the grouping's button is (its drop-down opens under it).
     group_x: f32,
+    group_w: f32,
+    /// Where the size's button is, as the grouping's.
+    size_x: f32,
+    size_w: f32,
+    /// How big the cards are, and how far Ctrl and the wheel have turned
+    /// towards the next size.
+    size: pick::Size,
+    size_turn: i32,
+    /// A card the gallery is to scroll to when it's next drawn (the one just
+    /// looked at), and the one in the middle of the view when it last was.
+    reveal: Option<PathBuf>,
+    middle: Option<PathBuf>,
+    /// The eye shown of VR screenshots that have both.
+    eye: eyes::Eye,
     /// Clips, screenshots or both.
     view: View,
     /// The cards as last drawn, by their files: what a click on one means,
     /// whatever has been read since.
     drawn: Vec<PathBuf>,
+    /// Those of them picked, to act on together (see `select`).
+    picks: select::Picks,
+    /// Files on their way to the Recycle Bin: a reading of the folder that
+    /// still has them leaves them out (see `forget_files`).
+    deleting: HashSet<PathBuf>,
+    /// The folder hasn't been read yet: there's nothing to show so far.
+    loading: bool,
     /// How many times the folder's been asked to be read (see `Read`).
     reads: u32,
     scroll: f32,
     max_scroll: f32,
-    loaded: Loaded,
-    asked: std::collections::HashSet<PathBuf>,
-    bitmaps: HashMap<PathBuf, (u32, ID2D1Bitmap)>,
+    /// The cards' thumbnails and the clips' lengths, for those near what's in view.
+    thumbs: thumbs::Thumbs,
     /// The clip open in the viewer.
     open: Option<Clip>,
     /// Its editing tools are in (Edit), rather than just watching it.
@@ -534,14 +615,27 @@ struct Clips {
     drag: Option<Drag>,
     /// The name being typed (Rename).
     renaming: Option<String>,
+    /// A part's being saved: by which button (`SAVE_NEW` or `TRIM`), when
+    /// the last was saved (that button says so for a moment), and whether
+    /// any was since editing began.
     busy: bool,
-    /// How far along a recording's cut is (an f32's bits, 0 to 1): one that's
-    /// encoded again takes a while.
+    save_by: u32,
+    saved: Option<Instant>,
+    kept: bool,
+    /// How far along the save is (an f32's bits, 0 to 1).
     cut_progress: Arc<AtomicU32>,
     /// A recording's being trimmed in place: nothing opens it meanwhile (the
     /// trimmed one couldn't take its place).
     trimming: bool,
     status: Option<(String, Instant)>,
+    /// It can be undone (a delete): it says so with a button, and stays longer.
+    undo_said: bool,
+    /// What's been deleted here, to bring back (Undo, Ctrl+Z).
+    deletes: Deletes,
+    /// The last delete was from the screenshot open big: Undo opens it there again.
+    from_big: bool,
+    /// Drawing, with Space held: the picture's being moved about.
+    moving: bool,
     /// The shortcuts, for the empty gallery's hint.
     keys: (String, String),
     /// The Timeline tab is the one picked, rather than the gallery.
@@ -553,6 +647,10 @@ struct Clips {
     /// Its games, in the order they first come (their colours), and which
     /// part the playhead was in when last drawn (the jump row lights it).
     tl_games: Vec<String>,
+    /// How far that row can scroll (0: they all fit), and where on its
+    /// scroll bar it's being dragged by.
+    jump_max: f32,
+    jump_drag: Option<f32>,
     drawn_seg: Option<usize>,
     /// What the editor plays, laid end to end: each file and where it starts (one, for a clip).
     pieces: Vec<(PathBuf, f64)>,
@@ -562,6 +660,12 @@ struct Clips {
     anim: Anim,
     /// What the pointer is over on the timeline (a handle, or the track).
     hover_h: Option<Drag>,
+    /// The highlight pointed at there (see `moments`).
+    hover_mark: Option<usize>,
+    /// The picture over the pointer there (see `peek`).
+    peek: peek::Peek,
+    /// Highlights are shown on the timeline (`clips_highlights_shown`).
+    marks_shown: bool,
     /// Dragging along the timeline: where the picture should go next (see
     /// `SCRUB_GAP`), when the last seek was, and whether to play on after.
     scrub: Option<f64>,
@@ -594,9 +698,17 @@ struct Clips {
     /// The Share panel (see `share`), and the Sound mixer (see `mixer`).
     share: share::Share,
     mixer: mixer::Mixer,
+    /// The gallery's bar down its right side (see `rail`).
+    rail: rail::Rail,
     /// The screenshots, and the one open big (see `shots`).
     shots: Vec<Shot>,
     shot: Option<shots::ShotView>,
+    /// The ones either side of it, read already (see `shots`), and the way
+    /// they were last gone through (Delete goes on that way).
+    ahead: Vec<(PathBuf, shots::Slot)>,
+    forward: bool,
+    /// What screenshots are drawn on with, the same from one to the next.
+    pen: draw::Pen,
     /// The screenshot key, for the empty gallery's hint.
     shot_key: String,
     /// Clipping is on (`clips_capture`): off, the empty gallery says so.
@@ -619,8 +731,17 @@ unsafe extern "system" fn video_proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_LBUTTONUP => {
-            let _ = PostMessageW(Some(parent), VIDEO_CLICK, WPARAM(0), LPARAM(0));
+        // (A drag goes on past its edges.)
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => {
+            if m == WM_LBUTTONDOWN {
+                SetCapture(hwnd);
+            } else if m == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
+            // (Held: MK_LBUTTON.)
+            if m != WM_MOUSEMOVE || wp.0 & 1 != 0 {
+                let _ = PostMessageW(Some(parent), zoom::VIDEO_MOUSE, WPARAM(m as usize), lp);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, m, wp, lp),
@@ -773,7 +894,24 @@ impl Clips {
         self.reads = self.reads.wrapping_add(1);
         let (turn, root, hwnd) = (self.reads, self.root.clone(), self.hwnd.0 as isize);
         crate::named("clips read", move || {
-            let read = Read { turn, clips: crate::clips::list(&root), shots: crate::clips::shots(&root) };
+            let (began, first) = (Instant::now(), turn == 1);
+            let _ = std::fs::create_dir_all(&root);
+            let mut sides = crate::clips::Sides::load();
+            let had = sides.len();
+            let clips = crate::clips::list_with(&root, &mut sides);
+            let read = Read { turn, clips, shots: crate::clips::shots(&root) };
+            // How opening Clips goes, for when it's said to be slow.
+            if first {
+                crate::config::log(&format!(
+                    "clips: {} clips and {} screenshots listed in {} ms ({} side files opened)",
+                    read.clips.len(),
+                    read.shots.len(),
+                    began.elapsed().as_millis(),
+                    sides.opened
+                ));
+            }
+            // (Nothing there: its drive may only be unplugged.)
+            let keep = !read.clips.is_empty() && (sides.opened > 0 || sides.len() != had);
             let ptr = Box::into_raw(Box::new(read));
             unsafe {
                 let to = Some(HWND(hwnd as *mut _));
@@ -781,10 +919,24 @@ impl Clips {
                     drop(Box::from_raw(ptr));
                 }
             }
+            if keep {
+                sides.save();
+            }
         });
     }
 
-    /// The same, here and now (the window's first look, another folder).
+    /// Reads a folder there's nothing of yet (the window's first look, another
+    /// folder), saying so meanwhile: the window never waits for the disk.
+    fn read_afresh(&mut self) {
+        self.clips.clear();
+        self.shots.clear();
+        self.rank();
+        self.loading = !self.solo;
+        self.refresh();
+    }
+
+    /// The same as `refresh`, here and now.
+    #[cfg(test)]
     fn refresh_now(&mut self) {
         if self.solo {
             return;
@@ -794,42 +946,32 @@ impl Clips {
         self.read_done(Read { turn: self.reads, clips, shots });
     }
 
+    /// A busy ring's showing: the gallery's first reading, or a screenshot's.
+    fn waiting(&self) -> bool {
+        self.shot_loading() || (self.loading && self.open.is_none() && !self.timeline_tab)
+    }
+
     fn read_done(&mut self, read: Read) {
         if read.turn != self.reads {
             return; // another reading is on its way
         }
+        self.loading = false;
         self.clips = read.clips;
         self.shots = read.shots;
+        self.clips.retain(|c| !self.deleting.contains(&c.path));
+        self.shots.retain(|s| !self.deleting.contains(&s.path));
+        self.rank();
+        self.drop_gone_picks();
         if self.filter.as_ref().is_some_and(|g| !self.chip_games().contains(g)) {
             self.filter = None;
         }
         if !self.clips.iter().any(|c| c.side.favorite) {
             self.favs_only = false;
         }
-        // Thumbnails and lengths for the ones not asked for yet, on a thread.
-        let want: Vec<PathBuf> = self
-            .items(View::Both)
-            .into_iter()
-            .map(|i| self.path_of(i).clone())
-            .filter(|p| !self.asked.contains(p))
-            .collect();
-        if want.is_empty() {
-            return;
+        // The one open has others beside it now.
+        if self.shot.is_some() && !self.shot_loading() {
+            self.read_ahead();
         }
-        self.asked.extend(want.iter().cloned());
-        let (loaded, hwnd) = (self.loaded.clone(), self.hwnd.0 as isize);
-        crate::named("clips thumbs", move || unsafe {
-            let _ = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            );
-            for p in want {
-                let px = crate::filesio::thumbnail(&p.to_string_lossy(), THUMB_PX);
-                let secs = crate::clips::duration(&p);
-                loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(p, Thumb { px, secs });
-                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
-            }
-        });
     }
 
     /// Opens game clips' settings over the gallery (at setting `key`, if any).
@@ -867,7 +1009,7 @@ impl Clips {
         if root != self.root {
             self.root = root;
             self.filter = None;
-            self.refresh_now();
+            self.read_afresh();
         } else {
             self.refresh();
         }
@@ -878,12 +1020,81 @@ impl Clips {
 
     fn say(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
+        self.undo_said = false;
         self.anim.said();
+    }
+
+    /// What's being said now, until it's been there long enough.
+    fn said(&self) -> Option<&str> {
+        let secs = if self.undo_said { SAY_UNDO } else { SAY };
+        self.status.as_ref().filter(|(_, t)| t.elapsed().as_secs_f32() < secs).map(|(s, _)| s.as_str())
+    }
+
+    /// Sends `files` to the Recycle Bin (`gone` of them out of the gallery at
+    /// once), saying so with a way to undo it.
+    fn recycle(&mut self, files: &[PathBuf], gone: &[PathBuf], what: String) {
+        let paths: Vec<String> =
+            files.iter().filter(|p| p.exists()).map(|p| p.to_string_lossy().into_owned()).collect();
+        self.deletes.delete(self.hwnd, &paths, DELETED);
+        self.forget_files(gone);
+        self.from_big = false;
+        self.say(format!("{what} moved to the Recycle Bin"));
+        self.undo_said = true;
+    }
+
+    /// A delete's done, whether it all went or not: the folder's read again.
+    fn delete_done(&mut self) {
+        let after = self.deletes.gone(self.hwnd, RESTORED);
+        if self.deletes.busy() {
+            return;
+        }
+        self.deleting.clear();
+        if after == After::ForGood {
+            self.say("Deleted for good: the Recycle Bin couldn't take it");
+        }
+        if self.open.is_none() {
+            self.refresh();
+        }
+    }
+
+    /// Brings back what was last deleted (then what was before it).
+    fn undo_delete(&mut self) {
+        match self.deletes.undo(self.hwnd, RESTORED) {
+            Undo::Started => self.say("Bringing it back\u{2026}"),
+            Undo::Nothing => self.say("Nothing to undo"),
+        }
+    }
+
+    /// It's back (or couldn't be brought back).
+    fn restored(&mut self, back: Back) {
+        let big = std::mem::take(&mut self.from_big);
+        // (A clip's side file isn't one to count.)
+        let shown: Vec<PathBuf> =
+            back.files.iter().filter(|f| !f.ends_with(".json")).map(PathBuf::from).collect();
+        self.deleting.retain(|p| !shown.contains(p));
+        self.say(match (shown.as_slice(), back.lost) {
+            ([], _) => "Couldn't bring it back: it's no longer in the Recycle Bin, or its name is taken".to_string(),
+            ([one], 0) => {
+                let name = one.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                format!("\u{201C}{name}\u{201D} is back")
+            }
+            (all, 0) => format!("{} are back", items_words(all.len())),
+            _ => "Some came back, but not all: the rest are no longer in the Recycle Bin".to_string(),
+        });
+        if self.open.is_none() && !self.drawing() {
+            match shown.first() {
+                Some(p) if big || self.shot.is_some() => self.shot_back(p),
+                Some(p) => self.reveal = Some(p.clone()),
+                None => {}
+            }
+        }
+        self.refresh();
     }
 
     /// The gallery starts over (another tab, another game): back to the top,
     /// and the cards come in again.
     fn reset_view(&mut self) {
+        self.reveal = None;
         self.scroll = 0.0;
         self.anim.scroll.snap(0.0);
         self.anim.cards_back();
@@ -925,10 +1136,14 @@ impl Clips {
 
     /// Something opened in the editor: its panel comes in, the marks are where they go.
     fn opened(&mut self) {
+        self.saved = None;
+        self.kept = false;
+        self.anim.near.reset();
         self.anim.restart_scene();
         self.anim.track_fresh = true;
         self.anim.marks_seen.clear();
         self.hover_h = None;
+        self.hover_mark = None;
         // Each one opens to watch at normal speed; Edit brings in the tools
         // (a recording is only ever opened to edit it).
         self.speed = 1.0;
@@ -946,6 +1161,7 @@ impl Clips {
         self.editing = on;
         if on {
             self.sel_was = self.sel;
+            self.kept = false;
         }
         self.drag = None;
         self.hover_h = None;
@@ -971,8 +1187,19 @@ impl Clips {
         PANEL + (PANEL_EDIT - PANEL) * self.anim.edit.value.clamp(0.0, 1.0)
     }
 
+    /// The room the picture leaves for the panel under it and for what's
+    /// beside it (Share or the Sound mixer): all they'll need from the moment
+    /// they start to come, until they've gone. So the picture changes size
+    /// once each time, not at every step of the way: Windows' player makes
+    /// its picture's buffers again for each size, on this window's thread.
+    fn room(&self) -> (f32, f32) {
+        let whole = |s: &Spring| if s.settled() { s.target } else { 1.0 };
+        let side = share::SHARE_W * whole(&self.anim.share).max(whole(&self.anim.mixer));
+        (PANEL + (PANEL_EDIT - PANEL) * whole(&self.anim.edit), side)
+    }
+
     fn secs_of(&self, path: &Path) -> Option<f64> {
-        self.loaded.lock().ok()?.get(path)?.secs
+        self.thumbs.secs(path)
     }
 
     fn place(&self) {
@@ -987,16 +1214,16 @@ impl Clips {
             let k = crate::appwin::scale(self.hwnd);
             // The Timeline tab keeps its header and its games' row over the picture.
             let top = if self.tl.is_some() { TOP + CHIPS } else { TOP };
-            let (top, panel) = ((top * k) as i32, (self.panel_h() * k).round() as i32);
+            let (panel, side_panel) = self.room();
+            let (top, panel) = ((top * k) as i32, (panel * k).round() as i32);
             // In from the sides and off the panel: the picture sits in its
             // frame (see `stage`).
             let (side, gap) = ((STAGE_IN * k).round() as i32, (STAGE_GAP * k).round() as i32);
-            // While the panel grows or shrinks, the picture is moved every
-            // frame: Windows' player draws it again (UpdateVideo) rather than
-            // the window flashing black first.
+            // While the panel grows or shrinks, Windows' player draws the
+            // picture again rather than the window flashing black first.
             let still = self.anim.edit.settled() && self.anim.share.settled() && self.anim.mixer.settled();
             // The Share panel takes room at the right.
-            let share = (self.share_w() * k).round() as i32;
+            let share = (side_panel * k).round() as i32;
             let (aw, ah) = ((r.right - 2 * side - share).max(1), (r.bottom - top - panel - gap).max(1));
             // The window takes the picture's own shape, centred in the room
             // (the frame's black shows round it): the player then fills its
@@ -1037,6 +1264,7 @@ impl Clips {
     /// Lets go of the file (to rename, cut or delete it).
     fn unload(&mut self) {
         // Let go of at once (dropping it shuts it down), so the file's free.
+        self.peek.let_go();
         self.player = None;
         self.let_go_held();
         self.let_leave();
@@ -1149,6 +1377,8 @@ impl Clips {
                     self.speed_check = Some(Instant::now());
                 }
                 v.set_sound(self.volume * self.gain, self.sound_off());
+                // (A timeline's next piece is looked at as closely.)
+                v.show_part(self.anim.near.part());
                 self.player = Some(v);
                 self.playing = true;
                 true
@@ -1178,6 +1408,9 @@ impl Clips {
     fn edit(&mut self, clip: Clip) {
         self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
+        if self.len <= 0.0 {
+            self.thumbs.ask(&clip.path, self.eye);
+        }
         self.vols = clip.side.volumes.clone();
         self.piece_apps.clear();
         self.zoom = None;
@@ -1263,6 +1496,15 @@ impl Clips {
                     .map(move |b| g.at + b - g.first)
             })
             .collect();
+        let highlights: Vec<crate::highlight::Highlight> = segs
+            .iter()
+            .flat_map(|g| {
+                crate::highlight::cut(&g.sess.highlights, g.first, g.first + g.end - g.at)
+                    .into_iter()
+                    .map(|h| crate::highlight::Highlight { at: g.at + h.at, ..h })
+            })
+            .collect();
+        self.hover_mark = None;
         let last = segs.last().cloned();
         self.pieces = segs.iter().flat_map(|g| g.pieces.clone()).collect();
         self.len = len;
@@ -1272,6 +1514,7 @@ impl Clips {
             codec: last.as_ref().map(|g| g.sess.codec.clone()).unwrap_or_default(),
             audio_tracks: crate::clips::Piece { tracks: apps, ..Default::default() }.sound_names(),
             bookmarks: marks,
+            highlights,
             ..Default::default()
         };
         let fresh = self.tl.is_none();
@@ -1320,6 +1563,47 @@ impl Clips {
         Some(segs.iter().position(|g| t < g.end).unwrap_or(segs.len().saturating_sub(1)))
     }
 
+    /// The wheel over the Timeline tab's row of games: along them.
+    fn jump_wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
+        let mut c = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut c);
+            let _ = ScreenToClient(self.hwnd, &mut c);
+        }
+        let y = c.y as f32 / ctx.k;
+        if self.tl.is_none() || self.jump_max <= 0.0 || !(TOP - 4.0..TOP + 40.0).contains(&y) {
+            return false;
+        }
+        let to = (self.anim.jump.target - delta as f32 * 0.8).clamp(0.0, self.jump_max);
+        aim(&mut self.anim.jump, to, self.anim.motion);
+        true
+    }
+
+    /// The bar under that row: pressed and dragged along. None: not its business.
+    fn jump_mouse(&mut self, ev: Mouse, x: f32, y: f32, w: f32) -> Option<bool> {
+        let room = jump_room(w);
+        if self.tl.is_none() || self.jump_max <= 0.0 {
+            self.jump_drag = None;
+            return None;
+        }
+        let (bar, len) = jump_bar(room, self.jump_max, self.anim.jump.value.clamp(0.0, self.jump_max));
+        let at = x - JUMP_X;
+        match ev {
+            Mouse::Down if (TOP + 30.0..TOP + 40.0).contains(&y) && (0.0..=room).contains(&at) => {
+                // Held where it's pressed; pressed beside it, it comes there.
+                let on_bar = (bar..=bar + len).contains(&at);
+                self.jump_drag = Some(if on_bar { at - bar } else { len / 2.0 });
+            }
+            Mouse::Move if self.jump_drag.is_some() => {}
+            Mouse::Up if self.jump_drag.take().is_some() => return Some(true),
+            _ => return None,
+        }
+        let held = self.jump_drag.unwrap_or(0.0);
+        let to = (at - held) / (room - len).max(1.0) * self.jump_max;
+        self.anim.jump.snap(to.clamp(0.0, self.jump_max));
+        Some(true)
+    }
+
     /// Jumps to game `k`'s latest part of the timeline (while editing, it's
     /// picked, ready to save).
     fn jump_game(&mut self, k: usize) {
@@ -1338,8 +1622,13 @@ impl Clips {
             self.close_window();
             return;
         }
+        self.peek.hide();
         self.leave();
         self.forget_mix();
+        // The gallery comes back to where this one is.
+        if self.tl.is_none() {
+            self.reveal = self.open.as_ref().map(|c| c.path.clone());
+        }
         // The clip as it is now, for its card (the folder is read again behind it).
         if let Some(open) = self.open.as_ref().filter(|_| self.tl.is_none()) {
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == open.path) {
@@ -1594,12 +1883,7 @@ impl Clips {
     /// the pointer (with Shift, it moves a zoomed-in view along).
     fn wheel_timeline(&mut self, delta: i32, ctx: &Ctx) -> bool {
         let (w, h) = ctx.size();
-        let mut c = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut c);
-            let _ = ScreenToClient(self.hwnd, &mut c);
-        }
-        let (x, y) = (c.x as f32 / ctx.k, c.y as f32 / ctx.k);
+        let (x, y) = self.pointer();
         let (tx, ty, tw, th) = self.timeline(w, h);
         if y < ty - 16.0 || y > ty + th + 14.0 || x < tx - 10.0 || x > tx + tw + 10.0 || !self.zoomable() {
             return false;
@@ -1649,8 +1933,14 @@ impl Clips {
         self.say(format!("Bookmark at {}", hms(t)));
     }
 
+    /// To the next bookmark or highlight, or the one before (a highlight: a
+    /// little before it, to see it happen).
     fn jump_mark(&mut self, forward: bool) {
-        let marks = self.marks();
+        let mut marks = self.marks();
+        if self.marks_shown {
+            marks.extend(self.highlights().iter().map(|h| h.lead_in()));
+        }
+        marks.sort_by(|a, b| a.total_cmp(b));
         let next = if forward {
             marks.iter().copied().find(|&m| m > self.pos + 0.3)
         } else {
@@ -1668,20 +1958,24 @@ impl Clips {
         // From the Timeline tab: the part picked within one game's session
         // (sessions can differ in size and sound), laid from its start.
         let mut from_session = None;
-        let mut saving = "Saving\u{2026}".to_string();
+        let mut note = None;
         if let Some(g) = self.seg_at(from).and_then(|i| self.tl.as_ref()?.get(i).cloned()) {
             if to > g.end + 0.5 {
-                saving = format!("Saving {}'s part only (to {})\u{2026}", g.game, hms(g.end));
+                note = Some(format!("Only {}'s part goes in, to {}", g.game, hms(g.end)));
             }
             to = to.min(g.end);
             let pieces: Vec<(PathBuf, f64)> = g.pieces.iter().map(|(p, at)| (p.clone(), at - g.at)).collect();
             let marks: Vec<f64> =
                 clip.side.bookmarks.iter().filter(|m| **m >= g.at && **m <= g.end).map(|m| m - g.at).collect();
+            let highlights = crate::highlight::cut(&clip.side.highlights, g.at, g.end);
             from -= g.at;
             to -= g.at;
-            from_session = Some((g.sess.clone(), pieces, marks));
+            from_session = Some((g.sess.clone(), pieces, marks, highlights));
         }
-        if self.busy || to - from < 1.0 {
+        if self.busy {
+            return;
+        }
+        if to - from < 1.0 {
             self.say("Pick at least a second to keep");
             return;
         }
@@ -1703,7 +1997,7 @@ impl Clips {
             self.say("Wait for the export to finish first");
             return;
         }
-        self.busy = true;
+        self.saving(in_place, note);
         if in_place {
             self.unload();
         }
@@ -1713,10 +2007,9 @@ impl Clips {
         let root = self.root.clone();
         let places: HashMap<PathBuf, Vec<(usize, f32)>> = from_session
             .as_ref()
-            .map(|(_, pieces, _)| pieces.iter().map(|(p, _)| (p.clone(), self.places_for(p))).collect())
+            .map(|(_, pieces, ..)| pieces.iter().map(|(p, _)| (p.clone(), self.places_for(p))).collect())
             .unwrap_or_default();
-        self.say(if in_place { "Cutting\u{2026}".to_string() } else { saving });
-        let hwnd = self.hwnd.0 as isize;
+        let (hwnd, progress) = (self.hwnd.0 as isize, self.cut_progress.clone());
         crate::named("clips cut", move || {
             unsafe {
                 let _ = windows::Win32::System::Com::CoInitializeEx(
@@ -1725,16 +2018,22 @@ impl Clips {
                 );
             }
             let owner = HWND(hwnd as *mut _);
-            let done: Done = if let Some((s, pieces, marks)) = from_session {
+            let said = |f: f32| progress.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+            let began = Instant::now();
+            let done: Done = if let Some((s, pieces, marks, highlights)) = from_session {
                 let dst = timeline_clip_path(&root, &s.game);
-                let joined = if places.values().all(|v| v == &[(0, 1.0)]) {
-                    // The Mix alone (later pieces can hold more tracks than the first).
-                    let mix_only: Vec<f32> = (0..64).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect();
-                    crate::clips::join(&pieces, &dst, from, to, &mix_only, &[])
+                // One track, the same in every piece and as loud as it is (the
+                // Mix, mostly): copied, with nothing to make again.
+                let mut each = places.values();
+                let first = each.next().and_then(|v| Some(v.first().filter(|t| v.len() == 1 && t.1 == 1.0)?.0));
+                let alone = first.filter(|&k| each.all(|v| v == &[(k, 1.0)]));
+                let joined = if let Some(alone) = alone {
+                    // (Later pieces can hold more tracks than the first.)
+                    let only: Vec<f32> = (0..64).map(|i| if i == alone { 1.0 } else { 0.0 }).collect();
+                    crate::clips::join(&pieces, &dst, from, to, &only, &[], &said)
                 } else {
-                    crate::clips::join_picking(&pieces, &dst, from, to, &|p| {
-                        places.get(p).cloned().unwrap_or_else(|| vec![(0, 1.0)])
-                    })
+                    let places = |p: &Path| places.get(p).cloned().unwrap_or_else(|| vec![(0, 1.0)]);
+                    crate::clips::join_picking(&pieces, &dst, from, to, &places, &said)
                 };
                 match joined {
                     Ok((real, len)) => {
@@ -1744,6 +2043,7 @@ impl Clips {
                             codec: s.codec.clone(),
                             audio_tracks: vec!["Mix".into()],
                             bookmarks: marks,
+                            highlights,
                             ..Default::default()
                         };
                         side.cut(real, real + len).save(&dst);
@@ -1755,12 +2055,12 @@ impl Clips {
                     }
                 }
             } else if in_place {
-                crate::clips::trim_in_place(owner, &clip.path, from, to, &keep)
+                crate::clips::trim_in_place(owner, &clip.path, from, to, &keep, &said)
                     .map(|len| (clip.path.clone(), len, true))
                     .map_err(|e| e.message())
             } else {
                 let dst = crate::clips::beside(&clip.path, "cut");
-                match crate::clips::cut(&clip.path, &dst, from, to, &keep) {
+                match crate::clips::cut(&clip.path, &dst, from, to, &keep, &said) {
                     Ok((_, len)) => Ok((dst, len, false)),
                     Err(e) => {
                         let _ = std::fs::remove_file(&dst);
@@ -1768,6 +2068,10 @@ impl Clips {
                     }
                 }
             };
+            if let Ok((file, len, _)) = &done {
+                let mb = std::fs::metadata(file).map_or(0, |m| m.len() / 1_000_000);
+                crate::config::log(&format!("clips: saved {len:.1} s ({mb} MB) in {:.1?}", began.elapsed()));
+            }
             let ptr = Box::into_raw(Box::new(done));
             unsafe {
                 if PostMessageW(Some(owner), CUT_DONE, WPARAM(0), LPARAM(ptr as isize)).is_err() {
@@ -1788,13 +2092,11 @@ impl Clips {
             self.say("Wait for the export to finish first");
             return;
         }
-        self.busy = true;
+        self.saving(in_place, None);
         if in_place {
             self.unload();
             self.trimming = true;
         }
-        self.say(if in_place { "Trimming\u{2026}" } else { "Saving\u{2026}" });
-        self.cut_progress.store(0, Ordering::Release);
         let (hwnd, progress) = (self.hwnd.0 as isize, self.cut_progress.clone());
         crate::named("recording cut", move || {
             unsafe {
@@ -1837,13 +2139,45 @@ impl Clips {
         });
     }
 
+    /// A save begins: its button says so (and how far along it is). `note`:
+    /// what else there is to say about it.
+    fn saving(&mut self, in_place: bool, note: Option<String>) {
+        self.busy = true;
+        self.save_by = if in_place { TRIM } else { SAVE_NEW };
+        self.saved = None;
+        self.cut_progress.store(0, Ordering::Release);
+        match note {
+            Some(n) => self.say(n),
+            None => self.status = None,
+        }
+    }
+
+    /// What button `id` (Save as new, or Cut) says while it's at it, and just after.
+    fn save_words(&self, id: u32) -> Option<String> {
+        if self.save_by != id {
+            return None;
+        }
+        let cut = id == TRIM;
+        if self.busy {
+            let done = f32::from_bits(self.cut_progress.load(Ordering::Acquire));
+            let words = match (cut, self.solo) {
+                (true, true) => "Trimming\u{2026}",
+                (true, false) => "Cutting\u{2026}",
+                _ => "Saving\u{2026}",
+            };
+            return Some(format!("{words} {}%", (done * 100.0).round() as u32));
+        }
+        self.saved.map(|_| if !cut { "Saved" } else if self.solo { "Trimmed" } else { "Cut" }.to_string())
+    }
+
     fn cut_done(&mut self, done: Done) {
         self.busy = false;
         self.trimming = false;
         match done {
             Ok((path, len, in_place)) => {
-                self.asked.remove(&path);
-                self.loaded.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                self.saved = Some(Instant::now());
+                self.kept = true;
+                self.thumbs.forget(&path);
                 if in_place {
                     // The cut clip, opened again from its start (with the
                     // tracks it kept, all of them in the Mix it now has).
@@ -1861,7 +2195,8 @@ impl Clips {
                     self.sel_was = self.sel;
                     self.load(0.0);
                     self.say(format!("Cut to {} (the original is in the Recycle Bin)", hms(len)));
-                } else {
+                } else if !self.editing {
+                    // (Editing, its button says so.)
                     let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     self.say(format!("Saved \u{201C}{name}\u{201D} ({})", hms(len)));
                 }
@@ -1923,22 +2258,28 @@ impl Clips {
             return;
         }
         self.unload();
-        let files: Vec<String> = [clip.path.clone(), Side::path_for(&clip.path)]
-            .iter()
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let hwnd = self.hwnd.0 as isize;
-        crate::deskicons::delete_then(self.hwnd, &files, false, move || unsafe {
-            // The gallery reads the folder again once it's gone.
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
-        });
+        let files = [clip.path.clone(), Side::path_for(&clip.path)];
         // A recording's window closes once it's gone (see LOADED).
         if self.solo {
+            let files: Vec<String> =
+                files.iter().filter(|p| p.exists()).map(|p| p.to_string_lossy().into_owned()).collect();
+            let hwnd = self.hwnd.0 as isize;
+            crate::deskicons::delete_then(self.hwnd, &files, false, move || unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
+            });
             return;
         }
-        self.say(format!("\u{201C}{}\u{201D} moved to the Recycle Bin", clip.name()));
+        self.recycle(&files, &files[..1], format!("\u{201C}{}\u{201D}", clip.name()));
         self.close_editor();
+    }
+
+    /// Takes files being deleted out of the gallery at once, until the
+    /// delete's done (see `LOADED`) and the folder's read again.
+    fn forget_files(&mut self, paths: &[PathBuf]) {
+        self.deleting.extend(paths.iter().cloned());
+        self.clips.retain(|c| !self.deleting.contains(&c.path));
+        self.shots.retain(|s| !self.deleting.contains(&s.path));
+        self.rank();
     }
 
     /// The files behind the gallery, clips and screenshots together, the newest first.
@@ -1971,7 +2312,7 @@ impl Clips {
     }
 
     /// What the gallery shows now, one entry a card: clips, screenshots or
-    /// both (`view`), of the game picked, or the favourites.
+    /// both (`view`), of the game picked, or the favourites, in the order picked.
     fn cards(&self) -> Vec<Item> {
         let mut items = self.items(self.view);
         items.retain(|&i| self.filter.as_ref().is_none_or(|g| self.game_of(i) == g));
@@ -1979,6 +2320,7 @@ impl Clips {
             // (Only clips can be starred.)
             items.retain(|&i| matches!(i, Item::Clip(c) if self.clips[c].side.favorite));
         }
+        self.sort_items(&mut items);
         items
     }
 
@@ -2087,14 +2429,10 @@ impl Clips {
         kit.round(p, f, w - 68.0, 32.0, 16.0, 0xE72C, Look::Plain, REFRESH);
         // Game clips' settings.
         kit.round(p, f, w - 28.0, 32.0, 16.0, 0xE713, Look::Plain, SETTINGS);
-        // The timeline open: Share, by the folder.
+        // (The timeline's Share is on the bar under the picture: here it would
+        // move the tabs from under the pointer each time one's picked.)
         let viewing = self.timeline_tab && self.tl.is_some() && self.open.is_some();
-        let mut right = w - 224.0;
-        if viewing {
-            self.draw_share_button(p, f, right - 8.0, kit);
-            right -= 8.0 + 112.0;
-        }
-        let tabs = self.draw_tabs(p, f, kit, right - 16.0);
+        let tabs = self.draw_tabs(p, f, kit, w - 224.0 - 16.0);
         let sub = if self.timeline_tab {
             let (on, secs) = self.timeline;
             let shown = self.tl.as_ref().and_then(|v| v.last()).map_or(0.0, |g| g.end);
@@ -2114,6 +2452,8 @@ impl Clips {
             } else {
                 format!("Keeps the last {} you play", crate::capture::settings::show_secs(secs))
             }
+        } else if self.loading {
+            String::new()
         } else {
             let (mut clips, mut shots, mut bytes) = (0, 0, 0u64);
             for i in self.cards() {
@@ -2124,7 +2464,12 @@ impl Clips {
             }
             format!("{} \u{00B7} {}", counted(clips, shots, self.view == View::Shots), crate::appwin::size_text(bytes))
         };
-        p.text(&sub, &f.small, 24.0, 38.0, (tabs - 40.0).max(120.0), 18.0, Align::Left, st.ink(0.6));
+        let room = (tabs - 40.0).max(120.0);
+        p.text(&sub, &f.small, 24.0, 38.0, room, 18.0, Align::Left, st.ink(0.6));
+        if viewing {
+            let end = p.measure(&sub, &f.small).min(room - 78.0);
+            self.draw_zoom(p, f, 24.0 + end + 10.0, 36.0, kit);
+        }
     }
 
     /// Gallery and Timeline as Windows 11 draws tabs: the label (and its
@@ -2202,25 +2547,51 @@ impl Clips {
     }
 
     /// The Timeline tab's games, to jump to (the one the playhead is in is
-    /// lit; each has its colour on the timeline), and Latest.
+    /// lit; each has its colour on the timeline), and Latest. More games
+    /// than fit scroll along (the wheel over them, or the bar under them).
     fn draw_jump_row(&mut self, p: &Painter, f: &Fonts, w: f32, kit: &mut Kit) {
         let st = super::style();
         let y = TOP;
         let cur = self.seg_at(self.pos);
-        self.drawn_seg = cur;
+        let moved = std::mem::replace(&mut self.drawn_seg, cur) != cur;
         let cur_game = cur.and_then(|i| self.tl.as_ref()?.get(i)).map(|g| g.game.clone());
         p.text("Jump to", &f.small, 24.0, y, 64.0, 30.0, Align::Left, st.ink(0.6));
         let latest = w - 24.0 - 104.0;
-        let mut x = 88.0;
         let games = self.tl_games.clone();
-        for (k, g) in games.iter().enumerate() {
-            let cw = p.measure(g, &f.body) + 28.0 + 16.0;
-            if x + cw > latest - 8.0 {
-                break;
+        let widths: Vec<f32> = games.iter().map(|g| p.measure(g, &f.body) + 28.0 + 16.0).collect();
+        let (room, all) = (jump_room(w), widths.iter().map(|w| w + 8.0).sum::<f32>() - 8.0);
+        self.jump_max = (all - room).max(0.0);
+        let is_cur = |g: &String| cur_game.as_ref() == Some(g);
+        let mut to = self.anim.jump.target.clamp(0.0, self.jump_max);
+        // The playhead went into another game: its button comes into sight.
+        if let (true, None, Some(k)) = (moved, self.jump_drag, games.iter().position(is_cur)) {
+            let from = widths[..k].iter().map(|w| w + 8.0).sum::<f32>();
+            to = to.min(from).max((from + widths[k] - room).min(from)).clamp(0.0, self.jump_max);
+        }
+        if to != self.anim.jump.target {
+            aim(&mut self.anim.jump, to, self.anim.motion);
+        }
+        let scroll = self.anim.jump.value.clamp(0.0, self.jump_max);
+        let over = self.jump_max > 0.0;
+        if over {
+            // (Room for the plates' shadows, but nothing past the ends.)
+            p.clip(JUMP_X, y - 4.0, room, 38.0);
+        }
+        let mut x = JUMP_X - scroll;
+        for (k, (g, cw)) in games.iter().zip(widths).enumerate() {
+            if x + cw > JUMP_X && x < JUMP_X + room {
+                self.choice(p, f, kit, x, y, cw, 30.0, g, None, is_cur(g), JUMP + k as u32, Some(game_colour(k)));
             }
-            let on = cur_game.as_deref() == Some(g.as_str());
-            self.choice(p, f, kit, x, y, cw, 30.0, g, None, on, JUMP + k as u32, Some(game_colour(k)));
             x += cw + 8.0;
+        }
+        if over {
+            p.unclip();
+            kit.hit(0.0, y, JUMP_X, 30.0, JUMP_EDGE);
+            kit.hit(JUMP_X + room, y, w - JUMP_X - room, 30.0, JUMP_EDGE);
+            let (bar, len) = jump_bar(room, self.jump_max, scroll);
+            p.rrect(JUMP_X, y + 33.0, room, 3.0, 1.5, st.wash(0.08));
+            let ink = if self.jump_drag.is_some() { 0.6 } else { 0.35 };
+            p.rrect(JUMP_X + bar, y + 33.0, len, 3.0, 1.5, st.ink(ink));
         }
         self.choice(p, f, kit, latest, y, 104.0, 30.0, "Latest", Some(0xE893), false, LATEST, None);
     }
@@ -2230,13 +2601,23 @@ impl Clips {
         let cards = self.cards();
         self.draw_header(p, f, w, kit);
         if !self.timeline_tab {
-            self.draw_row(p, f, w, kit);
+            if self.picks.any() {
+                self.draw_pick_row(p, f, w, kit);
+            } else {
+                self.draw_row(p, f, w, kit);
+            }
         }
 
         let y0 = TOP + CHIPS;
         // The body: one layer over the window, the cards on it.
         let (sx, sy, sw, sh) = sheet(w, h);
         st.sheet(p, sx, sy, sw, sh);
+        if self.loading && !self.timeline_tab {
+            super::empty_state(p, f, sx, sy, sw, sh, 0xE714, "Getting your clips\u{2026}", "", true);
+            self.max_scroll = 0.0;
+            self.rail = rail::Rail::default();
+            return;
+        }
         if cards.is_empty() || self.timeline_tab {
             let no_clips = self.view != View::Shots && self.clips.is_empty();
             let (icon, title, msg) = if !self.clipping && (self.timeline_tab || no_clips) {
@@ -2290,42 +2671,80 @@ impl Clips {
             });
             self.max_scroll = 0.0;
             self.scroll = 0.0;
+            self.rail = rail::Rail::default();
+            self.picks.clear();
+            self.reveal = None;
             return;
         }
-        // The cards, as many across as fit.
-        let inner = w - 48.0;
-        let cols = (((inner + GAP) / (CARD_MIN + GAP)).floor() as usize).max(1);
-        let cw = (inner - GAP * (cols - 1) as f32) / cols as f32;
-        let th = cw * 9.0 / 16.0;
-        let ch = th + 60.0;
-        // Under their headings, if they're grouped: where each card goes.
+        // The cards, as many across as fit, under their headings if they're
+        // grouped: where each goes.
         let groups = self.groups(cards);
-        let mut spots: Vec<(Item, usize, f32)> = Vec::new();
-        let mut heads: Vec<(usize, f32)> = Vec::new();
-        let mut total = 0.0;
-        for (k, g) in groups.iter().enumerate() {
-            if !g.title.is_empty() {
-                heads.push((k, total));
-                total += pick::HEAD;
-                if self.folded.contains(&g.title) {
-                    continue;
+        // The card to scroll to may be in a group folded away: it opens.
+        if let Some(path) = &self.reveal {
+            for g in &groups {
+                if self.folded.contains(&g.title) && g.items.iter().any(|&i| self.path_of(i) == path) {
+                    self.folded.remove(&g.title);
                 }
             }
-            spots.extend(g.items.iter().enumerate().map(|(n, &i)| (i, n % cols, total + (n / cols) as f32 * (ch + GAP))));
-            total += g.items.len().div_ceil(cols) as f32 * (ch + GAP);
         }
-        self.max_scroll = (total - (sy + sh - y0 - 8.0)).max(0.0);
+        let card_min = self.size.card_min();
+        let lay = |inner: f32| {
+            let cols = (((inner + GAP) / (card_min + GAP)).floor() as usize).max(1);
+            let cw = (inner - GAP * (cols - 1) as f32) / cols as f32;
+            let ch = cw * 9.0 / 16.0 + 60.0;
+            let mut spots: Vec<(Item, usize, f32)> = Vec::new();
+            let mut heads: Vec<(usize, f32)> = Vec::new();
+            let mut total = 0.0;
+            for (k, g) in groups.iter().enumerate() {
+                if !g.title.is_empty() {
+                    heads.push((k, total));
+                    total += pick::HEAD;
+                    if self.folded.contains(&g.title) {
+                        continue;
+                    }
+                }
+                spots.extend(
+                    g.items.iter().enumerate().map(|(n, &i)| (i, n % cols, total + (n / cols) as f32 * (ch + GAP))),
+                );
+                total += g.items.len().div_ceil(cols) as f32 * (ch + GAP);
+            }
+            (cw, ch, spots, heads, total)
+        };
+        // More than fits: the bar at the right takes its room (see `rail`).
+        let room = sy + sh - y0 - 8.0;
+        let mut right = w;
+        let mut laid = lay(right - 48.0);
+        if laid.4 > room {
+            right -= Clips::rail_w(w);
+            laid = lay(right - 48.0);
+        }
+        let (cw, ch, spots, heads, total) = laid;
+        self.max_scroll = if right < w { (total - room).max(1.0) } else { 0.0 };
         if self.anim.scroll.target > self.max_scroll {
             aim(&mut self.anim.scroll, self.max_scroll, self.anim.motion);
+        }
+        if let Some(path) = self.reveal.take() {
+            if let Some(&(_, _, at)) = spots.iter().find(|s| self.path_of(s.0) == &path) {
+                let to = scroll_to_show(at + 4.0, ch, self.anim.scroll.target, sy + sh - y0, self.max_scroll);
+                self.anim.scroll.snap(to);
+                self.anim.quick = true;
+            }
         }
         // On whole pixels, so the cards' text (drawn on whole pixels) and
         // their plates move together, and a card scrolled is the same picture.
         let k = crate::appwin::scale(self.hwnd).max(0.5);
         self.scroll = (self.anim.scroll.value.clamp(0.0, self.max_scroll) * k).round() / k;
+        let mid = self.scroll + (sy + sh - y0) / 2.0;
+        self.middle = spots.iter().find(|s| s.2 + ch >= mid).map(|s| self.path_of(s.0).clone());
         p.clip(sx, sy + 1.0, sw, sh - 2.0);
         let gen = p.generation();
-        let loaded = self.loaded.clone();
-        let loaded = loaded.lock().unwrap_or_else(|e| e.into_inner());
+        // The thumbnails wanted now: these cards', and those a scroll away.
+        let tops = spots.iter().map(|s| s.2);
+        let (read, keep) = thumbs::nearby(tops, ch, (self.scroll, self.scroll + sy + sh - y0));
+        let read: Vec<(PathBuf, bool)> =
+            read.into_iter().map(|n| (self.path_of(spots[n].0).clone(), matches!(spots[n].0, Item::Shot(_)))).collect();
+        let keep: Vec<PathBuf> = keep.into_iter().map(|n| self.path_of(spots[n].0).clone()).collect();
+        self.thumbs.near(&read, &keep, self.eye);
         let now = Instant::now();
         // Cards seen for the first time come in one after another.
         let mut fresh = 0u32;
@@ -2333,7 +2752,7 @@ impl Clips {
         for &(k, at) in &heads {
             let hy = y0 + 4.0 + at - self.scroll;
             if hy + pick::HEAD >= y0 && hy <= h {
-                self.draw_heading(p, f, kit, k, &groups[k], hy, w, (y0, sy + sh));
+                self.draw_heading(p, f, kit, k, &groups[k], hy, right, (y0, sy + sh));
             }
         }
         for (n, &(item, col, at)) in spots.iter().enumerate() {
@@ -2343,7 +2762,12 @@ impl Clips {
                 continue;
             }
             let card = self.card(n, item);
-            let (hot, down) = kit.lit(card.id);
+            let tick = select::TICK + n as u32;
+            let (on_card, down) = kit.lit(card.id);
+            // (The tick is a button of its own: the card stays lit under it.)
+            let hot = on_card || kit.lit(tick).0;
+            let picked = self.picks.has(self.path_of(item));
+            let picking = self.picks.any();
             let hv = self.anim.glow(card.id, hot as u32 as f32).min(1.0);
             let pv = self.anim.glow(PRESSED | card.id, down as u32 as f32).min(1.0);
             let born = *self.anim.born.entry(card.thumb.clone()).or_insert_with(|| {
@@ -2355,13 +2779,7 @@ impl Clips {
                 at
             });
             let came = self.anim.entered(born, now);
-            let thumb = loaded.get(&card.thumb);
-            let bmp = match self.bitmaps.get(&card.thumb) {
-                Some((g, b)) if *g == gen => Some(b.clone()),
-                _ => thumb.and_then(|t| t.px.as_ref()).and_then(|px| p.bitmap(THUMB_PX, THUMB_PX, px)).inspect(|b| {
-                    self.bitmaps.insert(card.thumb.clone(), (gen, b.clone()));
-                }),
-            };
+            let thumbs::Shown { bmp, secs: length, read } = self.thumbs.shown(p, &card.thumb);
             // The picture fades in the first time it's there.
             let shown = if bmp.is_some() {
                 let at = *self.anim.thumbs.entry(card.thumb.clone()).or_insert(now);
@@ -2374,7 +2792,7 @@ impl Clips {
                 0.0
             };
             let r = st.r(ch, 10.0);
-            let secs = card.secs.or_else(|| thumb.and_then(|t| t.secs));
+            let secs = card.secs.or(length);
             let paint = |p: &Painter| {
                 // It lifts a little under the pointer and presses in when clicked.
                 p.scaled(1.0 + 0.012 * hv - 0.016 * pv, cx + cw / 2.0, cy + ch / 2.0, || {
@@ -2389,6 +2807,10 @@ impl Clips {
                             st.accent.alpha((0.9 - 0.3 * pv) * hv),
                             1.5,
                         );
+                    }
+                    if picked {
+                        p.rrect(cx, cy, cw, ch, r, st.accent.alpha(0.16));
+                        p.stroke_rrect(cx + 1.0, cy + 1.0, cw - 2.0, ch - 2.0, r, st.accent, 2.0);
                     }
                     // The thumbnail (the picture fills its 16:9; it comes fitted in a square).
                     let (tx, ty, tw) = (cx + 6.0, cy + 6.0, cw - 12.0);
@@ -2427,7 +2849,7 @@ impl Clips {
                         bw
                     };
                     let mut bx = tx + tw - 6.0;
-                    if let Some(s) = card.secs.or_else(|| thumb.and_then(|t| t.secs)) {
+                    if let Some(s) = secs {
                         bx -= badge(bx, &hms(s), None) + 6.0;
                     }
                     if card.recording {
@@ -2446,6 +2868,7 @@ impl Clips {
                         p.circle(tx + 18.0, ty + 18.0, 13.0, Color(0.0, 0.0, 0.0, 0.62));
                         glyph(p, f, 0xE735, tx + 10.0, ty + 10.0, 16.0, Color(1.0, 0.76, 0.2, 1.0));
                     }
+                    Clips::draw_tick(p, f, tx + tw, ty, picked, if picked || picking { 1.0 } else { hv });
                     // Its name, then the game, when and how big.
                     p.text(&card.title, &f.body, cx + 12.0, ty + tth + 6.0, cw - 24.0, 22.0, Align::Left, st.ink(0.92));
                     p.text(
@@ -2466,9 +2889,9 @@ impl Clips {
                 // costs a frame its time, a picture is one copy.
                 use std::hash::{Hash, Hasher};
                 let mut key = std::collections::hash_map::DefaultHasher::new();
-                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav)
+                (card.id, &card.thumb, &card.title, &card.line, secs.map(f64::to_bits), card.recording, card.marks, card.fav, picked, picking)
                     .hash(&mut key);
-                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), gen, cw.to_bits(), ch.to_bits())
+                (hv.to_bits(), pv.to_bits(), shown.to_bits(), bmp.is_some(), read, gen, cw.to_bits(), ch.to_bits())
                     .hash(&mut key);
                 (st.dark, st.glass, st.layers, st.radius.to_bits(), st.accent.0.to_bits(), st.accent.1.to_bits())
                     .hash(&mut key);
@@ -2486,10 +2909,16 @@ impl Clips {
                 let top = cy.max(y0);
                 kit.hit(cx, top, cw, ((cy + ch).min(sy + sh) - top).max(0.0), card.id);
             }
+            // The tick's own corner, over the card's, while it's in view.
+            let (a, b) = ((cy + 8.0).max(y0), (cy + 40.0).min(sy + sh));
+            if b > a {
+                kit.hit(cx + cw - 40.0, a, 32.0, b - a, tick);
+            }
         }
-        drop(loaded);
         p.unclip();
+        self.draw_rail(p, f, w, h, &groups, &heads, &spots);
         self.drawn = spots.iter().map(|s| self.path_of(s.0).clone()).collect();
+        self.keep_picked();
     }
 
     fn draw_editor(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
@@ -2554,6 +2983,8 @@ impl Clips {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
                 }
                 p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
+                let end = p.measure(&sub, &f.small).min((right - nx - 90.0).max(0.0));
+                self.draw_zoom(p, f, nx + end + 10.0, 36.0, kit);
             }
         }
         let label = if self.renaming.is_some() { "Save name" } else { "Rename" };
@@ -2623,7 +3054,8 @@ impl Clips {
                 p.rrect(x0 + gap, ty, (x1 - x0 - gap).max(0.0), th, 6.0, c.alpha(0.22));
                 p.rrect(x0 + gap, ty + th - 3.0, (x1 - x0 - gap).max(0.0), 3.0, 1.5, c.alpha(0.85));
                 let nw = p.measure(&g.game, &f.small);
-                if x1 - x0 > nw + 16.0 {
+                // (An icon over the name would make both hard to read; the row above names it too.)
+                if x1 - x0 > nw + 16.0 && !self.highlight_over(w, h, x0 + 8.0, x0 + 8.0 + nw) {
                     p.text(&g.game, &f.small, x0 + 8.0, ty, x1 - x0 - 12.0, th - 2.0, Align::Left, st.ink(0.8));
                 }
             }
@@ -2681,6 +3113,7 @@ impl Clips {
                 p.rrect(x - 0.75, ty, 1.5, th, 0.5, amber.alpha(0.8));
             });
         }
+        self.draw_highlights(p, w, h);
         let g = self
             .anim
             .glow(GL_HEAD, (drag == Some(Drag::Head) || self.hover_h == Some(Drag::Head)) as u32 as f32)
@@ -2699,7 +3132,7 @@ impl Clips {
 
         // The controls, in groups. Playback, speed and bookmarks are the same
         // watching and editing, so they're drawn once and stay put; what's to
-        // their right (Edit, or the part picked and Done) and editing's second
+        // their right (Edit, or how long the part picked is) and editing's second
         // row (the part, the sound tracks, saving) cross-fade and lift in.
         // The side that's on its way out is only a picture: it takes no clicks.
         let y1 = y0 + ROW;
@@ -2722,6 +3155,7 @@ impl Clips {
             });
         }
         kit.quiet(false);
+        self.draw_highlight_words(p, f, w, h);
     }
 
     /// A group of controls: a faint inset plate, so what belongs together
@@ -2791,12 +3225,17 @@ impl Clips {
         if self.solo {
             return x;
         }
-        // Bookmarks: back, add (just the flag), forward.
-        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0;
+        // Bookmarks: back, add (just the flag), forward; and, where there are
+        // any, whether highlights are shown.
+        let lit = !self.highlights().is_empty();
+        let marks_w = 4.0 + 3.0 * 32.0 + 2.0 * 2.0 + 4.0 + if lit { 34.0 } else { 0.0 };
         self.well(p, x, y, marks_w);
         kit.button(p, f, x + 4.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76B), Look::Plain, PREV_MARK);
         kit.button(p, f, x + 38.0, cy - 16.0, 32.0, 32.0, "", Some(0xE7C1), Look::Plain, MARK);
         kit.button(p, f, x + 72.0, cy - 16.0, 32.0, 32.0, "", Some(0xE76C), Look::Plain, NEXT_MARK);
+        if lit {
+            self.draw_highlights_button(p, f, x + 106.0, cy - 16.0, kit);
+        }
         x + marks_w + WELL_GAP
     }
 
@@ -2807,30 +3246,46 @@ impl Clips {
         let edit_x = w - SIDE - 120.0;
         let (label, icon) = if self.tl.is_some() { ("Clip", 0xE8C6) } else { ("Edit", 0xE70F) };
         kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, label, Some(icon), Look::Accent, EDIT);
-        let edit_x = self.draw_sound_button(p, f, edit_x, y, kit);
-        self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, "", 0.55);
+        let edit_x = self.draw_sound_button(p, f, x, edit_x, y, kit);
+        let edit_x = self.draw_bar_share(p, f, x, edit_x, y, kit);
+        // (A save goes on with its button out of sight.)
+        let saving = self.save_words(self.save_by).filter(|_| self.busy).unwrap_or_default();
+        self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, &saving, 0.7);
     }
 
-    /// Share, in the header (`right`: where it ends): lit while its panel's open.
+    /// The timeline's Share, on the bar left of Sound (which starts at
+    /// `right`): only its icon where what just happened needs the room
+    /// (from `x`). A clip's is in its header. Returns where it starts.
+    fn draw_bar_share(&mut self, p: &Painter, f: &Fonts, x: f32, right: f32, y: f32, kit: &mut Kit) -> f32 {
+        if self.tl.is_none() {
+            return right;
+        }
+        let (label, bw) = if right - x > 112.0 + 180.0 { ("Share", 104.0) } else { ("", 36.0) };
+        let look = if self.share.open { Look::Chosen } else { Look::Soft };
+        let left = right - 8.0 - bw;
+        kit.button(p, f, left, y + (WELL - 36.0) / 2.0, bw, 36.0, label, Some(0xE72D), look, share::SHARE);
+        left
+    }
+
+    /// Share, in a clip's header (`right`: where it ends): lit while its panel's open.
     fn draw_share_button(&mut self, p: &Painter, f: &Fonts, right: f32, kit: &mut Kit) {
         let look = if self.share.open { Look::Chosen } else { Look::Key };
         kit.button(p, f, right - 112.0, 16.0, 112.0, 32.0, "Share", Some(0xE72D), look, share::SHARE);
     }
 
     /// Editing: what just happened (the part picked is shown in the row
-    /// below, beside its buttons), and Done.
+    /// below, with Cancel and the buttons that save it), Share and Sound.
     fn draw_edit_end(&mut self, p: &Painter, f: &Fonts, w: f32, x: f32, y: f32, kit: &mut Kit) {
-        // A recording is always being edited, and has the one sound track.
-        let done_x = if self.solo {
+        // A recording has the one sound track (and its Share in the header).
+        let right = if self.solo {
             w - SIDE
         } else {
-            let done_x = w - SIDE - 112.0;
-            kit.button(p, f, done_x, y + (WELL - 36.0) / 2.0, 112.0, 36.0, "Done", Some(0xE73E), Look::Soft, DONE);
-            self.draw_sound_button(p, f, done_x, y, kit)
+            let sound_x = self.draw_sound_button(p, f, x, w - SIDE + 8.0, y, kit);
+            self.draw_bar_share(p, f, x, sound_x, y, kit)
         };
         let (s, e) = (self.sel.0, self.sel_end());
         let idle = format!("{} picked", hms(e - s));
-        self.draw_status(p, f, x + 4.0, done_x - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
+        self.draw_status(p, f, x + 4.0, right - 8.0, y + (WELL - 32.0) / 2.0, &idle, 0.55);
     }
 
     /// What just happened, or else `idle`, in the panel's row from `x` to
@@ -2841,18 +3296,77 @@ impl Clips {
             return;
         }
         let st = super::style();
-        let (text, ink) = match &self.status {
-            Some((s, t)) if t.elapsed().as_secs() < 6 || self.busy => (s.as_str(), 0.7),
-            _ => (idle, ink),
+        let (text, ink) = match self.said() {
+            Some(s) => (s, 0.7),
+            None => (idle, ink),
         };
-        // A recording's cut that's encoded again says how far along it is.
-        let done = f32::from_bits(self.cut_progress.load(Ordering::Acquire));
-        let along = (self.solo && self.busy && done > 0.0).then(|| format!("{text} {}%", (done * 100.0).round() as u32));
-        let text = along.as_deref().unwrap_or(text);
         let e = if self.status.is_some() { self.anim.say.value.clamp(0.0, 1.0) } else { 1.0 };
         p.faded(e, x, y, right - x, 32.0, || {
             p.text(text, &f.small, x + (1.0 - e) * 10.0, y, right - x - 12.0, 32.0, Align::Left, st.ink(ink));
         });
+    }
+
+    /// In the gallery, what just happened rises from the bottom, and sinks
+    /// away again. (A screenshot open big says it in its header, clear of
+    /// the picture: see `draw_shot`.)
+    fn draw_toast(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
+        let live = self.said().filter(|_| self.shot.is_none()).map(str::to_string);
+        if let Some(s) = &live {
+            self.anim.toast_text.clone_from(s);
+        }
+        aim(&mut self.anim.toast, live.is_some() as u32 as f32, self.anim.motion);
+        let e = self.anim.toast.value.clamp(0.0, 1.0);
+        if e <= 0.01 || self.shot.is_some() {
+            return;
+        }
+        let st = super::style();
+        let s = &self.anim.toast_text;
+        let undo = if self.undo_said { 72.0 + 8.0 } else { 0.0 };
+        let text = p.measure(s, &f.body).min(w - 80.0 - undo);
+        let tw = text + 32.0 + undo;
+        let x = (w - tw) / 2.0;
+        p.faded(e, x - 8.0, h - 72.0, tw + 16.0, 72.0, || {
+            p.translate(0.0, (1.0 - e) * 16.0);
+            // (Solid: over the cards' pictures, see-through can't be read.)
+            p.rrect(x, h - 56.0, tw, 40.0, 10.0, st.popup);
+            st.surface(p, x, h - 56.0, tw, 40.0, 10.0, Depth::Overlay);
+            p.text(s, &f.body, x + 16.0, h - 56.0, text + 4.0, 40.0, Align::Left, st.ink(0.92));
+            if undo > 0.0 {
+                kit.button(p, f, x + tw - 78.0, h - 50.0, 72.0, 28.0, "Undo", None, Look::Key, shots::UNDO);
+            }
+            p.translate(0.0, 0.0);
+        });
+    }
+
+    /// A button that saves: it says so while it's at it, with a line along
+    /// its foot for how far, and that it's saved for a moment after.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_save(
+        &self,
+        p: &Painter,
+        f: &Fonts,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        icon: u32,
+        look: Look,
+        id: u32,
+        kit: &mut Kit,
+    ) {
+        let words = self.save_words(id);
+        let icon = match (&words, self.busy) {
+            (None, _) => Some(icon),
+            (_, true) => None,
+            _ => Some(0xE73E),
+        };
+        let ink = if matches!(look, Look::Accent) { super::style().on_accent } else { super::style().accent };
+        kit.button(p, f, x, y, w, 32.0, words.as_deref().unwrap_or(label), icon, look, id);
+        if words.is_some() && self.busy {
+            let done = f32::from_bits(self.cut_progress.load(Ordering::Acquire)).clamp(0.0, 1.0);
+            p.rrect(x + 10.0, y + 27.0, w - 20.0, 2.0, 1.0, ink.alpha(0.25));
+            p.rrect(x + 10.0, y + 27.0, (w - 20.0) * done, 2.0, 1.0, ink);
+        }
     }
 
     /// Editing's second row, in two groups: the part picked (start, end,
@@ -2872,14 +3386,16 @@ impl Clips {
             if self.solo { ("Trim this", "Save as new") } else { ("Cut this clip", "Save as new clip") };
         // (A recording is always being edited: its window is closed instead.)
         if !self.solo {
-            kit.button(p, f, sx, cy - 16.0, CANCEL_W, 32.0, "Cancel", Some(0xE711), Look::Plain, CANCEL);
+            // (With something saved there's nothing to cancel any more.)
+            let leave = if self.kept { "Close" } else { "Cancel" };
+            kit.button(p, f, sx, cy - 16.0, CANCEL_W, 32.0, leave, Some(0xE711), Look::Plain, CANCEL);
             sx += CANCEL_W + 2.0;
         }
         if self.tl.is_none() {
-            kit.button(p, f, sx, cy - 16.0, 136.0, 32.0, trim, Some(0xE8C6), Look::Plain, TRIM);
+            self.draw_save(p, f, sx, cy - 16.0, 136.0, trim, 0xE8C6, Look::Plain, TRIM, kit);
             sx += 138.0;
         }
-        kit.button(p, f, sx, cy - 16.0, 164.0, 32.0, save, Some(0xE74E), Look::Accent, SAVE_NEW);
+        self.draw_save(p, f, sx, cy - 16.0, 164.0, save, 0xE74E, Look::Accent, SAVE_NEW, kit);
         let right = save_x - WELL_GAP;
         // The part, at the left: where it starts and ends, and how long it is.
         let (s, e) = (self.sel.0, self.sel_end());
@@ -2931,25 +3447,7 @@ impl App for Clips {
                     self.draw_menu(p, f, w, h, kit);
                 }
             }
-            // What just happened rises from the bottom, and sinks away again.
-            let live = self.status.as_ref().filter(|(_, t)| t.elapsed().as_secs() < 6).map(|(s, _)| s.clone());
-            if let Some(s) = &live {
-                self.anim.toast_text.clone_from(s);
-            }
-            aim(&mut self.anim.toast, live.is_some() as u32 as f32, self.anim.motion);
-            let e = self.anim.toast.value.clamp(0.0, 1.0);
-            if e > 0.01 {
-                let st = super::style();
-                let s = &self.anim.toast_text;
-                let tw = p.measure(s, &f.body) + 32.0;
-                let x = (w - tw) / 2.0;
-                p.faded(e, x - 8.0, h - 72.0, tw + 16.0, 72.0, || {
-                    p.translate(0.0, (1.0 - e) * 16.0);
-                    st.surface(p, x, h - 56.0, tw, 40.0, 10.0, Depth::Overlay);
-                    p.text(s, &f.body, x, h - 56.0, tw, 40.0, Align::Center, st.ink(0.92));
-                    p.translate(0.0, 0.0);
-                });
-            }
+            self.draw_toast(p, f, w, h, kit);
         }
     }
 
@@ -2974,7 +3472,7 @@ impl App for Clips {
             ctx.redraw();
             return;
         }
-        if self.menu_press(id) {
+        if self.menu_press(id) || self.pick_press(id) {
             ctx.redraw();
             return;
         }
@@ -2984,7 +3482,6 @@ impl App for Clips {
             BACK if self.editing => self.set_editing(false),
             BACK => self.close_editor(),
             EDIT => self.set_editing(true),
-            DONE => self.set_editing(false),
             CANCEL => self.cancel_editing(),
             VOLUME => self.toggle_mute(),
             id if (SPEED..SPEED + SPEEDS.len() as u32).contains(&id) => self.set_speed(SPEEDS[(id - SPEED) as usize]),
@@ -3001,6 +3498,7 @@ impl App for Clips {
             MARK => self.add_mark(),
             PREV_MARK => self.jump_mark(false),
             NEXT_MARK => self.jump_mark(true),
+            HIGHLIGHTS => self.show_highlights(!self.marks_shown),
             SAVE_NEW => self.cut(false),
             TRIM => self.cut(true),
             RENAME if self.tl.is_some() => {}
@@ -3040,11 +3538,13 @@ impl App for Clips {
                 }
             }
             id if (JUMP..JUMP + 1000).contains(&id) => self.jump_game((id - JUMP) as usize),
-            id if id >= CARD => self.open_card((id - CARD) as usize),
+            id if id >= CARD => self.card_press(id),
             id if (VIEW..VIEW + View::ALL.len() as u32).contains(&id) => {
                 self.show(View::ALL[(id - VIEW) as usize].0);
             }
             FAVORITE => self.toggle_favorite(),
+            zoom::FIT => self.fit_picture(),
+            shots::UNDO => self.undo_delete(),
             _ => {}
         }
         ctx.redraw();
@@ -3054,11 +3554,17 @@ impl App for Clips {
         if let Some(s) = &mut self.settings {
             return s.mouse(ev, x, y);
         }
-        if self.open.is_none() {
-            return false;
-        }
         let (w, h) = ctx.size();
-        if let Some(redraw) = self.mixer_mouse(ev, x, y, w) {
+        if self.drawing() {
+            return self.draw_mouse(ev, x, y, w, h);
+        }
+        if self.shot.is_some() {
+            return self.shot_mouse(ev, x, y, w, h);
+        }
+        if self.open.is_none() {
+            return self.rail_mouse(ev, x, y).unwrap_or(false);
+        }
+        if let Some(redraw) = self.jump_mouse(ev, x, y, w).or_else(|| self.mixer_mouse(ev, x, y, w)) {
             return redraw;
         }
         let (tx, ty, tw, th) = self.timeline(w, h);
@@ -3080,7 +3586,18 @@ impl App for Clips {
         let (vx, vy, vw) = self.volume_track(h);
         let on_volume = y >= vy - 14.0 && y <= vy + 14.0 && x >= vx - 8.0 && x <= vx + vw + 8.0;
         let level = |x: f32| ((x - vx) / vw).clamp(0.0, 1.0);
-        let hover_changed = matches!(ev, Mouse::Move) && std::mem::replace(&mut self.hover_vol, on_volume) != on_volume;
+        // What's there, in a bubble over it (not while it's dragged: the
+        // picture itself shows that).
+        match ev {
+            Mouse::Move if on_track && self.drag.is_none() && !self.vol_drag => self.peek.point(x),
+            _ => self.peek.hide(),
+        }
+        // A highlight's icon (editing, a handle over it comes first).
+        let near = |t: f64| editing && (x - x_of(t)).abs() <= 8.0;
+        let mark = if on_track && !near(self.sel.0) && !near(self.sel_end()) { self.highlight_at(x, y, w, h) } else { None };
+        let hover_changed = matches!(ev, Mouse::Move)
+            && ((std::mem::replace(&mut self.hover_vol, on_volume) != on_volume)
+                | (std::mem::replace(&mut self.hover_mark, mark) != mark));
         if self.vol_drag {
             match ev {
                 Mouse::Move => self.set_volume(level(x)),
@@ -3106,6 +3623,13 @@ impl App for Clips {
             Mouse::Down if on_volume => {
                 self.vol_drag = true;
                 self.set_volume(level(x));
+                true
+            }
+            // A click on a highlight goes to just before it.
+            Mouse::Down if mark.is_some() => {
+                if let Some(to) = mark.and_then(|i| self.highlights().get(i)).map(|h| h.lead_in()) {
+                    self.seek(to);
+                }
                 true
             }
             Mouse::Down if on_track => {
@@ -3175,7 +3699,13 @@ impl App for Clips {
                 }
                 true
             }
-            // Right-click on a bookmark takes it away.
+            // Right-click on a highlight or a bookmark takes it away.
+            Mouse::RightDown if mark.is_some() => {
+                if let Some(i) = mark {
+                    self.drop_highlight(i);
+                }
+                true
+            }
             Mouse::RightDown if on_track => {
                 let near = self.marks().into_iter().find(|&m| (x_of(m) - x).abs() <= 6.0);
                 let Some(m) = near else { return false };
@@ -3195,12 +3725,17 @@ impl App for Clips {
             return s.wheel(delta);
         }
         if self.open.is_some() {
-            return self.mixer_wheel(delta, ctx) || self.wheel_timeline(delta, ctx);
+            return self.jump_wheel(delta, ctx) || self.mixer_wheel(delta, ctx) || self.wheel_timeline(delta, ctx) || self.wheel_picture(delta);
         }
         if self.shot.is_some() {
+            self.wheel_picture(delta);
             return true;
         }
         if self.menu_wheel(delta) {
+            return true;
+        }
+        if !self.timeline_tab && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+            self.size_wheel(delta);
             return true;
         }
         // The page glides to where the wheel sent it.
@@ -3211,14 +3746,23 @@ impl App for Clips {
 
     fn leave(&mut self) -> bool {
         self.mixer.over = false;
-        std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some()
+        self.peek.hide();
+        self.rail_left() | std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some() | self.hover_mark.take().is_some()
+    }
+
+    fn cursor(&self) -> Option<PCWSTR> {
+        self.draw_cursor()
     }
 
     fn moved(&self, w: f32, h: f32) -> Option<(f32, f32, f32, f32)> {
+        // Drawing on a screenshot: only where the line just went.
+        if self.drawing() {
+            return self.draw_moved();
+        }
         // In the editor, once it has come in, only the panel under the
         // picture moves (the playhead, the handles, what just happened).
         // While it grows into editing (or back), the picture moves too: all of it.
-        if self.settings.is_some() || self.open.is_none() || !self.anim.scene.settled() || !self.anim.edit.settled() {
+        if self.settings.is_some() || self.open.is_none() || self.anim.near.moving() || !self.anim.scene.settled() || !self.anim.edit.settled() {
             return None;
         }
         // The Share panel (and its export's progress) is beside the picture, not under it.
@@ -3229,6 +3773,8 @@ impl App for Clips {
         // (a fade, the bar sliding, the playhead passing into another game).
         if self.tl.is_some()
             && (!self.anim.tab_x.settled()
+                || !self.anim.jump.settled()
+                || self.jump_drag.is_some()
                 || self.anim.glow.values().any(|g| !g.settled())
                 || self.drawn_seg != self.seg_at(self.pos))
         {
@@ -3244,14 +3790,14 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.peek.busy() || self.waiting() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
-        } else if self.share.running.is_some() {
-            // An export's progress.
+        } else if self.share.running.is_some() || self.busy {
+            // An export's progress, or a save's.
             100
         } else if self.open.is_some() {
             250
-        } else if self.status.is_some() {
+        } else if self.status.is_some() || self.picks.asking() {
             500
         } else {
             0
@@ -3263,17 +3809,27 @@ impl App for Clips {
             let moved = s.tick();
             return self.settings_gone() || moved;
         }
+        self.show_peek();
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
-        let (panel, side) = (self.panel_h(), self.share_w());
+        let room = self.room();
+        let zooming = self.anim.near.moving();
         let moving = self.anim.step();
+        if zooming {
+            self.show_part();
+        }
         let animated = moving || std::mem::replace(&mut self.anim.was_busy, moving);
-        // The panel grew or shrank, or Share slid in or out: the picture makes room (or takes it back).
-        if self.open.is_some() && ((self.panel_h() - panel).abs() > 0.01 || (self.share_w() - side).abs() > 0.01) {
+        // The panel has shrunk, or Share has gone: the picture takes the room back.
+        if self.open.is_some() && self.room() != room {
             self.place();
         }
-        let exporting = self.share.running.is_some() || (self.solo && self.busy);
-        if self.status.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs() >= 6) && !self.busy {
+        let exporting = self.share.running.is_some() || self.busy;
+        // The button's said "Saved" long enough.
+        if self.saved.is_some_and(|t| t.elapsed() >= SAID) {
+            self.saved = None;
+            return true;
+        }
+        if self.status.is_some() && self.said().is_none() {
             self.status = None;
             return true;
         }
@@ -3282,6 +3838,10 @@ impl App for Clips {
             self.let_go_held();
         }
         self.menu_gone();
+        // Delete wasn't pressed again.
+        if self.picks.forget_sure() {
+            return true;
+        }
         // The gallery's there: the players left behind go.
         if !self.leaving.is_empty() && (!moving || self.left.elapsed() >= LEFT) {
             self.let_leave();
@@ -3298,7 +3858,10 @@ impl App for Clips {
             }
         }
         self.check_speed();
-        let Some(v) = &self.player else { return animated || exporting || self.status.is_some() };
+        let Some(v) = &self.player else {
+            // (The busy ring turns while the folder, or a screenshot, is read.)
+            return animated || exporting || self.status.is_some() || self.waiting();
+        };
         let before = (self.len, self.pos);
         // Where it is along the whole (a timeline's pieces laid end to end).
         let start = self.pieces.get(self.piece).map_or(0.0, |p| p.1);
@@ -3360,6 +3923,15 @@ impl App for Clips {
                 ctx.redraw();
                 return true;
             }
+            if self.pick_key(vk) {
+                ctx.redraw();
+                return true;
+            }
+            if key == VK_Z && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+                self.undo_delete();
+                ctx.redraw();
+                return true;
+            }
             if key == VK_F5 {
                 self.refresh();
                 ctx.redraw();
@@ -3410,6 +3982,11 @@ impl App for Clips {
             VK_OEM_6 => self.step_speed(true),
             VK_UP => self.set_volume(self.volume + 0.05),
             VK_DOWN => self.set_volume(self.volume - 0.05),
+            // Closer to the picture, and all of it again.
+            VK_OEM_PLUS | VK_ADD if ctrl => self.zoom_picture(true),
+            VK_OEM_MINUS | VK_SUBTRACT if ctrl => self.zoom_picture(false),
+            VK_0 | VK_NUMPAD0 if ctrl => self.fit_picture(),
+            VK_Z if ctrl => self.undo_delete(),
             // Zoom the timeline in and out around the playhead.
             VK_OEM_PLUS | VK_ADD => self.zoom_by(ZOOM_STEP * ZOOM_STEP, self.pos),
             VK_OEM_MINUS | VK_SUBTRACT => self.zoom_by(1.0 / (ZOOM_STEP * ZOOM_STEP), self.pos),
@@ -3425,7 +4002,7 @@ impl App for Clips {
         if self.settings.is_some() {
             return false;
         }
-        if self.share_char(c) {
+        if self.share_char(c) || self.draw_char(c) {
             return true;
         }
         if self.open.is_none() && self.shot.is_none() && self.menu_char(c) {
@@ -3442,8 +4019,12 @@ impl App for Clips {
         self.place();
     }
 
-    fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, _: &Ctx) -> bool {
+    fn message(&mut self, m: u32, wp: WPARAM, lp: LPARAM, _c: &Ctx) -> bool {
         match m {
+            #[cfg(test)]
+            tests::PRESS => self.press(wp.0 as u32, _c),
+            #[cfg(test)]
+            tests::WHERE => tests::AT.store(self.pos.to_bits(), Ordering::Release),
             VIDEO_PAINT => {
                 for v in self.player.iter().chain(&self.held) {
                     v.fit();
@@ -3458,7 +4039,12 @@ impl App for Clips {
                     self.place();
                 }
             }
-            VIDEO_CLICK => self.toggle(),
+            zoom::VIDEO_MOUSE => {
+                let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                self.video_mouse(wp.0 as u32, x, y);
+                // (Nothing said back: the window's drawn again only for a click.)
+                return !self.anim.near.dragging();
+            }
             // A recording's delete ended: the window goes with it (or it's still there, and plays on).
             LOADED if self.solo => {
                 if self.open.as_ref().is_some_and(|c| c.path.exists()) {
@@ -3469,14 +4055,16 @@ impl App for Clips {
                 }
             }
             LOADED => {
-                if wp.0 == 1 && self.open.is_none() {
-                    self.refresh();
-                }
                 if let Some(c) = &self.open {
                     if self.len <= 0.0 {
                         self.len = self.secs_of(&c.path).unwrap_or(0.0);
                     }
                 }
+            }
+            DELETED => self.delete_done(),
+            RESTORED => {
+                let back = unsafe { Box::from_raw(lp.0 as *mut Back) };
+                self.restored(*back);
             }
             READ_DONE => {
                 let read = unsafe { Box::from_raw(lp.0 as *mut Read) };
@@ -3494,7 +4082,22 @@ impl App for Clips {
                 let done = unsafe { Box::from_raw(lp.0 as *mut mixer::Heard) };
                 self.heard_done(*done);
             }
+            // (Its bubble's a window of its own: nothing here to paint.)
+            peek::PEEKED => {
+                self.peek.came();
+                return false;
+            }
             shots::SHOT_LOADED => self.shot_loaded(),
+            draw::DRAWN => {
+                let done = unsafe { Box::from_raw(lp.0 as *mut draw::Drawn) };
+                self.drawn_done(*done);
+            }
+            // A shortcut box in Clips' settings reads its keys (see `keygrab`).
+            m if m == crate::keygrab::message() => {
+                if let Some(s) = &mut self.settings {
+                    s.grabbed();
+                }
+            }
             m if self.share_message(m, lp) => {}
             OPEN_SETTINGS => {
                 let key = wp.0.checked_sub(1).and_then(|i| super::clipset::ROWS.get(i)).map(|r| r.key);
@@ -3510,6 +4113,10 @@ impl App for Clips {
         if self.still_saving() {
             return false;
         }
+        // A drawing that isn't saved: it asks first.
+        if self.draw_holds() {
+            return false;
+        }
         // Text typed in the settings is kept.
         if let Some(s) = &mut self.settings {
             s.close();
@@ -3518,6 +4125,10 @@ impl App for Clips {
         self.forget_mix();
         self.unload();
         true
+    }
+
+    fn ending(&mut self) {
+        self.draw_ending();
     }
 
     fn command(&mut self, id: u16, code: u16, _: &Ctx) {
@@ -3573,6 +4184,147 @@ pub fn run_recording(file: String) {
     start(Some(file), None, true);
 }
 
+impl Clips {
+    /// Clips in the window `ctx` is, with nothing read or opened yet: the
+    /// clips kept in `root`, or (`solo`) a screen recording's own window.
+    fn new(ctx: &Ctx, s: &crate::capture::settings::Settings, root: PathBuf, solo: bool) -> Clips {
+        unsafe {
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(video_proc),
+                hInstance: crate::appwin::instance(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: w!("CascadeClipVideo"),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc);
+            // Two of them: see `Clips::held`.
+            let video = || {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("CascadeClipVideo"),
+                    w!(""),
+                    WS_CHILD | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    10,
+                    10,
+                    Some(ctx.hwnd),
+                    None,
+                    Some(crate::appwin::instance()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            Clips {
+                hwnd: ctx.hwnd,
+                solo,
+                video: video(),
+                spare: video(),
+                held: None,
+                leaving: Vec::new(),
+                left_files: Vec::new(),
+                left: Instant::now(),
+                start_at: None,
+                root,
+                clips: Vec::new(),
+                filter: None,
+                favs_only: false,
+                group: pick::GroupBy::of(&s.group),
+                sort: pick::SortBy::of(&s.sort),
+                ranks: Default::default(),
+                folded: HashSet::new(),
+                menu: None,
+                group_x: 24.0,
+                group_w: 100.0,
+                size_x: 140.0,
+                size_w: 100.0,
+                size: pick::Size::of(&s.size),
+                size_turn: 0,
+                reveal: None,
+                middle: None,
+                eye: eyes::Eye::of(&s.eye),
+                view: View::of(&s.show),
+                drawn: Vec::new(),
+                picks: Default::default(),
+                deleting: HashSet::new(),
+                loading: false,
+                reads: 0,
+                scroll: 0.0,
+                max_scroll: 0.0,
+                thumbs: {
+                    let mut thumbs = thumbs::Thumbs::new(ctx.hwnd);
+                    thumbs.set_size(pick::Size::of(&s.size).thumb_px());
+                    thumbs
+                },
+                open: None,
+                editing: false,
+                sel_was: (0.0, None),
+                player: None,
+                pos: 0.0,
+                len: 0.0,
+                playing: false,
+                sel: (0.0, None),
+                drag: None,
+                renaming: None,
+                busy: false,
+                save_by: 0,
+                saved: None,
+                kept: false,
+                cut_progress: Default::default(),
+                trimming: false,
+                status: None,
+                undo_said: false,
+                deletes: Deletes::default(),
+                from_big: false,
+                moving: false,
+                keys: (s.key.clone(), s.record_key.clone()),
+                timeline_tab: false,
+                sessions: Vec::new(),
+                tl: None,
+                tl_games: Vec::new(),
+                jump_max: 0.0,
+                jump_drag: None,
+                drawn_seg: None,
+                pieces: Vec::new(),
+                piece: 0,
+                timeline: (s.timeline && s.background(), s.timeline_seconds),
+                anim: Anim::new(),
+                hover_h: None,
+                peek: peek::Peek::new(ctx.hwnd),
+                hover_mark: None,
+                marks_shown: s.highlights_shown,
+                volume: 1.0,
+                muted: false,
+                vols: std::collections::BTreeMap::new(),
+                gain: 1.0,
+                remakes: mix::Remakes::default(),
+                piece_apps: HashMap::new(),
+                zoom: None,
+                speed: 1.0,
+                speed_check: None,
+                vol_drag: false,
+                hover_vol: false,
+                scrub: None,
+                last_seek: Instant::now(),
+                resume: false,
+                settings: None,
+                share: share::Share::new(s),
+                mixer: mixer::Mixer::default(),
+                rail: rail::Rail::default(),
+                shots: Vec::new(),
+                shot: None,
+                ahead: Vec::new(),
+                forward: true,
+                pen: draw::Pen::default(),
+                shot_key: s.shot_key.clone(),
+                clipping: s.capture,
+            }
+        }
+    }
+}
+
 /// The gallery (a clip open in the editor, or the settings open at a
 /// setting), or (`solo`) the screen recording `file` alone in the editor.
 fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
@@ -3581,118 +4333,19 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
     } else {
         (w!("CascadeClips"), "Clips", "Cascade.Clips")
     };
-    super::run(class, title, aumid, 1180, 780, |ctx| unsafe {
-        let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(video_proc),
-            hInstance: crate::appwin::instance(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: w!("CascadeClipVideo"),
-            ..Default::default()
-        };
-        RegisterClassExW(&wc);
-        // Two of them: see `Clips::held`.
-        let video = || {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("CascadeClipVideo"),
-                w!(""),
-                WS_CHILD | WS_CLIPSIBLINGS,
-                0,
-                0,
-                10,
-                10,
-                Some(ctx.hwnd),
-                None,
-                Some(crate::appwin::instance()),
-                None,
-            )
-            .unwrap_or_default()
-        };
+    super::run(class, title, aumid, 1180, 780, |ctx| {
         let s = crate::config::Config::load().clips;
-        let mut app = Clips {
-            hwnd: ctx.hwnd,
-            solo,
-            video: video(),
-            spare: video(),
-            held: None,
-            leaving: Vec::new(),
-            left_files: Vec::new(),
-            left: Instant::now(),
-            start_at: None,
-            // A recording's exports go in a folder beside it.
-            root: match file.as_deref().and_then(|f| Path::new(f).parent()) {
-                Some(dir) if solo => dir.to_path_buf(),
-                _ => s.folder(),
-            },
-            clips: Vec::new(),
-            filter: None,
-            favs_only: false,
-            group: pick::GroupBy::of(&s.group),
-            folded: HashSet::new(),
-            menu: None,
-            group_x: 24.0,
-            view: View::of(&s.show),
-            drawn: Vec::new(),
-            reads: 0,
-            scroll: 0.0,
-            max_scroll: 0.0,
-            loaded: Arc::new(Mutex::new(HashMap::new())),
-            asked: Default::default(),
-            bitmaps: HashMap::new(),
-            open: None,
-            editing: false,
-            sel_was: (0.0, None),
-            player: None,
-            pos: 0.0,
-            len: 0.0,
-            playing: false,
-            sel: (0.0, None),
-            drag: None,
-            renaming: None,
-            busy: false,
-            cut_progress: Default::default(),
-            trimming: false,
-            status: None,
-            keys: (s.key.clone(), s.record_key.clone()),
-            timeline_tab: false,
-            sessions: Vec::new(),
-            tl: None,
-            tl_games: Vec::new(),
-            drawn_seg: None,
-            pieces: Vec::new(),
-            piece: 0,
-            timeline: (s.timeline && s.background(), s.timeline_seconds),
-            anim: Anim::new(),
-            hover_h: None,
-            volume: 1.0,
-            muted: false,
-            vols: std::collections::BTreeMap::new(),
-            gain: 1.0,
-            remakes: mix::Remakes::default(),
-            piece_apps: HashMap::new(),
-            zoom: None,
-            speed: 1.0,
-            speed_check: None,
-            vol_drag: false,
-            hover_vol: false,
-            scrub: None,
-            last_seek: Instant::now(),
-            resume: false,
-            settings: None,
-            share: share::Share::new(&s),
-            mixer: mixer::Mixer::default(),
-            shots: Vec::new(),
-            shot: None,
-            shot_key: s.shot_key.clone(),
-            clipping: s.capture,
+        // A recording's exports go in a folder beside it.
+        let root = match file.as_deref().and_then(|f| Path::new(f).parent()) {
+            Some(dir) if solo => dir.to_path_buf(),
+            _ => s.folder_path(),
         };
+        let mut app = Clips::new(ctx, &s, root, solo);
         if !solo {
             // (Clips may be open too: its scratch files aren't a recording's to clear.)
             mix::sweep();
         }
-        app.refresh_now();
+        app.read_afresh();
         // The first clip (or the Timeline tab) doesn't wait for the graphics card.
         crate::named("clips gpu", playback::warm);
         if let Some(key) = settings {
@@ -3705,19 +4358,12 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
         }
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             let path = PathBuf::from(&f);
-            let clip = app.clips.iter().find(|c| c.path == path).cloned().or_else(|| {
-                let m = std::fs::metadata(&path).ok()?;
-                Some(Clip {
-                    game: path
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    side: Side::load(&path).unwrap_or_default(),
-                    modified: m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                    bytes: m.len(),
-                    path,
-                })
+            // (The gallery's own list isn't read yet.)
+            let clip = std::fs::metadata(&path).ok().map(|m| {
+                let folder = path.parent().and_then(|d| d.file_name());
+                let folder = folder.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let side = Side::load(&path).unwrap_or_default();
+                Clip::of(path, &folder, &m, side)
             });
             if let Some(c) = clip {
                 app.edit(c);
@@ -3730,6 +4376,30 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_games_scroll_bar_reaches_both_ends() {
+        let room = jump_room(1180.0);
+        for max in [1.0, 300.0, 90_000.0] {
+            let (at, len) = jump_bar(room, max, 0.0);
+            assert_eq!(at, 0.0);
+            assert!(len >= 24.0 && len < room);
+            assert!((jump_bar(room, max, max).0 + len - room).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn the_gallery_scrolls_only_if_the_card_is_out_of_sight() {
+        // In sight: stays put.
+        assert_eq!(scroll_to_show(500.0, 200.0, 400.0, 700.0, 5000.0), 400.0);
+        // Below, above, and cut off at the edge: to the middle.
+        assert_eq!(scroll_to_show(3000.0, 200.0, 400.0, 700.0, 5000.0), 2750.0);
+        assert_eq!(scroll_to_show(1000.0, 200.0, 4000.0, 700.0, 5000.0), 750.0);
+        assert_eq!(scroll_to_show(1000.0, 200.0, 400.0, 700.0, 5000.0), 750.0);
+        // Not past either end.
+        assert_eq!(scroll_to_show(4.0, 200.0, 900.0, 700.0, 5000.0), 0.0);
+        assert_eq!(scroll_to_show(5500.0, 200.0, 0.0, 700.0, 5000.0), 5000.0);
+    }
 
     #[test]
     fn counts_only_the_kinds_there_are() {
@@ -3748,5 +4418,207 @@ mod tests {
             assert_eq!(View::of(&s.show), view);
         }
         assert_eq!(View::of("something else"), View::Both);
+    }
+
+    /// A press of the button in `wparam`, for the tests that open a window.
+    pub(super) const PRESS: u32 = WM_APP + 99;
+
+    /// Asks where it's playing, answered in `AT` (an f64's bits).
+    pub(super) const WHERE: u32 = WM_APP + 98;
+    pub(super) static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// What a game said happened, on the Timeline tab: a click on one goes to
+    /// just before it, and a right-click takes it away (from the disk too).
+    #[test]
+    fn a_highlight_is_clicked_and_taken_away() {
+        let _alone = playback::tests::alone();
+        use crate::highlight::Highlight;
+        unsafe {
+            let root = std::env::temp_dir().join(format!("cascade-hl-{}", std::process::id()));
+            let dir = crate::clips::timeline_root(&root).join("one");
+            std::fs::create_dir_all(&dir).unwrap();
+            let made = crate::clips::tests::movie("hl", 1280, 720, 30, 5, 1);
+            let pieces = (0..24)
+                .map(|i| {
+                    let file = format!("{i}.mp4");
+                    std::fs::copy(&made, dir.join(&file)).unwrap();
+                    let bytes = made.metadata().unwrap().len();
+                    // (The first minute's gone already: the session starts at 60 s.)
+                    crate::clips::Piece { file, start: 60.0 + i as f64 * 5.0, len: 5.0, bytes, tracks: Vec::new() }
+                })
+                .collect();
+            let _ = std::fs::remove_file(&made);
+            let at = |at: f64, kind: &str, title: &str, count| Highlight { at, count, ..Highlight::new(kind, title) };
+            let highlights = vec![
+                at(20.0, "kill", "Kill", 0),
+                at(75.0, "kill", "Headshot", 0),
+                at(88.0, "death", "Death", 0),
+                at(110.0, "multi", "Triple kill", 3),
+                at(111.0, "win", "Round won", 0),
+                at(150.0, "ace", "Ace (headshot)", 5),
+                at(170.0, "match", "Match won 13\u{2013}9", 0),
+            ];
+            Session { game: "Test".into(), started: 1, codec: "H.264".into(), pieces, highlights, ..Default::default() }
+                .save(&dir);
+            let folder = root.clone();
+            std::thread::spawn(move || {
+                super::super::run(w!("CascadeMomentsTest"), "Moments test", "Cascade.MomentsTest", 1180, 780, |ctx| {
+                    let mut app = Clips::new(ctx, &Default::default(), folder, false);
+                    app.timeline = (true, 3600);
+                    app.refresh_now();
+                    app.press(TAB_TIMELINE, ctx);
+                    Box::new(app)
+                });
+            });
+            let mut hwnd = HWND::default();
+            for _ in 0..200 {
+                if let Ok(h) = FindWindowW(w!("CascadeMomentsTest"), PCWSTR::null()) {
+                    hwnd = h;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!hwnd.0.is_null());
+            // Asked in its turn, after whatever was posted before it.
+            let playing = || {
+                AT.store(f64::NAN.to_bits(), Ordering::Release);
+                let _ = PostMessageW(Some(hwnd), WHERE, WPARAM(0), LPARAM(0));
+                let asked = Instant::now();
+                loop {
+                    let at = f64::from_bits(AT.load(Ordering::Acquire));
+                    if !at.is_nan() || asked.elapsed() > Duration::from_secs(10) {
+                        return at;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            // It opens a minute from the end (60 s), and plays.
+            let opened = Instant::now();
+            while !matches!(playing(), t if t > 60.2) && opened.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Where the timeline shows `t` seconds along, as a mouse message has it.
+            let k = crate::appwin::scale(hwnd);
+            let mut r = RECT::default();
+            GetClientRect(hwnd, &mut r).unwrap();
+            let (w, h) = (r.right as f32 / k, r.bottom as f32 / k);
+            let spot = |t: f32| {
+                let (x, y) = (88.0 + (w - 176.0) * t / 120.0, h - PANEL + 24.0 + 15.0);
+                LPARAM((((y * k) as isize) << 16) | (x * k) as isize)
+            };
+            // Posted, as the mouse's own are: one sent from another thread can
+            // arrive in the middle of a player being opened, and be dropped.
+            let send = |m: u32, t: f32| {
+                let _ = PostMessageW(Some(hwnd), m, WPARAM(0), spot(t));
+            };
+            // The triple kill, 50 s into what's kept (it stands for the round won beside it).
+            send(WM_MOUSEMOVE, 50.0);
+            send(WM_LBUTTONDOWN, 50.0);
+            send(WM_LBUTTONUP, 50.0);
+            let clicked = playing();
+            // Anywhere else on the track is where it says.
+            send(WM_LBUTTONDOWN, 70.0);
+            send(WM_LBUTTONUP, 70.0);
+            let elsewhere = playing();
+            // The ace is taken away.
+            send(WM_MOUSEMOVE, 90.0);
+            send(WM_RBUTTONDOWN, 90.0);
+            playing();
+            let left = Session::load(&dir).unwrap().highlights;
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = std::fs::remove_dir_all(&root);
+            assert!((46.9..48.5).contains(&clicked), "clicked {clicked}, elsewhere {elsewhere}");
+            assert!((69.5..71.5).contains(&elsewhere), "{elsewhere}");
+            // (The one before what's kept stays too.)
+            let left: Vec<&str> = left.iter().map(|h| h.kind.as_str()).collect();
+            assert_eq!(left, ["kill", "kill", "death", "multi", "win", "match"]);
+        }
+    }
+
+    /// In and out of editing on the Timeline tab while it plays, and a part
+    /// saved: the window goes on answering all along, and the clip's there.
+    #[test]
+    fn editing_on_the_timeline_keeps_answering() {
+        let _alone = playback::tests::alone();
+        unsafe {
+            let root = std::env::temp_dir().join(format!("cascade-tl-{}", std::process::id()));
+            let dir = crate::clips::timeline_root(&root).join("one");
+            std::fs::create_dir_all(&dir).unwrap();
+            let made = crate::clips::tests::movie("tl", 1280, 720, 30, 5, 3);
+            let pieces = (0..24)
+                .map(|i| {
+                    let file = format!("{i}.mp4");
+                    std::fs::copy(&made, dir.join(&file)).unwrap();
+                    let (start, bytes) = (i as f64 * 5.0, made.metadata().unwrap().len());
+                    crate::clips::Piece { file, start, len: 5.0, bytes, tracks: vec!["Game".into(), "Discord".into()] }
+                })
+                .collect();
+            let _ = std::fs::remove_file(&made);
+            Session { game: "Test".into(), started: 1, codec: "H.264".into(), pieces, ..Default::default() }.save(&dir);
+            let folder = root.clone();
+            std::thread::spawn(move || {
+                super::super::run(w!("CascadeClipsTest"), "Clips test", "Cascade.ClipsTest", 1180, 780, |ctx| {
+                    let mut app = Clips::new(ctx, &Default::default(), folder, false);
+                    app.timeline = (true, 3600);
+                    // (The machine the tests run on has animations off.)
+                    app.anim.motion = true;
+                    app.refresh_now();
+                    app.press(TAB_TIMELINE, ctx);
+                    Box::new(app)
+                });
+            });
+            let mut hwnd = HWND::default();
+            for _ in 0..200 {
+                if let Ok(h) = FindWindowW(w!("CascadeClipsTest"), PCWSTR::null()) {
+                    hwnd = h;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!hwnd.0.is_null());
+            // The longest it took to answer, over `ms`.
+            let watch = |ms: u64| {
+                let (since, mut worst) = (Instant::now(), Duration::ZERO);
+                while since.elapsed() < Duration::from_millis(ms) {
+                    let asked = Instant::now();
+                    SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 10_000, None);
+                    worst = worst.max(asked.elapsed());
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                worst
+            };
+            let press = |id: u32| {
+                let _ = PostMessageW(Some(hwnd), PRESS, WPARAM(id as usize), LPARAM(0));
+            };
+            watch(3000);
+            let mut worst = Duration::ZERO;
+            for n in 0..40 {
+                press(if n % 2 == 0 { EDIT } else { CANCEL });
+                worst = worst.max(watch(60 + n * 37 % 400));
+            }
+            press(EDIT);
+            watch(500);
+            press(SAVE_NEW);
+            let started = Instant::now();
+            let saved = || {
+                let all = crate::clips::list(&root);
+                all.into_iter().find(|c| crate::clips::duration(&c.path).is_some_and(|d| d > 100.0))
+            };
+            let mut clip = None;
+            while clip.is_none() && started.elapsed() < Duration::from_secs(40) {
+                worst = worst.max(watch(300));
+                clip = saved();
+            }
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("saved 2 minutes in {:?}; slowest answer {worst:?}\n", started.elapsed()).as_bytes(),
+            );
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            std::thread::sleep(Duration::from_secs(1));
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(clip.is_some(), "nothing was saved");
+            assert!(worst < Duration::from_secs(3), "{worst:?} without an answer");
+        }
     }
 }

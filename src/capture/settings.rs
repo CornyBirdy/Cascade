@@ -39,6 +39,15 @@ pub struct Settings {
     pub show: String,
     /// `clips_group`: what they're grouped by there: none, game or time.
     pub group: String,
+    /// `clips_sort`: their order there: newest, oldest, name or largest.
+    pub sort: String,
+    /// `clips_eye`: the eye shown of a VR screenshot that has both: right or left.
+    pub eye: String,
+    /// `clips_highlights_shown`: highlights are shown on the timeline (the
+    /// button beside the bookmarks). Remembered there, not set in Clips' settings.
+    pub highlights_shown: bool,
+    /// `clips_size`: how big the gallery's cards are: small, medium, large or huge.
+    pub size: String,
     /// `clips_export_copy`: an export goes on the clipboard once it's made.
     pub export_copy: bool,
     /// `clips_target`: what's recorded: games (the ones found and `games`),
@@ -54,6 +63,9 @@ pub struct Settings {
     /// whatever it takes on disk (only a nearly full drive cuts it short);
     /// an old config's `clips_timeline_gb` is no longer read.
     pub timeline_seconds: u32,
+    /// `clips_highlights`: what the game says happened (kills, rounds won) is
+    /// marked on the timeline, for games that tell (see `capture::highlights`).
+    pub highlights: bool,
     /// `clips_ram_mb`: the most memory the buffer may hold (video and sound),
     /// when `limits` is manual.
     pub ram_mb: u32,
@@ -117,12 +129,17 @@ impl Default for Settings {
             export_mb: 10,
             show: "both".into(),
             group: "none".into(),
+            sort: "newest".into(),
+            eye: "right".into(),
+            highlights_shown: true,
+            size: "medium".into(),
             export_copy: true,
             target: "games".into(),
             two_games: "front".into(),
             seconds: 60,
             timeline: true,
             timeline_seconds: 3600,
+            highlights: false,
             ram_mb: 1024,
             limits: "auto".into(),
             preset: "balanced".into(),
@@ -177,7 +194,11 @@ impl Settings {
                 self.export_mb = n.map(|n| if n < 1.0 { 0 } else { (n as u32).clamp(MIN_EXPORT_MB, MAX_EXPORT_MB) }).unwrap_or(self.export_mb)
             }
             "clips_group" => self.group = one_of(&["none", "game", "time"]).unwrap_or(self.group.clone()),
+            "clips_sort" => self.sort = one_of(&["newest", "oldest", "name", "largest"]).unwrap_or(self.sort.clone()),
+            "clips_eye" => self.eye = one_of(&["right", "left"]).unwrap_or(self.eye.clone()),
+            "clips_size" => self.size = one_of(&["small", "medium", "large", "huge"]).unwrap_or(self.size.clone()),
             "clips_show" => self.show = one_of(&["both", "clips", "screenshots"]).unwrap_or(self.show.clone()),
+            "clips_highlights_shown" => self.highlights_shown = parse_bool(v).unwrap_or(self.highlights_shown),
             "clips_export_copy" => self.export_copy = parse_bool(v).unwrap_or(self.export_copy),
             "clips_target" => {
                 self.target = one_of(&["games", "fullscreen", "everything"]).unwrap_or(self.target.clone())
@@ -191,6 +212,7 @@ impl Settings {
                 self.timeline_seconds =
                     num(MIN_TIMELINE as f32, MAX_TIMELINE as f32).unwrap_or(self.timeline_seconds)
             }
+            "clips_highlights" => self.highlights = parse_bool(v).unwrap_or(self.highlights),
             "clips_preset" => {
                 self.preset = one_of(&["low", "balanced", "high", "ultra", "custom"]).unwrap_or(self.preset.clone())
             }
@@ -234,7 +256,11 @@ impl Settings {
             "clips_shot_copy" => self.shot_copy.to_string(),
             "clips_export_mb" => self.export_mb.to_string(),
             "clips_group" => self.group.clone(),
+            "clips_sort" => self.sort.clone(),
+            "clips_eye" => self.eye.clone(),
+            "clips_highlights_shown" => self.highlights_shown.to_string(),
             "clips_show" => self.show.clone(),
+            "clips_size" => self.size.clone(),
             "clips_export_copy" => self.export_copy.to_string(),
             "clips_target" => self.target.clone(),
             "clips_two_games" => self.two_games.clone(),
@@ -243,6 +269,7 @@ impl Settings {
             "clips_limits" => self.limits.clone(),
             "clips_timeline" => self.timeline.to_string(),
             "clips_timeline_seconds" => self.timeline_seconds.to_string(),
+            "clips_highlights" => self.highlights.to_string(),
             "clips_preset" => self.preset.clone(),
             "clips_quality" => self.quality.clone(),
             "clips_codec" => self.codec.clone(),
@@ -306,13 +333,18 @@ impl Settings {
 
     /// Where clips are saved, made if it isn't there.
     pub fn folder(&self) -> std::path::PathBuf {
-        let dir = if self.folder.trim().is_empty() {
+        let dir = self.folder_path();
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// The same, without going to the disk (which may have to spin up first).
+    pub fn folder_path(&self) -> std::path::PathBuf {
+        if self.folder.trim().is_empty() {
             videos().join("Cascade Clips")
         } else {
             std::path::PathBuf::from(self.folder.trim())
-        };
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        }
     }
 
     /// The video bitrate for a picture this size, in bits a second.

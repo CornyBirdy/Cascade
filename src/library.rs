@@ -12,6 +12,7 @@ use std::rc::Rc;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
 use crate::config::Config;
+use crate::cursors::draw::Role;
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::intromath;
 use crate::minmath;
@@ -489,6 +490,9 @@ pub enum Picker {
     LoginStyle,
     /// The clock on Cascade's lock.
     LockClock,
+    /// The mouse pointer's shape (see `cursors`), and its colour.
+    Pointer,
+    PointerColour,
 }
 
 pub type Opt = (&'static str, &'static [(&'static str, &'static str)]);
@@ -598,6 +602,19 @@ impl Picker {
                 ("Corner", &[("lock_clock", "corner")]),
                 ("No clock", &[("lock_clock", "off")]),
             ],
+            Picker::Pointer => &[
+                ("Windows", &[("cursor_style", "windows")]),
+                ("Rounded", &[("cursor_style", "rounded")]),
+                ("Soft", &[("cursor_style", "soft")]),
+                ("Sharp", &[("cursor_style", "sharp")]),
+                ("Dot", &[("cursor_style", "dot")]),
+            ],
+            Picker::PointerColour => &[
+                ("Dark", &[("cursor_colour", "dark")]),
+                ("Light", &[("cursor_colour", "light")]),
+                ("Accent", &[("cursor_colour", "accent")]),
+                ("Your own", &[("cursor_colour", "custom")]),
+            ],
         }
     }
 
@@ -678,6 +695,12 @@ impl Picker {
                 let clock = intromath::Clock::parse(&over("lock_clock"));
                 lock_scene(p, x, y, w, h, wall, 2, clock, 0.0);
             }
+            Picker::Pointer | Picker::PointerColour => {
+                wallpaper(p, x, y, w, h, wall, 2);
+                let s = (h * 0.52).min(44.0);
+                pointer(p, Role::Arrow, &[(x + w * 0.33, y + h / 2.0)], s, &over);
+                pointer(p, Role::Hand, &[(x + w * 0.67, y + h / 2.0)], s, &over);
+            }
         }
     }
 }
@@ -697,7 +720,6 @@ pub enum Art {
     Switcher,
     Desktops,
     Clipboard,
-    QuickLinks,
     Taskbar,
     Start,
     Search,
@@ -723,10 +745,6 @@ pub enum Art {
     Clips,
 }
 
-/// Which shelf a feature sits on.
-pub const CATEGORIES: [&str; 6] =
-    ["Windows & desktop", "Taskbar & Start", "Notch", "Productivity", "Sound & devices", "Gaming"];
-
 pub struct Card {
     /// The setting it switches (or, with `on` empty, the button it presses).
     pub key: &'static str,
@@ -734,7 +752,8 @@ pub struct Card {
     pub off: &'static str,
     pub name: &'static str,
     pub desc: &'static str,
-    pub cat: usize,
+    /// What a feature is filed under (a place in `cascade_manifest::TAGS`).
+    pub tag: usize,
     pub badges: &'static [&'static str],
     /// The page with its settings (Options).
     pub page: usize,
@@ -745,17 +764,17 @@ const fn card(
     key: &'static str,
     name: &'static str,
     desc: &'static str,
-    cat: usize,
+    tag: usize,
     badges: &'static [&'static str],
     page: usize,
     art: Art,
 ) -> Card {
-    Card { key, on: "true", off: "false", name, desc, cat, badges, page, art }
+    Card { key, on: "true", off: "false", name, desc, tag, badges, page, art }
 }
 
 use crate::settings::page;
 
-pub const FEATURES: [Card; 23] = [
+pub const FEATURES: [Card; 21] = [
     card(
         "super_drag",
         "Super drag",
@@ -801,15 +820,6 @@ pub const FEATURES: [Card; 23] = [
         &[],
         page::MOTION,
         Art::Popup,
-    ),
-    card(
-        "shortcut_win_x",
-        "Quick links menu",
-        "Win+X: Device Manager, Terminal, Task Manager and shut down, in Cascade's look.",
-        0,
-        &[],
-        page::KEYS,
-        Art::QuickLinks,
     ),
     card("dock", "Cascade taskbar", "Cascade's own taskbar in place of Windows' one.", 1, &[], 3, Art::Taskbar),
     card(
@@ -891,8 +901,8 @@ pub const FEATURES: [Card; 23] = [
         off: "explorer",
         name: "Cascade Files",
         desc: "Folders open in Files: tabs, instant search, no Explorer needed.",
-        cat: 3,
-        badges: &["Lives under Apps"],
+        tag: 3,
+        badges: &[],
         page: page::APPS,
         art: Art::Folder,
     },
@@ -901,7 +911,7 @@ pub const FEATURES: [Card; 23] = [
         "Auto ducker",
         "While one app is talking (Discord, say), the others turn down.",
         4,
-        &["Lives under Sound"],
+        &[],
         page::SOUND,
         Art::Duck,
     ),
@@ -909,8 +919,8 @@ pub const FEATURES: [Card; 23] = [
         "quickshare",
         "Quick Share",
         "Send files to and from Android phones and PCs nearby.",
-        4,
-        &["Uses your Wi-Fi", "Lives under Bluetooth & devices"],
+        6,
+        &["Uses your Wi-Fi"],
         page::DEVICES,
         Art::Share,
     ),
@@ -919,25 +929,16 @@ pub const FEATURES: [Card; 23] = [
         "Pen tablet driver",
         "A driver for 10moon, Vinsa and similar tablets, with pressure.",
         4,
-        &["Lives under Bluetooth & devices"],
+        &[],
         page::DEVICES,
         Art::Pen,
-    ),
-    card(
-        "clips_capture",
-        "Game clips",
-        "Keeps the last minute of a game; a key or the notch saves it as a clip, every app's sound on its own track.",
-        5,
-        &["Uses the graphics card's encoder", "Idle until a game starts"],
-        page::GAMING,
-        Art::Clips,
     ),
     card(
         "mouse_match",
         "Pointer across screens",
         "The pointer keeps its height when it crosses screens of different sizes.",
         4,
-        &["Lives under Display"],
+        &[],
         page::DISPLAY,
         Art::Screens,
     ),
@@ -1010,6 +1011,32 @@ pub const MOTION: [Card; 8] = [
         Art::Login,
     ),
 ];
+
+/// A feature's glyph in Settings' Features, by its picture (0: the drawn
+/// one of the page its settings are on, as the taskbar's, Start's and the notch's are).
+pub fn glyph(a: Art) -> u32 {
+    match a {
+        Art::Taskbar | Art::Start | Art::Notch => 0,
+        Art::Drag => 0xE7C2,
+        Art::Snap => 0xE740,
+        Art::Switcher => 0xE8AB,
+        Art::Desktops | Art::TaskView => 0xE7C4,
+        Art::Popup => 0xE8A7,
+        Art::Search => 0xE721,
+        Art::Peek => 0xE7B3,
+        Art::Live => 0xE8D6,
+        Art::Mixer => 0xE9E9,
+        Art::Weather => 0xE753,
+        Art::Panel => 0xE8A9,
+        Art::Clipboard => 0xE77F,
+        Art::Folder => 0xE8B7,
+        Art::Duck => 0xE767,
+        Art::Share => 0xE72D,
+        Art::Pen => 0xEDC6,
+        Art::Screens => 0xE7F4,
+        _ => 0xE768,
+    }
+}
 
 /// The features first-run setup offers.
 pub const SETUP_FEATURES: [&str; 8] =
@@ -1117,6 +1144,17 @@ pub fn wallpaper(p: &Painter, x: f32, y: f32, w: f32, h: f32, wall: Option<&ID2D
         &[(0.0, Color(r0, g0, b0, 1.0)), (1.0, Color(r1, g1, b1, 0.0))],
     ) {
         p.fill_rrect_with(x, y, w, h, 0.0, &b);
+    }
+}
+
+/// A mouse pointer as the settings `get` gives have it, in a box of `s` round each of `at`.
+pub fn pointer(p: &Painter, role: Role, at: &[(f32, f32)], s: f32, get: Get) {
+    // Drawn at the size it's shown, so it's as sharp as the real one.
+    let n = (s * p.scale()).round().max(1.0) as usize;
+    let Some(px) = crate::cursors::preview(role, n, get) else { return };
+    let Some(b) = p.bitmap(n as u32, n as u32, &px) else { return };
+    for (cx, cy) in at {
+        p.image_px(&b, cx - s / 2.0, cy - s / 2.0, 1.0);
     }
 }
 
@@ -1800,29 +1838,18 @@ pub fn art(
                 }
             }
         }
-        Art::Clipboard | Art::QuickLinks => {
+        Art::Clipboard => {
             wallpaper(p, x, y, w, h, wall, tone);
             window(p, x + w * 0.06, y + h * 0.1, w * 0.52, h * 0.66, 1.0);
             let (mx, my, mw) = (x + w * 0.46, y + h * 0.16, w * 0.44);
-            let n = if a == Art::Clipboard { 3 } else { 6 };
-            let rh = if a == Art::Clipboard { h * 0.17 } else { h * 0.1 };
+            let n = 3;
+            let rh = h * 0.17;
             glass_panel(p, mx, my, mw, rh * n as f32 + h * 0.06, 5.0, get);
             for i in 0..n {
                 let ry = my + h * 0.03 + i as f32 * rh;
-                if a == Art::Clipboard {
-                    p.rrect(mx + w * 0.02, ry + 1.0, mw - w * 0.04, rh - 3.0, 3.0, Color::white(0.07));
-                    p.rrect(mx + w * 0.04, ry + rh * 0.3, mw * 0.6, rh * 0.14, 1.0, Color::white(0.45));
-                    p.rrect(mx + w * 0.04, ry + rh * 0.56, mw * 0.4, rh * 0.12, 1.0, Color::white(0.25));
-                } else {
-                    p.rrect(
-                        mx + w * 0.03,
-                        ry + rh * 0.35,
-                        mw * (0.5 + 0.08 * (i % 3) as f32),
-                        rh * 0.3,
-                        1.0,
-                        Color::white(0.4),
-                    );
-                }
+                p.rrect(mx + w * 0.02, ry + 1.0, mw - w * 0.04, rh - 3.0, 3.0, Color::white(0.07));
+                p.rrect(mx + w * 0.04, ry + rh * 0.3, mw * 0.6, rh * 0.14, 1.0, Color::white(0.45));
+                p.rrect(mx + w * 0.04, ry + rh * 0.56, mw * 0.4, rh * 0.12, 1.0, Color::white(0.25));
             }
         }
         Art::Mixer | Art::Duck => {
@@ -2115,6 +2142,8 @@ mod tests {
             Picker::RestoreStyle,
             Picker::LoginStyle,
             Picker::LockClock,
+            Picker::Pointer,
+            Picker::PointerColour,
         ] {
             assert!(p.picked(&get).is_some(), "{p:?} has no option for the defaults");
         }

@@ -237,7 +237,7 @@ pub fn file_location(target: &str, name: &str) -> Option<String> {
 
 /// Every shortcut under the per-user and all-users Start Menu\Programs
 /// folders: (display name, path of the .lnk).
-fn start_folder_shortcuts() -> Vec<(String, String)> {
+pub(crate) fn start_folder_shortcuts() -> Vec<(String, String)> {
     let mut roots = Vec::new();
     for var in ["APPDATA", "ProgramData"] {
         if let Some(base) = std::env::var_os(var) {
@@ -585,9 +585,15 @@ fn record_pick(query: &str, target: &str) {
         return;
     }
     let text = with_picks(|list| {
+        // What you pick now outweighs what you picked before for the same
+        // words, so a wrong pick long ago doesn't keep the top place.
+        for p in list.iter_mut().filter(|(pq, t, _)| *pq == q && t != target) {
+            p.2 /= 2;
+        }
+        list.retain(|p| p.2 > 0);
         match list.iter_mut().find(|(pq, t, _)| *pq == q && t == target) {
-            Some(p) => p.2 += 1,
-            None => list.push((q.clone(), target.to_string(), 1)),
+            Some(p) => p.2 += 2,
+            None => list.push((q.clone(), target.to_string(), 2)),
         }
         if list.len() > PICKS_MAX {
             list.sort_by_key(|p| std::cmp::Reverse(p.2));
@@ -1438,13 +1444,32 @@ impl Launcher {
         // A typed path's answers come first: Enter opens the path.
         let (path_top, files): (Vec<Answer>, Vec<Answer>) =
             if self.files_top { (self.files.clone(), Vec::new()) } else { (Vec::new(), self.files.clone()) };
-        self.answers_top = top.len() + path_top.len();
+        // Files you've picked for words like these come before the apps, unless
+        // an app was picked more.
+        let (learned, files): (Vec<Answer>, Vec<Answer>) = if self.searching() && !self.files_top {
+            let q = self.query.clone();
+            let best_app = self.results.iter().filter_map(|&i| self.apps.get(i)).map(|a| picked(&q, &a.target)).max().unwrap_or(0);
+            let (mut l, rest): (Vec<_>, Vec<_>) = self
+                .recent_hits
+                .iter()
+                .cloned()
+                .chain(files)
+                .partition(|a| matches!(&a.run, smart::Run::Open(t) if picked(&q, t) > best_app));
+            l.sort_by_key(|a| match &a.run {
+                smart::Run::Open(t) => std::cmp::Reverse(picked(&q, t)),
+                _ => std::cmp::Reverse(0),
+            });
+            (l, rest)
+        } else {
+            (Vec::new(), files)
+        };
+        self.answers_top = top.len() + path_top.len() + learned.len();
         self.answers = top
             .into_iter()
             .chain(path_top)
+            .chain(learned)
             .chain(found)
             .chain(settings)
-            .chain(self.recent_hits.iter().cloned())
             .chain(files)
             .chain(bottom)
             .collect();
@@ -1838,7 +1863,15 @@ impl Launcher {
         Some(match &self.answers.get(j)?.run {
             smart::Run::Copy(text) => Action::Copy(text.clone()),
             smart::Run::Clock(ask) => Action::Clock(ask.clone()),
-            smart::Run::Open(target) => Action::Launch(target.clone()),
+            smart::Run::Open(target) => {
+                // A file or program found by name teaches the search too (not
+                // Settings pages, which have their own place).
+                if self.answers[j].kind == smart::Kind::File {
+                    record_launch(target);
+                    record_pick(&self.query, target);
+                }
+                Action::Launch(target.clone())
+            }
             smart::Run::Tool(_) => return None,
             smart::Run::Power(p) => Action::Power(match *p {
                 "lock" => Power::Lock,
@@ -1863,7 +1896,7 @@ impl Launcher {
         if target == SETTINGS_TARGET {
             Action::Settings
         } else if let Some(rest) = target.strip_prefix("package:") {
-            // A package's Start entry ("package:<id>:<n>"), or Settings' Packages page ("package:").
+            // A package's Start entry ("package:<id>:<n>"), or Settings' Features page ("package:").
             match rest.rsplit_once(':') {
                 Some((id, n)) => crate::packages::open_entry(id, n.parse().unwrap_or(0)),
                 None => crate::packages::open_page(rest),

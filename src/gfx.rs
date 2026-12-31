@@ -660,6 +660,11 @@ impl Painter<'_> {
         (w * k).round().max(1.0) / k
     }
 
+    /// Device pixels to a layout unit.
+    pub fn scale(&self) -> f32 {
+        self.gfx.scale.get()
+    }
+
     /// A coordinate rounded to a whole device pixel.
     pub fn snap(&self, v: f32) -> f32 {
         let k = self.gfx.scale.get();
@@ -767,6 +772,13 @@ impl Painter<'_> {
 
     pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, c: Color, width: f32) {
         let e = D2D1_ELLIPSE { point: pt(cx, cy), radiusX: r, radiusY: r };
+        unsafe { self.rt.DrawEllipse(&e, self.brush(c), width, None) };
+    }
+
+    /// The edge of the ellipse that fills the box (x, y, w, h).
+    pub fn stroke_ellipse(&self, x: f32, y: f32, w: f32, h: f32, c: Color, width: f32) {
+        let (rx, ry) = (w / 2.0, h / 2.0);
+        let e = D2D1_ELLIPSE { point: pt(x + rx, y + ry), radiusX: rx, radiusY: ry };
         unsafe { self.rt.DrawEllipse(&e, self.brush(c), width, None) };
     }
 
@@ -1154,6 +1166,37 @@ impl Painter<'_> {
         }) else {
             return;
         };
+        self.stroke_round(&g, c, width);
+    }
+
+    /// A pen's line through `pts`: rounded through the points rather than
+    /// cornered at them, with round ends. It's one shape, so a see-through
+    /// colour doesn't add up where the line crosses itself. One point is a dot.
+    pub fn pen_line(&self, pts: &[(f32, f32)], c: Color, width: f32) {
+        let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return };
+        if pts.len() < 2 {
+            self.circle(first.0, first.1, width / 2.0, c);
+            return;
+        }
+        let Some(g) = self.path(|s| unsafe {
+            s.BeginFigure(pt(first.0, first.1), D2D1_FIGURE_BEGIN_HOLLOW);
+            // Each point pulls the line towards it, from half way to the next.
+            for p in pts[1..].windows(2) {
+                s.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
+                    point1: pt(p[0].0, p[0].1),
+                    point2: pt((p[0].0 + p[1].0) / 2.0, (p[0].1 + p[1].1) / 2.0),
+                });
+            }
+            s.AddLine(pt(last.0, last.1));
+            s.EndFigure(D2D1_FIGURE_END_OPEN);
+        }) else {
+            return;
+        };
+        self.stroke_round(&g, c, width);
+    }
+
+    /// `stroke_geometry` with round joins and ends.
+    pub fn stroke_round(&self, g: &ID2D1PathGeometry, c: Color, width: f32) {
         let props = D2D1_STROKE_STYLE_PROPERTIES {
             startCap: D2D1_CAP_STYLE_ROUND,
             endCap: D2D1_CAP_STYLE_ROUND,
@@ -1165,7 +1208,7 @@ impl Painter<'_> {
         };
         unsafe {
             let style = self.gfx.factory.CreateStrokeStyle(&props, None).ok();
-            self.rt.DrawGeometry(&g, self.brush(c), width, style.as_ref());
+            self.rt.DrawGeometry(g, self.brush(c), width, style.as_ref());
         }
     }
 

@@ -8,6 +8,7 @@
 //! keys, timers and the mouse. An app only says what it draws and what its
 //! buttons do (`App`).
 
+pub mod applist;
 pub mod calc;
 pub mod camera;
 pub mod clipimport;
@@ -22,6 +23,7 @@ pub mod playback;
 pub mod player;
 pub mod recover;
 pub mod soundrec;
+mod stall;
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -61,6 +63,9 @@ impl Ctx {
 /// for anything that moves. A Windows timer can't go that fast: it rounds a
 /// 16 ms wait up to two of its 15.6 ms steps, about 32 a second.
 pub const FRAME: u32 = 16;
+
+/// The longest messages are taken in one after another before a frame's due.
+const BURST: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mouse {
@@ -103,6 +108,11 @@ pub trait App {
     }
     fn wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
         false
+    }
+    /// The pointer over the app's canvas (`IDC_CROSS`, say), when it isn't
+    /// the arrow; over a button it always is.
+    fn cursor(&self) -> Option<PCWSTR> {
+        None
     }
     /// The pointer left the window; true to redraw.
     fn leave(&mut self) -> bool {
@@ -518,6 +528,13 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 step(hwnd);
             }
         }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let own = with(|h| if h.kit.hover.is_none() { h.app.cursor() } else { None }).flatten();
+            if let Some(c) = own.and_then(|c| LoadCursorW(None, c).ok()) {
+                SetCursor(Some(c));
+                return LRESULT(1);
+            }
+        }
         WM_MOUSEMOVE => {
             let (x, y) = appwin::mouse(hwnd, lp);
             let redraw = with(|h| {
@@ -703,6 +720,7 @@ pub fn run(class: PCWSTR, title: &str, aumid: &str, w: i32, h: i32, make: impl F
         })
     });
     appwin::redraw(hwnd);
+    stall::watch(hwnd, title);
     pump(hwnd);
     // How smooth it was: a frame over 16 ms is one a 60 Hz screen missed.
     if let Some(host) = HOST.with(|h| h.borrow_mut().take()) {
@@ -774,20 +792,31 @@ fn pump(hwnd: HWND) {
                 if GetMessageW(&mut m, None, 0, 0).0 <= 0 {
                     break;
                 }
+                let _at = stall::at("a message");
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
                 continue;
             }
-            while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            // Only for so long: messages that keep coming mustn't stop the
+            // app moving on and being painted.
+            let since = Instant::now();
+            while since.elapsed() < BURST && PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
                 if m.message == WM_QUIT {
                     break 'run;
                 }
+                let _at = stall::at("a message");
                 let _ = TranslateMessage(&m);
                 DispatchMessageW(&m);
             }
-            step(hwnd);
+            {
+                let _at = stall::at("a tick");
+                step(hwnd);
+            }
             // Paint now, then wait for the screen's next refresh.
-            let _ = UpdateWindow(hwnd);
+            {
+                let _at = stall::at("painting");
+                let _ = UpdateWindow(hwnd);
+            }
             let t = Instant::now();
             let flushed = DwmFlush().is_ok();
             if !flushed || t.elapsed() < Duration::from_millis(1) {
@@ -880,4 +909,73 @@ pub fn stamped(prefix: &str, ext: &str) -> String {
         "{prefix} {:04}-{:02}-{:02} {:02}{:02}{:02}.{ext}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     )
+}
+
+/// For the tests that open an app's window and use the mouse in it.
+#[cfg(test)]
+pub(crate) mod tests_window {
+    use super::*;
+
+    pub fn com() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
+    /// The window of this class, once it's there.
+    pub fn window(class: PCWSTR) -> HWND {
+        for _ in 0..200 {
+            if let Ok(h) = unsafe { FindWindowW(class, PCWSTR::null()) } {
+                return h;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the window never opened");
+    }
+
+    /// The mouse pressed at the first of `pts` (logical units), moved
+    /// through them and let go at the last. (Posted, as the mouse's own are.)
+    pub fn drag(hwnd: HWND, pts: &[(f32, f32)]) {
+        let k = appwin::scale(hwnd);
+        let post = |m: u32, at: (f32, f32)| unsafe {
+            let at = (((at.1 * k) as isize) << 16) | (at.0 * k) as isize;
+            let _ = PostMessageW(Some(hwnd), m, WPARAM(0), LPARAM(at));
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        post(WM_LBUTTONDOWN, pts[0]);
+        for p in &pts[1..] {
+            post(WM_MOUSEMOVE, *p);
+        }
+        post(WM_LBUTTONUP, pts[pts.len() - 1]);
+    }
+
+    /// A key pressed in it.
+    pub fn key(hwnd: HWND, vk: VIRTUAL_KEY) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(0));
+        }
+    }
+
+    /// What's in the window now (its frame too), whatever's over it: BGRA, and its size.
+    pub fn grab(hwnd: HWND) -> (Vec<u32>, i32, i32) {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (bitmap, px) = crate::snip::dib(w, h).unwrap();
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bitmap.into());
+            // (PW_RENDERFULLCONTENT: what the graphics card draws in it too.)
+            let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2));
+            let _ = GdiFlush();
+            let out = px.iter().map(|p| p | 0xFF00_0000).collect();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            (out, w, h)
+        }
+    }
 }

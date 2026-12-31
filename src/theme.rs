@@ -828,6 +828,14 @@ fn base_accent() -> (f32, f32, f32) {
     }
 }
 
+/// The accent colour as picked, 0xRRGGBB (for what isn't drawn on a dark panel).
+pub fn accent_rgb() -> u32 {
+    match ACCENT.load(Ordering::Relaxed) {
+        u32::MAX => SYSTEM_ACCENT.load(Ordering::Relaxed),
+        c => c,
+    }
+}
+
 /// The Windows accent colour now (for the settings page's sample of it).
 pub fn windows_accent() -> Color {
     let (r, g, b) = unpack(SYSTEM_ACCENT.load(Ordering::Relaxed));
@@ -975,8 +983,33 @@ pub fn blurs(acrylic: bool) -> bool {
 /// slider at `opacity`. Returns whether the panel blurs (false with Blur
 /// turned off).
 pub fn style_backdrop(b: &Backdrop, acrylic: bool, opacity: f32, radius: f32) -> bool {
+    style_blur(b, blurs(acrylic), opacity, radius)
+}
+
+/// `style_backdrop` for the notch's lip and the pop-ups that look like it:
+/// always frosted in the Acrylic theme (see `lip_frost`).
+pub fn style_lip(b: &Backdrop, acrylic: bool, opacity: f32, radius: f32) -> bool {
+    let (blur, opacity) = lip_frost(current().glass, blurs(acrylic), opacity);
+    style_blur(b, blur, opacity, radius)
+}
+
+/// The least tint on the lip's frost. DWM's acrylic with no tint at all is
+/// clear, not frosted, and the open notch's white text has to read over a
+/// bright window.
+const LIP_TINT: f32 = 0.5;
+
+/// Whether the lip blurs, and its tint, from what the other panels do. The
+/// Acrylic theme's lip is frosted whatever Blur says: without it, it was a
+/// nearly solid grey slab beside a see-through taskbar.
+fn lip_frost(glass: Glass, blur: bool, opacity: f32) -> (bool, f32) {
+    match glass {
+        Glass::Acrylic => (true, opacity.max(LIP_TINT)),
+        _ => (blur, opacity),
+    }
+}
+
+fn style_blur(b: &Backdrop, blur: bool, opacity: f32, radius: f32) -> bool {
     let t = current();
-    let blur = blurs(acrylic);
     // Acrylic takes its tint from DWM. A plain blur gets none there (it is
     // painted in `panel` instead, so it looks the same on every Windows build).
     let tint = match t.glass {
@@ -1290,6 +1323,17 @@ mod tests {
         for t in THEMES.iter().filter(|t| t.glass != Glass::Solid) {
             assert!(t.film.0 .3 > 0.0 && t.film.1 .3 > 0.0, "{} has a clear film", t.key);
         }
+    }
+
+    #[test]
+    fn the_lip_is_always_frosted_in_acrylic() {
+        // Blur off and Tint at 0: still frosted, with a tint for the text.
+        assert_eq!(lip_frost(Glass::Acrylic, false, 0.0), (true, LIP_TINT));
+        // A stronger Tint is kept.
+        assert_eq!(lip_frost(Glass::Acrylic, true, 0.8), (true, 0.8));
+        // Liquid Glass goes by the settings, as before.
+        assert_eq!(lip_frost(Glass::Blur, false, 0.0), (false, 0.0));
+        assert_eq!(lip_frost(Glass::Blur, true, 0.2), (true, 0.2));
     }
 
     #[test]

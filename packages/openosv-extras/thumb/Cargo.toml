@@ -1,0 +1,26 @@
+[package]
+name = "openosv-extras-thumb"
+version = "1.2.0"
+description = "Thumbnails and icons for DJI Osmo 360 .OSV files, as a Windows shell extension (part of OpenOSV Extras)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# openosv_extras_thumb.dll is built with the `dll` profile (see ../../Cargo.toml).
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+	"implement",
+	"Win32_Foundation",
+	"Win32_Graphics_Gdi",
+	"Win32_System_Com",
+	"Win32_UI_Shell",
+	"Win32_UI_Shell_PropertiesSystem",
+	"Win32_UI_WindowsAndMessaging",
+] }

@@ -1,8 +1,10 @@
 //! Desktop icons in shell mode: what Explorer's desktop shows (your Desktop
 //! folder and the public one, and the icons Windows is set to show there,
 //! like This PC and the Recycle Bin; not the rest of the desktop's
-//! namespace, which only File Explorer's sidebar shows), in columns from
-//! the top left of the main screen, sorted as `desktop_sort` says.
+//! namespace, which only File Explorer's sidebar shows). They start in
+//! columns from the top left of the main screen, sorted as `desktop_sort`
+//! says, and stay where you drag them, on any screen (see `deskgrid`; kept in
+//! `desktop_icons.json`), unless Auto arrange icons is on.
 //! Double-click one to open it; right-click it for its own menu, the one
 //! Explorer shows (open with, cut, copy, delete, properties and whatever
 //! programs add); drop files on the desktop to put them there. The
@@ -14,8 +16,8 @@
 //! As in Explorer: drag a rubber band over the wallpaper to select icons,
 //! Ctrl+click and Shift+click to add, and the keys: Enter, Delete (Shift for
 //! good), F2 to rename, Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V, the arrows, F5 and
-//! the menu key. Not (yet) as in Explorer: icons are arranged by name, not
-//! where you drag them, and can't be dragged out onto apps.
+//! the menu key. Not (yet) as in Explorer: icons can't be dragged out onto
+//! apps or into the folders beside them.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -36,13 +38,11 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::deskgrid::{self, Area, Spots, Want, CELL_H, CELL_W, MARGIN};
 use crate::gfx::{Color, Gfx, Layer};
 use crate::{config, msg};
 
-const CELL_W: f32 = 80.0;
-const CELL_H: f32 = 90.0;
 const ICON: f32 = 44.0;
-const MARGIN: f32 = 6.0;
 const ADVANCED: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
 
 /// An icon on the desktop.
@@ -119,8 +119,19 @@ impl Sort {
         if let Some((_, k, _)) = Sort::ALL.iter().find(|(s, _, _)| *s == self) {
             config::Config::set("desktop_sort", k);
         }
+        // Sorting puts them all back in columns, wherever they'd been dragged.
+        RESORT.store(true, std::sync::atomic::Ordering::Relaxed);
         msg::post(msg::DESK_ICONS, 0, 0);
     }
+}
+
+/// Asked to sort the icons: the next read of the desktop forgets their places.
+static RESORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns Auto arrange icons or Align icons to grid (its config key) on or off.
+pub fn set_arrange(key: &str, on: bool) {
+    config::Config::set(key, if on { "true" } else { "false" });
+    msg::post(msg::DESK_ICONS, 0, 0);
 }
 
 /// Whether Windows is set to show desktop icons.
@@ -167,12 +178,21 @@ unsafe fn take(p: PWSTR) -> String {
     s
 }
 
+/// What a read of the desktop found.
+pub struct Loaded {
+    items: Vec<Item>,
+    /// It was read to sort it: the icons go back in columns.
+    resort: bool,
+}
+
 /// Reads what the desktop shows, on a thread of its own; posts `msg::DESK_ITEMS`.
 pub fn spawn_load() {
     std::thread::spawn(|| unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // (Before the sort order's read, so a sort asked for meanwhile gets a read of its own.)
+        let resort = RESORT.swap(false, std::sync::atomic::Ordering::Relaxed);
         let items = load();
-        let ptr = Box::into_raw(Box::new(items));
+        let ptr = Box::into_raw(Box::new(Loaded { items, resort }));
         if !msg::post(msg::DESK_ITEMS, 0, ptr as isize) {
             drop(Box::from_raw(ptr));
         }
@@ -331,7 +351,7 @@ fn virtual_screen() -> RECT {
 /// The icons' window. As Explorer's icon view, it covers the whole desktop
 /// (every screen) just above the wallpaper: it takes the desktop's clicks
 /// and keys, sets the pointer (a wallpaper app's window under it never
-/// does), and draws the icons down the main screen's left side.
+/// does), and draws the icons.
 pub struct DeskIcons {
     pub hwnd: HWND,
     layer: Layer,
@@ -348,8 +368,19 @@ pub struct DeskIcons {
     /// A rubber band being dragged: where it started and where the pointer
     /// is (window pixels), and what was selected before it (Ctrl adds).
     band: Option<(POINT, POINT, Vec<bool>)>,
-    /// The main screen's free area (the icons go down its left side).
+    /// The main screen's free area.
     area: RECT,
+    /// Every screen's, the main one first (logical, in the window).
+    areas: Vec<Area>,
+    /// Where each item is (logical, in the window): its cell's corner.
+    at: Vec<deskgrid::Pt>,
+    /// The places the icons keep, by path.
+    spots: Spots,
+    /// Auto arrange icons, and Align icons to grid.
+    auto: bool,
+    align: bool,
+    /// The selected icons being dragged (or about to be: a press on one).
+    drag: Option<Drag>,
     /// The whole desktop: where the window is.
     screen: RECT,
     k: f32,
@@ -360,10 +391,19 @@ pub struct DeskIcons {
     drawn: Option<Drawn>,
 }
 
+/// A press on an icon, that moves the selected ones once the pointer has gone
+/// far enough: where it started and where it is (window pixels).
+struct Drag {
+    from: POINT,
+    now: POINT,
+    moving: bool,
+}
+
 struct Drawn {
     sel: Vec<bool>,
     hovered: Option<usize>,
     band: Option<RECT>,
+    ghosts: Option<RECT>,
     icons: bool,
 }
 
@@ -378,8 +418,15 @@ pub enum Ask {
 impl DeskIcons {
     pub fn new(hwnd: HWND) -> Self {
         ICONS.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        let cfg = config::Config::load();
         Self {
             hwnd,
+            areas: Vec::new(),
+            at: Vec::new(),
+            spots: read_spots(),
+            auto: cfg.desktop_auto_arrange,
+            align: cfg.desktop_align_grid,
+            drag: None,
             layer: Layer::default(),
             items: Vec::new(),
             bitmaps: Vec::new(),
@@ -410,9 +457,13 @@ impl DeskIcons {
         }
     }
 
-    pub fn set_items(&mut self, items: Vec<Item>) {
+    pub fn set_items(&mut self, loaded: Loaded) {
         let keep: Vec<String> = self.selected_paths();
-        self.items = items;
+        let old = std::mem::replace(&mut self.items, loaded.items);
+        if self.items.len() != old.len() || self.items.iter().zip(&old).any(|(a, b)| a.path != b.path) {
+            self.drag = None;
+        }
+        self.arrange(&old, loaded.resort);
         self.bitmaps = (0..self.items.len()).map(|_| None).collect();
         self.sel = self.items.iter().map(|i| keep.contains(&i.path)).collect();
         self.anchor = self.anchor.filter(|&a| a < self.items.len());
@@ -446,45 +497,140 @@ impl DeskIcons {
             self.dirty = true;
             self.drawn = None;
         }
+        let areas = areas(area, screen, k);
+        if areas != self.areas {
+            self.areas = areas;
+            self.drag = None;
+            self.dirty = true;
+            self.drawn = None;
+            self.lay_out(&[]);
+        }
+    }
+
+    /// Finds everything's place after a read of the desktop (`old`: what it showed before).
+    fn arrange(&mut self, old: &[Item], resort: bool) {
+        let cfg = config::Config::load();
+        // Just put on the grid: that's where they are from now on.
+        let snapped = cfg.desktop_align_grid && !self.align && !cfg.desktop_auto_arrange;
+        (self.auto, self.align) = (cfg.desktop_auto_arrange, cfg.desktop_align_grid);
+        if resort {
+            self.spots.clear();
+            write_spots(&self.spots);
+        }
+        // One icon went and another came at the same moment: it was renamed, and stays where it was.
+        let key = |i: &Item| i.path.to_lowercase();
+        let before: std::collections::HashSet<String> = old.iter().map(key).collect();
+        let now: std::collections::HashSet<String> = self.items.iter().map(key).collect();
+        let (mut went, mut came) = (before.difference(&now), now.difference(&before));
+        if let (Some(a), None, Some(b), None) = (went.next(), went.next(), came.next(), came.next()) {
+            if let Some(s) = self.spots.remove(a) {
+                self.spots.insert(b.clone(), s);
+                write_spots(&self.spots);
+            }
+        }
+        self.lay_out(&put_points(&self.items, &self.spots, self.screen, self.k));
+        if snapped {
+            self.keep_places(0..self.items.len(), true);
+        }
+    }
+
+    /// Works out where every icon goes; new ones keep the place they get.
+    /// `put`: where some new ones were dropped (item, place).
+    fn lay_out(&mut self, put: &[(usize, deskgrid::Pt)]) {
+        if self.auto {
+            self.at = deskgrid::flow(&self.areas, self.items.len());
+            return;
+        }
+        let placed = {
+            let wants: Vec<Want> = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| match put.iter().find(|(p, _)| *p == i) {
+                    Some((_, at)) => Want::At(*at),
+                    None => self.spots.get(&item.path.to_lowercase()).map_or(Want::Any, Want::Kept),
+                })
+                .collect();
+            deskgrid::layout(&self.areas, &wants, self.align)
+        };
+        self.at = placed.iter().map(|p| p.at).collect();
+        // (No screens yet: nowhere to keep.)
+        if !self.areas.is_empty() {
+            self.keep_places(placed.iter().enumerate().filter(|(_, p)| p.keep).map(|(i, _)| i), false);
+        }
+    }
+
+    /// Keeps these icons' places as they are now, and saves them if that's anything new.
+    /// `known_only`: not one that's only here until its own screen is back.
+    fn keep_places(&mut self, which: impl IntoIterator<Item = usize>, known_only: bool) {
+        let here: std::collections::HashSet<String> = self.items.iter().map(|i| i.path.to_lowercase()).collect();
+        let mut changed = false;
+        for i in which {
+            let Some(spot) = deskgrid::spot(&self.areas, self.at[i]) else { continue };
+            let path = self.items[i].path.to_lowercase();
+            let had = self.spots.get(&path);
+            if had == Some(&spot) || (known_only && had.is_some_and(|h| h.screen != spot.screen)) {
+                continue;
+            }
+            deskgrid::keep(&mut self.spots, path, spot, |p| here.contains(p));
+            changed = true;
+        }
+        if changed {
+            write_spots(&self.spots);
+        }
+    }
+
+    /// Lets go of the icons being dragged, where they are now.
+    fn drop_icons(&mut self, d: &Drag) {
+        let (dx, dy) = self.dragged_by(d);
+        let moved: Vec<usize> = (0..self.items.len()).filter(|&i| self.sel[i]).collect();
+        let mut taken: Vec<deskgrid::Pt> =
+            (0..self.items.len()).filter(|&i| !self.sel[i]).map(|i| self.at[i]).collect();
+        for &i in &moved {
+            let want = (self.at[i].0 + dx, self.at[i].1 + dy);
+            self.at[i] = deskgrid::settle(&self.areas, want, &taken, self.align);
+            taken.push(self.at[i]);
+        }
+        self.keep_places(moved, false);
+        self.drawn = None;
+        self.dirty = true;
+    }
+
+    /// How far the dragged icons are from their places (logical).
+    fn dragged_by(&self, d: &Drag) -> (f32, f32) {
+        ((d.now.x - d.from.x) as f32 / self.k, (d.now.y - d.from.y) as f32 / self.k)
+    }
+
+    /// The drag in progress, once it's moving.
+    fn moving(&self) -> Option<&Drag> {
+        self.drag.as_ref().filter(|d| d.moving)
+    }
+
+    /// The mouse went to someone else mid-drag, or Esc: everything stays where it was.
+    pub fn on_capture_lost(&mut self) {
+        let drag = self.drag.take().is_some_and(|d| d.moving);
+        if self.band.take().is_some() || drag {
+            self.drawn = None;
+            self.dirty = true;
+        }
     }
 
     fn selected_paths(&self) -> Vec<String> {
         self.items.iter().zip(&self.sel).filter(|(_, s)| **s).map(|(i, _)| i.path.clone()).collect()
     }
 
-    /// The icons' corner in the window (logical units).
-    fn origin(&self) -> (f32, f32) {
-        ((self.area.left - self.screen.left) as f32 / self.k, (self.area.top - self.screen.top) as f32 / self.k)
-    }
-
-    fn rows(&self) -> usize {
-        let h = (self.area.bottom - self.area.top) as f32 / self.k - 2.0 * MARGIN;
-        ((h / CELL_H).floor() as usize).max(1)
-    }
-
     /// Item `i`'s cell (logical, in the window).
     fn cell(&self, i: usize) -> (f32, f32) {
-        let rows = self.rows();
-        let (ox, oy) = self.origin();
-        (ox + MARGIN + (i / rows) as f32 * CELL_W, oy + MARGIN + (i % rows) as f32 * CELL_H)
+        self.at.get(i).copied().unwrap_or_default()
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<usize> {
         if !shown() {
             return None;
         }
-        let (ox, oy) = self.origin();
-        let (lx, ly) = (x as f32 / self.k - ox - MARGIN, y as f32 / self.k - oy - MARGIN);
-        if lx < 0.0 || ly < 0.0 {
-            return None;
-        }
-        let (c, r) = ((lx / CELL_W) as usize, (ly / CELL_H) as usize);
-        let rows = self.rows();
-        if r >= rows {
-            return None;
-        }
-        let i = c * rows + r;
-        (i < self.items.len()).then_some(i)
+        let (x, y) = (x as f32 / self.k, y as f32 / self.k);
+        // (The last drawn is on top.)
+        self.at.iter().rposition(|&(l, t)| x >= l && y >= t && x < l + CELL_W && y < t + CELL_H)
     }
 
     fn select_only(&mut self, i: Option<usize>) {
@@ -520,6 +666,22 @@ impl DeskIcons {
                 self.sel[i] = before.get(i).copied().unwrap_or(false) || touched;
             }
             self.band = Some((start, now, before));
+            self.dirty = true;
+            return;
+        }
+        if let Some(d) = &mut self.drag {
+            d.now = POINT { x, y };
+            if !d.moving {
+                let (w, h) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+                if (x - d.from.x).abs() < w.max(2) && (y - d.from.y).abs() < h.max(2) {
+                    return;
+                }
+                d.moving = true;
+                self.hovered = None;
+                self.last_click = None;
+                // The icons left behind fade: all of it's drawn again.
+                self.drawn = None;
+            }
             self.dirty = true;
             return;
         }
@@ -560,8 +722,13 @@ impl DeskIcons {
             Some(i) if shift => {
                 let a = self.anchor.unwrap_or(i);
                 let (lo, hi) = (a.min(i), a.max(i));
-                for (k, s) in self.sel.iter_mut().enumerate() {
-                    *s = k >= lo && k <= hi;
+                // Everything in the box between the two; in order when they're arranged by themselves.
+                let (p, q) = (self.cell(a), self.cell(i));
+                let within = |v: f32, m: f32, n: f32| v >= m.min(n) - 1.0 && v <= m.max(n) + 1.0;
+                for k in 0..self.sel.len() {
+                    let (x, y) = self.cell(k);
+                    self.sel[k] =
+                        if self.auto { k >= lo && k <= hi } else { within(x, p.0, q.0) && within(y, p.1, q.1) };
                 }
             }
             Some(i) => {
@@ -569,6 +736,13 @@ impl DeskIcons {
                     self.select_only(Some(i));
                 }
                 self.anchor = Some(i);
+                if !self.auto {
+                    let at = POINT { x, y };
+                    self.drag = Some(Drag { from: at, now: at, moving: false });
+                    unsafe {
+                        SetCapture(self.hwnd);
+                    }
+                }
             }
             None => {
                 let before = if ctrl { self.sel.clone() } else { vec![false; self.items.len()] };
@@ -594,6 +768,15 @@ impl DeskIcons {
             self.dirty = true;
             return;
         }
+        let drag = self.drag.take();
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if let Some(mut d) = drag.filter(|d| d.moving) {
+            d.now = POINT { x, y };
+            self.drop_icons(&d);
+            return;
+        }
         if let Some(i) = self.hit(x, y) {
             if !ctrl && !shift && self.sel.iter().filter(|s| **s).count() > 1 {
                 self.select_only(Some(i));
@@ -610,6 +793,15 @@ impl DeskIcons {
     }
 
     pub fn on_right(&mut self, x: i32, y: i32) -> Ask {
+        if self.drag.is_some() {
+            self.on_capture_lost();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
+        // Something new made from the desktop's menu goes where it was opened.
+        *MENU_AT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(POINT { x: x + self.screen.left, y: y + self.screen.top });
         match self.hit(x, y) {
             Some(i) => {
                 if !self.sel[i] {
@@ -647,7 +839,9 @@ impl DeskIcons {
             VK_F5 => {
                 msg::post(msg::DESK_ICONS, 0, 0);
             }
+            VK_ESCAPE => self.on_capture_lost(),
             VK_APPS => {
+                *MENU_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Some(if paths.is_empty() { Ask::DesktopMenu } else { Ask::ItemMenu(paths) });
             }
             k if ctrl && k.0 == b'A' as u16 => {
@@ -658,15 +852,13 @@ impl DeskIcons {
             k if ctrl && k.0 == b'X' as u16 && !paths.is_empty() => verb(self.hwnd, &paths, "cut", false),
             k if ctrl && k.0 == b'V' as u16 => paste(self.hwnd),
             VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT if !self.items.is_empty() => {
-                let rows = self.rows() as isize;
-                let at = self.anchor.map_or(-1, |a| a as isize);
-                let step = match VIRTUAL_KEY(vk) {
-                    VK_UP => -1,
-                    VK_DOWN => 1,
-                    VK_LEFT => -rows,
-                    _ => rows,
+                let (dx, dy) = match VIRTUAL_KEY(vk) {
+                    VK_UP => (0.0, -1.0),
+                    VK_DOWN => (0.0, 1.0),
+                    VK_LEFT => (-1.0, 0.0),
+                    _ => (1.0, 0.0),
                 };
-                let next = if at < 0 { 0 } else { (at + step).clamp(0, self.items.len() as isize - 1) } as usize;
+                let next = self.anchor.map_or(0, |a| deskgrid::toward(&self.at, a, dx, dy).unwrap_or(a));
                 self.select_only(Some(next));
             }
             _ => {}
@@ -740,6 +932,18 @@ impl DeskIcons {
         })
     }
 
+    /// What's drawn of the dragged icons, in window pixels.
+    fn ghosts_px(&self) -> Option<RECT> {
+        let d = self.moving()?;
+        let (dx, dy) = (d.now.x - d.from.x, d.now.y - d.from.y);
+        (0..self.items.len()).filter(|&i| self.sel[i]).map(|i| self.cell_px(i)).reduce(union).map(|r| RECT {
+            left: r.left + dx,
+            top: r.top + dy,
+            right: r.right + dx,
+            bottom: r.bottom + dy,
+        })
+    }
+
     /// What has to be redrawn since the last frame: None for everything,
     /// Some(empty) for nothing.
     fn damage(&self, icons: bool) -> Option<RECT> {
@@ -749,15 +953,7 @@ impl DeskIcons {
         }
         let mut out: Option<RECT> = None;
         let mut add = |r: RECT| {
-            out = Some(match out {
-                None => r,
-                Some(o) => RECT {
-                    left: o.left.min(r.left),
-                    top: o.top.min(r.top),
-                    right: o.right.max(r.right),
-                    bottom: o.bottom.max(r.bottom),
-                },
-            });
+            out = Some(out.map_or(r, |o| union(o, r)));
         };
         for i in 0..self.items.len() {
             let sel_changed = d.sel[i] != self.sel.get(i).copied().unwrap_or(false);
@@ -766,10 +962,11 @@ impl DeskIcons {
                 add(self.cell_px(i));
             }
         }
-        let band = self.band_px();
-        if band != d.band {
-            for r in [band, d.band].into_iter().flatten() {
-                add(r);
+        for (now, then) in [(self.band_px(), d.band), (self.ghosts_px(), d.ghosts)] {
+            if now != then {
+                for r in [now, then].into_iter().flatten() {
+                    add(r);
+                }
             }
         }
         let (pw, ph) = (self.screen.right - self.screen.left, self.screen.bottom - self.screen.top);
@@ -802,7 +999,7 @@ impl DeskIcons {
         let (w, h) = (pw as f32 / k, ph as f32 / k);
         // Signing in: the icons fade up column by column (see `intro`), so
         // every frame is drawn whole until they're in.
-        let rows = self.rows().max(1);
+        let left = self.areas.first().map_or(0.0, |a| a.x + MARGIN);
         let intro = crate::intro::pose(crate::intromath::Part::DeskIcons(0)).is_some();
         let part = if intro { None } else { self.damage(icons) };
         if part.is_some_and(|r| r.right <= r.left || r.bottom <= r.top) {
@@ -818,9 +1015,25 @@ impl DeskIcons {
             // All but clear everywhere, so the whole desktop takes the
             // pointer (a fully clear pixel would let it through).
             p.rrect(0.0, 0.0, w, h, 0.0, Color(0.0, 0.0, 0.0, 1.0 / 255.0));
-            for (i, item) in self.items.iter().enumerate().filter(|_| icons) {
+            // Icon `i` with its cell at `x`, `y`, `a` opaque.
+            let draw = |i: usize, x: f32, y: f32, a: f32| {
+                let (cx, cy) = (x + CELL_W / 2.0, y + 8.0 + ICON / 2.0);
+                match &self.bitmaps[i] {
+                    Some(b) => p.image(b, cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, a),
+                    None => p.rrect(cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, 8.0, Color::white(0.2 * a)),
+                }
+                // The name, two lines at most, with a shadow so it reads over any wallpaper.
+                let (tx, ty, tw, th) = (x + 4.0, y + 12.0 + ICON, CELL_W - 8.0, CELL_H - ICON - 16.0);
+                let name = &self.items[i].name;
+                p.text_wrap(name, &f.small, tx + 1.0, ty + 1.0, tw, th, Color(0.0, 0.0, 0.0, 0.8 * a));
+                p.text_wrap(name, &f.small, tx, ty, tw, th, Color::white(0.97 * a));
+            };
+            let moving = self.moving();
+            for i in (0..self.items.len()).filter(|_| icons) {
+                let (x, y) = self.cell(i);
                 let pose = if intro {
-                    crate::intro::pose(crate::intromath::Part::DeskIcons(i / rows))
+                    let column = ((x - left) / CELL_W).max(0.0) as usize;
+                    crate::intro::pose(crate::intromath::Part::DeskIcons(column))
                         .unwrap_or(crate::intromath::Pose::REST)
                 } else {
                     crate::intromath::Pose::REST
@@ -828,10 +1041,13 @@ impl DeskIcons {
                 if pose.alpha <= 0.0 {
                     continue;
                 }
-                let a = pose.alpha;
-                let (x, y) = self.cell(i);
                 let y = y + pose.lift * 14.0;
                 let selected = self.sel.get(i) == Some(&true);
+                if selected && moving.is_some() {
+                    // Where it's being dragged from.
+                    draw(i, x, y, 0.35);
+                    continue;
+                }
                 let hovered = Some(i) == self.hovered;
                 if selected || hovered {
                     let bg = match (selected, hovered) {
@@ -845,15 +1061,15 @@ impl DeskIcons {
                         p.stroke_rrect(x + 2.5, y + 2.5, CELL_W - 5.0, CELL_H - 5.0, 6.0, edge, 1.0);
                     }
                 }
-                let (cx, cy) = (x + CELL_W / 2.0, y + 8.0 + ICON / 2.0);
-                match &self.bitmaps[i] {
-                    Some(b) => p.image(b, cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, a),
-                    None => p.rrect(cx - ICON / 2.0, cy - ICON / 2.0, ICON, ICON, 8.0, Color::white(0.2 * a)),
+                draw(i, x, y, pose.alpha);
+            }
+            // The dragged ones, under the pointer.
+            if let Some(d) = moving.filter(|_| icons) {
+                let (dx, dy) = self.dragged_by(d);
+                for i in (0..self.items.len()).filter(|&i| self.sel[i]) {
+                    let (x, y) = self.cell(i);
+                    draw(i, x + dx, y + dy, 0.8);
                 }
-                // The name, two lines at most, with a shadow so it reads over any wallpaper.
-                let (tx, ty, tw, th) = (x + 4.0, y + 12.0 + ICON, CELL_W - 8.0, CELL_H - ICON - 16.0);
-                p.text_wrap(&item.name, &f.small, tx + 1.0, ty + 1.0, tw, th, Color(0.0, 0.0, 0.0, 0.8 * a));
-                p.text_wrap(&item.name, &f.small, tx, ty, tw, th, Color::white(0.97 * a));
             }
             // The rubber band.
             if let Some((a, b, _)) = &self.band {
@@ -868,8 +1084,13 @@ impl DeskIcons {
             Some(part) => gfx.present_part(&self.layer, self.hwnd, pos, pw, ph, 255, part),
             None => gfx.present(&self.layer, self.hwnd, pos, pw, ph, 255),
         };
-        self.drawn =
-            r.is_ok().then(|| Drawn { sel: self.sel.clone(), hovered: self.hovered, band: self.band_px(), icons });
+        self.drawn = r.is_ok().then(|| Drawn {
+            sel: self.sel.clone(),
+            hovered: self.hovered,
+            band: self.band_px(),
+            ghosts: self.ghosts_px(),
+            icons,
+        });
         unsafe {
             if !IsWindowVisible(self.hwnd).as_bool() {
                 // Shown just above the desktop (see `keep_low`), never over apps.
@@ -879,6 +1100,112 @@ impl DeskIcons {
         }
         r
     }
+}
+
+// -------------------------------------------------------------- places --
+
+fn union(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+fn spots_path() -> PathBuf {
+    config::dir().join("desktop_icons.json")
+}
+
+fn read_spots() -> Spots {
+    let text = std::fs::read_to_string(spots_path()).unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn write_spots(spots: &Spots) {
+    let Ok(text) = serde_json::to_string(spots) else { return };
+    let (path, part) = (spots_path(), spots_path().with_extension("part"));
+    if let Err(e) = std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, &path)) {
+        config::log(&format!("desktop: couldn't save where the icons are: {e}"));
+    }
+}
+
+/// Every screen's free area in the icons' window (logical), the main one
+/// (whose area is `main`) first.
+fn areas(main: RECT, screen: RECT, k: f32) -> Vec<Area> {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> windows::core::BOOL {
+        (*(out.0 as *mut Vec<HMONITOR>)).push(h);
+        true.into()
+    }
+    let mut mons: Vec<HMONITOR> = Vec::new();
+    let mut out: Vec<(bool, Area)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut mons as *mut _ as isize));
+        for m in mons {
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(m, &mut mi as *mut _ as *mut MONITORINFO).as_bool() {
+                continue;
+            }
+            const PRIMARY: u32 = 1;
+            let first = mi.monitorInfo.dwFlags & PRIMARY != 0;
+            let r = if first { main } else { mi.monitorInfo.rcWork };
+            // The monitor's own name, which stays when Windows numbers the screens anew.
+            const INTERFACE_NAME: u32 = 1;
+            let mut dd = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+            let device = windows::core::PCWSTR(mi.szDevice.as_ptr());
+            let named = EnumDisplayDevicesW(device, 0, &mut dd, INTERFACE_NAME).as_bool() && dd.DeviceID[0] != 0;
+            let name: &[u16] = if named { &dd.DeviceID } else { &mi.szDevice };
+            let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+            out.push((
+                !first,
+                Area {
+                    key: String::from_utf16_lossy(&name[..end]),
+                    x: (r.left - screen.left) as f32 / k,
+                    y: (r.top - screen.top) as f32 / k,
+                    w: (r.right - r.left) as f32 / k,
+                    h: (r.bottom - r.top) as f32 / k,
+                },
+            ));
+        }
+    }
+    out.sort_by(|(p, a), (q, b)| (p, &a.key).cmp(&(q, &b.key)));
+    out.into_iter().map(|(_, a)| a).collect()
+}
+
+/// Files on their way to the desktop (dropped on it, or made from its menu),
+/// by name in lower case, and where they should go (screen pixels).
+static PUT: std::sync::Mutex<Option<(Vec<String>, POINT, Instant)>> = std::sync::Mutex::new(None);
+/// Where the desktop's menu was last opened with the mouse (screen pixels).
+static MENU_AT: std::sync::Mutex<Option<POINT>> = std::sync::Mutex::new(None);
+
+fn put_at(files: &[String], at: POINT) {
+    let name = |f: &String| Some(std::path::Path::new(f).file_name()?.to_string_lossy().to_lowercase());
+    *PUT.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((files.iter().filter_map(name).collect(), at, Instant::now()));
+}
+
+/// The items that have no place yet but were put somewhere (see `PUT`), with where.
+fn put_points(items: &[Item], spots: &Spots, screen: RECT, k: f32) -> Vec<(usize, deskgrid::Pt)> {
+    let mut put = PUT.lock().unwrap_or_else(|e| e.into_inner());
+    // (A big copy can take a while to get to its last file.)
+    let Some((names, at, _)) = put.as_mut().filter(|(_, _, when)| when.elapsed().as_secs() < 600) else {
+        return Vec::new();
+    };
+    let corner = ((at.x - screen.left) as f32 / k - CELL_W / 2.0, (at.y - screen.top) as f32 / k - CELL_H / 2.0);
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let path = item.path.to_lowercase();
+        let Some(name) = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if let Some(n) = names.iter().position(|x| *x == name).filter(|_| !spots.contains_key(&path)) {
+            names.remove(n);
+            out.push((i, corner));
+        }
+    }
+    out
 }
 
 /// Keeps the icons' window just above the desktop window, below every app,
@@ -1418,7 +1745,7 @@ pub fn delete_tracked(owner: HWND, paths: &[String], for_good: bool, redo: bool,
 /// copy if it has several): (where it was, the bin's own name for it).
 unsafe fn bin_lookup(originals: &[String]) -> Vec<(String, String)> {
     let mut best: std::collections::HashMap<String, (u64, String)> = std::collections::HashMap::new();
-    let want: Vec<String> = originals.iter().map(|p| p.trim_end_matches('\\').to_lowercase()).collect();
+    let wants: Vec<String> = originals.iter().map(|p| whole(p)).collect();
     let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) else {
         return Vec::new();
     };
@@ -1435,27 +1762,41 @@ unsafe fn bin_lookup(originals: &[String]) -> Vec<(String, String)> {
         let (mut orig, mut deleted) = (name.clone(), 0u64);
         if let Ok(i2) = it.cast::<IShellItem2>() {
             if !name.contains('\\') {
-                let dir = i2.GetString(&crate::filesio::PKEY_DELETED_FROM).ok().map(|p| p.to_string().unwrap_or_default());
+                let dir =
+                    i2.GetString(&crate::filesio::PKEY_DELETED_FROM).ok().map(|p| p.to_string().unwrap_or_default());
                 orig = format!("{}\\{}", dir.unwrap_or_default().trim_end_matches('\\'), name);
             }
             if let Ok(ft) = i2.GetFileTime(&crate::filesio::PKEY_DATE_DELETED) {
                 deleted = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
             }
         }
-        let key = orig.trim_end_matches('\\').to_lowercase();
-        if !want.contains(&key) {
-            continue;
-        }
         let bin_path = text(SIGDN_FILESYSPATH).filter(|s| !s.is_empty()).or_else(|| text(SIGDN_DESKTOPABSOLUTEPARSING));
         let Some(bin_path) = bin_path else { continue };
+        let orig = orig.trim_end_matches('\\').to_lowercase();
+        // (With Windows hiding file extensions the name comes without its own;
+        // the bin's name for it always has it.)
+        let bare = std::path::Path::new(&bin_path).extension().map(|e| format!("{orig}.{}", e.to_string_lossy().to_lowercase()));
+        let Some(key) = std::iter::once(orig).chain(bare).find(|k| wants.contains(k)) else { continue };
         if best.get(&key).is_none_or(|(d, _)| deleted >= *d) {
             best.insert(key, (deleted, bin_path));
         }
     }
     originals
         .iter()
-        .filter_map(|o| best.get(&o.trim_end_matches('\\').to_lowercase()).map(|(_, b)| (o.clone(), b.clone())))
+        .zip(&wants)
+        .filter_map(|(o, w)| best.get(w).map(|(_, b)| (o.clone(), b.clone())))
         .collect()
+}
+
+/// `path` as the Recycle Bin has it, in small letters: its folder's name in
+/// full ("RUNNER~1" is short for another). The folder's still there; the file isn't.
+unsafe fn whole(path: &str) -> String {
+    let path = path.trim_end_matches('\\');
+    let Some((dir, name)) = path.rsplit_once('\\') else { return path.to_lowercase() };
+    let mut long = vec![0u16; 1024];
+    let n = windows::Win32::Storage::FileSystem::GetLongPathNameW(&HSTRING::from(dir), Some(&mut long)) as usize;
+    let dir = if (1..long.len()).contains(&n) { String::from_utf16_lossy(&long[..n]) } else { dir.to_string() };
+    format!("{}\\{name}", dir.trim_end_matches('\\')).to_lowercase()
 }
 
 /// Ctrl+V: what's on the clipboard, into the Desktop folder. On a thread of
@@ -1570,7 +1911,8 @@ fn start_menu_thread() -> Option<MenuThread> {
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             if m.hwnd.is_invalid() && m.message == MENU_JOB {
                 loop {
-                    let job = MENU_THREAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|t| t.jobs.pop_front());
+                    let job =
+                        MENU_THREAD.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|t| t.jobs.pop_front());
                     let Some(job) = job else { break };
                     run_menu_job(job, &mut ready);
                 }
@@ -1802,10 +2144,10 @@ unsafe fn finish(owner: HWND, p: Prepared, clicked: Instant, how: &str) {
             clicked.elapsed().as_millis(),
             p.bind_ms,
             p.query_ms,
-            paths.first().and_then(|f| std::path::Path::new(f).extension()).map_or_else(
-                || "no extension".to_string(),
-                |e| format!(".{}", e.to_string_lossy().to_lowercase())
-            ),
+            paths
+                .first()
+                .and_then(|f| std::path::Path::new(f).extension())
+                .map_or_else(|| "no extension".to_string(), |e| format!(".{}", e.to_string_lossy().to_lowercase())),
         ));
         let id = ask_ui(shown, clicked, &mut |key| {
             let Some(&i) = subs.get(&key) else { return Vec::new() };
@@ -1935,6 +2277,9 @@ pub(crate) fn free_name(dir: &std::path::Path, stem: &str, ext: &str) -> Option<
 fn made(path: PathBuf, ok: bool) {
     config::log(&format!("desktop: made {} ({ok})", path.display()));
     if ok {
+        if let Some(at) = *MENU_AT.lock().unwrap_or_else(|e| e.into_inner()) {
+            put_at(&[path.to_string_lossy().into_owned()], at);
+        }
         *MADE.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, Instant::now()));
         msg::post(msg::DESK_ICONS, 0, 0);
     }
@@ -2044,7 +2389,7 @@ impl IDropTarget_Impl for Drop_Impl {
         Ok(())
     }
 
-    fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, _: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
+    fn Drop(&self, data: Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, out: *mut DROPEFFECT) -> Result<()> {
         let files = data.ok().map(crate::drop::files).unwrap_or_default();
         let Some(dir) = user_desktop() else { return Ok(()) };
         // Files already on the desktop dropped back on it: nothing to do.
@@ -2056,6 +2401,7 @@ impl IDropTarget_Impl for Drop_Impl {
         }
         let e = how(keys, files.first().map(String::as_str));
         effect(out, e);
+        put_at(&files, POINT { x: pt.x, y: pt.y });
         // Windows' own copy (or move), with its progress and "replace?" boxes, on a thread of its own.
         std::thread::spawn(move || unsafe {
             let from: Vec<u16> = files.iter().flat_map(|f| f.encode_utf16().chain([0])).chain([0]).collect();

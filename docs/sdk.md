@@ -12,7 +12,7 @@ The SDK has four parts:
 | **cascade-pkg** | A tool that starts, checks, tests, zips and loads packages | `cascade-pkg.exe` on each Cascade release, or `packages/sdk` |
 | **cascade-kit** | A Rust library: talking to Cascade, cards, HTTPS, secrets, numbers | `packages/kit` (used as a git dependency) |
 | **The AI prompt** | Everything an AI chat needs to write a package for you | [sdk-prompt.md](sdk-prompt.md), or **Copy AI prompt** in Cascade |
-| **Developer mode** | Cascade runs a package straight from the folder you're making it in | Settings > Cascade > Packages > **Make your own** |
+| **Developer mode** | Cascade runs a package straight from the folder you're making it in | Settings > Cascade > Features > Add your own |
 
 Packages talk to Cascade in plain text lines over stdin and stdout, so any
 language that makes a Windows exe works. cascade-kit is just the quickest
@@ -20,8 +20,8 @@ way, and the templates use it.
 
 ## In Cascade
 
-At the bottom of **Settings > Cascade > Packages**, **Make your own
-packages** has:
+**Settings > Cascade > Features > Add your own** installs a package from a link
+or a zip, and under **Make your own packages** has:
 
 - **Copy AI prompt**: copies [sdk-prompt.md](sdk-prompt.md). Paste it into
   any AI chat (Claude, ChatGPT and so on) and say what the package should
@@ -29,8 +29,8 @@ packages** has:
 - **Guide**: this page.
 - **Developer mode**: a switch. While it's on, **Load a folder…** appears:
   pick a package's folder and Cascade runs it from there, with no zip and no
-  install. Its card says **Developer copy**, and has **Reload** and
-  **Unload** in place of Update and Remove. Unload only forgets the link:
+  install. Its row on the Features page says **Developer copy** under
+  **Details**, with **Reload** and **Unload** in place of Remove. Unload only forgets the link:
   your folder is never touched. Turning Developer mode off stops every
   loaded package without forgetting them.
 
@@ -136,6 +136,7 @@ Then type what Cascade would do:
 | `noted <id> <what> [<text>]` | Something was done with a notification: `open`, `dismiss`, `reply <text>` or `action <button>` |
 | `option <key> <value>` | An option changed (kept in `.cascade-dev.json`, which git leaves out) |
 | `fg <exe path>` | A window of that program came to the front |
+| `off` | It's turned off or removed (`off`, then `quit`) |
 | `say <line>` | Sends a line as it is |
 | `r` | Stops it, builds it again and starts it |
 | `q` | Quits |

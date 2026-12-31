@@ -193,8 +193,8 @@ const ROWS: Opt = ("rows", "Rows shown", Kind::Pick(&[(0, "All"), (3, "3"), (5, 
 const BUTTONS: Opt = ("buttons", "Buttons", Kind::Switch(Some(true)));
 const GRAPH: Opt = ("graph", "Graph", Kind::Switch(Some(true)));
 const GPU: Opt = ("gpu", "Graphics card", Kind::Gpu);
-/// What a deck button does (`b1`…`b6`), as the page numbers them. A game
-/// (9) is picked on the phone, where the games found are listed.
+/// What a deck button does (`b1`…`b12`), as the page numbers them (`DECK`
+/// in dash.html and deck.rs too).
 const DECK: &[(i64, &str)] = &[
     (0, "Off"),
     (1, "Save clip"),
@@ -205,7 +205,28 @@ const DECK: &[(i64, &str)] = &[
     (6, "Play/pause"),
     (7, "Next"),
     (8, "Previous"),
+    (13, "Volume up"),
+    (14, "Volume down"),
+    (15, "Mute sound"),
 ];
+
+/// What a deck button can do that needs more than a pick (a game, an app,
+/// an address, keys, a layout, a command, a macro): set on the phone, or at
+/// localhost:8777/?edit, and only named here.
+pub const DECK_PHONE: &[(i64, &str)] =
+    &[(9, "Game"), (10, "Open an app"), (11, "Website"), (12, "Shortcut"), (16, "Switch layout"), (17, "Run a command"), (18, "Run a macro")];
+
+/// A deck shows its buttons in use and one more (six at least).
+pub fn deck_shown(extra: &Option<Value>) -> usize {
+    let used = (1..=12)
+        .filter(|n| {
+            let def = if *n <= 4 { [1, 2, 5, 6][*n - 1] } else { 0 };
+            opt(extra, &format!("b{n}")).and_then(Value::as_i64).unwrap_or(def) != 0
+        })
+        .max()
+        .unwrap_or(0);
+    (used + 1).clamp(6, 12)
+}
 
 /// The settings the dashboard's page knows for widget `id` (the board's
 /// name): the same as its own editor offers (`SETTINGS` in dash.html).
@@ -241,6 +262,12 @@ pub fn options(id: &str) -> &'static [Opt] {
             ("b4", "Button 4", Kind::Pick(DECK, 6)),
             ("b5", "Button 5", Kind::Pick(DECK, 0)),
             ("b6", "Button 6", Kind::Pick(DECK, 0)),
+            ("b7", "Button 7", Kind::Pick(DECK, 0)),
+            ("b8", "Button 8", Kind::Pick(DECK, 0)),
+            ("b9", "Button 9", Kind::Pick(DECK, 0)),
+            ("b10", "Button 10", Kind::Pick(DECK, 0)),
+            ("b11", "Button 11", Kind::Pick(DECK, 0)),
+            ("b12", "Button 12", Kind::Pick(DECK, 0)),
         ],
         "blank" => &[],
         _ => &[ROWS, BUTTONS],

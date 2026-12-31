@@ -663,6 +663,9 @@ struct App {
     /// of the follow-up asks after a start are still to come.
     tray_announced: Option<Instant>,
     tray_syncs: u8,
+    /// When packages that follow the PC's power were last told it's going
+    /// to sleep (once from Cascade's own Sleep, again from Windows' notice).
+    sleep_told: Option<Instant>,
     /// When a click outside last closed the Start menu or tray flyout, so the
     /// same click on its button doesn't open it again.
     outside_close: Option<Instant>,
@@ -1151,6 +1154,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| a.on_shortcut(wp.0 as u8));
             return LRESULT(0);
         }
+        msg::MINIMISING => {
+            let h = wp.0;
+            with_app(move |a| a.fly_in(HWND(h as *mut _)));
+            return LRESULT(0);
+        }
         msg::GESTURE => {
             with_app(|a| a.on_gesture(wp.0, lp.0 != 0));
             return LRESULT(0);
@@ -1204,6 +1212,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
                         with_app(move |a| a.scene_picked(scene));
                     }
+                } else if key == crate::settings::OPT_PICK {
+                    // A dashboard tile's drop-down on the Widgets page.
+                    if let Some((k, v)) = crate::settings::pick_opt(owner) {
+                        with_app(|a| {
+                            let cfg = &a.cfg;
+                            // Only layout.json changes: nothing else to apply.
+                            a.settings.as_mut().map(|s| s.opt_picked(k, v, &|x: &str| setting_value(cfg, x)))
+                        });
+                    }
+                } else if key == crate::settings::TAG_PICK {
+                    // The Features page's drop-down.
+                    if let Some(tag) = crate::settings::pick_tag(owner) {
+                        with_app(|a| a.settings.as_mut().map(|s| s.tag_picked(tag)));
+                    }
                 } else {
                     crate::winset::action(key, owner);
                 }
@@ -1219,11 +1241,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             with_app(|a| {
                 a.open_settings();
                 if wp.0 > 0 {
+                    let cfg = &a.cfg;
+                    let get = |k: &str| setting_value(cfg, k);
                     if let Some(s) = &mut a.settings {
                         s.show_section(wp.0 - 1);
-                        // On the Packages page, a package's card to light up (its place, plus one).
-                        if lp.0 > 0 && wp.0 - 1 == crate::settings::PACKAGES_PAGE {
-                            s.light_package(lp.0 as usize - 1);
+                        s.sync_edits(&get);
+                        // On the Features page, a package's row to light up (its place, plus one).
+                        if lp.0 > 0 && wp.0 - 1 == crate::settings::FEATURES_PAGE {
+                            s.light_package(lp.0 as usize - 1, &get);
                         }
                     }
                 }
@@ -1235,7 +1260,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::DESK_ITEMS => {
-            let items = Box::from_raw(lp.0 as *mut Vec<crate::deskicons::Item>);
+            let items = Box::from_raw(lp.0 as *mut crate::deskicons::Loaded);
             with_app(move |a| {
                 if let Some(d) = &mut a.deskicons {
                     d.set_items(*items);
@@ -1282,7 +1307,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::PACKAGES if wp.0 == crate::packages::install::OPTIONS => {
-            with_app(|a| a.hosts.resend_options());
+            with_app(|a| {
+                a.hosts.resend_options();
+                // (Set up on the Features page turns into Settings.)
+                if let Some(s) = &a.settings {
+                    s.invalidate();
+                }
+            });
             return LRESULT(0);
         }
         msg::PACKAGES if wp.0 == crate::packages::dev::RELOAD => {
@@ -1589,6 +1620,7 @@ fn setting_value(cfg: &Config, key: &str) -> String {
         // Not a setting: whether a newer build was found (Settings shows Update now then).
         "update_available" => (update::available() > 0 || update::waiting() > 0).to_string(),
         "ducker_targets" if cfg.ducker_targets.trim().is_empty() => "Every other app".into(),
+        "cursor_pack_pick" => crate::cursors::pack_label(cfg),
         _ => cfg.get(key),
     }
 }
@@ -1909,6 +1941,7 @@ impl App {
             dock_held: false,
             win_closed_at: None,
             tray_announced: None,
+            sleep_told: None,
             tray_syncs: 0,
             message: String::new(),
             message_color: theme::accent(),
@@ -1976,11 +2009,13 @@ impl App {
         self.clock_tick();
         self.capture.configure(&self.cfg.clips);
         self.capture.sync_held();
+        self.hosts.clips(self.cfg.clips.on && self.cfg.clips.capture);
         self.hosts.sync();
         self.scenes_start();
         launcher::spawn_scan();
         crate::drop::register(self.dock.hwnd, 0);
         self.apply_calendar();
+        crate::cursors::configure(&self.cfg);
         crate::superdrag::configure(self.cfg.super_drag);
         crate::minanim::configure(
             self.cfg.min_animation && self.cfg.animations,
@@ -2211,9 +2246,6 @@ impl App {
             self.cfg.alt_tab,
             keyhook::shortcuts(&self.cfg),
         );
-        if !self.cfg.shortcut_win_x {
-            self.quick.hide();
-        }
         if !self.cfg.alt_tab {
             self.switcher.hide_now();
         }
@@ -2259,7 +2291,7 @@ impl App {
         }
         self.widgets.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         self.switcher.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-        self.notch_blur = theme::style_backdrop(
+        self.notch_blur = theme::style_lip(
             &self.notch_backdrop,
             self.cfg.acrylic,
             self.cfg.taskbar_opacity,
@@ -2309,6 +2341,7 @@ impl App {
     /// A fullscreen app came to the front (true) or went.
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
+        crate::minanim::look_again();
         self.fullscreen_misses = 0;
         unsafe {
             if on {
@@ -2371,6 +2404,7 @@ impl App {
             return;
         }
         let screen = shell::fullscreen_screen();
+        crate::minanim::look_again();
         // The taskbars' space, put back if something reset it.
         shellmode::enforce_work_areas(screen);
         // The desktop's icons under every app, whatever lifted them.
@@ -2546,10 +2580,7 @@ impl App {
                 let (x, y) = lparam_xy(lp);
                 d.on_release(x, y, _wp.0 & 0x0008 != 0, _wp.0 & 0x0004 != 0);
             }
-            WM_CAPTURECHANGED => {
-                let (x, y) = (i32::MIN, i32::MIN);
-                d.on_release(x, y, false, false);
-            }
+            WM_CAPTURECHANGED => d.on_capture_lost(),
             WM_RBUTTONDOWN => {
                 let (x, y) = lparam_xy(lp);
                 if let Some(paths) = d.menu_paths_at(x, y) {
@@ -3551,6 +3582,7 @@ impl App {
             }
             WM_DWMCOLORIZATIONCOLORCHANGED if hwnd == self.hwnd => {
                 theme::refresh_accent();
+                crate::cursors::configure(&self.cfg);
                 if theme::follows_accent() {
                     self.apply_dock();
                     self.restyle();
@@ -3576,6 +3608,11 @@ impl App {
                     // A taskbar came or went: the notch keeps clear of it.
                     self.update_display();
                     self.sync_notch_row();
+                    // The desktop's icons too.
+                    let (area, dpi) = (self.area, self.dpi);
+                    if let Some(d) = &mut self.deskicons {
+                        d.place(area, dpi);
+                    }
                 }
                 return None;
             }
@@ -3683,7 +3720,7 @@ impl App {
                 }
                 // Packages that follow the PC's power (Desk dashboard's phone).
                 if wp.0 == PBT_APMSUSPEND {
-                    self.hosts.power("sleep", Some(Duration::from_millis(1500)));
+                    self.tell_sleep();
                 }
                 if wp.0 == PBT_APMRESUMESUSPEND || wp.0 == PBT_APMRESUMEAUTOMATIC {
                     self.hosts.power("wake", None);
@@ -3727,6 +3764,7 @@ impl App {
                     s.invalidate();
                 }
             }
+            msg::ACCENT => self.apply_change(Change::Set("accent", format!("#{:06X}", wp.0 & 0xFF_FFFF))),
             msg::CLIP_FRONT => {
                 if let Some(c) = self.clips.as_ref().filter(|c| c.open) {
                     crate::launcher::force_foreground(c.hwnd);
@@ -3751,6 +3789,8 @@ impl App {
             }
             WM_DEVICECHANGE => {
                 crate::tablet::devices_changed();
+                // Perhaps the Bluetooth adapter, stopping or coming back.
+                let _ = self.radio_tx.send(RadioCmd::Rescan);
                 if let Some(c) = unsafe { devices::parse(wp, lp) } {
                     self.on_device(c);
                 }
@@ -3774,7 +3814,11 @@ impl App {
             msg::RADIOS => {
                 let was = self.radios.wifi;
                 let bt_was = self.radios.bluetooth;
+                let stopped_was = self.radios.bt_stopped;
                 self.radios = Radios::unpack(wp.0);
+                if self.radios.bt_stopped != stopped_was {
+                    self.on_bt_stopped(self.radios.bt_stopped);
+                }
                 // Bluetooth came on with its list open: the devices can connect now.
                 if self.bt_open && self.radios.bluetooth == Some(true) && bt_was != Some(true) {
                     bt::send(bt::Cmd::List);
@@ -3895,6 +3939,22 @@ impl App {
             std::thread::spawn(move || unsafe {
                 MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Cascade"), MB_OK | MB_ICONINFORMATION);
             });
+        }
+    }
+
+    /// The Bluetooth adapter stopped working, or came back (see `radios`).
+    fn on_bt_stopped(&mut self, stopped: bool) {
+        bt::set_stopped(stopped);
+        crate::winset::net::reread();
+        let (text, color) = if stopped {
+            ("The Bluetooth adapter has stopped working", Color(1.0, 0.72, 0.28, 1.0))
+        } else {
+            ("The Bluetooth adapter is working again", theme::accent())
+        };
+        if self.quiet() {
+            self.hold_line(text.into());
+        } else {
+            self.notify(text.into(), color, false);
         }
     }
 
@@ -4428,7 +4488,7 @@ impl App {
             CapKind::Switch => return self.capture.switch(),
             _ => {}
         }
-        // A package's pop-up: its file, else the package (Settings' Packages page for a problem).
+        // A package's pop-up: its file, else the package (Settings' Features page for a problem).
         if let Some(id) = self.pkg_from.take() {
             match (&n.path, n.kind) {
                 (Some(path), _) => crate::shell::open(&path.to_string_lossy()),
@@ -4912,6 +4972,10 @@ impl App {
                 }
                 let _ = self.media_tx.send(MediaCmd::PlayPause);
             }
+            // Nothing to turn on: the list says why.
+            Hot::Bluetooth if self.radios.bt_stopped => {
+                self.net_click(Hot::BtMore);
+            }
             Hot::Wifi | Hot::Bluetooth => {
                 let (kind, slot) = if hot == Hot::Wifi {
                     (Kind::Wifi, &mut self.radios.wifi)
@@ -5237,6 +5301,26 @@ impl App {
         }
     }
 
+    /// `window` is being minimised: plays it into its taskbar button, where
+    /// Windows won't show it going. Heard of up to twice each time it goes
+    /// (`msg::MINIMISING`, then the event once the app's done with it);
+    /// played once.
+    fn fly_in(&mut self, window: HWND) {
+        // (Back out already, maybe.)
+        let gone = unsafe { IsIconic(window) }.as_bool();
+        if gone && !crate::minanim::begin(window) {
+            return;
+        }
+        if gone && !crate::minanim::windows_animates() {
+            if let (Some(button), Some(place)) = (self.button_of(window), crate::minanim::normal_rect(window)) {
+                crate::minanim::play(window, place, button, true);
+                return;
+            }
+        }
+        // Its picture, held up as it went (see `minanim::hold`), goes.
+        crate::minanim::let_go(window);
+    }
+
     fn on_win_event(&mut self, event: u32, hwnd: HWND) {
         if self.taskbar_hidden && event == EVENT_OBJECT_SHOW && shell::is_taskbar(hwnd) {
             shell::reassert_taskbar_hidden();
@@ -5283,20 +5367,11 @@ impl App {
             // always (Windows doesn't animate a restore for its shell).
             // Started before the taskbars hear of it, so it isn't kept
             // waiting while they redraw.
-            let mut played = false;
-            if !into || !crate::minanim::windows_animates() {
-                let button = self.button_of(hwnd);
-                // Where it sits when it's out (as the restore begins it may
-                // not be there yet).
-                let place = crate::minanim::normal_rect(hwnd);
-                if let (Some(button), Some(place)) = (button, place) {
-                    crate::minanim::play(hwnd, place, button, into);
-                    played = true;
-                }
-            }
-            if into && !played {
-                // Its picture, held up as it went (see `minanim::hold`), goes.
-                crate::minanim::let_go(hwnd);
+            if into {
+                self.fly_in(hwnd);
+            } else if let (Some(button), Some(place)) = (self.button_of(hwnd), crate::minanim::normal_rect(hwnd)) {
+                // From where it sits when it's out (it may not be there yet).
+                crate::minanim::play(hwnd, place, button, false);
             }
             self.dock.on_minimize(hwnd, into);
             for d in &mut self.screens {
@@ -5460,7 +5535,11 @@ impl App {
     /// (Re)builds the pointer-matching strips when their settings, or the
     /// screens, changed.
     fn apply_edges(&mut self, force: bool) {
-        let key = format!("{}|{}|{}", self.cfg.mouse_match, self.cfg.mouse_align, self.cfg.screen_inches);
+        let c = &self.cfg;
+        let key = format!(
+            "{}|{}|{}|{}|{}",
+            c.mouse_match, c.mouse_align, c.screen_inches, c.drag_match, c.wallpaper_match
+        );
         if force || key != self.edge_key {
             self.edge_key = key;
             mouseedge::configure(&self.cfg);
@@ -5495,7 +5574,7 @@ impl App {
                 return RightClick::Nothing;
             }
             // Right-clicking Start opens the Win+X menu, as in Windows.
-            if hovered == Some(dock::Hot::Start) && self.cfg.shortcut_win_x {
+            if hovered == Some(dock::Hot::Start) {
                 self.open_quick(false);
                 return RightClick::Nothing;
             }
@@ -5657,6 +5736,7 @@ impl App {
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
         self.capture.configure(&self.cfg.clips);
         self.capture.sync_held();
+        self.hosts.clips(self.cfg.clips.on && self.cfg.clips.capture);
         self.update_when_free();
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
@@ -5676,6 +5756,7 @@ impl App {
         }
         self.pomo.configure(self.cfg.focus_minutes, self.cfg.break_minutes);
         self.share_focus();
+        crate::cursors::configure(&self.cfg);
         crate::superdrag::configure(self.cfg.super_drag);
         crate::minanim::configure(
             self.cfg.min_animation && self.cfg.animations,
@@ -5737,6 +5818,40 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd), TIMER_LENS);
                 }
             }
+        }
+    }
+
+    /// Takes up the accent colour in the config, and nothing else: a full
+    /// `reload_config` for each colour tried made picking one drag.
+    fn recolour(&mut self) {
+        theme::set_accent(&self.cfg.accent, self.cfg.accent_glass);
+        theme::refresh_accent();
+        crate::cursors::configure(&self.cfg);
+        if self.cfg.accent_glass {
+            // The glass itself is tinted with it.
+            self.apply_dock();
+        }
+        self.restyle();
+        for d in self.screens.iter_mut().chain(self.top_bar.as_mut()) {
+            d.dirty = true;
+        }
+        if let Some(d) = &mut self.deskicons {
+            d.dirty = true;
+        }
+        self.quick.dirty = true;
+        self.switcher.dirty = true;
+        self.deskosd.dirty = true;
+        if let Some(b) = &mut self.banner {
+            b.dirty = true;
+        }
+        if let Some(c) = &mut self.clips {
+            c.dirty = true;
+        }
+        if let Some(e) = &mut self.emoji {
+            e.dirty = true;
+        }
+        if let Some(s) = &self.settings {
+            s.invalidate();
         }
     }
 
@@ -5916,7 +6031,7 @@ impl App {
             }
             launcher::Action::Power(p) => {
                 self.launcher.hide();
-                shell::power(p);
+                self.power(p);
             }
         }
     }
@@ -5974,14 +6089,20 @@ impl App {
     }
 
     fn apply_change(&mut self, change: Change) {
-        // One accent colour: a colour picked for Cascade is Windows' too
-        // (Windows' own windows; "follow Windows" leaves Windows as it is).
-        if let Change::Set("accent", v) = &change {
-            if let Some(rgb) = theme::parse_accent(v) {
-                crate::winset::set("win_accent", &format!("#{rgb:06X}"));
-            }
-        }
         match change {
+            // One accent colour: a colour picked for Cascade is Windows' too
+            // (Windows' own windows; "follow Windows" leaves Windows as it is).
+            // Kept in the config first: Cascade's apps read it when Windows tells them.
+            Change::Set("accent", v) => {
+                if self.cfg.accent != v {
+                    Config::set("accent", &v);
+                    self.cfg.accent = v;
+                    self.recolour();
+                }
+                if let Some(rgb) = theme::parse_accent(&self.cfg.accent) {
+                    crate::winset::set("win_accent", &format!("#{rgb:06X}"));
+                }
+            }
             Change::Set("autostart", v) => shell::set_autostart(v == "true"),
             // Settings > Display's slider: through the notch's own setter (laptop panel and DDC/CI screens).
             Change::Set("win_brightness", v) => {
@@ -5995,7 +6116,9 @@ impl App {
             Change::Set(key, v) if key.starts_with("win_") => crate::winset::set(key, &v),
             // Run once this handler has returned: pickers and some buttons wait for an answer.
             Change::Action(key)
-                if key.starts_with("win_") || matches!(key, "update_branch" | "ducker_trigger" | "ducker_targets") =>
+                if key.starts_with("win_")
+                    || matches!(key, "update_branch" | "ducker_trigger" | "ducker_targets" | "cursor_pack_pick")
+                    || config::tablet_key_index(key).is_some() =>
             {
                 crate::winset::queue(key)
             }
@@ -6073,8 +6196,17 @@ impl App {
                 let start = theme::parse_accent(&self.cfg.accent).unwrap_or(0x0078D4);
                 std::thread::spawn(move || {
                     if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
-                        Config::set("accent", &format!("#{c:06X}"));
-                        crate::winset::set("win_accent", &format!("#{c:06X}"));
+                        msg::post(msg::ACCENT, c as usize, 0);
+                    }
+                });
+            }
+            // The pointer's own colour, picked the same way.
+            Change::Action("cursor_custom") => {
+                let owner = self.settings.as_ref().map_or(0, |s| s.hwnd.0 as isize);
+                let start = theme::parse_accent(&self.cfg.cursor_custom).unwrap_or(0x0078D4);
+                std::thread::spawn(move || {
+                    if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
+                        Config::set("cursor_custom", &format!("#{c:06X}"));
                         msg::post(msg::RELOAD, 0, 0);
                     }
                 });
@@ -6183,6 +6315,8 @@ impl App {
                 s.on_wheel(((wp.0 >> 16) & 0xFFFF) as u16 as i16, &get);
                 None
             }
+            // A shortcut box's keys (see `keygrab`).
+            _ if m == crate::keygrab::message() => s.grabbed(),
             // A Bluetooth pairing's PIN, typed into the Bluetooth list.
             WM_CHAR if s.typing_pin() => {
                 s.pin_key(char::from_u32(wp.0 as u32), 0);
@@ -6225,6 +6359,11 @@ impl App {
                 if let Some(s) = self.settings.as_mut() {
                     s.search_changed(&|k: &str| setting_value(cfg, k));
                 }
+                return Some(LRESULT(0));
+            }
+            // Another text box changed as it was typed in.
+            WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0300 => {
+                s.box_typed(HWND(lp.0 as *mut _));
                 return Some(LRESULT(0));
             }
             WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0200 => s.commit_edit(HWND(lp.0 as *mut _)),
@@ -8124,8 +8263,29 @@ impl App {
             // Straight to Windows: through `shell::open`, a shell: link goes to Files.
             Action::Run => shell::open_direct("shell:::{2559a1f3-21d7-11d4-bdaf-00c04f60b9f0}"),
             Action::Desktop => shell::win_combo(b'D' as u16),
-            Action::Power(p) => shell::power(p),
+            Action::Power(p) => self.power(p),
         }
+    }
+
+    /// Lock, sleep, sign out, restart or shut down. Packages that follow the
+    /// PC's power (the Desk dashboard's phone) hear of a sleep first: once
+    /// Windows starts sleeping it gives them little time.
+    fn power(&mut self, p: shell::Power) {
+        if p == shell::Power::Sleep {
+            self.tell_sleep();
+        }
+        shell::power(p);
+    }
+
+    /// Packages hear the PC is going to sleep, and are given a moment to act
+    /// (`power done`). Once: Cascade's own Sleep tells them, then Windows'
+    /// notice that it's sleeping comes too.
+    fn tell_sleep(&mut self) {
+        if self.sleep_told.is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        self.sleep_told = Some(Instant::now());
+        self.hosts.power("sleep", Some(Duration::from_millis(1500)));
     }
 
     fn handle_quick(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -9640,6 +9800,7 @@ impl App {
                 (Hot::Wifi, _) if matches!(net, crate::netstate::Icon::Wifi { .. }) => joined.unwrap_or("Connected"),
                 (Hot::Wifi, _) => crate::netstate::label(net).unwrap_or("On"),
                 (Hot::Bluetooth, Some(true)) if paired.is_some() => paired.unwrap_or("On"),
+                (Hot::Bluetooth, _) if self.radios.bt_stopped => "Stopped",
                 (_, Some(true)) => "On",
                 (_, Some(false)) => "Off",
                 (_, None) => "Unavailable",
@@ -9652,7 +9813,8 @@ impl App {
             };
             let text_w = if more.is_some() { tile_w - 52.0 - WIFI_MORE_W + 8.0 } else { tile_w - 52.0 };
             p.text(label, &fonts.label, x + 48.0, y + 7.0, text_w, 18.0, Align::Left, white);
-            let sub = if weak { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
+            let trouble = weak || (hot == Hot::Bluetooth && self.radios.bt_stopped);
+            let sub = if trouble { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
             p.text(status, &fonts.small, x + 48.0, y + 25.0, text_w, 16.0, Align::Left, sub);
             if let Some(more) = more {
                 let mx = x + tile_w - WIFI_MORE_W;

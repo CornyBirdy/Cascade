@@ -5,10 +5,10 @@ and Developer mode), read the SDK guide, [sdk.md](sdk.md). This page is the
 reference.
 
 A package is an optional part of Cascade with its own program. Cascade finds it
-by its folder, shows it in Settings > Cascade > Packages, Start's Tools and
+by its folder, shows it in Settings > Cascade > Features, Start's Tools and
 Files' sidebar, and starts it only while it's on. A package that's off is as
 good as uninstalled: nothing of it runs, Start doesn't list or find it, and
-only the Packages page turns it back on. Nothing about a package is written
+only the Features page turns it back on. Nothing about a package is written
 into Cascade's code: a new package is a `package.json` and an exe, zipped.
 
 ## The folder
@@ -39,6 +39,7 @@ you don't use:
   "publisher": "Your name",
   "description": "One line on what it does.",
   "icon": "E8BD",
+  "tag": "Productivity",
   "min_cascade": 0,
   "entry": "hello.exe",
   "start": [{ "name": "Hello", "icon": "E8BD", "args": ["--window"] }],
@@ -52,14 +53,15 @@ you don't use:
 | Field | What it does |
 | --- | --- |
 | `id` | Folder name and key: lower-case letters, digits and `-` |
-| `name`, `version`, `publisher`, `description` | What the Packages page shows. Version like `1.2.3`, compared with release tags for updates |
+| `name`, `version`, `publisher`, `description` | What the Features page shows. Version like `1.2.3`, compared with release tags for updates |
 | `icon` | A Segoe Fluent Icons glyph, as hex (`E714`) |
+| `tag` | What it's filed under on the Features page, one of `Windows`, `Taskbar & Start`, `Notch`, `Productivity`, `Sound & devices`, `Gaming`, `Phone & chat`, `Developer` or `Money`. Without one of these it's under Other |
 | `min_cascade` | The lowest Cascade build it needs (0 = any) |
 | `entry` | Your exe, relative to the folder. It can't point outside it |
 | `role` | A slot of Cascade's it takes over (only `clips` for now, see below). Leave it out otherwise |
 | `start` | Cards in Start's Tools (Packages group) and Start search; each starts `entry` with its `args` |
 | `files` | Folders in Files' sidebar (`%VAR%` allowed) |
-| `settings` | Arguments that open your own settings (the Settings button on the Packages page) |
+| `settings` | Arguments that open your own settings (the Settings button on the Features page) |
 | `host` | Run in the background while on, talking to Cascade (see below) |
 | `widgets` | Cards it adds to the widgets panel (see "Widgets" below). Needs `host` |
 | `options` | Settings Cascade asks for and keeps for it, such as a sign-in key (see "Options" below) |
@@ -79,7 +81,7 @@ are ignored.
 
 | Direction | Line | Meaning |
 | --- | --- | --- |
-| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Packages page. `info` and `recording` wait for Quiet hours to end |
+| You to Cascade | `popup <kind>\t<text>[\t<file>]` | A notch pop-up. `kind`: `info`, `done`, `recording` or `problem`. A `done` pop-up with a file opens it when clicked; any other click starts your first `start` entry, or for `problem` opens the Features page. `info` and `recording` wait for Quiet hours to end |
 | You to Cascade | `job <id>\t<json>` / `job-end <id>` | A long job of yours as a row in the open notch, and that it's over (see "Jobs in the notch") |
 | You to Cascade | `log <text>` | A line in `%APPDATA%\Cascade\cascade.log` |
 | Cascade to you | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
@@ -92,9 +94,13 @@ are ignored.
 | Cascade to you | `job-stop <id>` / `job-open <id>` | The × on one of your jobs was pressed, or its row was clicked |
 | You to Cascade | `notify <json>`, `unnotify <id>` | A notification of yours, and taking it back (see "Notifications") |
 | Cascade to you | `noted <id>\t<what>` | What was done with one of them |
+| Cascade to you | `off` | You're being turned off or removed, not just stopped for an update or because Cascade is closing: take out anything you set up in Windows. `quit` comes straight after |
 | Cascade to you | `quit` | Stop. After 5 seconds you're ended |
 
 When you're off, you're not running: no process, thread, timer or hotkey.
+And if you set something up in Windows (a file type, a shell extension), set
+it up when you start and take it out on `off`, so off is as good as
+uninstalled there too. OpenOSV Extras does (`packages/openosv-extras/src/shell.rs`).
 
 ### Jobs in the notch
 
@@ -296,7 +302,7 @@ things happen, like Discord or Sticky notes) and call `kit::run`.
 
 `kind` is `text`, `secret`, `toggle` (`true`/`false`) or `choice`. Cascade
 draws the settings window from them (the **Set up** / **Settings** button on
-the Packages page, or `cascade.exe --package-setup <id>`) unless you have your
+the Features page, or `cascade.exe --package-setup <id>`) unless you have your
 own `settings`. Values are kept in `packages\.options\<id>.json`; secrets are
 encrypted to the Windows account (DPAPI) and only decrypted to send them to
 you. A package that's installed with a secret not set yet opens its settings
@@ -311,8 +317,8 @@ with `kit::seal` (`packages\.secrets\<id>.*`).
 used by cascade.exe too), `sdk` (cascade-pkg, the SDK's tool) and one crate
 per package, the folder named after the package's id. CI builds each into
 `<id>.zip` (its exe and `package.json`) on the same release as `cascade.exe`,
-and `src/packages/catalog.rs` lists their manifests, so Settings > Packages
-offers them under **Get more packages** and installs them from the release
+and `src/packages/catalog.rs` lists their manifests, so Settings > Features
+lists them (**Not installed** shows only those) and installs them from the release
 that matches the Cascade running. To add one: make the crate, add it to the
 workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 
@@ -328,7 +334,10 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Sticky notes | Notes list (also in Start), latest note | Nothing (offline; notes in `%APPDATA%\Cascade\sticky-notes`) |
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
-| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time). For the 3D printer tile, the printer's IP, serial number and access code |
+| Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time) |
+| Macros | Steps done one after another (keys, text, waits, apps, websites, commands, media, volume, Cascade's clip keys), from a hotkey, a panel card or the Desk dashboard's deck | Nothing: macros are made in its editor (Start > Edit macros) |
+| 3D printer | A Bambu Lab printer: what's printing, how far along, time left, temperatures (also in the notch, and with its camera on the Desk dashboard) | The printer's IP address, serial number and LAN access code |
+| OpenOSV Extras | None: a viewer for DJI Osmo 360 clips, their pictures in Files and File Explorer, 360 exports in the open notch | Nothing (offline). Exports and a few clips need OpenOSV and FFmpeg |
 | Phone alerts | The phone (battery, its notifications) | Nothing (the free KDE Connect app on an Android phone, on the same network) |
 
 Phone alerts speaks KDE Connect's own protocol (version 8), written from the
@@ -343,6 +352,18 @@ are kept with `kit::seal`, the apps' icons in
 battery parts of KDE Connect and says so when connecting, so the phone doesn't
 offer it anything else. Android hides sign-in codes from apps like KDE Connect
 since version 15, so those may come without the code.
+
+OpenOSV Extras is `openosv-extras.exe`, the viewer: a WebView2 window that
+stitches both lenses of an .osv live, with its files served on localhost to
+its own page only. `--host` is what Cascade runs. It adds the viewer to
+"Open with" and the clips' covers as thumbnails for the signed-in user, keeps
+what each registry value was in
+`%APPDATA%\Cascade\openosv-extras\windows-before.json`, and puts it back on
+`off`. The covers come from a shell extension, `thumb/`, which Windows and
+Cascade load: a copy of it in `%LOCALAPPDATA%\OpenOSV` is what's registered,
+so the package's folder is never in use when it's updated. It's built with
+`cargo build --profile dll`, where a panic is caught rather than ending the
+program it's in. It doesn't open 360 photos: Cascade's own Photos does.
 
 Desk dashboard serves a page at `http://localhost:8777` (127.0.0.1 only)
 and passes it to the phone with `adb reverse` (over USB or Wi-Fi); the
@@ -368,21 +389,59 @@ the kept address, then mDNS (`_adb._tcp` named for its serial, or
 `_adb-tls-connect._tcp`). adb.exe runs only for these; moving between USB
 and Wi-Fi doesn't open the page again.
 
-The **3D printer** tile reads a Bambu Lab printer (a P2S, say) on the same
-network, the way Bambu Studio does in LAN mode: MQTT over TLS on port 8883,
-user `bblp` and the printer's access code, `device/<serial>/report` merged
-report by report after a `pushall`. While something prints it's a row in
-the open notch too (see "Jobs in the notch"), so one quiet connection to
-the printer stays up while it's set up. With **Prints in the notch** off
-it's connected only while a printer tile can be seen. Its camera is RTSP over TLS on port 322 (LAN Only
-Liveview on); FFmpeg turns it into pictures served at `/printer/cam`
-(`multipart/x-mixed-replace`), and runs only while a page watches it.
+**3D printer** (`bambu-printer`) reads a Bambu Lab printer (a P2S, say) on
+the same network, the way Bambu Studio does in LAN mode: MQTT over TLS on
+port 8883, user `bblp` and the printer's access code,
+`device/<serial>/report` merged report by report after a `pushall`. While
+something prints it's a row in the open notch too (see "Jobs in the
+notch"), so one quiet connection to the printer stays up while it's set up.
+With **Prints in the notch** off it's connected only while its card is on
+an open panel or a Desk dashboard printer tile can be seen. Its camera is
+RTSP over TLS on port 322 (LAN Only Liveview on); FFmpeg turns it into
+pictures, only while something watches. It serves `/status` (JSON) and
+`/cam` (`multipart/x-mixed-replace`) on 127.0.0.1, at the port and with
+the key in `%APPDATA%\Cascade\bambu-printer\link.json` (`?k=<key>` on
+each ask). The Desk dashboard's printer tile asks for `/status` every 2
+seconds while it can be seen, and passes `/cam` on at its own
+`/printer/cam`.
 
-The **button deck**'s buttons (`b1` to `b6` in its `opts`; a game's key in
-`g1` to `g6`) go back to Cascade with the `controls` event: save a clip,
-screenshot, record, bookmark, mute the mic. Play/pause, next and previous
-are media keys, and a game is one of the Steam or Epic games found on the
-PC, started by its own launcher.
+The **button deck** has up to 12 keys. Its `opts` say what each does
+(`b1` to `b12`), what with (`p1`…: an app, file or folder, a website, a
+shortcut such as `Ctrl+Shift+M`, a layout's name), a game's key (`g1`…),
+a name of its own (`l1`…), an icon (`i1`…, one of `DECK_ICONS` in
+dash.html) and a colour (`c1`…, one of `DECK_COLOURS`). The page only posts `{"do": "key", "tile":
+<place among the tiles showing>, "n": <key>}`: what's done is read from
+the saved layout (`deck.rs`). Save a clip, screenshot, record, bookmark
+and mute the mic go to Cascade with the `controls` event; play/pause, next
+and previous are media keys; volume and shortcuts are key presses; a game
+is one of the Steam or Epic games found on the PC, started by its own
+launcher; a website must be http or https; a command (`17`) is run by
+`cmd /c` with no window, in the user's folder. Cascade says `clips on` or
+`clips off` to packages with `controls`; the deck hides its clip, record
+and bookmark keys while it's off.
+
+**Macros** (`macros`) keeps its macros in
+`%APPDATA%\Cascade\macros\macros.json` (`{"macros": [{"name", "hotkey",
+"steps": [{"do": "keys|text|wait|open|web|command|media|volume|cascade", ...}]}]}`,
+see `steps.rs`) and serves its editor on 127.0.0.1, at the port and with
+the key in `link.json` beside it. Every ask needs `?k=<key>` and a `Host`
+of that port on 127.0.0.1 or localhost: `GET /` (the editor), `GET /list`,
+`POST /save` and `POST /run` (`{"name": ...}`). The deck's "Run a macro"
+key (`18`, the macro's name in `p<n>`) asks `/run`. Hotkeys are Windows'
+own (RegisterHotKey, with Ctrl, Alt or Win, or F13 to F24 alone); one
+another app has is said on the card and in the editor. A macro started by
+its hotkey waits for Ctrl, Shift, Alt and Win to be let go first.
+
+A tile can be put in a cell of its own: `"at": [column, row]`, counted
+from 0 across every page. Those are placed first and the rest fill the
+cells left, in order (CSS grid's own rule; Settings' picture packs them
+the same way, `widgetboard::dash_pack`). One that doesn't fit across the
+screen, or covers one placed before it, flows with the rest.
+
+A host package starts in its own folder. One that starts a program which
+keeps running (adb's server, say) should move to another folder first
+(`set_current_dir`), or that program holds the folder; Cascade's update
+then moves the files one by one instead of the whole folder.
 
 `layout.json` can hold named layouts besides the main tiles:
 `"layouts": [{"name": "Gaming", "tiles": [...]}]`, and `"using": "Gaming"`
@@ -409,11 +468,11 @@ By hand:
 
 1. Zip `package.json` and your files, either at the top of the zip or in one
    folder inside it.
-2. Install it: Settings > Cascade > Packages > **From a file…**, or attach the zip to a
+2. Install it: Settings > Cascade > Features > Add your own > **From a file…**, or attach the zip to a
    GitHub release and paste `owner/repo` (or the zip's link) into the box at
    the top, then **Install**.
 3. For updates, add `source` and publish each version as a release whose tag
-   is the version (`v1.1.0`). The Packages page shows **Update** when the
+   is the version (`v1.1.0`). The Features page shows **Update** when the
    latest tag is newer than the installed `version`.
 
 The zip is unpacked with Windows' tar.exe into `packages\.incoming`, checked
@@ -424,7 +483,7 @@ stopped first.
 
 ## Developer mode
 
-Settings > Cascade > Packages > **Make your own** has a Developer mode
+Settings > Cascade > Features > Add your own has a Developer mode
 switch; while it's on, **Load a folder…** runs a package straight from the
 folder it's made in (`cascade-pkg link` does the same). The links are kept in
 `packages\state.json` as `dev` (`{ "dir": "...", "target": "..." }`, where
@@ -454,7 +513,7 @@ copy is used again.
 
 A package's switch and its features are separate. The role's switch is the
 package itself (off: as good as uninstalled, managed only on Settings >
-Cascade > Packages); what it does inside is turned on and off by its own
+Cascade > Features); what it does inside is turned on and off by its own
 settings. For Clips, `clips_capture` is clipping: off, nothing records, but
 Clips, the clips already saved and the screenshot key stay. A new package's
 features get settings of their own the same way, never its role switch.

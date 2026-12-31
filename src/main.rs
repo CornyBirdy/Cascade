@@ -26,6 +26,8 @@ mod clips;
 mod clockdata;
 mod clockhost;
 mod config;
+mod cursors;
+mod deskgrid;
 mod deskicons;
 mod deskosd;
 mod deskslide;
@@ -36,6 +38,7 @@ mod diskmap;
 mod disktree;
 mod dock;
 mod drafts;
+mod dragmatch;
 mod editbox;
 mod eject;
 mod drop;
@@ -51,11 +54,13 @@ mod gfx;
 mod glass;
 mod glassmath;
 mod helper;
+mod highlight;
 mod http;
 mod icons;
 mod ics;
 mod intro;
 mod intromath;
+mod keygrab;
 mod keyhook;
 mod lang;
 mod launcher;
@@ -102,6 +107,7 @@ mod settings;
 mod shell;
 mod shellmode;
 mod shellpool;
+mod slide;
 mod smart;
 mod snapanim;
 mod snapassist;
@@ -119,11 +125,13 @@ mod tablet;
 mod theme;
 mod tools;
 mod ui;
+mod undelete;
 mod update;
 mod usage;
 mod vdesk;
 mod viewer;
 mod viewzoom;
+mod wallguest;
 mod wallpaper;
 mod weather;
 mod widgets;
@@ -199,7 +207,7 @@ pub mod msg {
     pub const OPEN_SETTINGS_AT: u32 = WM_APP + 39;
     /// Files the Start menu's search found (a boxed `(u32, Vec<(String, String)>)`).
     pub const FILES: u32 = WM_APP + 40;
-    /// Shell mode: the desktop's icons, read (a boxed `Vec<deskicons::Item>`).
+    /// Shell mode: the desktop's icons, read (a boxed `deskicons::Loaded`).
     pub const DESK_ITEMS: u32 = WM_APP + 41;
     /// Shell mode: read the desktop's icons again (something changed, or their setting).
     pub const DESK_ICONS: u32 = WM_APP + 42;
@@ -240,7 +248,7 @@ pub mod msg {
     pub const PANEL_INFO: u32 = WM_APP + 59;
     /// Game clips' helper said something (a boxed `(capture::Event, String)`: the event and the game).
     pub const CAPTURE: u32 = WM_APP + 60;
-    /// Packages changed (Settings' Packages page, see `packages::changed`): read
+    /// Packages changed (Settings' Features page, see `packages::changed`): read
     /// them again. wParam `packages::install::LET_GO`: first stop what runs
     /// from packages, one's being updated or removed.
     pub const PACKAGES: u32 = WM_APP + 61;
@@ -251,11 +259,16 @@ pub mod msg {
     pub const GESTURE: u32 = WM_APP + 63;
     /// A process with tray icons ended (wParam: its id): drop its icons.
     pub const TRAY_GONE: u32 = WM_APP + 64;
+    /// An accent colour was picked in Windows' colour box (wparam: 0xRRGGBB).
+    pub const ACCENT: u32 = WM_APP + 65;
     /// Clock (another process) changed clock.json, or wants the focus timer
     /// played, reset or skipped (wParam: one of `clockdata::POKE_*`).
     pub const CLOCK: u32 = WM_APP + 70;
     /// Scenes (see `scenes`): wParam says what (`scenes::FACTS`...), lParam a boxed value or a scene's id.
     pub const SCENES: u32 = WM_APP + 76;
+    /// A window (wParam) is going into its button, heard before the app
+    /// itself is done with it (see `minanim::watch`).
+    pub const MINIMISING: u32 = WM_APP + 80;
 
     static TARGET: AtomicIsize = AtomicIsize::new(0);
 
@@ -388,7 +401,7 @@ fn main() {
         return;
     }
     // Clips while its package is off: it's as good as uninstalled, so its
-    // command lines open Settings > Cascade > Packages, on Clips, instead.
+    // command lines open Settings > Cascade > Features, on Clips, instead.
     let clips_args = args.iter().any(|a| a == "--clips" || a == "--clips-import");
     if clips_args && std::env::var_os(packages::GUARD).is_none() && !packages::role_on("clips") {
         packages::open_page("clips");
@@ -423,7 +436,7 @@ fn main() {
         apps::pkgset::run(&id);
         return;
     }
-    // Packages are in Settings (Cascade > Packages), on one package if named.
+    // Packages are in Settings (Cascade > Features), on one package if named.
     if let Some(id) = after("--packages") {
         packages::open_page(id.as_deref().unwrap_or(""));
         return;

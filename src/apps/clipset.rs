@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::applist::{self, Of, Picked};
 use super::{Kit, Look, Mouse};
 use crate::capture::settings::{self as cs, MAX_SECONDS, MAX_TIMELINE, MIN_SECONDS, MIN_TIMELINE};
 use crate::config::Config;
@@ -46,7 +47,7 @@ const CALC_H: f32 = 82.0;
 const EXPAND_H: f32 = 52.0;
 /// How long a setting shown from search stays lit.
 const FLASH_S: f32 = 1.8;
-/// After a shortcut is taken, the keys being let go of still belong to the box.
+/// After a shortcut is taken, keys still on their way belong to the box.
 const LET_GO_S: f32 = 1.5;
 
 /// The ids this view's buttons are drawn with (well clear of Clips' own).
@@ -54,6 +55,14 @@ const BACK: u32 = 29_999;
 const ROW_ID: u32 = 30_000;
 /// A row's parts: its control, then a choice's options from 1.
 const PARTS: u32 = 16;
+/// The boxes of a list of apps: each row's, two ids a box (it, and its ×).
+const LIST_ID: u32 = 40_000;
+const LIST_PARTS: u32 = 256;
+/// The most boxes a list shows, and the gap between them.
+const MOST_BOXES: usize = LIST_PARTS as usize / 2;
+const BOX_GAP: f32 = 6.0;
+/// The room a box's × (or its chevron) takes at its end.
+const BOX_END: f32 = 32.0;
 /// The text boxes' control ids.
 const EDIT_ID: usize = 2000;
 const EN_KILLFOCUS: u16 = 0x0200;
@@ -87,6 +96,9 @@ pub enum Kind {
         unit: &'static str,
     },
     Text,
+    /// A list of apps: a box for each, picked from a menu, and an empty one
+    /// after the last to add another (see `applist`).
+    Apps(Of),
     /// A device chosen from a list (the microphone): a button with its name.
     Pick,
     Button(&'static str),
@@ -111,7 +123,7 @@ const fn head(key: &'static str, title: &'static str) -> Row {
 pub const ROWS: &[Row] = &[
     head("h_clips", "Recording"),
     // Clipping, a feature of the Clips package. The package's own switch
-    // (`clips`) is in Cascade's Settings > Packages, not here.
+    // (`clips`) is in Cascade's Settings > Features, not here.
     row(
         "clips_capture",
         "Clipping",
@@ -137,6 +149,12 @@ pub const ROWS: &[Row] = &[
         Kind::Choice(&[("front", "Follow the one in front"), ("first", "Stay on the first")]),
     ),
     row("clips_seconds", "Clip length", "", Kind::Calc { min: MIN_SECONDS, max: MAX_SECONDS, disk: false }),
+    row(
+        "clips_highlights",
+        "Highlights",
+        "Marks your kills, deaths and round wins on the timeline. Counter-Strike 2 only for now; restart it after turning this on.",
+        Kind::Toggle,
+    ),
     head("h_clips_timeline", "Timeline"),
     row(
         "clips_timeline",
@@ -216,8 +234,8 @@ pub const ROWS: &[Row] = &[
     row("clips_cues", "Sound cues", "Short sounds for saves, recordings and problems. Not recorded.", Kind::Toggle),
     row("clips_cue_volume", "Cue volume", "", Kind::Slider { min: 0.0, max: 100.0, step: 5.0, unit: "%" }),
     row("clips_cue_test", "Try the cues", "", Kind::Button("Play")),
-    row("clips_audio_include", "Apps to record", "Names, separated by commas (Discord, Spotify).", Kind::Text),
-    row("clips_audio_exclude", "Never record", "Names, separated by commas.", Kind::Text),
+    row("clips_audio_include", "Apps to record", "Only these get a track, besides the game.", Kind::Apps(Of::Sound)),
+    row("clips_audio_exclude", "Never record", "Their sound stays out of your clips.", Kind::Apps(Of::Sound)),
     head("h_clips_games", "Games"),
     row(
         "clips_launchers",
@@ -225,9 +243,8 @@ pub const ROWS: &[Row] = &[
         "Steam, Epic, GOG, EA, Ubisoft, Xbox and games Windows knows.",
         Kind::Toggle,
     ),
-    row("clips_games", "More games", "Exe names, separated by commas.", Kind::Text),
-    row("clips_add_game", "Add a game that's running", "", Kind::Button("Pick\u{2026}")),
-    row("clips_blocked", "Never record these", "Exe names, separated by commas.", Kind::Text),
+    row("clips_games", "More games", "For ones that aren't found by themselves.", Kind::Apps(Of::Games)),
+    row("clips_blocked", "Never record these", "Programs that aren't games, or ones to leave alone.", Kind::Apps(Of::Programs)),
     head("h_clips_saving", "Saving and pop-ups"),
     row("clips_folder", "Save clips to", "Empty: Videos\\Cascade Clips.", Kind::Text),
     row(
@@ -297,7 +314,7 @@ pub fn shown(key: &str, get: &dyn Fn(&str) -> String) -> bool {
         "clips_audio_include" => get("clips_audio") == "picked",
         "clips_audio_exclude" => get("clips_audio") != "game_mic",
         // Everything's recorded: no window to pick, no games to find.
-        "clips_two_games" | "clips_this_key" | "clips_launchers" | "clips_games" | "clips_add_game" | "clips_blocked" => {
+        "clips_two_games" | "clips_this_key" | "clips_launchers" | "clips_games" | "clips_blocked" => {
             get("clips_target") != "everything"
         }
         // By hand, nothing is kept to save: no clip key, no length, no timeline.
@@ -331,24 +348,34 @@ fn visible(get: &dyn Fn(&str) -> String, open: bool) -> Vec<usize> {
     out
 }
 
-/// The modifiers held now, as `capture::keys` counts them.
-fn mods_held() -> u32 {
+/// Keys pressed (as `keygrab` gives them) as `capture::keys`' modifiers and
+/// key: the key None while only modifiers are held.
+fn split_keys(vks: &[u16]) -> (u32, Option<u32>) {
     use crate::capture::keys::{ALT, CTRL, SHIFT, WIN};
-    let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
-    let mut m = 0;
-    if down(VK_CONTROL) {
-        m |= CTRL;
+    use crate::keygrab as kg;
+    let mut mods = 0;
+    let mut key = None;
+    for &vk in vks {
+        match vk {
+            kg::CTRL => mods |= CTRL,
+            kg::ALT => mods |= ALT,
+            kg::SHIFT => mods |= SHIFT,
+            kg::WIN => mods |= WIN,
+            k => key = Some(k as u32),
+        }
     }
-    if down(VK_MENU) {
-        m |= ALT;
+    (mods, key)
+}
+
+/// Keys held in a waiting box, as it shows them ("Ctrl+Alt+\u{2026}", "Ctrl+F9").
+fn held_text(vks: &[u16]) -> String {
+    use crate::capture::keys;
+    let (mods, key) = split_keys(vks);
+    match key.and_then(keys::key_name) {
+        Some(k) => format!("{}{k}", keys::mods_text(mods)),
+        None if mods == 0 => "Press the keys\u{2026}".to_string(),
+        None => format!("{}\u{2026}", keys::mods_text(mods)),
     }
-    if down(VK_SHIFT) {
-        m |= SHIFT;
-    }
-    if down(VK_LWIN) || down(VK_RWIN) {
-        m |= WIN;
-    }
-    m
 }
 
 /// A slider's value as it's shown ("1.5 GB", "512 MB", "20 GB").
@@ -481,8 +508,8 @@ fn stamp() -> Option<SystemTime> {
 /// A shortcut box that was clicked and is waiting for keys.
 struct Capture {
     key: &'static str,
-    /// The modifiers held now (shown as they're pressed).
-    mods: u32,
+    /// The keys held now, shown as they're pressed (see `keygrab`).
+    held: Vec<u16>,
     /// Why the last keys weren't taken.
     note: Option<String>,
 }
@@ -495,6 +522,9 @@ struct Edit {
     loaded: String,
     at: Option<RECT>,
 }
+
+/// A list's box: its row, its place in the list, and its rect in logical units.
+type BoxSpot = (usize, usize, (f32, f32, f32, f32));
 
 /// Game clips' settings, drawn over Clips' gallery.
 pub struct View {
@@ -534,6 +564,13 @@ pub struct View {
     /// Advanced settings open, and how far (its rows unroll from under it).
     open: bool,
     unroll: Spring,
+    /// How many boxes each list of apps shows, growing as one pops out (by row).
+    grow: Vec<(usize, Spring)>,
+    /// Where each list's boxes were drawn: (row, box, rect in logical units).
+    boxes: Vec<BoxSpot>,
+    /// The box of a list being typed in (row, box), and whether it's still to get the keyboard.
+    typing: Option<(usize, usize)>,
+    focus: bool,
     /// Rows being drawn only as pictures (unrolling): no clicks, no text boxes, no sliders.
     inert: bool,
 }
@@ -574,8 +611,13 @@ impl View {
             mics: crate::winset::audio::devices(true),
             open: false,
             unroll: Spring::reveal(0.0),
+            grow: Vec::new(),
+            boxes: Vec::new(),
+            typing: None,
+            focus: false,
             inert: false,
         };
+        applist::look(hwnd);
         v.folder = v.vals.folder().display().to_string();
         v.restyled();
         v.make_edits();
@@ -599,7 +641,9 @@ impl View {
     /// Goes out (Back): the boxes' text is kept first.
     pub fn close(&mut self) {
         self.commit_all();
-        self.capture = None;
+        if self.capture.take().is_some() {
+            crate::keygrab::stop();
+        }
         self.closing = true;
         self.hide_edits();
         if self.motion {
@@ -624,7 +668,7 @@ impl View {
         !self.reveal.settled()
             || !self.scroll.settled()
             || !self.unroll.settled()
-            || self.knobs.iter().any(|(_, s)| !s.settled())
+            || self.knobs.iter().chain(&self.grow).any(|(_, s)| !s.settled())
             || self.flash.is_some()
             || self.capture.is_some()
     }
@@ -637,20 +681,12 @@ impl View {
         let mut moved = self.reveal.step(dt);
         moved |= self.scroll.step(dt);
         moved |= self.unroll.step(dt);
-        for (_, s) in &mut self.knobs {
+        for (_, s) in self.knobs.iter_mut().chain(&mut self.grow) {
             moved |= s.step(dt);
         }
         if self.flash.is_some_and(|(_, t)| t.elapsed().as_secs_f32() > FLASH_S) {
             self.flash = None;
             moved = true;
-        }
-        // The modifiers held while a shortcut box waits.
-        if let Some(c) = &mut self.capture {
-            let m = mods_held();
-            if c.note.is_none() && m != c.mods {
-                c.mods = m;
-                moved = true;
-            }
         }
         moved || self.flash.is_some()
     }
@@ -696,6 +732,9 @@ impl View {
         let focus = unsafe { GetFocus() };
         for e in &mut self.edits {
             let r = &ROWS[e.row];
+            if matches!(r.kind, Kind::Apps(_)) {
+                continue;
+            }
             let now = box_text(r.kind, &self.vals.get(r.key));
             if e.hwnd != focus && now != e.loaded {
                 unsafe {
@@ -710,10 +749,12 @@ impl View {
 
     fn make_edits(&mut self) {
         for (i, r) in ROWS.iter().enumerate() {
-            if !matches!(r.kind, Kind::Text | Kind::Calc { .. }) {
+            // A list of apps has one, for the box being typed in.
+            let list = matches!(r.kind, Kind::Apps(_));
+            if !list && !matches!(r.kind, Kind::Text | Kind::Calc { .. }) {
                 continue;
             }
-            let loaded = box_text(r.kind, &self.vals.get(r.key));
+            let loaded = if list { String::new() } else { box_text(r.kind, &self.vals.get(r.key)) };
             let style = WS_CHILD | WS_TABSTOP | WINDOW_STYLE(0x80); // ES_AUTOHSCROLL
             let Ok(h) = (unsafe {
                 CreateWindowExW(
@@ -737,6 +778,9 @@ impl View {
                 SendMessageW(h, WM_SETFONT, Some(WPARAM(self.font.0 as usize)), Some(LPARAM(1)));
             }
             crate::editbox::adopt(h);
+            if list {
+                crate::editbox::tell_keys(h);
+            }
             self.edits.push(Edit { hwnd: h, row: i, loaded, at: None });
         }
     }
@@ -792,6 +836,16 @@ impl View {
             }
             e.at = want;
         }
+        // A box just opened to type in gets the keyboard once it's there.
+        if self.focus {
+            if let Some(e) = self.edits.iter().find(|e| e.at.is_some() && self.typing.is_some_and(|(r, _)| r == e.row))
+            {
+                self.focus = false;
+                unsafe {
+                    let _ = SetFocus(Some(e.hwnd));
+                }
+            }
+        }
     }
 
     /// A text box lost the focus: its value, written if it changed.
@@ -800,6 +854,12 @@ impl View {
         let (row, loaded) = (e.row, e.loaded.clone());
         let r = &ROWS[row];
         let text = edit_text(h).trim().to_string();
+        if matches!(r.kind, Kind::Apps(_)) {
+            if let Some((_, at)) = self.typing.take_if(|(t, _)| *t == row) {
+                self.fill(row, at, &text);
+            }
+            return;
+        }
         if text == loaded.trim() {
             return;
         }
@@ -838,9 +898,160 @@ impl View {
 
     /// A text box's notification (from Clips' WM_COMMAND).
     pub fn command(&mut self, id: u16, code: u16) {
-        if code == EN_KILLFOCUS && (id as usize) >= EDIT_ID {
-            if let Some(h) = self.edits.iter().find(|e| e.row == id as usize - EDIT_ID).map(|e| e.hwnd) {
-                self.commit(h);
+        use crate::editbox::{ENTERED, ESCAPED};
+        if !matches!(code, EN_KILLFOCUS | ENTERED | ESCAPED) {
+            return;
+        }
+        let Some(row) = (id as usize).checked_sub(EDIT_ID) else { return };
+        let Some(h) = self.edits.iter().find(|e| e.row == row).map(|e| e.hwnd) else { return };
+        if code == ESCAPED {
+            self.typing = None;
+        } else {
+            self.commit(h);
+        }
+        if matches!(code, ENTERED | ESCAPED) {
+            unsafe {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+            appwin_redraw(self.hwnd);
+        }
+    }
+
+    // -------------------------------------------------------- lists of apps --
+
+    /// The apps in row `i`'s list.
+    fn apps(&self, i: usize) -> Vec<String> {
+        applist::split(&self.vals.get(ROWS[i].key))
+    }
+
+    /// Puts `text` in box `at` of row `i`'s list (nothing takes the box away).
+    fn fill(&mut self, i: usize, at: usize, text: &str) {
+        let list = applist::put(&self.apps(i), at, text);
+        self.last = Instant::now();
+        self.set(ROWS[i].key, &list);
+        appwin_redraw(self.hwnd);
+    }
+
+    /// Box `at` of row `i`'s list was clicked: its menu, under it.
+    fn pick_app(&mut self, i: usize, at: usize) {
+        let Kind::Apps(of) = ROWS[i].kind else { return };
+        if let Some(&(_, _, (x, y, w, h))) = self.boxes.iter().find(|(r, b, _)| (*r, *b) == (i, at)) {
+            let k = crate::appwin::scale(self.hwnd);
+            let mut o = POINT::default();
+            unsafe {
+                let _ = ClientToScreen(self.hwnd, &mut o);
+            }
+            crate::menu::set_anchor(RECT {
+                left: o.x + (x * k).round() as i32,
+                top: o.y + (y * k).round() as i32,
+                right: o.x + ((x + w) * k).round() as i32,
+                bottom: o.y + ((y + h) * k).round() as i32,
+            });
+        }
+        let list = self.apps(i);
+        match applist::pick(self.hwnd, of, &list, at) {
+            Some(Picked::App(app)) => self.fill(i, at, &app),
+            Some(Picked::File) => {
+                if let Some(app) = applist::choose() {
+                    self.fill(i, at, &app);
+                }
+            }
+            Some(Picked::Type) => {
+                let text = list.get(at).cloned().unwrap_or_default();
+                if let Some(e) = self.edits.iter().find(|e| e.row == i) {
+                    unsafe {
+                        let _ = SetWindowTextW(e.hwnd, &HSTRING::from(text.as_str()));
+                        // What's there is picked, to type over (EM_SETSEL).
+                        SendMessageW(e.hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    }
+                    self.typing = Some((i, at));
+                    self.focus = true;
+                }
+            }
+            None => {}
+        }
+        self.last = Instant::now();
+    }
+
+    /// How many boxes row `i` shows now (part of one while it pops out), and
+    /// the height they take.
+    fn boxes_h(&self, i: usize) -> (f32, f32) {
+        let n = self.grow.iter().find(|(r, _)| *r == i).map_or(1.0, |(_, s)| s.value.max(1.0));
+        (n, n * (CTL_H + BOX_GAP) - BOX_GAP)
+    }
+
+    /// A list's boxes, one under another from (x, y). The one after the last
+    /// app is empty; a new one comes out from under the box above it.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_apps(
+        &mut self,
+        p: &Painter,
+        f: &Fonts,
+        kit: &mut Kit,
+        i: usize,
+        of: Of,
+        (x, y, w): (f32, f32, f32),
+        view_h: f32,
+    ) {
+        let st = super::style();
+        let h = CTL_H;
+        let list = self.apps(i);
+        let (n, _) = self.boxes_h(i);
+        for at in 0..(n.ceil() as usize).min(MOST_BOXES) {
+            let out = (n - at as f32).clamp(0.0, 1.0);
+            let top = y + at as f32 * (h + BOX_GAP);
+            if out <= 0.01 || top > view_h || top + h < TOP {
+                continue;
+            }
+            let there = out > 0.98 && at <= list.len();
+            if there && self.typing == Some((i, at)) {
+                self.field(p, i, x, top, w);
+                continue;
+            }
+            let id = LIST_ID + i as u32 * LIST_PARTS + at as u32 * 2;
+            let (hot, down) = kit.lit(id);
+            let (end_hot, _) = kit.lit(id + 1);
+            let by = if there { top } else { top - (1.0 - out) * h };
+            if !there {
+                p.clip(x - 1.0, top - 1.0, w + 2.0, h * out + 2.0);
+            }
+            let rad = st.r(h, 6.0);
+            p.rrect(
+                x,
+                by,
+                w,
+                h,
+                rad,
+                st.wash(if down {
+                    0.03
+                } else if hot {
+                    0.09
+                } else {
+                    0.05
+                }),
+            );
+            p.stroke_rrect(x + 0.5, by + 0.5, w - 1.0, h - 1.0, rad, st.line(), 1.0);
+            let (text, ink, glyph) = match list.get(at) {
+                Some(app) => (applist::shown(app), st.ink(0.92), 0xE711),
+                None => (of.hint().to_string(), st.ink(0.55), 0xE70D),
+            };
+            p.text(&text, &f.body, x + 12.0, by, w - 12.0 - BOX_END, h, Align::Left, ink);
+            let ex = x + w - BOX_END;
+            if end_hot {
+                p.rrect(ex + 4.0, by + 4.0, BOX_END - 8.0, h - 8.0, (rad - 2.0).max(0.0), st.wash(0.10));
+            }
+            if let (Some(font), Some(c)) = (&f.icons, char::from_u32(glyph)) {
+                let ink = st.ink(if end_hot { 0.95 } else { 0.65 });
+                p.text(&c.to_string(), font, ex + 8.0, by + 8.0, 16.0, 16.0, Align::Center, ink);
+            }
+            if !there {
+                p.unclip();
+            } else if !self.inert && top >= TOP && top + h <= view_h {
+                self.boxes.push((i, at, (x, top, w, h)));
+                kit.hit(x, top, w, h, id);
+                if at < list.len() {
+                    kit.hit(ex, top, BOX_END, h, id + 1);
+                }
             }
         }
     }
@@ -877,13 +1088,28 @@ impl View {
             self.close();
             return true;
         }
+        if (LIST_ID..LIST_ID + ROWS.len() as u32 * LIST_PARTS).contains(&id) {
+            if self.capture.take().is_some() {
+                crate::keygrab::stop();
+            }
+            self.commit_all();
+            let (i, part) = (((id - LIST_ID) / LIST_PARTS) as usize, (id - LIST_ID) % LIST_PARTS);
+            let at = part as usize / 2;
+            if part % 2 == 1 {
+                self.fill(i, at, "");
+            } else {
+                self.pick_app(i, at);
+            }
+            appwin_redraw(self.hwnd);
+            return true;
+        }
         if id < ROW_ID || id >= ROW_ID + ROWS.len() as u32 * PARTS {
             return false;
         }
         let (i, part) = (((id - ROW_ID) / PARTS) as usize, (id - ROW_ID) % PARTS);
         let r = &ROWS[i];
-        if !matches!(r.kind, Kind::Keys) {
-            self.capture = None;
+        if !matches!(r.kind, Kind::Keys) && self.capture.take().is_some() {
+            crate::keygrab::stop();
         }
         match r.kind {
             Kind::Toggle => {
@@ -896,7 +1122,14 @@ impl View {
                 }
             }
             Kind::Keys => {
-                self.capture = Some(Capture { key: r.key, mods: 0, note: None });
+                // A second click on the box waiting leaves it.
+                if self.capture.as_ref().is_some_and(|c| c.key == r.key) {
+                    self.capture = None;
+                    crate::keygrab::stop();
+                } else {
+                    self.capture = Some(Capture { key: r.key, held: Vec::new(), note: None });
+                    crate::keygrab::start(self.hwnd);
+                }
                 self.last = Instant::now();
             }
             Kind::Button(_) => self.button(r.key),
@@ -992,25 +1225,6 @@ impl View {
                     }
                 });
             }
-            // A program open now, added to the games.
-            "clips_add_game" => {
-                let Some(exe) = crate::capture::pick_running(self.hwnd) else { return };
-                let mut list = self.vals.games.trim().trim_end_matches(',').to_string();
-                if cs::names(&list).contains(&exe) {
-                    return;
-                }
-                if !list.is_empty() {
-                    list += ", ";
-                }
-                list += &exe;
-                self.set("clips_games", &list);
-                if let Some(e) = self.edits.iter_mut().find(|e| ROWS[e.row].key == "clips_games") {
-                    unsafe {
-                        let _ = SetWindowTextW(e.hwnd, &HSTRING::from(list.as_str()));
-                    }
-                    e.loaded = list;
-                }
-            }
             _ => {}
         }
     }
@@ -1025,7 +1239,9 @@ impl View {
         };
         match ev {
             Mouse::Down => {
-                self.capture = None;
+                if self.capture.take().is_some() {
+                    crate::keygrab::stop();
+                }
                 let hit = self
                     .tracks
                     .iter()
@@ -1067,9 +1283,8 @@ impl View {
 
     /// A key went down; true if it was used.
     pub fn key(&mut self, vk: u16) -> bool {
+        // A shortcut box reads its keys itself (see `grabbed`).
         if self.capture.is_some() {
-            self.capture_key(vk as u32);
-            appwin_redraw(self.hwnd);
             return true;
         }
         match VIRTUAL_KEY(vk) {
@@ -1084,49 +1299,60 @@ impl View {
         }
     }
 
-    /// A key while a shortcut box waits: the shortcut, once there's a key
-    /// with the modifiers (Esc stops, Backspace or Delete clears it).
-    fn capture_key(&mut self, vk: u32) {
+    /// The keys pressed into a shortcut box changed (`keygrab::message`):
+    /// the shortcut, once they're let go of (Esc stops, Backspace or Delete
+    /// alone clears it).
+    pub fn grabbed(&mut self) {
+        use crate::keygrab::Grab;
+        let Some(news) = crate::keygrab::take() else { return };
+        appwin_redraw(self.hwnd);
+        let Some(cap) = &mut self.capture else { return };
+        match news {
+            Grab::Held(keys) => {
+                cap.held = keys;
+                cap.note = None;
+            }
+            Grab::Cancelled => self.capture = None,
+            Grab::Done(keys) => self.capture_keys(&keys),
+        }
+    }
+
+    /// Keys pressed and let go of in the waiting box: its shortcut, or why
+    /// not (and the box waits on).
+    fn capture_keys(&mut self, vks: &[u16]) {
         use crate::capture::keys;
         let Some(cap) = &mut self.capture else { return };
-        let mods = mods_held();
-        // Only modifiers so far: show them, and wait.
-        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
-            cap.mods = mods;
-            cap.note = None;
-            return;
-        }
-        if mods == 0 && vk == 0x1B {
-            self.capture = None;
-            return;
-        }
         let key = cap.key;
-        if mods == 0 && matches!(vk, 0x08 | 0x2E) {
+        let (mods, vk) = split_keys(vks);
+        if mods == 0 && matches!(vk, Some(0x08 | 0x2E)) {
             self.capture = None;
             self.set(key, "");
             return;
         }
-        let Some(text) = keys::text(mods & !keys::WIN, vk) else {
-            cap.mods = 0;
-            cap.note = Some(if keys::key_name(vk).is_some() {
-                "Add Ctrl, Alt or Shift to that key".into()
-            } else {
-                "That key can't be used; try an F key".into()
-            });
-            return;
+        let note = match vk {
+            None => Some("Add a key to that, like F9".to_string()),
+            Some(vk) => match keys::text(mods, vk) {
+                None if keys::key_name(vk).is_some() => Some("Add Ctrl, Alt or Shift to that key".to_string()),
+                None => Some("That key can't be used; try an F key".to_string()),
+                Some(text) => match KEYS.iter().find(|k| **k != key && keys::same(&self.vals.get(k), &text)) {
+                    Some(k) => {
+                        let what = ROWS.iter().find(|r| r.key == *k).map_or("", |r| r.title);
+                        Some(format!("{text} is {what}"))
+                    }
+                    None => {
+                        self.capture = None;
+                        self.taken = Some(Instant::now());
+                        self.set(key, &text);
+                        return;
+                    }
+                },
+            },
         };
-        let other = KEYS.iter().find(|k| **k != key && keys::same(&self.vals.get(k), &text));
-        if let Some(k) = other {
-            let what = ROWS.iter().find(|r| r.key == *k).map_or("", |r| r.title);
-            if let Some(cap) = &mut self.capture {
-                cap.mods = 0;
-                cap.note = Some(format!("{text} is {what}"));
-            }
-            return;
+        if let Some(cap) = &mut self.capture {
+            cap.held.clear();
+            cap.note = note;
         }
-        self.capture = None;
-        self.taken = Some(Instant::now());
-        self.set(key, &text);
+        crate::keygrab::start(self.hwnd);
     }
 
     // -------------------------------------------------------------- drawing --
@@ -1138,7 +1364,7 @@ impl View {
             Kind::Choice(opts) => opts.iter().map(|(_, l)| (p.measure(l, &f.body) + 28.0).max(64.0)).sum(),
             Kind::Keys => 200.0,
             Kind::Text if r.key == "clips_folder" => 320.0 + BROWSE_W + 8.0,
-            Kind::Text => 260.0,
+            Kind::Text | Kind::Apps(_) => 260.0,
             Kind::Slider { .. } => 280.0,
             Kind::Pick => 300.0,
             Kind::Button(label) => (p.measure(label, &f.body) + 40.0).max(110.0),
@@ -1148,7 +1374,8 @@ impl View {
     }
 
     /// A row's height: its text (the description wrapped) and, under it or beside it, its control.
-    fn row_h(p: &Painter, f: &Fonts, r: &Row, card_w: f32, live: Option<&Live>) -> f32 {
+    fn row_h(&self, p: &Painter, f: &Fonts, i: usize, card_w: f32, live: Option<&Live>) -> f32 {
+        let r = &ROWS[i];
         match r.kind {
             Kind::Head => return HEAD_H,
             Kind::Expand => return EXPAND_H,
@@ -1161,8 +1388,10 @@ impl View {
         let (cw, under) = Self::ctl_w(p, f, r, card_w);
         let text_w = if under { card_w - 2.0 * PAD } else { card_w - 3.0 * PAD - cw };
         let text = Self::text_h(p, f, r, text_w, live);
+        // A list grows down from beside (or under) its text.
+        let more = if matches!(r.kind, Kind::Apps(_)) { self.boxes_h(i).1 - CTL_H } else { 0.0 };
         let h = if under { 14.0 + text + UNDER + CTL_H + 14.0 } else { (text + 28.0).max(CTL_H + 28.0) };
-        h.max(56.0)
+        h.max(56.0) + more
     }
 
     /// Draws the settings page; `w` by `h` is the window.
@@ -1174,6 +1403,18 @@ impl View {
         let unrolled = self.unroll.value.clamp(0.0, 1.0);
         let get = |k: &str| self.vals.get(k);
         let rows = visible(&get, unrolled > 0.001);
+        // Each list's boxes: its apps and an empty one, the last popping out as it's needed.
+        for &i in &rows {
+            if !matches!(ROWS[i].kind, Kind::Apps(_)) {
+                continue;
+            }
+            let n = (self.apps(i).len() + 1).min(MOST_BOXES) as f32;
+            match self.grow.iter_mut().find(|(r, _)| *r == i) {
+                Some((_, s)) if self.motion => s.set(n),
+                Some((_, s)) => s.snap(n),
+                None => self.grow.push((i, Spring::reveal(n))),
+            }
+        }
         // Scrolled by whole pixels, so text (drawn on whole pixels) and the
         // boxes around it move as one instead of a pixel apart now and then.
         let k = crate::appwin::scale(self.hwnd).max(0.5);
@@ -1207,7 +1448,7 @@ impl View {
                 None => sized.clone(),
             };
             let heights: Vec<f32> =
-                rows.iter().zip(&sized).map(|(&i, l)| Self::row_h(p, f, &ROWS[i], card_w, l.as_ref())).collect();
+                rows.iter().zip(&sized).map(|(&i, l)| self.row_h(p, f, i, card_w, l.as_ref())).collect();
             // Advanced settings' rows take their room as they unroll.
             let room = |n: usize| {
                 let full = heights[n] + ROW_GAP;
@@ -1239,6 +1480,7 @@ impl View {
             }
             self.places.clear();
             self.tracks.clear();
+            self.boxes.clear();
             st.sheet(p, x0 - 12.0, TOP - 4.0, card_w + 24.0, foot - TOP + 4.0);
             p.clip(x0 - 12.0, TOP - 3.0, card_w + 24.0, foot - TOP + 2.0);
             let scroll = (self.scroll.value * k).round() / k;
@@ -1375,7 +1617,10 @@ impl View {
         }
         let (cw, under) = Self::ctl_w(p, f, r, w);
         let text_w = if under { w - 2.0 * PAD } else { w - 3.0 * PAD - cw };
-        let ty = if under { y + 14.0 } else { y + (h - Self::text_h(p, f, r, text_w, sized)) / 2.0 };
+        // A list's text stays by its first box.
+        let more = if matches!(r.kind, Kind::Apps(_)) { self.boxes_h(i).1 - CTL_H } else { 0.0 };
+        let first = h - more;
+        let ty = if under { y + 14.0 } else { y + (first - Self::text_h(p, f, r, text_w, sized)) / 2.0 };
         p.text(r.title, &f.body, x + PAD, ty, text_w, 22.0, Align::Left, st.ink(0.94));
         // While a shortcut box waits, its row says what to do (or why the keys weren't taken).
         let waiting = self.capture.as_ref().filter(|c| c.key == r.key);
@@ -1392,7 +1637,8 @@ impl View {
             let tone = if l.warn { Color(0.98, 0.76, 0.36, 1.0) } else { st.ink(0.8) };
             p.text_wrap(&l.text, &f.small, x + PAD, at, text_w, (y + h - at).max(LINE), tone);
         }
-        let (cx, cy) = if under { (x + PAD, y + h - 14.0 - CTL_H) } else { (x + w - PAD - cw, y + (h - CTL_H) / 2.0) };
+        let (cx, cy) =
+            if under { (x + PAD, y + first - 14.0 - CTL_H) } else { (x + w - PAD - cw, y + (first - CTL_H) / 2.0) };
         self.draw_ctl(p, f, kit, i, (cx, cy, cw), (x, y, w, h), view_h);
     }
 
@@ -1593,10 +1839,7 @@ impl View {
                 p.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, rad, edge, width);
                 match waiting {
                     Some(c) => {
-                        let text = match c.mods {
-                            0 => "Press the keys\u{2026}".to_string(),
-                            m => format!("{}\u{2026}", crate::capture::keys::mods_text(m)),
-                        };
+                        let text = held_text(&c.held);
                         p.text(&text, &f.small, x + 10.0, y, w - 20.0, h, Align::Left, st.ink(0.75));
                     }
                     None if value.trim().is_empty() => {
@@ -1630,6 +1873,7 @@ impl View {
                 }
                 self.field(p, i, x, y, w);
             }
+            Kind::Apps(of) => self.draw_apps(p, f, kit, i, of, (x, y, w), view_h),
             Kind::Slider { min, max, unit, .. } => {
                 let v = match self.drag {
                     Some((d, v)) if d == i => v,
@@ -1735,7 +1979,7 @@ mod tests {
     #[test]
     fn every_setting_has_a_row() {
         // Every clips line of the config file is set here (nothing was lost moving them out of Settings).
-        // (`clips` itself is the package's switch, in Cascade's Settings > Packages.)
+        // (`clips` itself is the package's switch, in Cascade's Settings > Features.)
         for line in crate::config::DEFAULT.lines().filter(|l| l.starts_with("clips")) {
             let key = line.split_once('=').unwrap().0.trim();
             assert!(key == "clips" || has(key), "{key} has no row in Clips' settings");

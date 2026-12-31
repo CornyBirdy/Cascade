@@ -11,7 +11,7 @@
 //!   `media`, `stats`, `weather`, `card`, `list`, `layout`, `phone` as they
 //!   change. While at least one page listens, the dashboard is showing.
 //! - `GET /art/<key>.png`: the album art.
-//! - `GET /printer/cam`: the printer's camera, as MJPEG (see `camera`).
+//! - `GET /printer/cam`: the printer's camera, as MJPEG, from the 3D printer package (`bambu`).
 //! - `POST /do`: `{"do": "media", "key": "next"}`, `{"do": "press", "card":
 //!   "discord.voice", "action": "mute"}`, `{"do": "screen", "on": true}`,
 //!   `{"do": "open"}`, `{"do": "layout", "layout": {…}}`, `{"do": "deck",
@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::camera::Camera;
 
 const PAGE: &str = include_str!("dash.html");
 
@@ -45,6 +44,12 @@ pub enum Cmd {
     Deck(String, Option<String>),
     /// Show this layout ("main" or one of `layouts`).
     Use(String),
+    /// Key `n` of the deck tile at this place among the tiles showing.
+    Key(usize, usize),
+    /// A tap on the phone's screen at this point (its pixels, as it's
+    /// turned now): the page asks for one to go full screen by itself, as a
+    /// browser only goes full screen after a touch.
+    Tap(u32, u32),
 }
 
 /// What the server tells the rest of the package.
@@ -72,6 +77,10 @@ pub struct State {
     pub games: Value,
     /// The microphone: true muted, false on, null not known.
     pub mic: Value,
+    /// Cascade's game clips can save clips, record and bookmark: null not known.
+    pub clips: Value,
+    /// The Macros package's macros by name: null when it isn't on.
+    pub macros: Value,
 }
 
 impl State {
@@ -79,7 +88,7 @@ impl State {
         json!({
             "media": self.media, "stats": self.stats, "weather": self.weather, "list": self.list,
             "cards": self.cards, "layout": self.layout, "phone": self.phone,
-            "printer": self.printer, "games": self.games, "mic": self.mic,
+            "printer": self.printer, "games": self.games, "mic": self.mic, "clips": self.clips, "macros": self.macros,
         })
     }
 }
@@ -90,12 +99,11 @@ pub struct Hub {
     clients: Mutex<Vec<Sender<String>>>,
     notes: Sender<Note>,
     port: u16,
-    pub camera: Arc<Camera>,
 }
 
 impl Hub {
     pub fn new(notes: Sender<Note>, port: u16) -> Arc<Hub> {
-        Arc::new(Hub { state: Mutex::default(), clients: Mutex::default(), notes, port, camera: Arc::default() })
+        Arc::new(Hub { state: Mutex::default(), clients: Mutex::default(), notes, port })
     }
 
     /// Changes the state and tells every page (`event` with `data`).
@@ -193,7 +201,7 @@ fn serve(hub: &Hub, mut s: TcpStream) -> std::io::Result<()> {
         }
         ("GET", "/icon.svg") => reply(&mut s, "200 OK", "image/svg+xml", ICON.as_bytes()),
         ("GET", "/events") => events(hub, s),
-        ("GET", "/printer/cam") => hub.camera.serve(s),
+        ("GET", "/printer/cam") => crate::bambu::camera(s),
         ("GET", p) if p.starts_with("/art/") => {
             let key = p.trim_start_matches("/art/").trim_end_matches(".png");
             let png = hub.state.lock().unwrap().art.as_ref().filter(|(k, _)| k == key).map(|(_, png)| png.clone());
@@ -236,6 +244,10 @@ pub fn parse_cmd(v: &Value) -> Option<Cmd> {
         "media" => Cmd::Media(str_of("key")?),
         "press" => Cmd::Press(str_of("card")?, str_of("action")?),
         "screen" => Cmd::Screen(v.get("on")?.as_bool()?),
+        "tap" => {
+            let at = |k: &str| v.get(k)?.as_f64().filter(|n| (1.0..10000.0).contains(n)).map(|n| n as u32);
+            Cmd::Tap(at("x")?, at("y")?)
+        }
         "open" => Cmd::Open,
         "layout" => Cmd::Layout(v.get("layout")?.clone()).filter_layout()?,
         "deck" => {
@@ -249,6 +261,10 @@ pub fn parse_cmd(v: &Value) -> Option<Cmd> {
                 return None;
             }
             Cmd::Deck(what, game)
+        }
+        "key" => {
+            let num = |k: &str| v.get(k)?.as_u64().map(|n| n as usize);
+            Cmd::Key(num("tile").filter(|&t| t < 64)?, num("n").filter(|n| (1..=12).contains(n))?)
         }
         "use" => Cmd::Use(str_of("layout").filter(|n| !n.trim().is_empty() && n.len() <= 32)?),
         _ => return None,
@@ -325,6 +341,11 @@ mod tests {
             Some(Cmd::Press("discord.voice".into(), "mute".into()))
         );
         assert_eq!(parse_cmd(&json!({"do": "screen", "on": false})), Some(Cmd::Screen(false)));
+        assert_eq!(parse_cmd(&json!({"do": "tap", "x": 800.4, "y": 360})), Some(Cmd::Tap(800, 360)));
+        assert_eq!(parse_cmd(&json!({"do": "tap", "x": -5, "y": 360})), None);
+        assert_eq!(parse_cmd(&json!({"do": "tap", "x": 800})), None);
+        assert_eq!(parse_cmd(&json!({"do": "key", "tile": 2, "n": 12})), Some(Cmd::Key(2, 12)));
+        assert_eq!(parse_cmd(&json!({"do": "key", "tile": 2, "n": 13})), None);
         assert_eq!(parse_cmd(&json!({"do": "layout", "layout": []})), None);
         assert_eq!(parse_cmd(&json!({"do": "format c:"})), None);
         assert_eq!(parse_cmd(&json!({"do": "deck", "what": "clip"})), Some(Cmd::Deck("clip".into(), None)));

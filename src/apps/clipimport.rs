@@ -42,8 +42,8 @@ const FINISHED: u32 = WM_APP + 3;
 // Buttons.
 const REFRESH: u32 = 1;
 const ADD_FOLDER: u32 = 2;
-const ALL_NEW: u32 = 3;
-const NONE: u32 = 4;
+/// Select all, or Deselect all once everything is.
+const ALL: u32 = 3;
 const IMPORT: u32 = 5;
 const CANCEL: u32 = 6;
 const OPEN_CLIPS: u32 = 7;
@@ -217,6 +217,38 @@ impl Import {
                 n > 0 || self.filter == Some(s) || (s == Source::Folder && !self.state.folders.is_empty())
             })
             .collect()
+    }
+
+    /// Whether everything listed is ticked (what's imported already needn't
+    /// be), so the button offers to untick it.
+    fn all_picked(&self) -> bool {
+        let shown = self.shown();
+        // A set, as there can be thousands of each.
+        let done: HashSet<&String> = self.state.done.iter().collect();
+        all_ticked(shown.iter().map(|&i| &self.found[i].key).map(|k| (self.picked.contains(k), done.contains(k))))
+    }
+
+    /// Ticks everything listed that isn't imported already, or, if it all
+    /// is, unticks everything listed.
+    fn toggle_all(&mut self) {
+        let off = self.all_picked();
+        let keys: Vec<String> = self.shown().into_iter().map(|i| self.found[i].key.clone()).collect();
+        if off {
+            for k in &keys {
+                self.picked.remove(k);
+            }
+            return;
+        }
+        let done: HashSet<&String> = self.state.done.iter().collect();
+        let all = keys.len();
+        let new: Vec<String> = keys.into_iter().filter(|k| !done.contains(k)).collect();
+        let skipped = all - new.len();
+        if new.is_empty() {
+            self.say("Everything here is imported already. Tick one to import it again.");
+        } else if skipped > 0 {
+            self.say(format!("Left out {skipped} imported already"));
+        }
+        self.picked.extend(new);
     }
 
     fn picked_items(&self) -> Vec<Found> {
@@ -518,8 +550,12 @@ impl Import {
             kit.button(p, f, w - 24.0 - 120.0, cy - 16.0, 120.0, 32.0, "Stop", None, Look::Soft, CANCEL);
             return;
         }
-        kit.button(p, f, 24.0, cy - 16.0, 132.0, 32.0, "Select new", None, Look::Plain, ALL_NEW);
-        kit.button(p, f, 160.0, cy - 16.0, 110.0, 32.0, "Select none", None, Look::Plain, NONE);
+        // One width for both, so it doesn't move under the pointer.
+        let all_w = p.measure("Deselect all", &f.body) + 32.0;
+        if !self.shown().is_empty() {
+            let label = if self.all_picked() { "Deselect all" } else { "Select all" };
+            kit.button(p, f, 24.0, cy - 16.0, all_w, 32.0, label, None, Look::Soft, ALL);
+        }
         let picked = self.picked_items();
         let bytes: u64 = picked.iter().map(|f| f.bytes).sum();
         let label = if picked.is_empty() { "Import".to_string() } else { format!("Import {}", count(picked.iter().map(|f| f.shot))) };
@@ -533,7 +569,8 @@ impl Import {
         }
         if !picked.is_empty() {
             let text = crate::appwin::size_text(bytes);
-            p.text(&text, &f.small, 280.0, cy - 10.0, (right - 280.0).max(0.0), 20.0, Align::Right, st.ink(0.6));
+            let left = 24.0 + all_w + 12.0;
+            p.text(&text, &f.small, left, cy - 10.0, (right - left).max(0.0), 20.0, Align::Right, st.ink(0.6));
         }
     }
 }
@@ -602,17 +639,7 @@ impl App for Import {
         match id {
             REFRESH => self.rescan(),
             ADD_FOLDER => self.add_folder(),
-            ALL_NEW => {
-                let keys: Vec<String> = self
-                    .shown()
-                    .into_iter()
-                    .map(|i| &self.found[i])
-                    .filter(|f| !self.done(f) && !f.recording)
-                    .map(|f| f.key.clone())
-                    .collect();
-                self.picked.extend(keys);
-            }
-            NONE => self.picked.clear(),
+            ALL => self.toggle_all(),
             IMPORT => {
                 if self.picked.is_empty() {
                     self.say("Tick what to import first");
@@ -730,6 +757,19 @@ impl App for Import {
     }
 }
 
+/// Whether the rows listed (ticked, imported already) count as all ticked:
+/// some are, and those that aren't are imported already.
+fn all_ticked(rows: impl Iterator<Item = (bool, bool)>) -> bool {
+    let mut some = false;
+    for (on, done) in rows {
+        if !on && !done {
+            return false;
+        }
+        some |= on;
+    }
+    some
+}
+
 /// Windows' folder picker.
 fn pick_folder() -> Option<PathBuf> {
     use windows::Win32::System::Com::*;
@@ -779,4 +819,23 @@ pub fn run() {
         app.rescan();
         Box::new(app)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_all_turns_to_deselect_all() {
+        // (ticked, imported already) for each row listed.
+        let all = |rows: &[(bool, bool)]| all_ticked(rows.iter().copied());
+        assert!(!all(&[]));
+        assert!(!all(&[(false, false), (true, false)]));
+        assert!(all(&[(true, false), (true, false)]));
+        // Imported ones are left out, so they don't hold it back.
+        assert!(all(&[(true, false), (false, true)]));
+        // Only imported ones: nothing to untick, until one's ticked by hand.
+        assert!(!all(&[(false, true), (false, true)]));
+        assert!(all(&[(true, true), (false, true)]));
+    }
 }

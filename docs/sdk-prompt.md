@@ -52,6 +52,7 @@ Only `id`, `name`, `version` and `entry` are required.
   "publisher": "Your name",
   "description": "One line on what it does.",
   "icon": "E8BD",
+  "tag": "Productivity",
   "min_cascade": 0,
   "entry": "my-package.exe",
   "host": { "args": [], "events": ["foreground"] },
@@ -95,11 +96,14 @@ Other fields:
   (window), E768 (play), E769 (pause), E8D6 (music), E720 (microphone),
   E77B (person), E716 (people), E715 (mail), E943 (code), E8B0 (pointer),
   E7FC (game), E895 (sync), E72C (refresh), E7E7 (light).
+- `tag`: what it's filed under in Cascade's Settings: `Windows`,
+  `Taskbar & Start`, `Notch`, `Productivity`, `Sound & devices`, `Gaming`,
+  `Phone & chat`, `Developer` or `Money`.
 - `min_cascade`: the lowest Cascade build it needs; 0 means any.
 - `host.args`: arguments Cascade starts the exe with in the background.
   `host.events`: `"foreground"`, plus what a package that shows Cascade
   somewhere else needs: `"power"`, `"media"`, `"stats"`, `"weather"`,
-  `"cards"` (see "Sharing" below). Ask only for what it uses: the Packages
+  `"cards"` (see "Sharing" below). Ask only for what it uses: the Features
   page shows what each package can see.
 - Widget `min`/`max`: the smallest and biggest the card can be, in cells
   [across, down], from [1, 1] up to [4, 9]. `"start": true` lets the card
@@ -152,6 +156,7 @@ From Cascade (stdin):
 | `job-open <id>` | That job's row was clicked (one with `"open": true`) |
 | `noted <id>\t<what>` | What was done with a notification: `open`, `dismiss`, `reply\t<text>` or `action\t<button>`. After a reply or a button it stays listed until `unnotify` |
 | `foreground <pid>\t<exe path>` | A window came to the front (only with `"events": ["foreground"]`) |
+| `off` | It's being turned off or removed, not just stopped: take out anything it set up in Windows (file types, registry values). `quit` comes next |
 | `quit` | Stop now. After 5 seconds the package is ended |
 
 A closed stdin means Cascade went away: quit then too.
@@ -359,10 +364,10 @@ cascade-pkg link      loads the folder into Cascade; it restarts after each carg
 cascade-pkg pack      builds a release and writes dist\my-package.zip
 ```
 
-To install the zip: Cascade's Settings > Cascade > Packages > From a file…
+To install the zip: Cascade's Settings > Cascade > Features > Add your own > From a file…
 To publish: push a tag `v0.1.0` (matching package.json's version) to a
 GitHub repo whose release has the zip attached; anyone can then paste
-`owner/repo` into the Packages page, and Update finds new versions.
+`owner/repo` into the box there, and Update finds new versions.
 
 Without cascade-pkg: `cargo build --release`, then zip `package.json` and
 `target\release\my-package.exe` together at the top of the zip.

@@ -26,6 +26,8 @@
 //! - `noted <id>\t<what>`: what was done with one of its notifications.
 //! - `foreground <pid>\t<exe path>`: a window came to the front (only if
 //!   its `host.events` has "foreground").
+//! - `off`: it's being turned off or removed, not just stopped, so it can
+//!   take out what it set up in Windows. `quit` comes next.
 //! - `quit`: stop now. It's ended after 5 seconds if it hasn't.
 //!
 //! Lines either side doesn't know are ignored, so more can be added later.
@@ -180,6 +182,9 @@ pub struct Hosts {
     media: String,
     art: Option<(String, String)>,
     weather: Option<String>,
+    /// Game clips can save clips, record and bookmark (Clips on, and
+    /// clipping in it), for the packages with `"controls"`.
+    clips: Option<bool>,
     /// Cascade's own cards as last sent (see `builtin`), by name: their
     /// JSON (to send only changes) and the card (for a press's check).
     builtins: std::collections::HashMap<String, (String, super::cards::Card)>,
@@ -195,6 +200,10 @@ impl Hosts {
         let stale: Vec<String> =
             self.running.iter().filter(|r| !wanted.iter().any(|p| p.m.id == r.id)).map(|r| r.id.clone()).collect();
         for id in stale {
+            // Turned off, or gone: not only stopped for an update.
+            if super::get(&id).is_none_or(|p| !p.on()) {
+                self.tell(&id, "off");
+            }
             self.stop(&id);
         }
         for p in wanted {
@@ -300,6 +309,9 @@ impl Hosts {
         if let Some(w) = self.weather.as_ref().filter(|_| run.has(share::WEATHER)) {
             run.say(&format!("weather {w}"));
         }
+        if let Some(on) = self.clips.filter(|_| run.has(share::CONTROLS)) {
+            run.say(if on { "clips on" } else { "clips off" });
+        }
         self.running.push(run);
         self.retell();
     }
@@ -394,6 +406,19 @@ impl Hosts {
             Ask::Media(key) => Then::Media(key),
             Ask::PowerDone => Then::Nothing,
             Ask::Do(c) => Then::Control(c),
+        }
+    }
+
+    /// Whether game clips can save clips, record and bookmark now, to the
+    /// packages with `"controls"` (when it changes, and as each starts).
+    pub fn clips(&mut self, on: bool) {
+        if self.clips == Some(on) {
+            return;
+        }
+        self.clips = Some(on);
+        let line = if on { "clips on" } else { "clips off" };
+        for r in self.running.iter_mut().filter(|r| r.has(share::CONTROLS)) {
+            r.say(line);
         }
     }
 

@@ -170,6 +170,7 @@ body.light .media .shade { background: linear-gradient(90deg, rgba(255,255,255,.
 .card .empty { color: var(--dim); margin: auto; font-size: max(12px, 6.5cqmin); text-align: center; }
 
 /* Status and hints */
+#tapcatch { position: fixed; inset: 0; z-index: 99; }
 #status { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); padding: 8px 16px; border-radius: 99px;
   background: rgba(30,30,34,.92); color: #fff; font-size: 14px; display: none; gap: 8px; align-items: center; z-index: 5; }
 #status.on { display: flex; }
@@ -191,11 +192,13 @@ body.editing .tile.target { box-shadow: 0 0 0 3px var(--accent); }
 body.editing .tile.sizing { box-shadow: 0 0 0 2px var(--accent); }
 .ed { display: none; }
 body.editing .ed { display: grid; place-items: center; position: absolute; z-index: 3; }
-.ed.rm { top: 0; left: 0; width: 44px; height: 44px; place-items: start !important; padding: 6px; }
-body.editing .tile .label { padding-left: 24px; }
+.ed.rm { top: 0; right: 0; width: 44px; height: 44px; place-items: start end !important; padding: 6px; }
+body.editing .tile .label { padding-right: 24px; }
 .ed.rm i { width: 26px; height: 26px; border-radius: 50%; background: var(--bad); color: #fff; display: grid; place-items: center; box-shadow: 0 2px 6px rgba(0,0,0,.3); }
 .ed.rm svg { width: 14px; height: 14px; }
 .ed.rs { right: 0; bottom: 0; width: 48px; height: 48px; cursor: nwse-resize; }
+.ed.rs0 { left: 0; top: 0; width: 48px; height: 48px; cursor: nwse-resize; }
+.ed.rs0 i { width: 22px; height: 22px; border-left: 4px solid var(--accent); border-top: 4px solid var(--accent); border-radius: 10px 0 0 0; margin: 6px 0 0 6px; justify-self: start; align-self: start; }
 .ed.rs i { width: 22px; height: 22px; border-right: 4px solid var(--accent); border-bottom: 4px solid var(--accent); border-radius: 0 0 10px 0; margin: 0 6px 6px 0; justify-self: end; align-self: end; }
 .ed.sz { left: 50%; top: 50%; transform: translate(-50%, -50%); background: var(--accent); color: #000; font-weight: 700;
   border-radius: 99px; padding: 6px 14px; font-size: 15px; display: none !important; }
@@ -301,7 +304,20 @@ body.pc #phoneline { display: block; }
 .deck .key span { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .deck .key:active { transform: scale(.95); background: var(--line); }
 .deck .key.on { background: var(--bad); color: #fff; }
-.deck .key.hit { background: var(--accent); color: #000; }
+.deck .key.hit { background: var(--accent) !important; color: #000; }
+.deck .key.tinted { color: #fff; }
+.opt.tall { flex-direction: column; align-items: stretch; gap: 8px; }
+.look summary { display: flex; align-items: center; justify-content: space-between; min-height: 40px; cursor: pointer; list-style: none; }
+.look summary::-webkit-details-marker { display: none; }
+.look small { color: var(--dim); font-size: 13px; }
+.look .swatch { width: 36px; height: 36px; border-radius: 10px; background: var(--bg); display: grid; place-items: center; color: var(--text); }
+.look .swatch svg { width: 20px; height: 20px; }
+.iconpick { display: grid; grid-template-columns: repeat(auto-fill, minmax(40px, 1fr)); gap: 6px; }
+.iconpick button { aspect-ratio: 1; border: 0; border-radius: 10px; background: var(--bg); color: var(--text); display: grid; place-items: center; padding: 0; }
+.iconpick button svg { width: 22px; height: 22px; }
+.iconpick button.on { outline: 2px solid var(--accent); outline-offset: 1px; }
+.iconpick.colours { grid-template-columns: repeat(auto-fill, minmax(32px, 1fr)); }
+.iconpick.colours button { border-radius: 50%; border: 2px solid var(--line); }
 .deck .empty { color: var(--dim); margin: auto; text-align: center; font-size: max(12px, 6cqmin); padding: 0 10px; }
 select.pickone { font: inherit; font-size: 15px; color: var(--text); background: var(--bg); border: 0; border-radius: 10px; min-height: 40px; padding: 0 10px; max-width: 55%; }
 input.name { font: inherit; font-size: 15px; color: var(--text); background: var(--bg); border: 0; border-radius: 10px; min-height: 40px; padding: 0 12px; width: 55%; user-select: text; -webkit-user-select: text; }
@@ -325,7 +341,7 @@ input.name { font: inherit; font-size: 15px; color: var(--text); background: var
 <script>
 "use strict";
 const PC = new URLSearchParams(location.search).has("edit");   // the editor on the PC
-const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null };
+const S = { media: {}, stats: {}, weather: null, list: [], cards: {}, layout: null, phone: {}, printer: null, games: [], mic: null, clips: null, macros: null };
 let draft = null;          // the layout being edited
 let editing = false, dirty = false;
 const hist = { cpu: [], down: [], up: [], ram: [] };   // and gpu0, gpu1... a graphics card each
@@ -363,6 +379,44 @@ const opt = (t, k, d) => (t.opts && t.opts[k] !== undefined ? t.opts[k] : d);
 function setOpt(t, k, v) { t.opts = Object.assign({}, t.opts || {}, { [k]: v }); }
 // Biggest a tile can be: the screen is 4 cells by 2 (or 2 by 4 standing up).
 function maxSize() { return layout().orientation === "portrait" ? [2, 4] : [4, 2]; }
+// A tile can be put in a cell of its own ("at": [column, row], counted from
+// 0 across every page). Those go first, the rest fill the cells left, in
+// order. One that doesn't fit, or covers one before it, flows with the rest.
+// Kept the same in Settings (widgetboard.rs, dash_pack).
+function fixedOf(L) {
+  const [mw, mh] = maxSize(), taken = new Set();
+  return (L || []).map(t => {
+    const a = t.at, w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
+    if (!Array.isArray(a) || a.length !== 2 || !a.every(n => Number.isInteger(n) && n >= 0 && n < 64)) return null;
+    if (port() ? a[0] + w > 2 : a[1] + hh > 2) return null;
+    const cells = [];
+    for (let x = a[0]; x < a[0] + w; x++) for (let y = a[1]; y < a[1] + hh; y++) cells.push(x + "," + y);
+    if (cells.some(c => taken.has(c))) return null;
+    cells.forEach(c => taken.add(c));
+    return a;
+  });
+}
+// A tile's grid place: its own cell, or where the others leave room.
+function gridPlace(a, w, hh) {
+  return a ? `grid-column: ${a[0] + 1} / span ${w}; grid-row: ${a[1] + 1} / span ${hh}` : `grid-column: span ${w}; grid-row: span ${hh}`;
+}
+// The cell a point on the screen is in (columns across every page).
+function cellAt(px, py) {
+  const g = grid.getBoundingClientRect(), cs = getComputedStyle(grid), pad = parseFloat(cs.paddingLeft) || 0, [cw, ch] = cell();
+  return [Math.max(0, Math.floor((px - g.left - pad + grid.scrollLeft) / cw)), Math.max(0, Math.floor((py - g.top - pad + grid.scrollTop) / ch))];
+}
+// Puts tile `t` at `a` (made to fit the screen), and lets any other tile
+// there flow again.
+function putAt(t, a) {
+  const [mw, mh] = maxSize(), w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
+  a = port() ? [Math.min(a[0], 2 - w), a[1]] : [a[0], Math.min(a[1], 2 - hh)];
+  t.at = [Math.max(0, a[0]), Math.max(0, a[1])];
+  for (const o of shown(draft)) {
+    if (o === t || !Array.isArray(o.at)) continue;
+    const ow = Math.min(o.w || 1, mw), oh = Math.min(o.h || 1, mh);
+    if (o.at[0] < t.at[0] + w && t.at[0] < o.at[0] + ow && o.at[1] < t.at[1] + hh && t.at[1] < o.at[1] + oh) delete o.at;
+  }
+}
 // Which tiles show: the main ones, or a named layout's. "using" picks it, and
 // Cascade's routines switch it (a gaming layout while a game runs, say).
 // Editing changes the one showing.
@@ -407,6 +461,31 @@ Object.assign(ICONS, {
   mark: '<path d="M6.5 20.5V4.5M6.5 5h10.5l-2.4 3.7L17 12.4H6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>',
   mic: '<rect x="9" y="3.5" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
   micoff: '<rect x="9" y="3.5" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5M4.5 4.5l15 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  app: '<rect x="4" y="4" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="13" y="4" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="4" y="13" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M16.5 13.5v6M13.5 16.5h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  web: '<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M4 12h16M12 4c2.4 2.3 3.4 5 3.4 8s-1 5.7-3.4 8c-2.4-2.3-3.4-5-3.4-8s1-5.7 3.4-8z" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+  keys: '<rect x="3" y="6.5" width="18" height="11" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 10h.01M10.3 10h.01M13.7 10h.01M17 10h.01M8 14h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  volup: '<path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.2a4 4 0 0 1 0 5.6M17.6 6.8a7.5 7.5 0 0 1 0 10.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  voldown: '<path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.2a4 4 0 0 1 0 5.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  volmute: '<path d="M4 9.5h3.2L11.5 6v12l-4.3-3.5H4z" fill="currentColor"/><path d="M15 9.5l5 5M20 9.5l-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+  grid: '<rect x="4" y="4" width="16" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4v16M4 12h8" stroke="currentColor" stroke-width="1.8"/>',
+  star: '<path d="M12 3.8l2.5 5.2 5.7.8-4.1 4 1 5.6-5.1-2.7-5.1 2.7 1-5.6-4.1-4 5.7-.8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  heart: '<path d="M12 19.5s-7.5-4.4-7.5-9.6A4.1 4.1 0 0 1 12 7.6a4.1 4.1 0 0 1 7.5 2.3c0 5.2-7.5 9.6-7.5 9.6z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  home: '<path d="M4 11l8-6.5 8 6.5M6.5 9.2V19.5h11V9.2M10 19.5v-5h4v5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  chat: '<path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 19 17h-8l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  bolt: '<path d="M13.5 3L5.5 13.5h6L10.5 21l8-10.5h-6z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  bulb: '<path d="M9 17.5h6M10 20.5h4M12 3.5a6 6 0 0 0-3.6 10.8c.6.5 1 1.3 1 2.2h5.2c0-.9.4-1.7 1-2.2A6 6 0 0 0 12 3.5z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  folder: '<path d="M3.5 7a1.5 1.5 0 0 1 1.5-1.5h4.2l2 2.2H19a1.5 1.5 0 0 1 1.5 1.5v8.3A1.5 1.5 0 0 1 19 19H5a1.5 1.5 0 0 1-1.5-1.5z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  terminal: '<rect x="3.5" y="5" width="17" height="14" rx="2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7.5 10l2.5 2-2.5 2M12 14.5h4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  moon: '<path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  timer: '<circle cx="12" cy="13.5" r="7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 13.5V10M10 3.5h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  power: '<path d="M12 3.5v8M7.3 6.4a7.5 7.5 0 1 0 9.4 0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="10" rx="2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  gear: '<circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4L18 18M6 18l1.6-1.6M16.4 7.6L18 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  fire: '<path d="M12 20.5c-3.6 0-6-2.4-6-5.6 0-3.4 3-5.4 3.6-9.4 2.4 1.4 3.6 3.6 3.6 5.6 1-.6 1.6-1.8 1.8-3 1.8 1.8 3 4 3 6.6 0 3.4-2.4 5.8-6 5.8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  code: '<path d="M8.5 7.5L4 12l4.5 4.5M15.5 7.5L20 12l-4.5 4.5M13.5 5l-3 14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  smile: '<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8.5 14a4.2 4.2 0 0 0 7 0M9.3 9.6h.01M14.7 9.6h.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="2"/>',
+  cam: '<rect x="3.5" y="6.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M15.5 10.5l5-3v9l-5-3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  phone: '<rect x="7" y="3" width="10" height="18" rx="2.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M11 17.5h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
   pad: '<path d="M7.6 7h8.8a4.4 4.4 0 0 1 4.3 5.3l-.8 4.1a2.4 2.4 0 0 1-4.2 1.1L14 15.6h-4l-1.7 1.9a2.4 2.4 0 0 1-4.2-1.1l-.8-4.1A4.4 4.4 0 0 1 7.6 7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8.2 9.8v3.2M6.6 11.4h3.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.4" cy="10.6" r="1.1" fill="currentColor"/><circle cx="17.2" cy="12.8" r="1.1" fill="currentColor"/>',
 });
 function icon(name, cls) { return svg("0 0 24 24", ICONS[name], cls); }
@@ -477,6 +556,7 @@ function connect() {
     if (!dirty) draft = editing ? clone(S.layout || { tiles: [] }) : null;
     if (PC && !editing) startEdit();
     applyLayout(); updateAll(); phoneLine();
+    setTimeout(askForTap, 700);
   });
   on("media", d => { S.media = d; update("media"); });
   on("stats", d => { S.stats = d; pushHist(d); update("stats"); });
@@ -493,6 +573,8 @@ function connect() {
   on("printer", d => { S.printer = d; update("printer"); });
   on("games", d => { S.games = d || []; update("deck"); refreshSheet(); });
   on("mic", d => { S.mic = d; update("deck"); });
+  on("clips", d => { S.clips = d; update("deck"); });
+  on("macros", d => { S.macros = d; refreshSheet(); });
   es.onerror = () => status(true);
 }
 function status(bad) { document.getElementById("status").classList.toggle("on", bad); }
@@ -541,12 +623,12 @@ function applyLayout() {
   for (const k in seen) delete seen[k];
   g.textContent = "";
   tiles.length = 0;
-  const [mw, mh] = maxSize();
+  const [mw, mh] = maxSize(), fixed = fixedOf(shown(L));
   shown(L).forEach((t, i) => {
     const w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
     const gaugeKind = ["cpu", "gpu", "ram"].includes(t.kind) ? " gauge" : "";
     const cls = cardOf(t) ? " card" : "";
-    const el = h("div", { class: "tile " + t.kind + gaugeKind + cls, style: `grid-column: span ${w}; grid-row: span ${hh}` });
+    const el = h("div", { class: "tile " + t.kind + gaugeKind + cls, style: gridPlace(fixed[i], w, hh) });
     if (w === 1 && hh === 1) el.classList.add("small");
     el.dataset.i = i;
     el.dataset.key = keyOf(t);
@@ -653,6 +735,7 @@ function editBits(x) {
   return [
     h("div", { class: "ed rm", "data-ed": "rm", "aria-label": "Remove" }, h("i", {}, icon("x"))),
     h("div", { class: "ed rs", "data-ed": "rs", "aria-label": "Resize" }, h("i")),
+    h("div", { class: "ed rs0", "data-ed": "rs0", "aria-label": "Resize from the top-left corner" }, h("i")),
     h("div", { class: "ed sz" }, `${x.t.w || 1} × ${x.t.h || 1}`),
   ];
 }
@@ -835,15 +918,19 @@ const DRAW = {
     if (el.dataset.k === key) return null;
     el.dataset.k = key;
     if (!keys.length) return h("div", { class: "empty" }, "No buttons yet: pick them in this widget's settings");
-    const w = t.w || 1, hh = t.h || 1;
+    // As big as the tile is drawn (a phone held upright fits fewer columns).
+    const [mw, mh] = maxSize(), w = Math.min(t.w || 1, mw), hh = Math.min(t.h || 1, mh);
     const cols = Math.max(1, Math.min(keys.length, Math.round(Math.sqrt(keys.length * w / hh)) || 1));
     const box = h("div", { class: "keys", style: `grid-template-columns: repeat(${cols}, minmax(0, 1fr))` });
     for (const k of keys) {
       const muted = k.what === "mic" && S.mic === true;
-      const b = h("button", { class: "key" + (muted ? " on" : ""), "aria-label": k.label }, icon(muted ? "micoff" : k.icon), h("span", {}, muted ? "Mic muted" : k.label));
+      const b = h("button", { class: "key" + (muted ? " on" : "") + (k.colour ? " tinted" : ""), "aria-label": k.label, style: k.colour && !muted ? `background: ${k.colour}` : null },
+        icon(muted ? "micoff" : k.icon), h("span", {}, muted ? "Mic muted" : k.label));
       b.addEventListener("click", () => {
         if (editing) return;
-        post({ do: "deck", what: k.what, game: k.game });
+        // Which key of which tile: the PC reads what it does from the saved layout.
+        const at = tiles.find(x => x.el === el);
+        if (at) post({ do: "key", tile: at.i, n: k.n });
         // A flash to say it went (the PC shows its own pop-up too).
         if (k.what !== "mic") { b.classList.add("hit"); setTimeout(() => b.classList.remove("hit"), 450); }
       });
@@ -853,26 +940,57 @@ const DRAW = {
   },
   blank() { return []; },
 };
-// The deck's buttons, as Cascade's Settings numbers them (b1 to b6), and a
-// game's key for each (g1 to g6), picked on the phone.
+// The deck's keys, as Cascade's Settings numbers them (b1 to b12), with
+// what each works on (p1…: an app, a website, keys or a layout), a game's
+// key (g1…) and a name of your own (l1…). Kept in deck.rs too.
 const DECK = [null,
   { what: "clip", label: "Save clip", icon: "clip" }, { what: "shot", label: "Screenshot", icon: "shot" },
   { what: "record", label: "Record", icon: "record" }, { what: "mark", label: "Bookmark", icon: "mark" },
   { what: "mic", label: "Mute mic", icon: "mic" }, { what: "play-pause", label: "Play/pause", icon: "play" },
   { what: "next", label: "Next", icon: "next" }, { what: "previous", label: "Previous", icon: "prev" },
-  { what: "game", label: "Game", icon: "pad" }];
-const DECK_DEFAULT = [1, 2, 5, 6, 0, 0];
+  { what: "game", label: "Game", icon: "pad" },
+  { what: "open", label: "Open an app", icon: "app", ask: ["App, file or folder", "C:\\Program Files\\…\\app.exe"] },
+  { what: "web", label: "Website", icon: "web", ask: ["Address", "https://…"] },
+  { what: "keys", label: "Shortcut", icon: "keys", ask: ["Keys", "Ctrl+Shift+M"] },
+  { what: "vol-up", label: "Volume up", icon: "volup" }, { what: "vol-down", label: "Volume down", icon: "voldown" },
+  { what: "mute", label: "Mute sound", icon: "volmute" },
+  { what: "layout", label: "Switch layout", icon: "grid" },
+  { what: "command", label: "Run a command", icon: "terminal", ask: ["Command", "notepad C:\\notes.txt"] },
+  { what: "macro", label: "Run a macro", icon: "bolt" }];
+// What game clips does: hidden while Clips is off, or clipping in it is.
+const CLIPS_KEYS = ["clip", "record", "mark"];
+const DECK_DEFAULT = [1, 2, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0];
+const DECK_MAX = 12;
+// Icons and colours a key can have instead of its own (i1…, c1…).
+const DECK_ICONS = ["clip", "shot", "record", "mark", "mic", "play", "next", "prev", "note", "pad", "app", "web", "keys",
+  "volup", "voldown", "volmute", "grid", "star", "heart", "home", "chat", "bolt", "bulb", "folder", "terminal", "moon",
+  "timer", "power", "lock", "gear", "fire", "code", "smile", "cam", "phone"];
+const lookOpen = new Set();   // the keys whose icon and colour are unfolded in the editor
+const DECK_COLOURS = { red: "#d13438", orange: "#ca5010", yellow: "#c19c00", green: "#107c10", teal: "#038387",
+  blue: "#0063b1", purple: "#8764b8", pink: "#c239b3", grey: "#5d5a58" };
+// A key's own name: what it works on, shortly.
+function deckName(d, p) {
+  if (!p) return d.label;
+  if (d.what === "open") return p.replace(/["\\/]+$/, "").split(/[\\/]/).pop().replace(/\.(exe|lnk|bat|cmd)$/i, "") || d.label;
+  if (d.what === "web") { try { return new URL(p).hostname.replace(/^www\./, ""); } catch (_) { return d.label; } }
+  return p;
+}
 function deckKeys(t) {
   const out = [];
-  for (let n = 1; n <= 6; n++) {
+  for (let n = 1; n <= DECK_MAX; n++) {
     const d = DECK[opt(t, "b" + n, DECK_DEFAULT[n - 1])];
-    if (!d) continue;
+    if (!d || (S.clips === false && CLIPS_KEYS.includes(d.what))) continue;
+    const own = String(opt(t, "l" + n, "") || "").trim(), p = String(opt(t, "p" + n, "") || "").trim();
     if (d.what === "game") {
       const g = opt(t, "g" + n, "");
       if (!g) continue;
       const found = (S.games || []).find(x => x.key === g);
-      out.push({ what: "game", game: g, label: found ? found.name : "Game", icon: "pad" });
-    } else out.push({ what: d.what, label: d.label, icon: d.icon });
+      out.push({ n, what: "game", label: own || (found ? found.name : "Game"), icon: "pad" });
+    } else if ((d.ask || d.what === "layout" || d.what === "macro") && !p) continue;
+    else out.push({ n, what: d.what, label: own || deckName(d, p), icon: d.icon });
+    const k = out[out.length - 1], ic = opt(t, "i" + n, ""), c = opt(t, "c" + n, "");
+    if (DECK_ICONS.includes(ic)) k.icon = ic;
+    if (DECK_COLOURS[c]) k.colour = DECK_COLOURS[c];
   }
   return out;
 }
@@ -887,8 +1005,9 @@ function fillPrinter(r, P) {
     r.label.textContent = "3D printer";
     r.pct.textContent = "Offline";
     r.pct.style.fontSize = "min(13cqh, 10cqw)";
-    r.sub.textContent = !why ? "Waiting for the PC…" : why === "Not set up"
-      ? "Add its IP, serial number and access code in the Desk dashboard package's options (Settings > Cascade > Packages)" : why;
+    r.sub.textContent = !why ? "Waiting for the PC…"
+      : why === "No printer package" ? "Turn on 3D printer in Cascade's Settings > Cascade > Features, and set it up there"
+      : why === "Not set up" ? "Add its IP, serial number and access code in the 3D printer feature's settings (Settings > Cascade > Features)" : why;
     r.sub.classList.remove("ellip");
     r.bar.parentNode.style.visibility = "hidden";
     if (r.temps) r.temps.textContent = "";
@@ -915,7 +1034,7 @@ function fillPrinter(r, P) {
     r.temps.append(...[t("Nozzle", P.nozzle, P.nozzle_to), t("Bed", P.bed, P.bed_to), t("Chamber", P.chamber, 0)].filter(Boolean));
   }
   const c = P.camera;
-  r.note.textContent = c === "ffmpeg" ? "The camera needs FFmpeg: get it from Cascade's Tools, or say where it is in the package's options"
+  r.note.textContent = c === "ffmpeg" ? "The camera needs FFmpeg: get it from Cascade's Tools, or say where it is in the 3D printer feature's settings"
     : c && c !== "off" ? c : "";
 }
 // Presses that can't be taken back ask twice.
@@ -967,6 +1086,24 @@ document.addEventListener("click", () => {
   hint.remove();
   keepAwake();
 }, { capture: true });
+// Full screen by itself: a browser only goes full screen after a touch, so
+// the page asks the PC for one (adb taps the middle of the screen), with a
+// cover over everything to catch it, so it can't press a tile. The click
+// above, seen first, does the rest. A few tries each time it's shown.
+let tapAsks = 0;
+function askForTap() {
+  if (PC || editing || document.hidden || document.fullscreenElement || !document.documentElement.requestFullscreen) return;
+  if (matchMedia("(display-mode: fullscreen)").matches || tapAsks >= 3 || document.getElementById("tapcatch")) return;
+  tapAsks++;
+  const cover = h("div", { id: "tapcatch" });
+  cover.addEventListener("click", e => { e.stopPropagation(); cover.remove(); });
+  cover.addEventListener("pointerdown", e => e.stopPropagation());
+  document.body.append(cover);
+  setTimeout(() => cover.remove(), 4000);
+  const dpr = window.devicePixelRatio || 1;
+  post({ do: "tap", x: Math.round(screen.width * dpr / 2), y: Math.round(screen.height * dpr / 2) });
+}
+document.addEventListener("visibilitychange", () => { if (document.hidden) tapAsks = 0; });
 // No long-press menus, text picking or pinch zoom: it's a dashboard.
 document.addEventListener("contextmenu", e => e.preventDefault());
 document.addEventListener("gesturestart", e => e.preventDefault());
@@ -1073,6 +1210,11 @@ stage.addEventListener("pointerdown", e => {
   const what = ed ? ed.dataset.ed : "tile";
   drag = { i, x, el, what, sx: e.clientX, sy: e.clientY, px: e.clientX, py: e.clientY, moved: false,
     scroll0: port() ? grid.scrollTop : grid.scrollLeft, w0: x.t.w || 1, h0: x.t.h || 1, cell: cell(), edgeT: null, target: null };
+  if (what === "rs0") {
+    // Its bottom-right corner stays where it is: the cell it starts in.
+    const r = el.getBoundingClientRect();
+    drag.at0 = cellAt(r.left + 2, r.top + 2);
+  }
   try { el.setPointerCapture(e.pointerId); } catch (_) {}
   el.addEventListener("pointermove", onDragMove);
   el.addEventListener("pointerup", onDragEnd);
@@ -1088,15 +1230,30 @@ function onDragMove(e) {
   if (!d.moved) {
     d.moved = true;
     if (d.what === "tile") d.el.classList.add("lift");
-    if (d.what === "rs") d.el.classList.add("sizing");
+    if (d.what === "rs" || d.what === "rs0") d.el.classList.add("sizing");
   }
-  if (d.what === "rs") {
-    const [mw, mh] = maxSize();
-    const w = Math.max(1, Math.min(mw, Math.round(d.w0 + dx / d.cell[0])));
-    const hh = Math.max(1, Math.min(mh, Math.round(d.h0 + dy / d.cell[1])));
-    if (w !== (d.x.t.w || 1) || hh !== (d.x.t.h || 1)) {
+  if (d.what === "rs" || d.what === "rs0") {
+    const [mw, mh] = maxSize(), tl = d.what === "rs0", sign = tl ? -1 : 1;
+    let w = Math.max(1, Math.min(mw, Math.round(d.w0 + sign * dx / d.cell[0])));
+    let hh = Math.max(1, Math.min(mh, Math.round(d.h0 + sign * dy / d.cell[1])));
+    let a = null;
+    if (tl) {
+      // Grows up and to the left, as far as the screen's first row and column.
+      const [x0, y0] = d.at0, right = x0 + Math.min(d.w0, mw), bottom = y0 + Math.min(d.h0, mh);
+      w = Math.min(w, right); hh = Math.min(hh, bottom);
+      a = [right - w, bottom - hh];
+    } else if (Array.isArray(d.x.t.at)) {
+      // In a cell of its own: no further than the screen's edge.
+      const at = d.x.t.at;
+      if (port()) w = Math.min(w, 2 - at[0]); else hh = Math.min(hh, 2 - at[1]);
+      a = at;
+    }
+    const same = w === (d.x.t.w || 1) && hh === (d.x.t.h || 1) && (!a || String(a) === String(d.x.t.at));
+    if (!same) {
       d.x.t.w = w; d.x.t.h = hh;
-      d.el.style.gridColumn = `span ${w}`; d.el.style.gridRow = `span ${hh}`;
+      if (a) d.x.t.at = a;
+      const st = gridPlace(a, w, hh).split("; ");
+      d.el.style.gridColumn = st[0].replace("grid-column: ", ""); d.el.style.gridRow = st[1].replace("grid-row: ", "");
       d.el.classList.toggle("small", w === 1 && hh === 1);
       const sz = d.el.querySelector(".ed.sz");
       if (sz) sz.textContent = `${w} × ${hh}`;
@@ -1117,7 +1274,8 @@ function onDragMove(e) {
     d.target = target;
     if (target) target.classList.add("target");
   }
-  const r = stage.getBoundingClientRect(), edge = 36;
+  // (Narrow, so a tile can still be put in the last column.)
+  const r = stage.getBoundingClientRect(), edge = 22;
   const dir = port() ? (e.clientY < r.top + edge ? -1 : e.clientY > r.bottom - edge ? 1 : 0)
                      : (e.clientX < r.left + edge ? -1 : e.clientX > r.right - edge ? 1 : 0);
   if (dir && !d.edgeT) {
@@ -1152,13 +1310,24 @@ function onDragEnd(e) {
     else openTile(d.i);
     return;
   }
-  if (d.what === "rs") { changed(); return; }
+  if (d.what === "rs" || d.what === "rs0") {
+    if (Array.isArray(d.x.t.at)) putAt(d.x.t, d.x.t.at);
+    changed();
+    return;
+  }
   if (d.what === "tile") {
-    if (d.target) moveTile(d.i, +d.target.dataset.i);
-    else {
-      // Let go on an empty part of the grid: it goes last.
-      const under = document.elementFromPoint(d.px, d.py);
-      if (under && (under === grid || under === stage)) moveTile(d.i, shown(draft).length - 1);
+    const t = d.x.t;
+    if (d.target) {
+      // On another tile: it takes that one's place (a tile in a cell of its
+      // own gives the cell up and flows with the rest).
+      const o = shown(draft)[+d.target.dataset.i];
+      if (o && Array.isArray(o.at)) { const a = o.at; delete o.at; putAt(t, a); changed(); }
+      else { delete t.at; moveTile(d.i, +d.target.dataset.i); changed(); }
+    } else {
+      // On an empty cell, the edges too: it stays there, by its top-left corner.
+      const r = dropped.rect, [cw, ch] = cell();
+      putAt(t, cellAt(r.left + cw / 2 - 4, r.top + ch / 2 - 4));
+      changed();
     }
   }
 }
@@ -1224,7 +1393,15 @@ function openTile(i) {
     if (t.kind === "deck") {
       kids.push(h("h3", {}, "Buttons"));
       const games = S.games || [];
-      for (let n = 1; n <= 6; n++) {
+      // The keys in use and one more, to add another (at least six).
+      let last = 0;
+      for (let n = 1; n <= DECK_MAX; n++) if (opt(t, "b" + n, DECK_DEFAULT[n - 1])) last = n;
+      const text = (n, key, label, hint, sub) => {
+        const box = h("input", { class: "name", value: String(opt(t, key + n, "") || ""), placeholder: hint, maxlength: 260, "aria-label": `Button ${n}: ${label}` });
+        box.addEventListener("change", () => { setOpt(t, key + n, box.value.trim()); changed(); });
+        return optRow(label, box, sub);
+      };
+      for (let n = 1; n <= Math.min(DECK_MAX, Math.max(6, last + 1)); n++) {
         const b = opt(t, "b" + n, DECK_DEFAULT[n - 1]);
         const pick = h("select", { class: "pickone", "aria-label": `Button ${n}` },
           DECK.map((d, v) => h("option", { value: v, selected: v === b ? "" : null }, d ? d.label : "Off")));
@@ -1237,6 +1414,55 @@ function openTile(i) {
             games.map(x => h("option", { value: x.key, selected: x.key === g ? "" : null }, x.name)));
           which.addEventListener("change", () => { setOpt(t, "g" + n, which.value); changed(); });
           kids.push(optRow("Game", which, "Steam and Epic games on the PC"));
+        }
+        const d = DECK[b];
+        const askSub = { keys: "Ctrl, Shift, Alt or Win, then a key", command: "Run by cmd.exe, with no window", open: "Or the name of a program, such as notepad" };
+        if (d && d.ask) kids.push(text(n, "p", d.ask[0], d.ask[1], askSub[d.what] || null));
+        if (d && S.clips === false && CLIPS_KEYS.includes(d.what)) kids.push(h("div", { class: "opt" }, h("span", {}, h("small", {}, "Hidden while Clips is off: turn it on in Cascade's Settings > Cascade > Features"))));
+        if (d && d.what === "layout") {
+          const p = opt(t, "p" + n, "");
+          const names = ["main", ...((draft.layouts || []).map(x => x.name))];
+          const which = h("select", { class: "pickone", "aria-label": `Button ${n}'s layout` },
+            h("option", { value: "", selected: p ? null : "" }, "Pick a layout"),
+            names.map(x => h("option", { value: x, selected: x === p ? "" : null }, x === "main" ? "Main" : x)));
+          which.addEventListener("change", () => { setOpt(t, "p" + n, which.value); changed(); });
+          kids.push(optRow("Layout", which, names.length > 1 ? null : "Add layouts in the Dashboard settings"));
+        }
+        if (d && d.what === "macro") {
+          const p = opt(t, "p" + n, ""), names = S.macros || [];
+          const which = h("select", { class: "pickone", "aria-label": `Button ${n}'s macro` },
+            h("option", { value: "", selected: p ? null : "" }, names.length ? "Pick a macro" : "No macros found"),
+            names.map(x => h("option", { value: x, selected: x === p ? "" : null }, x)),
+            p && !names.includes(p) ? h("option", { value: p, selected: "" }, p) : null);
+          which.addEventListener("change", () => { setOpt(t, "p" + n, which.value); changed(); });
+          kids.push(optRow("Macro", which, S.macros ? (names.length ? null : "Make one from Start's Edit macros") : "Turn on Macros in Cascade's Settings > Cascade > Features"));
+        }
+        if (d) {
+          kids.push(text(n, "l", "Name", "Its own name (optional)"));
+          // Its icon and colour: the first of each is the key's own.
+          const ic = opt(t, "i" + n, ""), c = opt(t, "c" + n, "");
+          const own = d.what === "game" ? "pad" : d.icon;
+          const icons = h("div", { class: "iconpick", role: "radiogroup", "aria-label": `Button ${n}'s icon` },
+            ["", ...DECK_ICONS.filter(x => x !== own)].map(x => {
+              const on = x === ic || (!x && !DECK_ICONS.includes(ic));
+              const b = h("button", { class: on ? "on" : "", role: "radio", "aria-checked": on ? "true" : "false", "aria-label": x || "Its own", title: x || "Its own" }, icon(x || own));
+              b.addEventListener("click", () => { setOpt(t, "i" + n, x); changed(); });
+              return b;
+            }));
+          const cols = h("div", { class: "iconpick colours", role: "radiogroup", "aria-label": `Button ${n}'s colour` },
+            ["", ...Object.keys(DECK_COLOURS)].map(x => {
+              const on = x === c || (!x && !DECK_COLOURS[c]);
+              const b = h("button", { class: on ? "on" : "", role: "radio", "aria-checked": on ? "true" : "false", "aria-label": x || "Plain", title: x || "Plain", style: x ? `background: ${DECK_COLOURS[x]}` : null });
+              b.addEventListener("click", () => { setOpt(t, "c" + n, x); changed(); });
+              return b;
+            }));
+          // Folded away, so twelve keys don't make a long list (and kept open while picking).
+          const look = h("details", { class: "opt tall look", open: lookOpen.has(n) ? "" : null },
+            h("summary", {}, h("span", {}, "Icon and colour"),
+              h("i", { class: "swatch", style: DECK_COLOURS[c] ? `background: ${DECK_COLOURS[c]}` : null }, icon(DECK_ICONS.includes(ic) ? ic : own))),
+            h("small", {}, "Icon"), icons, h("small", {}, "Colour"), cols);
+          look.addEventListener("toggle", () => { look.open ? lookOpen.add(n) : lookOpen.delete(n); });
+          kids.push(look);
         }
       }
     }

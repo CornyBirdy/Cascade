@@ -1,5 +1,5 @@
 //! `cascade-pkg link`, `unlink`, `reload`: a package's folder loaded into
-//! the real Cascade (Developer mode), the way Settings > Cascade > Packages >
+//! the real Cascade (Developer mode), the way Settings > Cascade > Features > Add your own >
 //! Load a folder does. Cascade keeps the links in `packages\state.json`
 //! (`dev`: the folder and, for a cargo project, where it builds; `dev_mode`:
 //! Developer mode is on, without which links are ignored) and runs a
@@ -83,7 +83,7 @@ pub fn link(dir: &Path, release: bool) -> Result<(), String> {
     let turned_on = dev_mode_on(&mut state);
     save_state(&state)?;
     if turned_on {
-        println!("Turned on Developer mode (Settings > Cascade > Packages).");
+        println!("Turned on Developer mode (Settings > Cascade > Features > Add your own).");
     }
     let told = notify(0, 0);
     println!("ok: {} is linked from {}", p.m.name, p.dir.display());

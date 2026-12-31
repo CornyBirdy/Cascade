@@ -18,9 +18,8 @@ cascade-pkg check     # what Cascade's Install would say
 cascade-pkg pack      # dist\__ID__.zip
 ```
 
-Install the zip with Settings > Cascade > Packages > From a file…, or push
-a tag like `v0.1.0` and the release workflow attaches it to a GitHub
-release; then anyone can paste `__REPO__` into the Packages page to install
-it, and Update finds new versions.
+Install the zip with Settings > Cascade > Features > Add your own > From a
+file…, or push a tag like `v0.1.0` and the release workflow attaches it to a GitHub
+release; then anyone can paste `__REPO__` there to install it, and Update finds new versions.
 
 The SDK guide: https://github.com/CornyBirdy/Cascade/blob/beta/docs/sdk.md

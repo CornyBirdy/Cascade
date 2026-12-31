@@ -6,9 +6,12 @@
 //! before the start (a keyframe comes every second), so it takes a moment
 //! and loses nothing.
 
+use std::collections::HashMap;
+use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::highlight::Highlight;
 use serde::{Deserialize, Serialize};
 use windows::core::{Interface, Result, GUID, HSTRING};
 use windows::Win32::Foundation::E_FAIL;
@@ -31,6 +34,9 @@ pub struct Side {
     /// Bookmarks, in seconds from the start.
     #[serde(default)]
     pub bookmarks: Vec<f64>,
+    /// What the game said happened in it (see `highlight`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<Highlight>,
     /// Starred in Clips (the Favourites chip).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
@@ -55,7 +61,7 @@ impl Side {
         }
     }
 
-    /// The bookmarks of the part from `from` to `to` seconds, counted from `from`.
+    /// The bookmarks and highlights of the part from `from` to `to` seconds, counted from `from`.
     pub fn cut(&self, from: f64, to: f64) -> Side {
         let mut s = self.clone();
         s.bookmarks = self
@@ -64,6 +70,7 @@ impl Side {
             .filter(|&&b| b >= from && b <= to)
             .map(|&b| ((b - from) * 10.0).round() / 10.0)
             .collect();
+        s.highlights = crate::highlight::cut(&self.highlights, from, to);
         s
     }
 }
@@ -80,6 +87,17 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// The clip at `path`, in the game's folder `folder`.
+    pub fn of(path: PathBuf, folder: &str, m: &Metadata, side: Side) -> Clip {
+        Clip {
+            path,
+            game: if side.game.is_empty() { folder.to_string() } else { side.game.clone() },
+            side,
+            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            bytes: m.len(),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -93,41 +111,114 @@ fn is_video(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
-/// Every clip in `root` and its games' folders, the newest first.
-pub fn list(root: &Path) -> Vec<Clip> {
-    let mut out = Vec::new();
-    let mut add = |p: PathBuf, game: &str| {
-        let Ok(m) = std::fs::metadata(&p) else { return };
-        let side = Side::load(&p).unwrap_or_default();
-        let game = if side.game.is_empty() { game.to_string() } else { side.game.clone() };
-        out.push(Clip {
-            path: p,
-            game,
-            side,
-            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            bytes: m.len(),
-        });
-    };
-    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
-            continue; // the timeline (`.timeline`)
-        }
-        // Screenshots and exports have folders of their own (not games).
-        if p.file_name().is_some_and(|n| n == SHOTS || n == EXPORTS) {
-            continue;
-        }
-        if p.is_dir() {
-            let game = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                if is_video(&f.path()) {
-                    add(f.path(), &game);
-                }
-            }
-        } else if is_video(&p) {
-            add(p, "");
+/// What a folder's own listing says of one of its files. Asking the file
+/// itself means going to it on the disk, and a hard disk takes about 10 ms to
+/// get to each: with thousands of them, half a minute.
+fn meta(e: &DirEntry) -> Option<Metadata> {
+    let m = e.metadata().ok()?;
+    if m.file_type().is_symlink() {
+        return std::fs::metadata(e.path()).ok();
+    }
+    Some(m)
+}
+
+/// The files and folders in `dir`, each with what the listing says of it.
+fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, Metadata)> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.path(), meta(&e)?)))
+}
+
+/// The clips' side files as they were last read, so that only new and changed
+/// ones are opened. Kept in Cascade's folder.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Sides {
+    /// By the side file's path: when it was changed, how big it was, what's in it.
+    seen: HashMap<PathBuf, (u64, u64, Side)>,
+    /// How many were opened in the last reading.
+    #[serde(skip)]
+    pub opened: usize,
+}
+
+impl Sides {
+    fn file() -> PathBuf {
+        crate::config::dir().join("clips-seen.json")
+    }
+
+    pub fn load() -> Sides {
+        std::fs::read(Self::file()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn save(&self) {
+        // Written beside it, then put in its place: another Clips may be reading it.
+        let to = Self::file();
+        let part = to.with_extension(format!("{}.part", std::process::id()));
+        let written = serde_json::to_vec(self).is_ok_and(|t| std::fs::write(&part, t).is_ok());
+        if !written || std::fs::rename(&part, &to).is_err() {
+            let _ = std::fs::remove_file(&part);
         }
     }
+
+    /// The side file `path`, which its folder's listing has as `m`.
+    fn get(&mut self, path: PathBuf, m: &Metadata, was: &mut HashMap<PathBuf, (u64, u64, Side)>) -> Side {
+        let changed = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let (changed, bytes) = (changed.map_or(0, |d| d.as_nanos() as u64), m.len());
+        let side = match was.remove(&path) {
+            Some((c, b, side)) if (c, b) == (changed, bytes) => side,
+            _ => {
+                self.opened += 1;
+                match std::fs::read_to_string(&path) {
+                    Ok(t) => serde_json::from_str(&t).unwrap_or_default(),
+                    // (In use just now, say: asked again next time.)
+                    Err(_) => return Side::default(),
+                }
+            }
+        };
+        self.seen.insert(path, (changed, bytes, side.clone()));
+        side
+    }
+}
+
+/// Every clip in `root` and its games' folders, the newest first.
+#[cfg(test)]
+pub fn list(root: &Path) -> Vec<Clip> {
+    list_with(root, &mut Sides::default())
+}
+
+/// The same, with the side files read before in `sides` (which has those
+/// there now when it's done).
+pub fn list_with(root: &Path, sides: &mut Sides) -> Vec<Clip> {
+    let mut out = Vec::new();
+    let mut was = std::mem::take(&mut sides.seen);
+    sides.opened = 0;
+    let mut folder = |files: Vec<(PathBuf, Metadata)>, game: &str| {
+        // (Windows' names are the same in capitals or not.)
+        let key = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (videos, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, _)| is_video(p));
+        let beside: HashMap<String, (PathBuf, Metadata)> = others.into_iter().map(|f| (key(&f.0), f)).collect();
+        for (p, m) in videos {
+            let side = beside.get(&key(&Side::path_for(&p)));
+            let side = side.map(|(s, m)| sides.get(s.clone(), m, &mut was)).unwrap_or_default();
+            out.push(Clip::of(p, game, &m, side));
+        }
+    };
+    let mut loose = Vec::new();
+    for (p, m) in entries(root) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The timeline (`.timeline`); screenshots and exports have folders of
+        // their own (not games).
+        if name.starts_with('.') || name == SHOTS || name == EXPORTS {
+            continue;
+        }
+        if m.is_dir() {
+            folder(entries(&p).filter(|(_, m)| m.is_file()).collect(), &name);
+        } else {
+            loose.push((p, m));
+        }
+    }
+    folder(loose, "");
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     out
 }
@@ -199,7 +290,14 @@ impl Shot {
         if !is_picture(p) {
             return None;
         }
-        let m = std::fs::metadata(p).ok()?;
+        Self::with(p, &std::fs::metadata(p).ok()?)
+    }
+
+    /// The same, `m` being what's known of the file.
+    fn with(p: &Path, m: &Metadata) -> Option<Shot> {
+        if !is_picture(p) {
+            return None;
+        }
         let game = p
             .parent()
             .filter(|d| d.file_name().is_some_and(|n| n != SHOTS))
@@ -222,12 +320,11 @@ fn is_picture(p: &Path) -> bool {
 /// Every screenshot in the clips folder's Screenshots (and its games' folders), the newest first.
 pub fn shots(root: &Path) -> Vec<Shot> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(root.join(SHOTS)).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().filter_map(|f| Shot::of(&f.path())));
+    for (p, m) in entries(&root.join(SHOTS)) {
+        if m.is_dir() {
+            out.extend(entries(&p).filter_map(|(p, m)| Shot::with(&p, &m)));
         } else {
-            out.extend(Shot::of(&p));
+            out.extend(Shot::with(&p, &m));
         }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.modified));
@@ -267,24 +364,38 @@ pub fn local_day(t: SystemTime) -> i64 {
     crate::calendar::to_local(utc).div_euclid(86_400)
 }
 
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// A day in words: "Today", "Yesterday", "14 November 2026" (both days
+/// since 1970-01-01).
+pub fn day_words(day: i64, today: i64) -> String {
+    if day == today - 1 {
+        return "Yesterday".into();
+    }
+    if day >= today {
+        return "Today".into();
+    }
+    let (y, m, d) = crate::ics::civil_from_days(day);
+    format!("{d} {} {y}", MONTHS[(m as usize + 11) % 12])
+}
+
 /// The gallery's heading for something made on `day`, `today` being today
 /// (both days since 1970-01-01): closer together the nearer it is. Weeks
 /// start on Monday.
 pub fn time_frame(day: i64, today: i64) -> String {
-    const MONTHS: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
     // (1970-01-01 was a Thursday.)
     let monday = today - (today + 3).rem_euclid(7);
     let ((y, m, _), (ty, tm, _)) = (crate::ics::civil_from_days(day), crate::ics::civil_from_days(today));
@@ -295,6 +406,21 @@ pub fn time_frame(day: i64, today: i64) -> String {
         d if d >= monday - 7 => "Last week".into(),
         _ if (y, m) == (ty, tm) => "Earlier this month".into(),
         _ => format!("{} {y}", MONTHS[(m as usize + 11) % 12]),
+    }
+}
+
+/// A picture file's size, without reading its pixels (COM must be started).
+pub fn picture_size(path: &Path) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Imaging::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let read = windows::Win32::Foundation::GENERIC_READ;
+        let file = HSTRING::from(path.as_os_str());
+        let dec = wic.CreateDecoderFromFilename(&file, None, read, WICDecodeMetadataCacheOnDemand).ok()?;
+        let (mut w, mut h) = (0u32, 0u32);
+        dec.GetFrame(0).ok()?.GetSize(&mut w, &mut h).ok()?;
+        Some((w, h))
     }
 }
 
@@ -329,86 +455,157 @@ pub fn load_picture(path: &Path) -> Option<(Vec<u32>, u32, u32)> {
 /// The picture at `secs` of a video (the frame showing then), as BGRA
 /// pixels (opaque) and its size. Media Foundation must be started.
 pub fn frame_at(path: &Path, secs: f64) -> Option<(Vec<u32>, u32, u32)> {
-    unsafe {
+    let mut frames = Frames::open(path, None)?;
+    if secs > 0.0 {
+        frames.seek(secs)?;
+    }
+    // From the keyframe before it, frame by frame to the one showing at `secs`.
+    let mut last = None;
+    for _ in 0..2000 {
+        let Some(f) = frames.next()? else { break };
+        let there = f.end > secs.max(0.0);
+        last = Some(f);
+        if there {
+            break;
+        }
+    }
+    frames.pixels(&last?)
+}
+
+/// A video's pictures one after another, from anywhere in it (no sound).
+/// It holds the file open. Media Foundation must be started.
+pub struct Frames {
+    reader: IMFSourceReader,
+    /// A row's pixels, and what's to be seen of the picture (x, y, w, h).
+    w: u32,
+    area: (u32, u32, u32, u32),
+}
+
+/// One of them, and when it shows, in seconds.
+pub struct Frame {
+    pub at: f64,
+    pub end: f64,
+    sample: IMFSample,
+}
+
+const PICTURE: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+impl Frames {
+    /// `fit`: pictures made small enough to go in a square this big, if
+    /// Windows' video processor will (otherwise they're their own size).
+    pub fn open(path: &Path, fit: Option<u32>) -> Option<Frames> {
+        unsafe {
+            fit.and_then(|side| Self::open_as(path, Some(side)).ok()).or_else(|| Self::open_as(path, None).ok())
+        }
+    }
+
+    unsafe fn open_as(path: &Path, fit: Option<u32>) -> Result<Frames> {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1).ok()?;
-        let attrs = attrs?;
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).ok()?;
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).ok()?;
-        let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
-        reader.SetStreamSelection(video, true).ok()?;
-        let want = MFCreateMediaType().ok()?;
-        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
-        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
-        reader.SetCurrentMediaType(video, None, &want).ok()?;
-        let t = reader.GetCurrentMediaType(video).ok()?;
-        let size = t.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(windows::core::Error::empty)?;
+        // (Only the advanced one changes the size.)
+        let processing = match fit {
+            Some(_) => &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+            None => &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        };
+        attrs.SetUINT32(processing, 1)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(PICTURE, true)?;
+        let want = MFCreateMediaType()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        if let Some(side) = fit {
+            let size = reader.GetNativeMediaType(PICTURE, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let (w, h) = fitted((size >> 32) as u32, size as u32, side);
+            want.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+            want.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+        }
+        reader.SetCurrentMediaType(PICTURE, None, &want)?;
+        let t = reader.GetCurrentMediaType(PICTURE)?;
+        let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (w, h) = ((size >> 32) as u32, size as u32);
         // What's to be seen of it (a 1080-line picture is decoded 1088 high).
-        let (mut ax, mut ay, mut aw, mut ah) = (0u32, 0u32, w, h);
+        let mut seen = (0u32, 0u32, w, h);
         let mut area = MFVideoArea::default();
         let blob = std::slice::from_raw_parts_mut(
             &mut area as *mut MFVideoArea as *mut u8,
             std::mem::size_of::<MFVideoArea>(),
         );
         if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, None).is_ok() && area.Area.cx > 0 && area.Area.cy > 0 {
-            ax = area.OffsetX.value.max(0) as u32;
-            ay = area.OffsetY.value.max(0) as u32;
-            aw = (area.Area.cx as u32).min(w.saturating_sub(ax));
-            ah = (area.Area.cy as u32).min(h.saturating_sub(ay));
+            let (x, y) = (area.OffsetX.value.max(0) as u32, area.OffsetY.value.max(0) as u32);
+            seen = (x, y, (area.Area.cx as u32).min(w.saturating_sub(x)), (area.Area.cy as u32).min(h.saturating_sub(y)));
         }
+        Ok(Frames { reader, w, area: seen })
+    }
+
+    /// The next picture is the keyframe at or before `secs`.
+    pub fn seek(&mut self, secs: f64) -> Option<()> {
         let at = (secs.max(0.0) * 1e7) as i64;
-        if at > 0 {
-            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at)).ok()?;
-        }
-        // From the keyframe before it, frame by frame to the one showing at `secs`.
-        let mut last: Option<IMFSample> = None;
-        for _ in 0..2000 {
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at)).ok() }
+    }
+
+    /// The next picture: Some(None) at the end, None if it can't be read.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Option<Frame>> {
+        loop {
             let (mut flags, mut ts) = (0u32, 0i64);
             let mut sample: Option<IMFSample> = None;
-            reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).ok()?;
+            unsafe {
+                self.reader.ReadSample(PICTURE, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).ok()?;
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                break;
+                return Some(None);
             }
-            let Some(s) = sample else { continue };
-            let dur = s.GetSampleDuration().unwrap_or(0);
-            last = Some(s);
-            if ts + dur > at {
-                break;
-            }
+            let Some(sample) = sample else { continue };
+            let dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+            return Some(Some(Frame { at: ts as f64 / 1e7, end: (ts + dur) as f64 / 1e7, sample }));
         }
-        let s = last?;
-        let buf = s.ConvertToContiguousBuffer().ok()?;
+    }
+
+    /// A picture's pixels (BGRA, opaque) and its size.
+    pub fn pixels(&self, f: &Frame) -> Option<(Vec<u32>, u32, u32)> {
+        let (ax, ay, aw, ah) = self.area;
         let mut px = vec![0u32; aw as usize * ah as usize];
-        // A 2D buffer says where its rows start and how far apart they are
-        // (bottom-up pictures have them backwards); otherwise rows are packed.
-        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-            let (mut scan0, mut pitch) = (std::ptr::null_mut::<u8>(), 0i32);
-            b2.Lock2D(&mut scan0, &mut pitch).ok()?;
-            for y in 0..ah as usize {
-                let row = scan0.offset((y as isize + ay as isize) * pitch as isize) as *const u32;
-                let row = std::slice::from_raw_parts(row.add(ax as usize), aw as usize);
-                px[y * aw as usize..][..aw as usize].copy_from_slice(row);
-            }
-            let _ = b2.Unlock2D();
-        } else {
-            let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
-            buf.Lock(&mut at, None, Some(&mut len)).ok()?;
-            let data = std::slice::from_raw_parts(at as *const u32, len as usize / 4);
-            for y in 0..ah as usize {
-                let from = (y + ay as usize) * w as usize + ax as usize;
-                if let Some(row) = data.get(from..from + aw as usize) {
+        unsafe {
+            let buf = f.sample.ConvertToContiguousBuffer().ok()?;
+            // A 2D buffer says where its rows start and how far apart they are
+            // (bottom-up pictures have them backwards); otherwise rows are packed.
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                let (mut scan0, mut pitch) = (std::ptr::null_mut::<u8>(), 0i32);
+                b2.Lock2D(&mut scan0, &mut pitch).ok()?;
+                for y in 0..ah as usize {
+                    let row = scan0.offset((y as isize + ay as isize) * pitch as isize) as *const u32;
+                    let row = std::slice::from_raw_parts(row.add(ax as usize), aw as usize);
                     px[y * aw as usize..][..aw as usize].copy_from_slice(row);
                 }
+                let _ = b2.Unlock2D();
+            } else {
+                let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+                buf.Lock(&mut at, None, Some(&mut len)).ok()?;
+                let data = std::slice::from_raw_parts(at as *const u32, len as usize / 4);
+                for y in 0..ah as usize {
+                    let from = (y + ay as usize) * self.w as usize + ax as usize;
+                    if let Some(row) = data.get(from..from + aw as usize) {
+                        px[y * aw as usize..][..aw as usize].copy_from_slice(row);
+                    }
+                }
+                let _ = buf.Unlock();
             }
-            let _ = buf.Unlock();
         }
         for p in &mut px {
             *p |= 0xFF00_0000;
         }
         Some((px, aw, ah))
     }
+}
+
+/// A picture `w` by `h` made to go in a square `side` big, its shape kept
+/// (never made bigger; even, as the video processor likes them).
+fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
+    let k = (side as f64 / w.max(h).max(1) as f64).min(1.0);
+    let even = |v: u32| (((v as f64 * k / 2.0).round() as u32) * 2).max(2);
+    (even(w), even(h))
 }
 
 /// A name for a new file beside `path`: "<stem> <label>.mp4", or with (2), (3)...
@@ -456,11 +653,12 @@ pub fn duration(path: &Path) -> Option<f64> {
 /// Copies `from`..`to` seconds of `src` to `dst` (picture and every sound
 /// track as they are), with its bookmarks; returns where the copy really
 /// starts (the keyframe at or before `from`) and its length. `keep` says
-/// which sound tracks go with it and how loud (see `join`; empty: all of them).
-pub fn cut(src: &Path, dst: &Path, from: f64, to: f64, keep: &[f32]) -> Result<(f64, f64)> {
+/// which sound tracks go with it and how loud (see `join`; empty: all of
+/// them); `said` hears how far along it is (0 to 1).
+pub fn cut(src: &Path, dst: &Path, from: f64, to: f64, keep: &[f32], said: &dyn Fn(f32)) -> Result<(f64, f64)> {
     let side = Side::load(src);
     let names = side.as_ref().map(|s| s.audio_tracks.clone()).unwrap_or_default();
-    let (real, len) = join(&[(src.to_path_buf(), 0.0)], dst, from, to, keep, &names)?;
+    let (real, len) = join(&[(src.to_path_buf(), 0.0)], dst, from, to, keep, &names, said)?;
     if let Some(side) = side {
         let mut s = side.cut(real, real + len);
         s.audio_tracks = kept_names(&names, keep);
@@ -499,7 +697,8 @@ pub fn remix(names: &[String], keep: &[f32]) -> bool {
 /// with it and how loud (0: left out); empty keeps them all. Tracks are
 /// copied as they are, except the Mix when some of what's in it was left
 /// out or turned down: it's made again from the tracks kept, at their
-/// volumes (decoded, added up and encoded anew).
+/// volumes (decoded, added up and encoded anew). `said` hears how far along
+/// it is (0 to 1).
 pub fn join(
     pieces: &[(PathBuf, f64)],
     dst: &Path,
@@ -507,8 +706,9 @@ pub fn join(
     to: f64,
     keep: &[f32],
     names: &[String],
+    said: &dyn Fn(f32),
 ) -> Result<(f64, f64)> {
-    join_with(pieces, dst, from, to, keep, names, None)
+    join_with(pieces, dst, from, to, keep, names, None, said)
 }
 
 /// As `join`, for pieces that don't all hold the same sound tracks (a
@@ -521,13 +721,15 @@ pub fn join_picking(
     from: f64,
     to: f64,
     places: &dyn Fn(&Path) -> Vec<(usize, f32)>,
+    said: &dyn Fn(f32),
 ) -> Result<(f64, f64)> {
-    join_with(pieces, dst, from, to, &[], &[], Some(places))
+    join_with(pieces, dst, from, to, &[], &[], Some(places), said)
 }
 
 /// Each piece's sound tracks to add together (see `join_picking`).
 type Places<'a> = &'a dyn Fn(&Path) -> Vec<(usize, f32)>;
 
+#[allow(clippy::too_many_arguments)]
 fn join_with(
     pieces: &[(PathBuf, f64)],
     dst: &Path,
@@ -536,6 +738,7 @@ fn join_with(
     keep: &[f32],
     names: &[String],
     places: Option<Places>,
+    said: &dyn Fn(f32),
 ) -> Result<(f64, f64)> {
     let fail = |what: &str| windows::core::Error::new(E_FAIL, what);
     let (start, end) = ((from.max(0.0) * 1e7) as i64, (to * 1e7) as i64);
@@ -554,6 +757,28 @@ fn join_with(
         .collect();
     let first = used.first().ok_or_else(|| fail("nothing there"))?;
     let remixing = places.is_some() || remix(names, keep);
+    // The quick way, for files it knows (Cascade's own all are); if it
+    // can't, Media Foundation copies them a frame at a time.
+    match join_quick(&used, dst, (from.max(0.0), to), keep, remixing, places, said) {
+        Ok(made) => return Ok(made),
+        Err(e) => crate::config::log(&format!("clips: {} can't be copied the quick way ({e})", first.0.display())),
+    }
+    join_slow(&used, dst, (start, end), keep, remixing, places, said)
+}
+
+/// `join_with` a frame at a time through Media Foundation, for what
+/// `join_quick` can't (`start` and `end` in 100 ns).
+fn join_slow(
+    used: &[&(PathBuf, f64)],
+    dst: &Path,
+    (start, end): (i64, i64),
+    keep: &[f32],
+    remixing: bool,
+    places: Option<Places>,
+    said: &dyn Fn(f32),
+) -> Result<(f64, f64)> {
+    let fail = |what: &str| windows::core::Error::new(E_FAIL, what);
+    let first = used.first().ok_or_else(|| fail("nothing there"))?;
     let (base, last) = unsafe {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 1)?;
@@ -602,6 +827,9 @@ fn join_with(
         }
         let has_video = picture_out.is_some();
         sink.BeginWriting()?;
+        // How long it'll be, as far as that's known (a whole file: `end` is past its end).
+        let ends = used.last().and_then(|u| Some(((u.1 + duration(&u.0)?) * 1e7) as i64));
+        let span = (end.min(ends.unwrap_or(end)) - start).max(1);
         let mut base: Option<i64> = None;
         let mut last = 0i64;
         for (n, (path, at)) in used.iter().enumerate() {
@@ -659,24 +887,81 @@ fn join_with(
                 s.SetSampleTime(t - b)?;
                 sink.WriteSample(out, &s)?;
                 last = last.max(t - b + s.GetSampleDuration().unwrap_or(0));
+                said(((t - b) as f64 / span as f64).min(0.99) as f32);
             }
         }
         let b = base.ok_or_else(|| fail("nothing in that part"))?;
         if let Some(out) = mix_out {
             let pcm = match places {
-                Some(places) => mix_down(&used, &|p| picked_streams(p, &places(p)), b, last)?,
-                None => mix_down(&used, &|p| picked_streams(p, &mix_from), b, last)?,
+                Some(places) => mix_down(used, places, b, last)?,
+                None => mix_down(used, &|_| mix_from.clone(), b, last)?,
             };
-            write_pcm(&sink, out, &pcm)?;
+            write_pcm(&sink, out, &pcm, 0)?;
         }
         sink.Finalize()?;
+        said(1.0);
         (b, last)
     };
     Ok((base as f64 / 1e7, last as f64 / 1e7))
 }
 
+/// `join_with` for ordinary MP4s, their frames copied straight from file to
+/// file (see `fmp4::copy`); only a Mix made again is encoded, first, into a
+/// file of its own.
+fn join_quick(
+    used: &[&(PathBuf, f64)],
+    dst: &Path,
+    (from, to): (f64, f64),
+    keep: &[f32],
+    remixing: bool,
+    places: Option<Places>,
+    said: &dyn Fn(f32),
+) -> std::result::Result<(f64, f64), String> {
+    use crate::fmp4::copy;
+    let pieces: Vec<(PathBuf, f64)> = used.iter().map(|p| (*p).clone()).collect();
+    let tracks = sound_streams(&pieces[0].0).len();
+    if !remixing || tracks == 0 {
+        return copy::copy(&pieces, &|k| gain(keep, k) > 0.0, None, dst, from, to, said).map_err(|e| e.to_string());
+    }
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sound = std::env::temp_dir().join(format!("cascade-mix-{}-{n}.m4a", std::process::id()));
+    let made = (|| {
+        let (start, end) = copy::span(&pieces, from, to).map_err(|e| e.to_string())?;
+        let base = (start * 1e7).round() as i64;
+        let mix_from: Vec<(usize, f32)> =
+            (1..tracks).map(|k| (k, gain(keep, k))).filter(|m| m.1 > 0.0).collect();
+        let from_piece = |p: &Path| places.map_or_else(|| mix_from.clone(), |f| f(p));
+        let made = Stretches::new(used, &from_piece, base, (end * 1e7) as i64);
+        // (Nearly all of the time goes into encoding the sound.)
+        unsafe { mix_file(&sound, made, ((end - start) * 1e7) as i64, &|f| said(f * 0.9)) }.map_err(|e| e.message())?;
+        let kept = |k: usize| places.is_none() && k > 0 && gain(keep, k) > 0.0;
+        copy::copy(&pieces, &kept, Some(&sound), dst, from, to, &|f| said(0.9 + f * 0.1)).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_file(&sound);
+    made
+}
+
+/// `made`, `len` (100 ns) of sound in all, encoded into the file `dst`.
+unsafe fn mix_file(dst: &Path, made: Stretches, len: i64, said: &dyn Fn(f32)) -> Result<()> {
+    let sink = MFCreateSinkWriterFromURL(&HSTRING::from(dst.as_os_str()), None, None)?;
+    let (out, input) = crate::capture::helper::clip::audio_types()?;
+    let o = sink.AddStream(&out)?;
+    sink.SetInputMediaType(o, &input, None)?;
+    sink.BeginWriting()?;
+    let mut mix = MixTrack::new(&sink, o, made);
+    let mut t = 0;
+    while t < len {
+        t = (t + 10_000_000).min(len);
+        mix.up_to(t)?;
+        said(t as f32 / len as f32);
+    }
+    mix.finish(len)?;
+    sink.Finalize()
+}
+
 /// The streams of `path` that are its sound tracks `places` (by their place among them), with their volumes.
-pub(crate) fn picked_streams(path: &Path, places: &[(usize, f32)]) -> Vec<(u32, f32)> {
+fn picked_streams(path: &Path, places: &[(usize, f32)]) -> Vec<(u32, f32)> {
     let all = sound_streams(path);
     places.iter().filter_map(|&(k, g)| Some((*all.get(k)?, g))).collect()
 }
@@ -753,92 +1038,250 @@ pub fn pick(names: &[String], in_mix: &[String], vol: &dyn Fn(&str) -> f32) -> P
     }
 }
 
-/// The tracks `streams` gives for each of the pieces (each with its
-/// volume), from `base` (100 ns, along the whole) for `span`, decoded and
-/// added up: 48 kHz stereo samples.
-pub(crate) unsafe fn mix_down(
+/// A stretch of the copy's sound to make: one piece's tracks (by their place,
+/// each with its volume) added together, from where it starts in the copy to
+/// where the next begins.
+struct Stretch {
+    path: PathBuf,
+    places: Vec<(usize, f32)>,
+    /// Where the piece is, from the copy's start (before it: negative), and
+    /// the part of the copy it fills (100 ns).
+    off: i64,
+    from: i64,
+    to: i64,
+    /// Nothing follows it: it may end sooner.
+    last: bool,
+}
+
+/// A stretch made: the copy's frame it starts at, and its samples.
+type Mixed = (usize, Vec<i16>);
+
+/// Which 48 kHz stereo frame of the copy `t` (100 ns) is nearest to.
+fn pcm_at(t: i64) -> usize {
+    ((t.max(0) as i128 * crate::capture::helper::RATE as i128 + 5_000_000) / 10_000_000) as usize
+}
+
+impl Stretch {
+    /// Decodes it and adds it up: which frame it starts at, and its samples.
+    unsafe fn mix(&self) -> Result<Mixed> {
+        use crate::capture::helper::RATE;
+        let first = pcm_at(self.from);
+        let most = pcm_at(self.to).saturating_sub(first);
+        let mut acc: Vec<i32> = Vec::with_capacity(most.min(120 * RATE as usize) * 2);
+        let streams = picked_streams(&self.path, &self.places);
+        if !streams.is_empty() {
+            let pcm = MFCreateMediaType()?;
+            pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+            pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
+            let reader = MFCreateSourceReaderFromURL(&HSTRING::from(self.path.as_os_str()), None)?;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            // Each track as plain samples: its stream, channels, rate and
+            // volume, and the frame its next samples start at.
+            let mut form: Vec<(u32, u32, u32, f32, Option<i64>)> = Vec::new();
+            for &(i, g) in &streams {
+                reader.SetStreamSelection(i, true)?;
+                reader.SetCurrentMediaType(i, None, &pcm)?;
+                let t = reader.GetCurrentMediaType(i)?;
+                let ch = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).max(1);
+                let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(RATE).max(1);
+                form.push((i, ch, rate, g, None));
+            }
+            // A little before its start, so nothing at its very start is missed.
+            if self.from > self.off {
+                let from = (self.from - self.off - 10_000_000).max(0);
+                reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(from))?;
+            }
+            let mut done = vec![false; form.len()];
+            while !done.iter().all(|d| *d) {
+                let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
+                let mut sample: Option<IMFSample> = None;
+                reader.ReadSample(
+                    MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                    0,
+                    Some(&mut idx),
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample),
+                )?;
+                let Some(k) = form.iter().position(|f| f.0 == idx) else { break };
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    done[k] = true;
+                    continue;
+                }
+                let Some(s) = sample else { continue };
+                let t = ts + self.off;
+                if t > self.to {
+                    done[k] = true;
+                    let _ = reader.SetStreamSelection(idx, false);
+                    continue;
+                }
+                let (_, ch, rate, g, next) = &mut form[k];
+                let buf = s.ConvertToContiguousBuffer()?;
+                let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+                buf.Lock(&mut at, None, Some(&mut len))?;
+                let data = std::slice::from_raw_parts(at as *const i16, len as usize / 2);
+                let (ch, rate) = (*ch as usize, *rate as i64);
+                // Where it lands on the copy's 48 kHz clock: right after the
+                // one before (its time's only so exact), unless there's a gap.
+                let mut begin = (t as i128 * RATE as i128 + 5_000_000).div_euclid(10_000_000) as i64;
+                if let Some(n) = next.filter(|n| (n - begin).abs() <= 2) {
+                    begin = n;
+                }
+                let count = (data.len() / ch) as i64;
+                *next = Some(begin + count * RATE as i64 / rate);
+                for (j, frame) in data.chunks_exact(ch).enumerate() {
+                    let f = begin + j as i64 * RATE as i64 / rate - first as i64;
+                    if f < 0 {
+                        continue;
+                    }
+                    let f = f as usize;
+                    if f >= most {
+                        break;
+                    }
+                    if acc.len() < (f + 1) * 2 {
+                        acc.resize((f + 1) * 2, 0);
+                    }
+                    acc[f * 2] += (frame[0] as f32 * *g) as i32;
+                    acc[f * 2 + 1] += (frame[1.min(ch - 1)] as f32 * *g) as i32;
+                }
+                buf.Unlock()?;
+            }
+        }
+        if !self.last {
+            acc.resize(most * 2, 0);
+        }
+        Ok((first, acc.into_iter().map(|v| v.clamp(-32768, 32767) as i16).collect()))
+    }
+}
+
+/// The stretches of a copy's sound, made in order on a few threads ahead of
+/// where they're wanted, while they're encoded.
+struct Stretches {
+    todo: std::vec::IntoIter<Stretch>,
+    making: std::collections::VecDeque<std::thread::JoinHandle<Result<Mixed>>>,
+}
+
+impl Stretches {
+    /// Of the pieces `used`, from `base` to `end` (100 ns, along the whole).
+    fn new(used: &[&(PathBuf, f64)], places: &dyn Fn(&Path) -> Vec<(usize, f32)>, base: i64, end: i64) -> Self {
+        let off = |n: usize| used.get(n).map(|u| (u.1 * 1e7) as i64);
+        let todo: Vec<Stretch> = used
+            .iter()
+            .enumerate()
+            .map(|(n, (path, _))| {
+                let at = off(n).unwrap_or(0) - base;
+                Stretch {
+                    path: path.clone(),
+                    places: places(path),
+                    off: at,
+                    from: at.max(0),
+                    to: off(n + 1).map_or(end, |o| o.min(end)) - base,
+                    last: n + 1 == used.len(),
+                }
+            })
+            .filter(|s| s.to > s.from)
+            .collect();
+        let mut s = Stretches { todo: todo.into_iter(), making: Default::default() };
+        s.start();
+        s
+    }
+
+    fn start(&mut self) {
+        let most = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
+        while self.making.len() < most {
+            let Some(s) = self.todo.next() else { return };
+            self.making.push_back(std::thread::spawn(move || unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+                s.mix()
+            }));
+        }
+    }
+
+    /// The next one, once it's made (None: that was the last).
+    fn next(&mut self) -> Result<Option<Mixed>> {
+        let Some(made) = self.making.pop_front() else { return Ok(None) };
+        self.start();
+        made.join().unwrap_or_else(|_| Err(windows::core::Error::new(E_FAIL, "the sound couldn't be mixed"))).map(Some)
+    }
+}
+
+/// The Mix made again, going into a file.
+struct MixTrack<'a> {
+    sink: &'a IMFSinkWriter,
+    out: u32,
+    from: Stretches,
+    /// The samples made and not yet written, and how many frames were.
+    ready: Vec<i16>,
+    wrote: usize,
+    ended: bool,
+}
+
+impl<'a> MixTrack<'a> {
+    fn new(sink: &'a IMFSinkWriter, out: u32, from: Stretches) -> Self {
+        MixTrack { sink, out, from, ready: Vec::new(), wrote: 0, ended: false }
+    }
+
+    /// The sound up to `t` (100 ns into the copy) goes in, a second at a time.
+    unsafe fn up_to(&mut self, t: i64) -> Result<()> {
+        const SEC: usize = crate::capture::helper::RATE as usize;
+        while self.wrote + SEC <= pcm_at(t) {
+            self.write(SEC)?;
+        }
+        Ok(())
+    }
+
+    /// The next `frames` go in (silence, past the end of the sound).
+    unsafe fn write(&mut self, frames: usize) -> Result<()> {
+        while self.ready.len() < frames * 2 && !self.ended {
+            match self.from.next()? {
+                Some((first, pcm)) => {
+                    // (A gap before it, if there is one.)
+                    self.ready.resize(self.ready.len().max(first.saturating_sub(self.wrote) * 2), 0);
+                    self.ready.extend(pcm);
+                }
+                None => self.ended = true,
+            }
+        }
+        if self.ready.len() < frames * 2 {
+            self.ready.resize(frames * 2, 0);
+        }
+        write_pcm(self.sink, self.out, &self.ready[..frames * 2], self.wrote)?;
+        self.ready.drain(..frames * 2);
+        self.wrote += frames;
+        Ok(())
+    }
+
+    /// The rest, up to where the copy ends.
+    unsafe fn finish(mut self, last: i64) -> Result<()> {
+        self.up_to(last)?;
+        match pcm_at(last).saturating_sub(self.wrote) {
+            0 => Ok(()),
+            n => self.write(n),
+        }
+    }
+}
+
+/// The tracks `places` gives for each of the pieces (by their place, each
+/// with its volume), from `base` (100 ns, along the whole) for `span`,
+/// decoded and added up: 48 kHz stereo samples.
+pub(crate) fn mix_down(
     used: &[&(PathBuf, f64)],
-    streams: &dyn Fn(&Path) -> Vec<(u32, f32)>,
+    places: &dyn Fn(&Path) -> Vec<(usize, f32)>,
     base: i64,
     span: i64,
 ) -> Result<Vec<i16>> {
-    use crate::capture::helper::RATE;
-    let frames = (span as i128 * RATE as i128 / 10_000_000) as usize;
-    let mut acc = vec![0i32; frames * 2];
-    let pcm = MFCreateMediaType()?;
-    pcm.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
-    pcm.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
-    pcm.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)?;
-    for (path, at) in used {
-        let off = (at * 1e7) as i64;
-        let streams = streams(path);
-        if off >= base + span || streams.is_empty() {
-            continue;
-        }
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), None)?;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-        // Each track as plain samples: (channels, rate) as the decoder gives them.
-        let mut form: Vec<(u32, u32, u32, f32)> = Vec::new();
-        for &(i, g) in &streams {
-            reader.SetStreamSelection(i, true)?;
-            reader.SetCurrentMediaType(i, None, &pcm)?;
-            let t = reader.GetCurrentMediaType(i)?;
-            let ch = t.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).max(1);
-            let rate = t.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(RATE).max(1);
-            form.push((i, ch, rate, g));
-        }
-        // A little before the copy's start, so nothing at its very start is missed.
-        if base > off {
-            let from = (base - off - 10_000_000).max(0);
-            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(from))?;
-        }
-        let mut done = vec![false; form.len()];
-        while !done.iter().all(|d| *d) {
-            let (mut idx, mut flags, mut ts) = (0u32, 0u32, 0i64);
-            let mut sample: Option<IMFSample> = None;
-            reader.ReadSample(
-                MF_SOURCE_READER_ANY_STREAM.0 as u32,
-                0,
-                Some(&mut idx),
-                Some(&mut flags),
-                Some(&mut ts),
-                Some(&mut sample),
-            )?;
-            let Some(k) = form.iter().position(|f| f.0 == idx) else { break };
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                done[k] = true;
-                continue;
-            }
-            let Some(s) = sample else { continue };
-            let t = ts + off - base;
-            if t > span {
-                done[k] = true;
-                let _ = reader.SetStreamSelection(idx, false);
-                continue;
-            }
-            let (_, ch, rate, g) = form[k];
-            let buf = s.ConvertToContiguousBuffer()?;
-            let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
-            buf.Lock(&mut at, None, Some(&mut len))?;
-            let data = std::slice::from_raw_parts(at as *const i16, len as usize / 2);
-            let ch = ch as usize;
-            for (j, frame) in data.chunks_exact(ch).enumerate() {
-                // Where this frame lands on the copy's 48 kHz clock.
-                let when = t + j as i64 * 10_000_000 / rate as i64;
-                if when < 0 {
-                    continue;
-                }
-                let f = (when as i128 * RATE as i128 / 10_000_000) as usize;
-                if f >= frames {
-                    break;
-                }
-                acc[f * 2] += (frame[0] as f32 * g) as i32;
-                acc[f * 2 + 1] += (frame[1.min(ch - 1)] as f32 * g) as i32;
-            }
-            buf.Unlock()?;
-        }
+    let mut made = Stretches::new(used, places, base, base + span);
+    let mut out = Vec::new();
+    while let Some((first, pcm)) = made.next()? {
+        out.resize(first * 2, 0);
+        out.extend(pcm);
     }
-    Ok(acc.into_iter().map(|v| v.clamp(-32768, 32767) as i16).collect())
+    out.resize(pcm_at(span) * 2, 0);
+    Ok(out)
 }
 
 /// How loud a sample has to be to count as sound (about -50 dB: under it is hiss).
@@ -911,15 +1354,16 @@ pub fn sounding(path: &Path) -> Result<Vec<Vec<bool>>> {
     Ok(out)
 }
 
-/// 48 kHz stereo samples into stream `out` of `sink` (which encodes them), a second at a time.
-pub(crate) unsafe fn write_pcm(sink: &IMFSinkWriter, out: u32, pcm: &[i16]) -> Result<()> {
+/// 48 kHz stereo samples into stream `out` of `sink` (which encodes them),
+/// a second at a time, from the copy's frame `at` on.
+pub(crate) unsafe fn write_pcm(sink: &IMFSinkWriter, out: u32, pcm: &[i16], at: usize) -> Result<()> {
     use crate::capture::helper::RATE;
     let frames = pcm.len() / 2;
     let mut from = 0;
     while from < frames {
         let to = (from + RATE as usize).min(frames);
         let bytes: Vec<u8> = pcm[from * 2..to * 2].iter().flat_map(|s| s.to_le_bytes()).collect();
-        let time = from as i64 * 10_000_000 / RATE as i64;
+        let time = (at + from) as i64 * 10_000_000 / RATE as i64;
         let dur = (to - from) as i64 * 10_000_000 / RATE as i64;
         sink.WriteSample(out, &crate::recorder::sample(&bytes, time, dur)?)?;
         from = to;
@@ -958,6 +1402,9 @@ pub struct Session {
     /// Bookmarks, in seconds from the session's start.
     #[serde(default)]
     pub bookmarks: Vec<f64>,
+    /// What the game said happened, counted as the bookmarks are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlights: Vec<Highlight>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1068,9 +1515,10 @@ pub fn trim_in_place(
     from: f64,
     to: f64,
     keep: &[f32],
+    said: &dyn Fn(f32),
 ) -> Result<f64> {
     let tmp = beside(path, "(cutting)");
-    let (_, len) = match cut(path, &tmp, from, to, keep) {
+    let (_, len) = match cut(path, &tmp, from, to, keep, said) {
         Ok(r) => r,
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
@@ -1123,6 +1571,72 @@ pub(crate) mod tests {
         MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         let file = std::env::temp_dir().join(format!("cascade-{name}-{}.mp4", std::process::id()));
         write_tracks(&file, tracks).unwrap();
+        file
+    }
+
+    /// A real clip `secs` long with a busy picture and `tracks` sound tracks (a tone each).
+    pub(crate) unsafe fn movie(name: &str, w: u32, h: u32, fps: u32, secs: u32, tracks: usize) -> PathBuf {
+        let mut seed = 1u32;
+        movie_of(name, (w, h), fps, secs, tracks, |sec, n, i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if i < w * h { ((i / 7 + n * 3) as u8 / 2) + (seed >> 27) as u8 } else { 100 + sec as u8 * 5 }
+        })
+    }
+
+    /// The same with a picture of `px`'s: its NV12 bytes, by the second, the frame in it, and the byte.
+    pub(crate) unsafe fn movie_of(
+        name: &str,
+        (w, h): (u32, u32),
+        fps: u32,
+        secs: u32,
+        tracks: usize,
+        mut px: impl FnMut(u32, u32, u32) -> u8,
+    ) -> PathBuf {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
+        let file = std::env::temp_dir().join(format!("cascade-{name}-{}.mp4", std::process::id()));
+        let mut write = || -> Result<()> {
+            let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
+            let kind = |sub: &GUID| -> Result<IMFMediaType> {
+                let t = MFCreateMediaType()?;
+                t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                t.SetGUID(&MF_MT_SUBTYPE, sub)?;
+                t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                t.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+                t.SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1)?;
+                t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+                Ok(t)
+            };
+            let out = kind(&MFVideoFormat_H264)?;
+            out.SetUINT32(&MF_MT_AVG_BITRATE, 20_000_000)?;
+            let video = sink.AddStream(&out)?;
+            sink.SetInputMediaType(video, &kind(&MFVideoFormat_NV12)?, None)?;
+            let mut outs = Vec::new();
+            for _ in 0..tracks {
+                let (out, input) = crate::clipexport::aac_types(48_000, 2, 96_000)?;
+                let o = sink.AddStream(&out)?;
+                sink.SetInputMediaType(o, &input, None)?;
+                outs.push(o);
+            }
+            sink.BeginWriting()?;
+            for sec in 0..secs {
+                let at = sec as i64 * 10_000_000;
+                let step = 10_000_000 / fps as i64;
+                for n in 0..fps {
+                    let frame: Vec<u8> = (0..w * h * 3 / 2).map(|i| px(sec, n, i)).collect();
+                    sink.WriteSample(video, &crate::recorder::sample(&frame, at + n as i64 * step, step)?)?;
+                }
+                for (k, o) in outs.iter().enumerate() {
+                    let tone = 0.02 * (k + 1) as f32;
+                    let bytes: Vec<u8> = (0..96_000)
+                        .flat_map(|i| ((((i / 2) as f32 * tone).sin() * 6000.0) as i16).to_le_bytes())
+                        .collect();
+                    sink.WriteSample(*o, &crate::recorder::sample(&bytes, at, 10_000_000)?)?;
+                }
+            }
+            sink.Finalize()
+        };
+        write().unwrap();
         file
     }
 
@@ -1196,6 +1710,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn days_are_said_in_words() {
+        let day = |y, m, d| crate::ics::days_from_civil(y, m, d);
+        let today = day(2027, 1, 1);
+        assert_eq!(day_words(today, today), "Today");
+        assert_eq!(day_words(day(2026, 12, 31), today), "Yesterday");
+        assert_eq!(day_words(day(2026, 11, 14), today), "14 November 2026");
+    }
+
+    /// Listing the clips again opens only the side files that changed.
+    #[test]
+    fn side_files_are_read_once() {
+        let root = std::env::temp_dir().join(format!("cascade-sides-{}", std::process::id()));
+        let game = root.join("Some game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(root.join(SHOTS).join("Some game")).unwrap();
+        for f in [game.join("a.mp4"), game.join("b.MP4"), root.join("c.mp4"), root.join(EXPORTS)] {
+            std::fs::write(f, "x").unwrap();
+        }
+        std::fs::write(root.join(SHOTS).join("Some game").join("s.png"), "xyz").unwrap();
+        let star = |favorite| Side { game: "Its real name".into(), favorite, ..Default::default() };
+        star(false).save(&game.join("a.mp4"));
+        star(true).save(&game.join("b.MP4"));
+        let find = |all: &[Clip], name: &str| all.iter().find(|c| c.name() == name).cloned().unwrap();
+
+        let mut sides = Sides::default();
+        let all = list_with(&root, &mut sides);
+        assert_eq!((all.len(), sides.opened), (3, 2));
+        assert_eq!((find(&all, "a").game.as_str(), find(&all, "c").game.as_str()), ("Its real name", ""));
+        assert!(find(&all, "b").side.favorite && !find(&all, "a").side.favorite);
+        assert_eq!(find(&all, "a").bytes, 1);
+        let shots = shots(&root);
+        assert_eq!((shots.len(), shots[0].game.as_str(), shots[0].bytes), (1, "Some game", 3));
+
+        // As the next Clips has them, from the disk.
+        let text = serde_json::to_vec(&sides).unwrap();
+        let mut sides: Sides = serde_json::from_slice(&text).unwrap();
+        let again = list_with(&root, &mut sides);
+        assert_eq!((again.len(), sides.opened), (3, 0));
+        assert!(find(&again, "b").side.favorite);
+
+        // One changed, one deleted.
+        Side { bookmarks: vec![1.0], ..star(true) }.save(&game.join("a.mp4"));
+        std::fs::remove_file(game.join("b.MP4")).unwrap();
+        let all = list_with(&root, &mut sides);
+        assert_eq!((all.len(), sides.opened, sides.seen.len()), (2, 1, 1));
+        assert!(find(&all, "a").side.favorite);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn clips_and_screenshots_go_by_age_together() {
         let at = |secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let clip = |secs| Clip {
@@ -1228,7 +1792,7 @@ pub(crate) mod tests {
         let names: Vec<String> = ["Mix", "Game", "Opera", "Discord"].map(String::from).to_vec();
         let file = unsafe { tracks_file("left-out", 4) };
         let dst = file.with_extension("out.mp4");
-        join(&[(file.clone(), 0.0)], &dst, 0.0, 8.0, &[1.0, 1.0, 0.0, 1.0], &names).unwrap();
+        join(&[(file.clone(), 0.0)], &dst, 0.0, 8.0, &[1.0, 1.0, 0.0, 1.0], &names, &|_| {}).unwrap();
         let heard = sounding(&dst).unwrap();
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&dst);
@@ -1247,7 +1811,7 @@ pub(crate) mod tests {
         let pieces = [(a.clone(), 0.0), (b.clone(), 4.0)];
         // The first's app, then the second's last app alone.
         let places = |p: &Path| if p == a { vec![(1, 1.0)] } else { vec![(3, 1.0)] };
-        let made = join_picking(&pieces, &dst, 0.0, 12.0, &places);
+        let made = join_picking(&pieces, &dst, 0.0, 12.0, &places, &|_| {});
         let heard = made.as_ref().ok().map(|_| sounding(&dst).unwrap());
         for f in [&a, &b, &dst] {
             let _ = std::fs::remove_file(f);
@@ -1259,6 +1823,34 @@ pub(crate) mod tests {
         let on: Vec<usize> = (0..heard[0].len()).filter(|&s| heard[0][s]).collect();
         assert!(on.contains(&2) && on.contains(&10), "{on:?}");
         assert!(!on.contains(&0) && !on.contains(&4) && !on.contains(&6) && !on.contains(&8), "{on:?}");
+    }
+
+    /// The quick copy and Windows' own come to the same: which sounds are
+    /// heard when, how long it is and where it starts, with the tracks as
+    /// they are and with the Mix made again.
+    #[test]
+    fn the_quick_copy_is_as_windows_makes_it() {
+        let file = unsafe { tracks_file("quick", 4) };
+        let (quick, slow) = (file.with_extension("quick.mp4"), file.with_extension("slow.mp4"));
+        let pieces = [(file.clone(), 0.0), (file.clone(), 8.0)];
+        let used: Vec<&(PathBuf, f64)> = pieces.iter().collect();
+        let mut seen = Vec::new();
+        for (keep, remixing) in [([1.0, 0.0, 1.0, 1.0], false), ([1.0, 1.0, 0.0, 1.0], true)] {
+            let a = join_quick(&used, &quick, (0.0, 13.0), &keep, remixing, None, &|_| {});
+            let b = join_slow(&used, &slow, (0, 130_000_000), &keep, remixing, None, &|_| {});
+            seen.push((a, b, sounding(&quick), sounding(&slow), duration(&quick), duration(&slow)));
+        }
+        for f in [&file, &quick, &slow] {
+            let _ = std::fs::remove_file(f);
+        }
+        for (a, b, heard, want, len, long) in seen {
+            let (a, b, len, long) = (a.unwrap(), b.unwrap(), len.unwrap(), long.unwrap());
+            assert!((a.0 - b.0).abs() < 0.001 && (a.1 - b.1).abs() < 0.15, "{a:?}, not {b:?}");
+            assert!((len - long).abs() < 0.15, "{len} s, not {long}");
+            // (The last second is part of one, near its end.)
+            let whole = |t: Vec<Vec<bool>>| t.into_iter().map(|t| t[..12].to_vec()).collect::<Vec<_>>();
+            assert_eq!(whole(heard.unwrap()), whole(want.unwrap()));
+        }
     }
 
     #[test]
@@ -1279,8 +1871,12 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"game":"Hades","codec":"hevc","audio_tracks":["Mix","Game"]}"#).unwrap();
         assert_eq!(old.game, "Hades");
         assert!(old.bookmarks.is_empty());
-        let s = Side { bookmarks: vec![2.0, 10.5, 30.0], ..old };
+        assert!(old.highlights.is_empty());
+        let kill = Highlight { at: 11.0, ..Highlight::new("kill", "Kill") };
+        let s = Side { bookmarks: vec![2.0, 10.5, 30.0], highlights: vec![kill.clone()], ..old };
         assert_eq!(s.cut(10.0, 20.0).bookmarks, vec![0.5]);
+        assert_eq!(s.cut(10.0, 20.0).highlights, vec![Highlight { at: 1.0, ..kill }]);
+        assert!(s.cut(12.0, 20.0).highlights.is_empty());
     }
 
     #[test]

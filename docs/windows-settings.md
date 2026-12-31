@@ -117,8 +117,8 @@ Privacy & security > Debloat, and the Cascade category.
 - Cameras: **No** (Windows' camera settings page lives inside the Settings app).
 - Mouse: primary button, speed, acceleration, wheel lines and sideways, inactive window
   scrolling, double-click, trails, Ctrl to find, hide while typing, snap to default, shadow,
-  pointers: **Yes**. Mouse scrolling direction (2025): **No** for now (no documented
-  setting).
+  pointers: **Yes** (their look is **Cascade's own**: Personalisation > Mouse pointer).
+  Mouse scrolling direction (2025): **No** for now (no documented setting).
 - Touchpad: **New** page (Network & devices > Touchpad, shown when the PC has a precision
   touchpad): leave on with a mouse, cursor speed, sensitivity, single and two-finger taps,
   tap and drag, right-click corner, two-finger scroll, scrolling direction, pinch to zoom,

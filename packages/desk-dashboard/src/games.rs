@@ -153,7 +153,7 @@ mod reg {
     }
 }
 
-mod shell {
+pub mod shell {
     /// Opens a link with whatever handles it.
     #[cfg(windows)]
     pub fn open(link: &str) {

@@ -25,7 +25,7 @@ Game capture and clipping, in the spirit of Segra: instant replay and clips with
 
 ## Built: live-service widgets as packages
 
-Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Packages > **Get more packages** (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes, Discord, Steam, Desk dashboard and Phone alerts. They only go online while the widgets panel is open.
+Widgets that sign in to an online service stay out of Cascade itself, to keep it debloated: each is its own package, installed from Settings > Cascade > Features (**Not installed** lists them) (see `docs/packages.md`). Built: GitHub, Linear, Stripe, Shopify, crypto prices, stocks, Claude Code usage, Sticky notes, Discord, Steam, Desk dashboard and Phone alerts. They only go online while the widgets panel is open. OpenOSV Extras (DJI Osmo 360 clips) is a package too, and never goes online.
 
 Still to come: other AI usage meters (ChatGPT and the like, which have no local logs or public usage API), and social feeds and follower counts.
 
@@ -48,7 +48,8 @@ Tried once on a real PC (taskbar, Start, shortcuts and tray worked). Fixed since
 Built (untested on a real PC so far): Windows' settings on Cascade's pages, notification pop-ups and Do Not Disturb, snapping by dragging, Win+P, Start searching files and settings, keyboard language (Win+Space and a taskbar widget), Controls' quick toggles, desktop icons, the emoji panel, Alt+F4 on the desktop, dictation (Win+H).
 
 Still to do:
-- [ ] **Desktop icons where you drag them** (they're arranged by name), and renaming in place (F2).
+- [x] **Desktop icons where you drag them**, and renaming in place (F2).
+- [ ] **Dragging desktop icons out** into apps and folders.
 - [ ] **Keyboard on desktop icons** (Enter, Delete, arrows).
 - [ ] **Emoji search by name**.
 - [ ] **Screen recording**: a microphone track, and recording games in exclusive fullscreen (Windows' capture API instead of copying the screen).

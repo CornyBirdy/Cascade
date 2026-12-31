@@ -54,6 +54,17 @@ notch_fullscreen = false
 # On battery (laptops), go easy on it: no visualizer bars, and
 # the PC's stats read less often. Back to normal once it's plugged in.
 battery_saver = false
+# The mouse pointer, everywhere in Windows: windows (its own), rounded, soft,
+# sharp or dot (Cascade's), or pack (a downloaded one, named in cursor_pack).
+cursor_style = windows
+# Cascade's pointers' colour: dark, light, accent (the accent colour) or custom
+# (cursor_custom). cursor_finish: solid, glass or outline. cursor_edge, the
+# line round them: thin, normal or thick.
+cursor_colour = dark
+cursor_custom = #8764B8
+cursor_finish = solid
+cursor_edge = normal
+cursor_pack =
 # Hold the Win key and drag a window by any part of it.
 super_drag = true
 # Every animation below at once (off: none of them, whatever they're set to).
@@ -259,10 +270,10 @@ taskbar_tile = 6
 # round, small or square
 taskbar_corners = round
 # Blur what's behind the taskbar, Start menu, panels and the notch's lip (the
-# kind of blur comes from the theme).
+# kind of blur comes from the theme; the acrylic theme's lip is always blurred).
 acrylic = true
 # Tint strength over the blur (0 = clear glass, 1 = solid). Also used by the
-# panels and the notch's lip.
+# panels and the notch's lip (at least 0.5 there in the acrylic theme).
 taskbar_opacity = 0.55
 show_search = true
 show_status = true
@@ -306,6 +317,20 @@ mouse_match = false
 mouse_align = auto
 # Diagonal sizes in inches, left to right (e.g. 27,24). Empty = read from the screens.
 screen_inches =
+# Work in progress: while a window is dragged across screens of different
+# sizes, show its two halves at the same real size. Needs shell mode and snap_drag.
+drag_match = false
+# Shell mode's wallpaper as one picture across every screen, at the same real
+# size on each and carrying on from one to the next.
+wallpaper_match = false
+
+# ---- Desktop icons (shell mode) ----
+# Keep them in columns by themselves, with no gaps. Off, they stay where you
+# drag them.
+desktop_auto_arrange = false
+# An icon you drag goes to the nearest place on a grid. Off, exactly where you
+# let it go.
+desktop_align_grid = true
 
 # ---- Alt+Tab ----
 # Cascade's own window switcher (live previews, same theme) instead of Windows'.
@@ -365,9 +390,8 @@ launcher = true
 launcher_win_key = true
 # ---- Shortcuts ----
 # Cascade's own, themed versions of Windows' shortcut menus, in place of
-# Windows' (the key does nothing different when turned off).
-# Win+X (and right-clicking Start): the quick links menu, above Start.
-shortcut_win_x = true
+# Windows' (the key does nothing different when turned off). Win+X's quick
+# links menu has no switch: it's always Cascade's.
 # Win+N: the widgets panel with your notifications and the calendar (needs
 # Cascade's taskbar).
 shortcut_win_n = true
@@ -476,7 +500,7 @@ weather_url =
 # Keeps the last moments of a game in memory while you play, and saves them
 # as a clip when you press clips_key (or click the notch). Off: nothing of it
 # runs. Uses the graphics card's own video encoder. This is the Clips
-# package's own switch (Settings > Cascade > Packages): off, it's as good as
+# package's own switch (Settings > Cascade > Features): off, it's as good as
 # uninstalled.
 clips = false
 # Clipping, inside the Clips package: off, nothing records (no clip keys, no
@@ -517,6 +541,10 @@ clips_ram_mb = 1024
 # nearly full).
 clips_timeline = true
 clips_timeline_seconds = 3600
+# Highlights: your kills, deaths and rounds won are marked on the timeline (and
+# in clips), for games that say when they happen. Only Counter-Strike 2 for now:
+# a small file in its cfg folder asks it to tell Cascade, from its next start.
+clips_highlights = false
 # The picture: low, balanced, high or ultra; custom uses clips_quality,
 # clips_fps and clips_resolution below.
 clips_preset = balanced
@@ -558,7 +586,11 @@ clips_cursor = false
 # Clips' Share > Export keeps its size limit here (clips_export_mb, in MB, 0
 # for none) and whether the export goes on the clipboard (clips_export_copy).
 # What its gallery shows is kept in clips_show (both,
-# clips or screenshots), and what they're grouped by in clips_group (none, game or time).
+# clips or screenshots), what they're grouped by in clips_group (none, game or time),
+# and their order in clips_sort (newest, oldest, name or largest). clips_eye is the eye
+# shown of a VR screenshot that has both (right or left), clips_highlights_shown
+# whether highlights are shown on the timeline (true or false), and clips_size how big
+# its cards are (small, medium, large or huge).
 
 # ---- Updates ----
 # Check GitHub for a newer build every few hours (right-click > Update to install).
@@ -615,6 +647,12 @@ pub struct Config {
     pub min_animation: bool,
     /// How windows go into their taskbar button: `windows` or `mac` (the genie).
     pub min_style: String,
+    pub cursor_style: String,
+    pub cursor_colour: String,
+    pub cursor_custom: String,
+    pub cursor_finish: String,
+    pub cursor_edge: String,
+    pub cursor_pack: String,
     /// How they come back out of it: `windows` or `mac`.
     pub restore_style: String,
     pub menu_animation: bool,
@@ -718,6 +756,9 @@ pub struct Config {
     pub status_click: String,
     /// Shell mode: how the desktop's icons are ordered (name, size, type or date).
     pub desktop_sort: String,
+    /// Shell mode: the desktop's icons in columns by themselves, and dragged ones on a grid.
+    pub desktop_auto_arrange: bool,
+    pub desktop_align_grid: bool,
     pub battery_percent: bool,
     pub show_clock: bool,
     pub clock_seconds: bool,
@@ -727,6 +768,8 @@ pub struct Config {
     pub mouse_match: bool,
     pub mouse_align: String,
     pub screen_inches: String,
+    pub drag_match: bool,
+    pub wallpaper_match: bool,
     pub taskbar_left: String,
     pub taskbar_right: String,
     pub widgets_panel: String,
@@ -741,7 +784,6 @@ pub struct Config {
     pub stats_seconds: u32,
     pub launcher: bool,
     pub launcher_win_key: bool,
-    pub shortcut_win_x: bool,
     pub shortcut_win_n: bool,
     pub shortcut_win_a: bool,
     pub shortcut_win_v: bool,
@@ -823,6 +865,12 @@ impl Default for Config {
             animations: true,
             min_animation: true,
             min_style: "windows".into(),
+            cursor_style: "windows".into(),
+            cursor_colour: "dark".into(),
+            cursor_custom: "#8764B8".into(),
+            cursor_finish: "solid".into(),
+            cursor_edge: "normal".into(),
+            cursor_pack: String::new(),
             restore_style: "windows".into(),
             menu_animation: true,
             files_animation: true,
@@ -919,6 +967,8 @@ impl Default for Config {
             show_status: true,
             status_click: "notch".into(),
             desktop_sort: "name".into(),
+            desktop_auto_arrange: false,
+            desktop_align_grid: true,
             battery_percent: false,
             show_clock: true,
             clock_seconds: false,
@@ -955,6 +1005,8 @@ impl Default for Config {
             mouse_match: false,
             mouse_align: "auto".into(),
             screen_inches: String::new(),
+            drag_match: false,
+            wallpaper_match: false,
             taskbar_left: "weather".into(),
             taskbar_right: "music,cpu,ram,desktops,widgets".into(),
             widgets_panel: "media,system,weather,calendar".into(),
@@ -969,7 +1021,6 @@ impl Default for Config {
             stats_seconds: 2,
             launcher: true,
             launcher_win_key: true,
-            shortcut_win_x: true,
             shortcut_win_n: true,
             shortcut_win_a: false,
             shortcut_win_v: true,
@@ -1204,6 +1255,14 @@ impl Config {
                 "super_drag" => set_b(&mut c.super_drag),
                 "animations" => set_b(&mut c.animations),
                 "min_animation" => set_b(&mut c.min_animation),
+                "cursor_style" if matches!(v, "windows" | "pack") || crate::cursors::draw::Shape::parse(v).is_some() => {
+                    c.cursor_style = v.into()
+                }
+                "cursor_colour" if matches!(v, "dark" | "light" | "accent" | "custom") => c.cursor_colour = v.into(),
+                "cursor_custom" if crate::theme::parse_accent(v).is_some() => c.cursor_custom = v.into(),
+                "cursor_finish" if crate::cursors::draw::Finish::parse(v).is_some() => c.cursor_finish = v.into(),
+                "cursor_edge" if matches!(v, "thin" | "normal" | "thick") => c.cursor_edge = v.into(),
+                "cursor_pack" => c.cursor_pack = v.into(),
                 "min_style" if matches!(v, "windows" | "mac") => c.min_style = v.into(),
                 "restore_style" if matches!(v, "windows" | "mac") => c.restore_style = v.into(),
                 "menu_animation" => set_b(&mut c.menu_animation),
@@ -1347,6 +1406,8 @@ impl Config {
                 "show_status" => set_b(&mut c.show_status),
                 "status_click" if matches!(v, "notch" | "windows") => c.status_click = v.into(),
                 "desktop_sort" if matches!(v, "name" | "size" | "type" | "date") => c.desktop_sort = v.into(),
+                "desktop_auto_arrange" => set_b(&mut c.desktop_auto_arrange),
+                "desktop_align_grid" => set_b(&mut c.desktop_align_grid),
                 "battery_percent" => set_b(&mut c.battery_percent),
                 "show_clock" => set_b(&mut c.show_clock),
                 "clock_seconds" => set_b(&mut c.clock_seconds),
@@ -1354,6 +1415,8 @@ impl Config {
                 "alt_tab_style" if matches!(v, "cards" | "large" | "icons" | "list") => c.alt_tab_style = v.into(),
                 "mouse_match" => set_b(&mut c.mouse_match),
                 "mouse_align" if matches!(v, "auto" | "top" | "middle" | "bottom") => c.mouse_align = v.into(),
+                "drag_match" => set_b(&mut c.drag_match),
+                "wallpaper_match" => set_b(&mut c.wallpaper_match),
                 "screen_inches" => c.screen_inches = v.trim_matches('"').to_string(),
                 "taskbar_left" => c.taskbar_left = v.trim_matches('"').to_string(),
                 "taskbar_right" => c.taskbar_right = v.trim_matches('"').to_string(),
@@ -1369,7 +1432,6 @@ impl Config {
                 "stats_seconds" => set_u(&mut c.stats_seconds, 1.0, 10.0),
                 "launcher" => set_b(&mut c.launcher),
                 "launcher_win_key" => set_b(&mut c.launcher_win_key),
-                "shortcut_win_x" => set_b(&mut c.shortcut_win_x),
                 "shortcut_win_n" => set_b(&mut c.shortcut_win_n),
                 "shortcut_win_a" => set_b(&mut c.shortcut_win_a),
                 "shortcut_win_v" => set_b(&mut c.shortcut_win_v),
@@ -1452,6 +1514,12 @@ impl Config {
             "animations" => b(self.animations),
             "min_animation" => b(self.min_animation),
             "min_style" => self.min_style.clone(),
+            "cursor_style" => self.cursor_style.clone(),
+            "cursor_colour" => self.cursor_colour.clone(),
+            "cursor_custom" => self.cursor_custom.clone(),
+            "cursor_finish" => self.cursor_finish.clone(),
+            "cursor_edge" => self.cursor_edge.clone(),
+            "cursor_pack" => self.cursor_pack.clone(),
             "restore_style" => self.restore_style.clone(),
             "menu_animation" => b(self.menu_animation),
             "files_animation" => b(self.files_animation),
@@ -1578,6 +1646,8 @@ impl Config {
             "show_status" => b(self.show_status),
             "status_click" => self.status_click.clone(),
             "desktop_sort" => self.desktop_sort.clone(),
+            "desktop_auto_arrange" => b(self.desktop_auto_arrange),
+            "desktop_align_grid" => b(self.desktop_align_grid),
             "battery_percent" => b(self.battery_percent),
             "show_clock" => b(self.show_clock),
             "clock_seconds" => b(self.clock_seconds),
@@ -1585,6 +1655,8 @@ impl Config {
             "alt_tab_style" => self.alt_tab_style.clone(),
             "mouse_match" => b(self.mouse_match),
             "mouse_align" => self.mouse_align.clone(),
+            "drag_match" => b(self.drag_match),
+            "wallpaper_match" => b(self.wallpaper_match),
             "screen_inches" => self.screen_inches.clone(),
             "taskbar_left" => self.taskbar_left.clone(),
             "taskbar_right" => self.taskbar_right.clone(),
@@ -1601,7 +1673,6 @@ impl Config {
             "stats_seconds" => self.stats_seconds.to_string(),
             "launcher" => b(self.launcher),
             "launcher_win_key" => b(self.launcher_win_key),
-            "shortcut_win_x" => b(self.shortcut_win_x),
             "shortcut_win_n" => b(self.shortcut_win_n),
             "shortcut_win_a" => b(self.shortcut_win_a),
             "shortcut_win_v" => b(self.shortcut_win_v),
@@ -1645,9 +1716,10 @@ pub fn log(line: &str) {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let _ = std::fs::create_dir_all(dir());
     let path = dir().join("cascade.log");
-    // Keep it small: start over past 64 KB.
+    // Keep it small: start over past 64 KB, with the one before kept beside
+    // it (what went wrong is often asked about hours later).
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024) {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::rename(&path, dir().join("cascade.old.log"));
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "[{secs}] {line}");

@@ -36,7 +36,10 @@
 //! - `do <clip|shot|record|mark|mic|mic-state>` (`"controls"`): as if the
 //!   game clips keys were pressed (save a clip, a screenshot, start or stop
 //!   a recording, a bookmark), or the microphone muted or unmuted. `mic`
-//!   and `mic-state` are answered with `mic muted` or `mic on`.
+//!   and `mic-state` are answered with `mic muted` or `mic on`. Cascade
+//!   also says `clips on` or `clips off` (whether clips, recording and
+//!   bookmarks can be done: Clips is on, and clipping in it) as the package
+//!   starts and when it changes.
 
 use serde::Serialize;
 
@@ -250,7 +253,7 @@ pub fn cards_list(except: &str) -> String {
 }
 
 /// What of Cascade's a package with these `host.events` can see, for its
-/// card on the Packages page ("what's playing, stats"), or "".
+/// row on the Features page ("what's playing, stats"), or "".
 pub fn sees(events: &[String]) -> String {
     let names = [
         (MEDIA, "what's playing"),
