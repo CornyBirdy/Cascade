@@ -14,12 +14,25 @@
 use std::cell::Cell;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_MENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const EM_GETSEL: u32 = 0x00B0;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
+
+/// What a text box tells its window (as a WM_COMMAND notification) when Enter
+/// or Esc is pressed in it, once `tell_keys` has asked for that.
+pub const ENTERED: u16 = 0x7E01;
+pub const ESCAPED: u16 = 0x7E02;
+const TELLS: PCWSTR = windows::core::w!("CascadeTellsKeys");
+
+/// Enter and Esc in this box go to its window (see `ENTERED`) instead of beeping.
+pub fn tell_keys(edit: HWND) {
+    unsafe {
+        let _ = SetPropW(edit, TELLS, Some(windows::Win32::Foundation::HANDLE(std::ptr::dangling_mut())));
+    }
+}
 
 thread_local! {
     static HOOKED: Cell<bool> = const { Cell::new(false) };
@@ -88,6 +101,22 @@ unsafe extern "system" fn keys(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     m.message = WM_NULL;
                 }
+            }
+            WM_KEYDOWN
+                if (m.wParam.0 == VK_RETURN.0 as usize || m.wParam.0 == VK_ESCAPE.0 as usize)
+                    && !GetPropW(m.hwnd, TELLS).is_invalid() =>
+            {
+                let code = if m.wParam.0 == VK_RETURN.0 as usize { ENTERED } else { ESCAPED };
+                if let Ok(parent) = GetParent(m.hwnd) {
+                    let id = GetDlgCtrlID(m.hwnd) as usize & 0xFFFF;
+                    let _ = PostMessageW(
+                        Some(parent),
+                        WM_COMMAND,
+                        WPARAM(id | (code as usize) << 16),
+                        LPARAM(m.hwnd.0 as isize),
+                    );
+                }
+                m.message = WM_NULL;
             }
             // The characters those keys make (should one arrive another
             // way, such as a key sent to the box): nothing to type, no beep.

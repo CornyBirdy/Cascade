@@ -208,20 +208,33 @@ fn reader(shared: &(Mutex<Shared>, Condvar), hwnd: isize) {
         let one = if w.shot { eyes::thumbnail(&w.path, w.eye, w.size) } else { None };
         let eye = one.is_some().then_some(w.eye);
         let px = one.or_else(|| crate::filesio::thumbnail(&w.path.to_string_lossy(), w.size));
-        let secs = if timed { None } else { crate::clips::duration(&w.path) };
-        let mut s = lock(shared);
+        let said = || unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
+        };
         // Forgotten meanwhile: the file changed as it was read.
-        if s.busy.get(&w.path) == Some(&turn) {
+        let current = |s: &Shared| s.busy.get(&w.path) == Some(&turn);
+        let mut s = lock(shared);
+        if current(&s) {
+            s.loaded.insert(w.path.clone(), Thumb { px, size: w.size, eye, read: turn });
+        }
+        drop(s);
+        // The picture's shown at once: the length means opening the video,
+        // which takes a while longer on a hard disk.
+        let secs = if timed {
+            None
+        } else {
+            said();
+            crate::clips::duration(&w.path)
+        };
+        let mut s = lock(shared);
+        if current(&s) {
             s.busy.remove(&w.path);
             if let Some(t) = secs {
                 s.secs.insert(w.path.clone(), t);
             }
-            s.loaded.insert(w.path, Thumb { px, size: w.size, eye, read: turn });
         }
         drop(s);
-        unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(0), LPARAM(0));
-        }
+        said();
     }
 }
 
@@ -274,7 +287,8 @@ mod tests {
         let turn = |t: &Thumbs| lock(&t.shared).loaded.get(&file).map(|x| x.read);
         let wait = |t: &Thumbs, not: Option<u32>| {
             let started = std::time::Instant::now();
-            while turn(t).is_none_or(|n| Some(n) == not) && started.elapsed().as_secs() < 20 {
+            let reading = |t: &Thumbs| lock(&t.shared).busy.contains_key(&file);
+            while (reading(t) || turn(t).is_none_or(|n| Some(n) == not)) && started.elapsed().as_secs() < 20 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             turn(t).filter(|&n| Some(n) != not).expect("never read")

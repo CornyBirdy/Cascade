@@ -4,6 +4,10 @@
 //! Colours and Background: the same registry settings, then every window is
 //! told, so apps follow straight away.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
+
 use windows::core::{w, PCSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -84,8 +88,44 @@ pub fn accent_hex() -> String {
     current_accent().map(|rgb| format!("#{rgb:06X}")).unwrap_or_default()
 }
 
-/// Makes `rgb` the accent colour, everywhere Windows keeps it.
+/// Counts the accents asked for: one that's been overtaken is skipped.
+static TURN: AtomicU64 = AtomicU64::new(0);
+/// One accent is written at a time, and one told to the other windows.
+static WRITING: Mutex<()> = Mutex::new(());
+static TELLING: Mutex<()> = Mutex::new(());
+
+/// Makes `rgb` the accent colour, everywhere Windows keeps it. Returns at
+/// once: every open window is told in turn and each may take its time to
+/// answer, so it's done on a thread of its own. Picked again meanwhile, the
+/// new colour is written straight away and only the last one is told.
 pub fn set_accent(rgb: u32) {
+    let turn = TURN.fetch_add(1, Ordering::SeqCst) + 1;
+    let last = move || TURN.load(Ordering::SeqCst) == turn;
+    let _ = std::thread::Builder::new().name("accent".into()).spawn(move || {
+        let start = Instant::now();
+        {
+            let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            if !last() {
+                return;
+            }
+            write_accent(rgb);
+        }
+        super::changed();
+        let written = start.elapsed().as_millis();
+        let _one = TELLING.lock().unwrap_or_else(|e| e.into_inner());
+        if !last() {
+            return;
+        }
+        let start = Instant::now();
+        broadcast("ImmersiveColorSet");
+        config::log(&format!(
+            "look: accent colour #{rgb:06X} (written in {written} ms, other windows told in {} ms)",
+            start.elapsed().as_millis()
+        ));
+    });
+}
+
+fn write_accent(rgb: u32) {
     let hk = HKEY_CURRENT_USER;
     set_reg_binary(hk, ACCENT, "AccentPalette", &palette_bytes(rgb));
     set_reg_dword(hk, ACCENT, "AccentColorMenu", abgr(shade(rgb, -0.25)));
@@ -95,9 +135,6 @@ pub fn set_accent(rgb: u32) {
     set_reg_dword(hk, DWM, "ColorizationColor", argb);
     set_reg_dword(hk, DWM, "ColorizationAfterglow", argb);
     refresh_dwm(rgb);
-    broadcast("ImmersiveColorSet");
-    config::log(&format!("look: accent colour #{rgb:06X}"));
-    super::changed();
 }
 
 /// Tells the window manager the colour now (title bars and borders), the

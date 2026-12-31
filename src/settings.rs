@@ -45,6 +45,7 @@ mod winrows;
 use features::FtPart;
 use packages::PkgPart;
 pub use features::{pick_tag, TAG_PICK};
+pub use widgetboard::{pick_opt, OPT_PICK};
 pub use scenepick::{run as pick_for_scene, SCENE_PICK};
 use scenes::ScPart;
 
@@ -379,7 +380,7 @@ fn aliases(key: &str) -> &'static str {
         "pg_clips" | "clips" | "clips_capture" => "replay instant replay clip clipping shadowplay record game recording highlights capture buffer medal steam",
         "clips_record_key" | "clips_mode" => "record recording manual start stop hotkey shortcut capture video",
         "clips_mark_key" => "bookmark marker timeline marker flag moment hotkey shortcut",
-        "clips_this_key" | "clips_add_game" | "clips_games" => "game not detected not found missing add game manual window hotkey",
+        "clips_this_key" | "clips_games" => "game not detected not found missing add game manual window hotkey",
         "clips_two_games" => "two second game switch follow stay first front hold another",
         "clips_target" => "record everything desktop whole screen fullscreen apps all the time background",
         "clips_key" => "save clip hotkey shortcut instant replay",
@@ -2124,11 +2125,11 @@ fn rows(section: usize) -> Vec<Row> {
             row("accent", "Accent colour", "", Accents(false)),
             heading("h_glass", "Glass"),
             row("corners", "Corners", "Taskbar, Start menu, panels and the lip.", Tiles(Picker::Corners)),
-            row("acrylic", "Blur", "Blur what's behind panels and the lip. Liquid Glass with Refraction on is always glass.", Toggle),
+            row("acrylic", "Blur", "Blur what's behind the taskbar and panels. The lip in Acrylic, and Liquid Glass with Refraction on, always do.", Toggle),
             row(
                 "taskbar_opacity",
                 "Tint",
-                "How strong the glass's tint is: taskbar, panels and the lip.",
+                "How strong the glass's tint is: taskbar, panels and the lip (at least 50% on the lip in Acrylic, so its text reads).",
                 slider(0.0, 1.0, 0.05, Unit::Percent),
             ),
             row(
@@ -2859,6 +2860,8 @@ enum DevPart {
 #[derive(Clone, Copy, PartialEq)]
 enum DevBlock {
     Add,
+    /// The adapter has stopped working (instead of Add).
+    Stopped,
     Label(&'static str),
     Looking,
     Found(usize),
@@ -2871,7 +2874,7 @@ enum DevBlock {
 impl DevBlock {
     fn h(self) -> f32 {
         match self {
-            DevBlock::Add | DevBlock::Paired(_) => 68.0,
+            DevBlock::Add | DevBlock::Stopped | DevBlock::Paired(_) => 68.0,
             DevBlock::Label(_) => 36.0,
             DevBlock::Looking | DevBlock::NonePaired => 52.0,
             DevBlock::Found(_) => 60.0,
@@ -2889,7 +2892,7 @@ const DEV_GAP: f32 = 4.0;
 
 /// What the Bluetooth list shows, in order.
 fn dev_blocks(r: &crate::bt::Report) -> Vec<DevBlock> {
-    let mut out = vec![DevBlock::Add];
+    let mut out = vec![if r.stopped { DevBlock::Stopped } else { DevBlock::Add }];
     if r.prompt.is_some() {
         out.push(DevBlock::Prompt);
     }
@@ -3413,6 +3416,17 @@ impl Settings {
                     };
                     line2(p, "Add a device", sub, dim);
                 }
+                DevBlock::Stopped => {
+                    let amber = Color(1.0, 0.72, 0.28, 1.0);
+                    crate::ui::fluent(p, f, 0xE7BA, x + 30.0, y + h / 2.0, 16.0, amber, || {
+                        p.line(x + 30.0, y + h / 2.0 - 7.0, x + 30.0, y + h / 2.0 + 2.0, amber, 1.8);
+                        p.circle(x + 30.0, y + h / 2.0 + 6.5, 1.3, amber);
+                    });
+                    let title = "The Bluetooth adapter has stopped working";
+                    let sub = "Try restarting the PC. Cascade notices by itself when the adapter is back.";
+                    p.text(title, &f.body, x + 56.0, y + 14.0, w - 72.0, 20.0, Align::Left, white);
+                    p.text(sub, &f.small, x + 56.0, y + 35.0, w - 72.0, 18.0, Align::Left, dim);
+                }
                 DevBlock::Looking => {
                     let t = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -3472,7 +3486,13 @@ impl Settings {
                     }
                 }
                 DevBlock::NonePaired => {
-                    let text = if rep.loading { "Reading your devices\u{2026}" } else { "Nothing is paired yet." };
+                    let text = if rep.stopped {
+                        "They show again when the adapter is back."
+                    } else if rep.loading {
+                        "Reading your devices\u{2026}"
+                    } else {
+                        "Nothing is paired yet."
+                    };
                     p.text(text, &f.body, x + 20.0, y, w - 40.0, h, Align::Left, dim);
                 }
                 _ => {}

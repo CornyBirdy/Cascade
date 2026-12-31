@@ -4,6 +4,36 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2026-12-31
+
+**Added**
+- **Put desktop icons anywhere** (untested on Windows by hand): drag an icon, or several selected ones, to any place on any screen, and it stays there. It used to be columns down the left only.
+  - They line up on a grid. Turn off **View > Align icons to grid** in the desktop's right-click menu to leave them exactly where you let go.
+  - **View > Auto arrange icons** (off) keeps them in columns by themselves, as before.
+  - **Sort by** puts them all back in columns, in that order.
+  - Files you drop on the desktop, and folders and text documents made from its menu, go where you put them. Anything else new takes the first free place.
+  - A place is kept when you rename an icon, when a game changes the resolution, and while a screen is unplugged.
+- **Macros** (a new package, not tried on a PC yet): steps done one after another: press keys, type text, wait, open an app, file, folder or website, run a command, media and volume keys, and Cascade's own clip keys. Turn it on in **Settings > Cascade > Features**, then make them in **Start > Edit macros**. Start one with a hotkey of its own, from its widgets panel card, or from a **Run a macro** key on the Desk dashboard's button deck (Desk dashboard 1.8.0).
+- **Desk dashboard: put a widget anywhere** (not tried on a PC yet): drop a widget on an empty part of the phone, the far right included, and it stays there; the others fill in around it. The same works on the phone's picture in **Settings > Personalisation > Widgets**.
+- **Resize widgets from their top-left corner too** (not tried on a PC yet), on the phone and in Settings' Widgets page. On the phone the red × moved to the top-right corner to make room.
+- **Button deck** (not tried on a PC yet): a key can run a command of your own (run by cmd.exe, with no window), and the Clips keys (save a clip, record, bookmark) hide while Clips is off. In Settings, each button is one drop-down now instead of a row of every choice, and all 12 buttons are there.
+- **See what's on Clips' timeline by pointing at it**: rest the pointer anywhere along the timeline, in a clip, the Timeline tab or a screen recording being edited, and a small picture of that moment comes up over it in a speech bubble, with its time. It follows the pointer, and gets more exact when the pointer stops.
+- **Cascade says when the Bluetooth adapter stops working** (not tried with a real failure yet): Windows only shows Bluetooth as off, with a switch that does nothing. The notch now says so when it happens, and **Controls** and **Settings > Bluetooth** show it instead of looking for devices that can't be found.
+  - When the adapter is back, Cascade notices by itself and turns Bluetooth on again if it was on before. The switch in Controls works again without restarting Cascade.
+
+**Changed**
+- **The arrow keys on the desktop** go to the nearest icon that way, and **Shift+click** selects everything in the box between two icons, now that icons can be anywhere.
+- **The notch is frosted in the Acrylic theme** (untested on Windows): with **Blur** off, the lip and the pop-ups that look like it were an almost solid grey, even beside a see-through taskbar. They now always blur what's behind them, with enough tint for the text to read. **Tint** makes it stronger, and Blur still decides for the taskbar and the other panels. Liquid Glass and the classic black notch are as they were.
+- **Installed, on the Features page**: beside **All**, **On** and **Not installed**, it lists the packages you have, with those that are on at the top and those that are off under them.
+- **Pick apps in Clips' settings instead of typing them**: **Apps to record**, **Never record** (sound), **More games** and **Never record these** are now a box per app rather than one line with commas. Click a box and choose from what's open or installed, and an empty box comes out below for the next one. The × takes an app off. **Type a name…** and **Choose a program…** are in the same menu for anything that isn't listed. Lists you typed before still work. **Add a game that's running** is gone, as **More games** lists what's open.
+
+**Fixed**
+- **The small grey dot in the top-left corner of the screen**, on top of every app, was Cascade's: one of the see-through windows that blur what's behind a panel. It was waiting there, hidden and one pixel big, and Windows drew its round corners and shadow anyway. Those windows now wait off the screen.
+- **Changing the accent colour is quick** (not tried on a PC yet): Cascade froze after each colour while it waited for every open window to take it up, one at a time, and set itself up again from scratch. Now Cascade's own colours change straight away, and other windows follow in the background. Trying several in a row only tells them about the last one.
+- **Clips opens straight away** (not timed on a PC yet), also with thousands of clips and screenshots on a hard disk. It used to go to every single one on the disk before showing anything, which could take half a minute the first time after starting the PC. Now the window comes up at once and the list is read behind it, from the folders' own listings. The first time after this update takes a little longer than the ones after it.
+  - Thumbnails show as soon as they're read, without waiting for each clip's length.
+- **Some apps' small icons sat inside a frame** (untested on Windows) on the dock and in Start: older apps whose icon comes only in small sizes, where Windows didn't say which file it's in (some under Program Files (x86), or with a `%ProgramFiles%` style path). Cascade now also looks in the program itself, and tries the next place when one gives no icon.
+
 ## 2026-12-30
 
 **Added**

@@ -335,6 +335,7 @@ workspace's `members` and its `package.json` to `catalog.rs`'s `LIST`.
 | Discord | Call (mute, deafen, who's in it and talking), friends online | Your own Discord application (RPC over the local pipe) |
 | Steam | Friends playing, recent games (also in Start, with Play), downloads, wishlist sales | A Web API key for friends and recent games; downloads (also a row in the open notch) are read offline from each library's `appmanifest_*.acf`, the wishlist and prices need nothing |
 | Desk dashboard | The phone's screen (on, off, open the dashboard, edit it) | Nothing (an Android phone on USB or Wi-Fi with USB debugging on; adb comes from Google the first time) |
+| Macros | Steps done one after another (keys, text, waits, apps, websites, commands, media, volume, Cascade's clip keys), from a hotkey, a panel card or the Desk dashboard's deck | Nothing: macros are made in its editor (Start > Edit macros) |
 | 3D printer | A Bambu Lab printer: what's printing, how far along, time left, temperatures (also in the notch, and with its camera on the Desk dashboard) | The printer's IP address, serial number and LAN access code |
 | OpenOSV Extras | None: a viewer for DJI Osmo 360 clips, their pictures in Files and File Explorer, 360 exports in the open notch | Nothing (offline). Exports and a few clips need OpenOSV and FFmpeg |
 | Phone alerts | The phone (battery, its notifications) | Nothing (the free KDE Connect app on an Android phone, on the same network) |
@@ -414,7 +415,28 @@ the saved layout (`deck.rs`). Save a clip, screenshot, record, bookmark
 and mute the mic go to Cascade with the `controls` event; play/pause, next
 and previous are media keys; volume and shortcuts are key presses; a game
 is one of the Steam or Epic games found on the PC, started by its own
-launcher; a website must be http or https.
+launcher; a website must be http or https; a command (`17`) is run by
+`cmd /c` with no window, in the user's folder. Cascade says `clips on` or
+`clips off` to packages with `controls`; the deck hides its clip, record
+and bookmark keys while it's off.
+
+**Macros** (`macros`) keeps its macros in
+`%APPDATA%\Cascade\macros\macros.json` (`{"macros": [{"name", "hotkey",
+"steps": [{"do": "keys|text|wait|open|web|command|media|volume|cascade", ...}]}]}`,
+see `steps.rs`) and serves its editor on 127.0.0.1, at the port and with
+the key in `link.json` beside it. Every ask needs `?k=<key>` and a `Host`
+of that port on 127.0.0.1 or localhost: `GET /` (the editor), `GET /list`,
+`POST /save` and `POST /run` (`{"name": ...}`). The deck's "Run a macro"
+key (`18`, the macro's name in `p<n>`) asks `/run`. Hotkeys are Windows'
+own (RegisterHotKey, with Ctrl, Alt or Win, or F13 to F24 alone); one
+another app has is said on the card and in the editor. A macro started by
+its hotkey waits for Ctrl, Shift, Alt and Win to be let go first.
+
+A tile can be put in a cell of its own: `"at": [column, row]`, counted
+from 0 across every page. Those are placed first and the rest fill the
+cells left, in order (CSS grid's own rule; Settings' picture packs them
+the same way, `widgetboard::dash_pack`). One that doesn't fit across the
+screen, or covers one placed before it, flows with the rest.
 
 A host package starts in its own folder. One that starts a program which
 keeps running (adb's server, say) should move to another folder first

@@ -1,0 +1,17 @@
+{
+  "id": "macros",
+  "name": "Macros",
+  "version": "1.0.0",
+  "publisher": "Cascade",
+  "description": "Steps done one after another: press keys, type text, wait, open apps, files, folders and websites, run commands, media and volume keys, and Cascade's own clip keys. Start one with a hotkey, from a widgets panel card, or from a key on the Desk dashboard's button deck. Edit them from Start's Edit macros.",
+  "icon": "E945",
+  "tag": "Productivity",
+  "entry": "macros.exe",
+  "host": { "args": [], "events": ["media", "controls"] },
+  "start": [
+    { "name": "Edit macros", "icon": "E70F", "args": ["--edit"] }
+  ],
+  "widgets": [
+    { "id": "macros", "name": "Macros", "icon": "E945", "description": "Your macros, each run with a click", "min": [2, 1], "max": [4, 3] }
+  ]
+}

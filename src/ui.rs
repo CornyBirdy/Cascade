@@ -1212,6 +1212,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
                         with_app(move |a| a.scene_picked(scene));
                     }
+                } else if key == crate::settings::OPT_PICK {
+                    // A dashboard tile's drop-down on the Widgets page.
+                    if let Some((k, v)) = crate::settings::pick_opt(owner) {
+                        with_app(|a| {
+                            let cfg = &a.cfg;
+                            // Only layout.json changes: nothing else to apply.
+                            a.settings.as_mut().map(|s| s.opt_picked(k, v, &|x: &str| setting_value(cfg, x)))
+                        });
+                    }
                 } else if key == crate::settings::TAG_PICK {
                     // The Features page's drop-down.
                     if let Some(tag) = crate::settings::pick_tag(owner) {
@@ -1251,7 +1260,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::DESK_ITEMS => {
-            let items = Box::from_raw(lp.0 as *mut Vec<crate::deskicons::Item>);
+            let items = Box::from_raw(lp.0 as *mut crate::deskicons::Loaded);
             with_app(move |a| {
                 if let Some(d) = &mut a.deskicons {
                     d.set_items(*items);
@@ -2000,6 +2009,7 @@ impl App {
         self.clock_tick();
         self.capture.configure(&self.cfg.clips);
         self.capture.sync_held();
+        self.hosts.clips(self.cfg.clips.on && self.cfg.clips.capture);
         self.hosts.sync();
         self.scenes_start();
         launcher::spawn_scan();
@@ -2281,7 +2291,7 @@ impl App {
         }
         self.widgets.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         self.switcher.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-        self.notch_blur = theme::style_backdrop(
+        self.notch_blur = theme::style_lip(
             &self.notch_backdrop,
             self.cfg.acrylic,
             self.cfg.taskbar_opacity,
@@ -2570,10 +2580,7 @@ impl App {
                 let (x, y) = lparam_xy(lp);
                 d.on_release(x, y, _wp.0 & 0x0008 != 0, _wp.0 & 0x0004 != 0);
             }
-            WM_CAPTURECHANGED => {
-                let (x, y) = (i32::MIN, i32::MIN);
-                d.on_release(x, y, false, false);
-            }
+            WM_CAPTURECHANGED => d.on_capture_lost(),
             WM_RBUTTONDOWN => {
                 let (x, y) = lparam_xy(lp);
                 if let Some(paths) = d.menu_paths_at(x, y) {
@@ -3601,6 +3608,11 @@ impl App {
                     // A taskbar came or went: the notch keeps clear of it.
                     self.update_display();
                     self.sync_notch_row();
+                    // The desktop's icons too.
+                    let (area, dpi) = (self.area, self.dpi);
+                    if let Some(d) = &mut self.deskicons {
+                        d.place(area, dpi);
+                    }
                 }
                 return None;
             }
@@ -3752,6 +3764,7 @@ impl App {
                     s.invalidate();
                 }
             }
+            msg::ACCENT => self.apply_change(Change::Set("accent", format!("#{:06X}", wp.0 & 0xFF_FFFF))),
             msg::CLIP_FRONT => {
                 if let Some(c) = self.clips.as_ref().filter(|c| c.open) {
                     crate::launcher::force_foreground(c.hwnd);
@@ -3776,6 +3789,8 @@ impl App {
             }
             WM_DEVICECHANGE => {
                 crate::tablet::devices_changed();
+                // Perhaps the Bluetooth adapter, stopping or coming back.
+                let _ = self.radio_tx.send(RadioCmd::Rescan);
                 if let Some(c) = unsafe { devices::parse(wp, lp) } {
                     self.on_device(c);
                 }
@@ -3799,7 +3814,11 @@ impl App {
             msg::RADIOS => {
                 let was = self.radios.wifi;
                 let bt_was = self.radios.bluetooth;
+                let stopped_was = self.radios.bt_stopped;
                 self.radios = Radios::unpack(wp.0);
+                if self.radios.bt_stopped != stopped_was {
+                    self.on_bt_stopped(self.radios.bt_stopped);
+                }
                 // Bluetooth came on with its list open: the devices can connect now.
                 if self.bt_open && self.radios.bluetooth == Some(true) && bt_was != Some(true) {
                     bt::send(bt::Cmd::List);
@@ -3920,6 +3939,22 @@ impl App {
             std::thread::spawn(move || unsafe {
                 MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Cascade"), MB_OK | MB_ICONINFORMATION);
             });
+        }
+    }
+
+    /// The Bluetooth adapter stopped working, or came back (see `radios`).
+    fn on_bt_stopped(&mut self, stopped: bool) {
+        bt::set_stopped(stopped);
+        crate::winset::net::reread();
+        let (text, color) = if stopped {
+            ("The Bluetooth adapter has stopped working", Color(1.0, 0.72, 0.28, 1.0))
+        } else {
+            ("The Bluetooth adapter is working again", theme::accent())
+        };
+        if self.quiet() {
+            self.hold_line(text.into());
+        } else {
+            self.notify(text.into(), color, false);
         }
     }
 
@@ -4937,6 +4972,10 @@ impl App {
                 }
                 let _ = self.media_tx.send(MediaCmd::PlayPause);
             }
+            // Nothing to turn on: the list says why.
+            Hot::Bluetooth if self.radios.bt_stopped => {
+                self.net_click(Hot::BtMore);
+            }
             Hot::Wifi | Hot::Bluetooth => {
                 let (kind, slot) = if hot == Hot::Wifi {
                     (Kind::Wifi, &mut self.radios.wifi)
@@ -5697,6 +5736,7 @@ impl App {
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
         self.capture.configure(&self.cfg.clips);
         self.capture.sync_held();
+        self.hosts.clips(self.cfg.clips.on && self.cfg.clips.capture);
         self.update_when_free();
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);
@@ -5778,6 +5818,40 @@ impl App {
                     let _ = KillTimer(Some(self.hwnd), TIMER_LENS);
                 }
             }
+        }
+    }
+
+    /// Takes up the accent colour in the config, and nothing else: a full
+    /// `reload_config` for each colour tried made picking one drag.
+    fn recolour(&mut self) {
+        theme::set_accent(&self.cfg.accent, self.cfg.accent_glass);
+        theme::refresh_accent();
+        crate::cursors::configure(&self.cfg);
+        if self.cfg.accent_glass {
+            // The glass itself is tinted with it.
+            self.apply_dock();
+        }
+        self.restyle();
+        for d in self.screens.iter_mut().chain(self.top_bar.as_mut()) {
+            d.dirty = true;
+        }
+        if let Some(d) = &mut self.deskicons {
+            d.dirty = true;
+        }
+        self.quick.dirty = true;
+        self.switcher.dirty = true;
+        self.deskosd.dirty = true;
+        if let Some(b) = &mut self.banner {
+            b.dirty = true;
+        }
+        if let Some(c) = &mut self.clips {
+            c.dirty = true;
+        }
+        if let Some(e) = &mut self.emoji {
+            e.dirty = true;
+        }
+        if let Some(s) = &self.settings {
+            s.invalidate();
         }
     }
 
@@ -6015,14 +6089,20 @@ impl App {
     }
 
     fn apply_change(&mut self, change: Change) {
-        // One accent colour: a colour picked for Cascade is Windows' too
-        // (Windows' own windows; "follow Windows" leaves Windows as it is).
-        if let Change::Set("accent", v) = &change {
-            if let Some(rgb) = theme::parse_accent(v) {
-                crate::winset::set("win_accent", &format!("#{rgb:06X}"));
-            }
-        }
         match change {
+            // One accent colour: a colour picked for Cascade is Windows' too
+            // (Windows' own windows; "follow Windows" leaves Windows as it is).
+            // Kept in the config first: Cascade's apps read it when Windows tells them.
+            Change::Set("accent", v) => {
+                if self.cfg.accent != v {
+                    Config::set("accent", &v);
+                    self.cfg.accent = v;
+                    self.recolour();
+                }
+                if let Some(rgb) = theme::parse_accent(&self.cfg.accent) {
+                    crate::winset::set("win_accent", &format!("#{rgb:06X}"));
+                }
+            }
             Change::Set("autostart", v) => shell::set_autostart(v == "true"),
             // Settings > Display's slider: through the notch's own setter (laptop panel and DDC/CI screens).
             Change::Set("win_brightness", v) => {
@@ -6116,9 +6196,7 @@ impl App {
                 let start = theme::parse_accent(&self.cfg.accent).unwrap_or(0x0078D4);
                 std::thread::spawn(move || {
                     if let Some(c) = shell::pick_colour(HWND(owner as *mut _), start) {
-                        Config::set("accent", &format!("#{c:06X}"));
-                        crate::winset::set("win_accent", &format!("#{c:06X}"));
-                        msg::post(msg::RELOAD, 0, 0);
+                        msg::post(msg::ACCENT, c as usize, 0);
                     }
                 });
             }
@@ -9722,6 +9800,7 @@ impl App {
                 (Hot::Wifi, _) if matches!(net, crate::netstate::Icon::Wifi { .. }) => joined.unwrap_or("Connected"),
                 (Hot::Wifi, _) => crate::netstate::label(net).unwrap_or("On"),
                 (Hot::Bluetooth, Some(true)) if paired.is_some() => paired.unwrap_or("On"),
+                (Hot::Bluetooth, _) if self.radios.bt_stopped => "Stopped",
                 (_, Some(true)) => "On",
                 (_, Some(false)) => "Off",
                 (_, None) => "Unavailable",
@@ -9734,7 +9813,8 @@ impl App {
             };
             let text_w = if more.is_some() { tile_w - 52.0 - WIFI_MORE_W + 8.0 } else { tile_w - 52.0 };
             p.text(label, &fonts.label, x + 48.0, y + 7.0, text_w, 18.0, Align::Left, white);
-            let sub = if weak { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
+            let trouble = weak || (hot == Hot::Bluetooth && self.radios.bt_stopped);
+            let sub = if trouble { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
             p.text(status, &fonts.small, x + 48.0, y + 25.0, text_w, 16.0, Align::Left, sub);
             if let Some(more) = more {
                 let mx = x + tile_w - WIFI_MORE_W;

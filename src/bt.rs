@@ -111,6 +111,8 @@ pub struct Report {
     /// The device being paired (its id), and the question it's waiting on.
     pub pairing: Option<String>,
     pub prompt: Option<Prompt>,
+    /// The adapter has stopped working (see `radios`): there's nothing to look with.
+    pub stopped: bool,
 }
 
 pub enum Cmd {
@@ -176,6 +178,22 @@ pub fn refresh() {
         *lock(&LISTED) = Some(Instant::now());
         send(Cmd::List);
     }
+}
+
+/// The adapter stopped working, or came back: a search ends with it, and the
+/// devices are read again.
+pub fn set_stopped(stopped: bool) {
+    if stopped {
+        send(Cmd::Search(false));
+    }
+    update(|r| {
+        r.stopped = stopped;
+        r.note = None;
+        if stopped {
+            r.found.clear();
+        }
+    });
+    send(Cmd::List);
 }
 
 /// Changes what's known, and tells the UI.

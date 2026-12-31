@@ -237,7 +237,7 @@ pub fn file_location(target: &str, name: &str) -> Option<String> {
 
 /// Every shortcut under the per-user and all-users Start Menu\Programs
 /// folders: (display name, path of the .lnk).
-fn start_folder_shortcuts() -> Vec<(String, String)> {
+pub(crate) fn start_folder_shortcuts() -> Vec<(String, String)> {
     let mut roots = Vec::new();
     for var in ["APPDATA", "ProgramData"] {
         if let Some(base) = std::env::var_os(var) {

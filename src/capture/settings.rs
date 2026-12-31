@@ -333,13 +333,18 @@ impl Settings {
 
     /// Where clips are saved, made if it isn't there.
     pub fn folder(&self) -> std::path::PathBuf {
-        let dir = if self.folder.trim().is_empty() {
+        let dir = self.folder_path();
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// The same, without going to the disk (which may have to spin up first).
+    pub fn folder_path(&self) -> std::path::PathBuf {
+        if self.folder.trim().is_empty() {
             videos().join("Cascade Clips")
         } else {
             std::path::PathBuf::from(self.folder.trim())
-        };
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+        }
     }
 
     /// The video bitrate for a picture this size, in bits a second.

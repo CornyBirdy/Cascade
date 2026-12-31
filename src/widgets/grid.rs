@@ -45,33 +45,56 @@ impl Limits {
 /// first place it fits scanning rows from the top, so a short card slips into
 /// the gap a taller one leaves. Cards wider than the panel are narrowed to it.
 pub fn pack(sizes: &[Cells], cols: usize) -> Vec<(usize, usize)> {
+    pack_around(sizes, &vec![None; sizes.len()], cols)
+}
+
+/// As `pack`, with some put at a (column, row) of their own first: each
+/// that fits across and covers none of those before it stays there, and
+/// the rest are packed around them (as CSS grid does with placed items).
+pub fn pack_around(sizes: &[Cells], fixed: &[Option<(usize, usize)>], cols: usize) -> Vec<(usize, usize)> {
     let cols = cols.max(1);
     let mut taken: Vec<Vec<bool>> = Vec::new();
-    let mut out = Vec::with_capacity(sizes.len());
-    for &(w, h) in sizes {
+    let mut out: Vec<Option<(usize, usize)>> = vec![None; sizes.len()];
+    let fits = |taken: &Vec<Vec<bool>>, (col, row): (usize, usize), w: usize, h: usize| {
+        (row..row + h).all(|r| taken.get(r).is_none_or(|line| line[col..col + w].iter().all(|t| !t)))
+    };
+    let take = |taken: &mut Vec<Vec<bool>>, (col, row): (usize, usize), w: usize, h: usize| {
+        while taken.len() < row + h {
+            taken.push(vec![false; cols]);
+        }
+        for line in &mut taken[row..row + h] {
+            for t in &mut line[col..col + w] {
+                *t = true;
+            }
+        }
+    };
+    for (k, &(w, h)) in sizes.iter().enumerate() {
+        let (w, h) = ((w.max(1) as usize).min(cols), h.max(1) as usize);
+        if let Some(at) = fixed.get(k).copied().flatten().filter(|a| a.0 + w <= cols && a.1 < 64) {
+            if fits(&taken, at, w, h) {
+                take(&mut taken, at, w, h);
+                out[k] = Some(at);
+            }
+        }
+    }
+    for (k, &(w, h)) in sizes.iter().enumerate() {
+        if out[k].is_some() {
+            continue;
+        }
         let (w, h) = ((w.max(1) as usize).min(cols), h.max(1) as usize);
         let mut row = 0;
         let at = 'find: loop {
             for col in 0..=cols - w {
-                let free =
-                    (row..row + h).all(|r| taken.get(r).is_none_or(|line| line[col..col + w].iter().all(|t| !t)));
-                if free {
+                if fits(&taken, (col, row), w, h) {
                     break 'find (col, row);
                 }
             }
             row += 1;
         };
-        while taken.len() < at.1 + h {
-            taken.push(vec![false; cols]);
-        }
-        for line in &mut taken[at.1..at.1 + h] {
-            for t in &mut line[at.0..at.0 + w] {
-                *t = true;
-            }
-        }
-        out.push(at);
+        take(&mut taken, at, w, h);
+        out[k] = Some(at);
     }
-    out
+    out.into_iter().map(|a| a.unwrap_or_default()).collect()
 }
 
 /// How many rows the placed cards use.
@@ -89,6 +112,18 @@ pub fn parse_cells(text: &str) -> Option<Cells> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placed_cards_stay_and_the_rest_go_round() {
+        // A 1x1 at the right of the first row; the others fill around it.
+        let sizes = [(1, 1), (1, 1), (2, 1), (1, 1)];
+        let at = pack_around(&sizes, &[None, Some((1, 0)), None, Some((1, 0))], 2);
+        // The second keeps its cell; the fourth covers it, so it flows.
+        assert_eq!(at, vec![(0, 0), (1, 0), (0, 1), (0, 2)]);
+        // Too wide for where it asked: it flows too.
+        assert_eq!(pack_around(&[(2, 1)], &[Some((1, 0))], 2), vec![(0, 0)]);
+        assert_eq!(pack(&sizes, 2), vec![(0, 0), (1, 0), (0, 1), (0, 2)]);
+    }
 
     #[test]
     fn two_cells_are_the_old_card_width() {

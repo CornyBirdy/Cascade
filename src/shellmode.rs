@@ -1225,12 +1225,28 @@ unsafe fn desktop_menu_(owner: HWND) {
     const TASKMGR: usize = 11;
     const SETTINGS: usize = 12;
     const SHOW_ICONS: usize = 13;
+    const AUTO_ARRANGE: usize = 14;
+    const ALIGN_GRID: usize = 15;
     const ICON: usize = 20; // + WINDOWS_ICONS index
     const SORT: usize = 40; // + Sort::ALL index
     const FIT: usize = 100; // + Fit::ALL index
 
-    let mut view =
-        vec![check(SHOW_ICONS, "Show desktop icons", deskicons::shown()), Entry::Header("Desktop icons".into())];
+    let cfg = config::Config::load();
+    let (auto, align) = (cfg.desktop_auto_arrange, cfg.desktop_align_grid);
+    let mut view = vec![
+        check(AUTO_ARRANGE, "Auto arrange icons", auto),
+        // (Arranged by themselves, they're always on the grid.)
+        Entry::Item(Item {
+            id: ALIGN_GRID,
+            text: "Align icons to grid".into(),
+            checked: align || auto,
+            enabled: !auto,
+            ..Default::default()
+        }),
+        Entry::Separator,
+        check(SHOW_ICONS, "Show desktop icons", deskicons::shown()),
+        Entry::Header("Desktop icons".into()),
+    ];
     for (i, (guid, name, _)) in WINDOWS_ICONS.iter().enumerate() {
         view.push(check(ICON + i, *name, deskicons::windows_icon_shown(guid)));
     }
@@ -1300,6 +1316,8 @@ unsafe fn desktop_menu_(owner: HWND) {
             msg::post(msg::OPEN_SETTINGS, 0, 0);
         }
         SHOW_ICONS => deskicons::set_shown(!deskicons::shown()),
+        AUTO_ARRANGE => deskicons::set_arrange("desktop_auto_arrange", !auto),
+        ALIGN_GRID => deskicons::set_arrange("desktop_align_grid", !align),
         n if (ICON..ICON + WINDOWS_ICONS.len()).contains(&n) => {
             let guid = WINDOWS_ICONS[n - ICON].0;
             deskicons::set_windows_icon_shown(guid, !deskicons::windows_icon_shown(guid));
@@ -2741,13 +2759,21 @@ fn start_program(file: &str, args: &str) {
 
 /// Where a shortcut (.lnk) points.
 pub(crate) unsafe fn link_target(path: &Path) -> Option<String> {
+    link_parts(path).map(|(target, _)| target)
+}
+
+/// What a shortcut (.lnk) runs: the program (or file), and its arguments.
+pub(crate) unsafe fn link_parts(path: &Path) -> Option<(String, String)> {
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
     let file: IPersistFile = link.cast().ok()?;
     file.Load(&HSTRING::from(path.as_os_str()), STGM_READ).ok()?;
     let mut buf = [0u16; 1024];
     link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end])).filter(|t| !t.is_empty())
+    let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
+    let target = text(&buf);
+    let mut args = [0u16; 1024];
+    let args = link.GetArguments(&mut args).map(|_| text(&args)).unwrap_or_default();
+    (!target.is_empty()).then_some((target, args))
 }
 
 /// Runs what's set to start with Windows, which is Explorer's job when it's

@@ -21,6 +21,7 @@ const LIST: &[&str] = &[
     include_str!("../../packages/desk-dashboard/package.json"),
     include_str!("../../packages/phone-alerts/package.json"),
     include_str!("../../packages/bambu-printer/package.json"),
+    include_str!("../../packages/macros/package.json"),
     include_str!("../../packages/openosv-extras/package.json"),
 ];
 

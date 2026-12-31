@@ -4,7 +4,8 @@
 //! game or time (`pick`), and several can be picked to copy, favourite or
 //! delete together (`select`). A clip (or a timeline session) opens in a viewer: play it, move along
 //! its timeline (with the bookmarks set while playing on it, and what the game
-//! said happened: `moments`), rename it, show
+//! said happened: `moments`, and a small picture of wherever the pointer is
+//! over it: `peek`), rename it, show
 //! it in its folder or send it to the Recycle Bin. Its Edit button brings in
 //! the editing tools: pick a part and save it as a clip of its own or cut the
 //! clip down to it, bookmark more, and choose which sound tracks to keep.
@@ -39,6 +40,7 @@ mod eyes;
 mod mix;
 mod mixer;
 mod moments;
+mod peek;
 mod pick;
 mod rail;
 mod select;
@@ -551,6 +553,8 @@ struct Clips {
     /// Files on their way to the Recycle Bin: a reading of the folder that
     /// still has them leaves them out (see `forget_files`).
     deleting: HashSet<PathBuf>,
+    /// The folder hasn't been read yet: there's nothing to show so far.
+    loading: bool,
     /// How many times the folder's been asked to be read (see `Read`).
     reads: u32,
     scroll: f32,
@@ -627,6 +631,8 @@ struct Clips {
     hover_h: Option<Drag>,
     /// The highlight pointed at there (see `moments`).
     hover_mark: Option<usize>,
+    /// The picture over the pointer there (see `peek`).
+    peek: peek::Peek,
     /// Highlights are shown on the timeline (`clips_highlights_shown`).
     marks_shown: bool,
     /// Dragging along the timeline: where the picture should go next (see
@@ -842,7 +848,24 @@ impl Clips {
         self.reads = self.reads.wrapping_add(1);
         let (turn, root, hwnd) = (self.reads, self.root.clone(), self.hwnd.0 as isize);
         crate::named("clips read", move || {
-            let read = Read { turn, clips: crate::clips::list(&root), shots: crate::clips::shots(&root) };
+            let (began, first) = (Instant::now(), turn == 1);
+            let _ = std::fs::create_dir_all(&root);
+            let mut sides = crate::clips::Sides::load();
+            let had = sides.len();
+            let clips = crate::clips::list_with(&root, &mut sides);
+            let read = Read { turn, clips, shots: crate::clips::shots(&root) };
+            // How opening Clips goes, for when it's said to be slow.
+            if first {
+                crate::config::log(&format!(
+                    "clips: {} clips and {} screenshots listed in {} ms ({} side files opened)",
+                    read.clips.len(),
+                    read.shots.len(),
+                    began.elapsed().as_millis(),
+                    sides.opened
+                ));
+            }
+            // (Nothing there: its drive may only be unplugged.)
+            let keep = !read.clips.is_empty() && (sides.opened > 0 || sides.len() != had);
             let ptr = Box::into_raw(Box::new(read));
             unsafe {
                 let to = Some(HWND(hwnd as *mut _));
@@ -850,10 +873,24 @@ impl Clips {
                     drop(Box::from_raw(ptr));
                 }
             }
+            if keep {
+                sides.save();
+            }
         });
     }
 
-    /// The same, here and now (the window's first look, another folder).
+    /// Reads a folder there's nothing of yet (the window's first look, another
+    /// folder), saying so meanwhile: the window never waits for the disk.
+    fn read_afresh(&mut self) {
+        self.clips.clear();
+        self.shots.clear();
+        self.rank();
+        self.loading = !self.solo;
+        self.refresh();
+    }
+
+    /// The same as `refresh`, here and now.
+    #[cfg(test)]
     fn refresh_now(&mut self) {
         if self.solo {
             return;
@@ -863,10 +900,16 @@ impl Clips {
         self.read_done(Read { turn: self.reads, clips, shots });
     }
 
+    /// A busy ring's showing: the gallery's first reading, or a screenshot's.
+    fn waiting(&self) -> bool {
+        self.shot_loading() || (self.loading && self.open.is_none() && !self.timeline_tab)
+    }
+
     fn read_done(&mut self, read: Read) {
         if read.turn != self.reads {
             return; // another reading is on its way
         }
+        self.loading = false;
         self.clips = read.clips;
         self.shots = read.shots;
         self.clips.retain(|c| !self.deleting.contains(&c.path));
@@ -916,7 +959,7 @@ impl Clips {
         if root != self.root {
             self.root = root;
             self.filter = None;
-            self.refresh_now();
+            self.read_afresh();
         } else {
             self.refresh();
         }
@@ -1102,6 +1145,7 @@ impl Clips {
     /// Lets go of the file (to rename, cut or delete it).
     fn unload(&mut self) {
         // Let go of at once (dropping it shuts it down), so the file's free.
+        self.peek.let_go();
         self.player = None;
         self.let_go_held();
         self.let_leave();
@@ -1457,6 +1501,7 @@ impl Clips {
             self.close_window();
             return;
         }
+        self.peek.hide();
         self.leave();
         self.forget_mix();
         // The gallery comes back to where this one is.
@@ -2295,6 +2340,8 @@ impl Clips {
             } else {
                 format!("Keeps the last {} you play", crate::capture::settings::show_secs(secs))
             }
+        } else if self.loading {
+            String::new()
         } else {
             let (mut clips, mut shots, mut bytes) = (0, 0, 0u64);
             for i in self.cards() {
@@ -2448,6 +2495,12 @@ impl Clips {
         // The body: one layer over the window, the cards on it.
         let (sx, sy, sw, sh) = sheet(w, h);
         st.sheet(p, sx, sy, sw, sh);
+        if self.loading && !self.timeline_tab {
+            super::empty_state(p, f, sx, sy, sw, sh, 0xE714, "Getting your clips\u{2026}", "", true);
+            self.max_scroll = 0.0;
+            self.rail = rail::Rail::default();
+            return;
+        }
         if cards.is_empty() || self.timeline_tab {
             let no_clips = self.view != View::Shots && self.clips.is_empty();
             let (icon, title, msg) = if !self.clipping && (self.timeline_tab || no_clips) {
@@ -3392,6 +3445,12 @@ impl App for Clips {
         let (vx, vy, vw) = self.volume_track(h);
         let on_volume = y >= vy - 14.0 && y <= vy + 14.0 && x >= vx - 8.0 && x <= vx + vw + 8.0;
         let level = |x: f32| ((x - vx) / vw).clamp(0.0, 1.0);
+        // What's there, in a bubble over it (not while it's dragged: the
+        // picture itself shows that).
+        match ev {
+            Mouse::Move if on_track && self.drag.is_none() && !self.vol_drag => self.peek.point(x),
+            _ => self.peek.hide(),
+        }
         // A highlight's icon (editing, a handle over it comes first).
         let near = |t: f64| editing && (x - x_of(t)).abs() <= 8.0;
         let mark = if on_track && !near(self.sel.0) && !near(self.sel_end()) { self.highlight_at(x, y, w, h) } else { None };
@@ -3545,6 +3604,7 @@ impl App for Clips {
 
     fn leave(&mut self) -> bool {
         self.mixer.over = false;
+        self.peek.hide();
         self.rail_left() | std::mem::take(&mut self.hover_vol) | self.hover_h.take().is_some() | self.hover_mark.take().is_some()
     }
 
@@ -3580,7 +3640,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.shot_loading() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.peek.busy() || self.waiting() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() || self.busy {
             // An export's progress, or a save's.
@@ -3599,6 +3659,7 @@ impl App for Clips {
             let moved = s.tick();
             return self.settings_gone() || moved;
         }
+        self.show_peek();
         // One more frame once everything has come to rest, so it's drawn there
         // (and the timer slows down).
         let room = self.room();
@@ -3644,8 +3705,8 @@ impl App for Clips {
         }
         self.check_speed();
         let Some(v) = &self.player else {
-            // (A screenshot's busy ring turns while its picture's read.)
-            return animated || exporting || self.status.is_some() || self.shot_loading();
+            // (The busy ring turns while the folder, or a screenshot, is read.)
+            return animated || exporting || self.status.is_some() || self.waiting();
         };
         let before = (self.len, self.pos);
         // Where it is along the whole (a timeline's pieces laid end to end).
@@ -3854,6 +3915,11 @@ impl App for Clips {
                 let done = unsafe { Box::from_raw(lp.0 as *mut mixer::Heard) };
                 self.heard_done(*done);
             }
+            // (Its bubble's a window of its own: nothing here to paint.)
+            peek::PEEKED => {
+                self.peek.came();
+                return false;
+            }
             shots::SHOT_LOADED => self.shot_loaded(),
             // A shortcut box in Clips' settings reads its keys (see `keygrab`).
             m if m == crate::keygrab::message() => {
@@ -4004,6 +4070,7 @@ impl Clips {
                 drawn: Vec::new(),
                 picks: Default::default(),
                 deleting: HashSet::new(),
+                loading: false,
                 reads: 0,
                 scroll: 0.0,
                 max_scroll: 0.0,
@@ -4042,6 +4109,7 @@ impl Clips {
                 timeline: (s.timeline && s.background(), s.timeline_seconds),
                 anim: Anim::new(),
                 hover_h: None,
+                peek: peek::Peek::new(ctx.hwnd),
                 hover_mark: None,
                 marks_shown: s.highlights_shown,
                 volume: 1.0,
@@ -4084,14 +4152,14 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
         // A recording's exports go in a folder beside it.
         let root = match file.as_deref().and_then(|f| Path::new(f).parent()) {
             Some(dir) if solo => dir.to_path_buf(),
-            _ => s.folder(),
+            _ => s.folder_path(),
         };
         let mut app = Clips::new(ctx, &s, root, solo);
         if !solo {
             // (Clips may be open too: its scratch files aren't a recording's to clear.)
             mix::sweep();
         }
-        app.refresh_now();
+        app.read_afresh();
         // The first clip (or the Timeline tab) doesn't wait for the graphics card.
         crate::named("clips gpu", playback::warm);
         if let Some(key) = settings {
@@ -4104,19 +4172,12 @@ fn start(file: Option<String>, settings: Option<Option<String>>, solo: bool) {
         }
         if let Some(f) = file.filter(|f| !f.is_empty()) {
             let path = PathBuf::from(&f);
-            let clip = app.clips.iter().find(|c| c.path == path).cloned().or_else(|| {
-                let m = std::fs::metadata(&path).ok()?;
-                Some(Clip {
-                    game: path
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    side: Side::load(&path).unwrap_or_default(),
-                    modified: m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                    bytes: m.len(),
-                    path,
-                })
+            // (The gallery's own list isn't read yet.)
+            let clip = std::fs::metadata(&path).ok().map(|m| {
+                let folder = path.parent().and_then(|d| d.file_name());
+                let folder = folder.map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let side = Side::load(&path).unwrap_or_default();
+                Clip::of(path, &folder, &m, side)
             });
             if let Some(c) = clip {
                 app.edit(c);

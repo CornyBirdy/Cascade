@@ -6,6 +6,8 @@
 //! before the start (a keyframe comes every second), so it takes a moment
 //! and loses nothing.
 
+use std::collections::HashMap;
+use std::fs::{DirEntry, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -85,6 +87,17 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// The clip at `path`, in the game's folder `folder`.
+    pub fn of(path: PathBuf, folder: &str, m: &Metadata, side: Side) -> Clip {
+        Clip {
+            path,
+            game: if side.game.is_empty() { folder.to_string() } else { side.game.clone() },
+            side,
+            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            bytes: m.len(),
+        }
+    }
+
     pub fn name(&self) -> String {
         self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -98,41 +111,114 @@ fn is_video(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
-/// Every clip in `root` and its games' folders, the newest first.
-pub fn list(root: &Path) -> Vec<Clip> {
-    let mut out = Vec::new();
-    let mut add = |p: PathBuf, game: &str| {
-        let Ok(m) = std::fs::metadata(&p) else { return };
-        let side = Side::load(&p).unwrap_or_default();
-        let game = if side.game.is_empty() { game.to_string() } else { side.game.clone() };
-        out.push(Clip {
-            path: p,
-            game,
-            side,
-            modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            bytes: m.len(),
-        });
-    };
-    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
-            continue; // the timeline (`.timeline`)
-        }
-        // Screenshots and exports have folders of their own (not games).
-        if p.file_name().is_some_and(|n| n == SHOTS || n == EXPORTS) {
-            continue;
-        }
-        if p.is_dir() {
-            let game = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            for f in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                if is_video(&f.path()) {
-                    add(f.path(), &game);
-                }
-            }
-        } else if is_video(&p) {
-            add(p, "");
+/// What a folder's own listing says of one of its files. Asking the file
+/// itself means going to it on the disk, and a hard disk takes about 10 ms to
+/// get to each: with thousands of them, half a minute.
+fn meta(e: &DirEntry) -> Option<Metadata> {
+    let m = e.metadata().ok()?;
+    if m.file_type().is_symlink() {
+        return std::fs::metadata(e.path()).ok();
+    }
+    Some(m)
+}
+
+/// The files and folders in `dir`, each with what the listing says of it.
+fn entries(dir: &Path) -> impl Iterator<Item = (PathBuf, Metadata)> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| Some((e.path(), meta(&e)?)))
+}
+
+/// The clips' side files as they were last read, so that only new and changed
+/// ones are opened. Kept in Cascade's folder.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Sides {
+    /// By the side file's path: when it was changed, how big it was, what's in it.
+    seen: HashMap<PathBuf, (u64, u64, Side)>,
+    /// How many were opened in the last reading.
+    #[serde(skip)]
+    pub opened: usize,
+}
+
+impl Sides {
+    fn file() -> PathBuf {
+        crate::config::dir().join("clips-seen.json")
+    }
+
+    pub fn load() -> Sides {
+        std::fs::read(Self::file()).ok().and_then(|t| serde_json::from_slice(&t).ok()).unwrap_or_default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn save(&self) {
+        // Written beside it, then put in its place: another Clips may be reading it.
+        let to = Self::file();
+        let part = to.with_extension(format!("{}.part", std::process::id()));
+        let written = serde_json::to_vec(self).is_ok_and(|t| std::fs::write(&part, t).is_ok());
+        if !written || std::fs::rename(&part, &to).is_err() {
+            let _ = std::fs::remove_file(&part);
         }
     }
+
+    /// The side file `path`, which its folder's listing has as `m`.
+    fn get(&mut self, path: PathBuf, m: &Metadata, was: &mut HashMap<PathBuf, (u64, u64, Side)>) -> Side {
+        let changed = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let (changed, bytes) = (changed.map_or(0, |d| d.as_nanos() as u64), m.len());
+        let side = match was.remove(&path) {
+            Some((c, b, side)) if (c, b) == (changed, bytes) => side,
+            _ => {
+                self.opened += 1;
+                match std::fs::read_to_string(&path) {
+                    Ok(t) => serde_json::from_str(&t).unwrap_or_default(),
+                    // (In use just now, say: asked again next time.)
+                    Err(_) => return Side::default(),
+                }
+            }
+        };
+        self.seen.insert(path, (changed, bytes, side.clone()));
+        side
+    }
+}
+
+/// Every clip in `root` and its games' folders, the newest first.
+#[cfg(test)]
+pub fn list(root: &Path) -> Vec<Clip> {
+    list_with(root, &mut Sides::default())
+}
+
+/// The same, with the side files read before in `sides` (which has those
+/// there now when it's done).
+pub fn list_with(root: &Path, sides: &mut Sides) -> Vec<Clip> {
+    let mut out = Vec::new();
+    let mut was = std::mem::take(&mut sides.seen);
+    sides.opened = 0;
+    let mut folder = |files: Vec<(PathBuf, Metadata)>, game: &str| {
+        // (Windows' names are the same in capitals or not.)
+        let key = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let (videos, others): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, _)| is_video(p));
+        let beside: HashMap<String, (PathBuf, Metadata)> = others.into_iter().map(|f| (key(&f.0), f)).collect();
+        for (p, m) in videos {
+            let side = beside.get(&key(&Side::path_for(&p)));
+            let side = side.map(|(s, m)| sides.get(s.clone(), m, &mut was)).unwrap_or_default();
+            out.push(Clip::of(p, game, &m, side));
+        }
+    };
+    let mut loose = Vec::new();
+    for (p, m) in entries(root) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // The timeline (`.timeline`); screenshots and exports have folders of
+        // their own (not games).
+        if name.starts_with('.') || name == SHOTS || name == EXPORTS {
+            continue;
+        }
+        if m.is_dir() {
+            folder(entries(&p).filter(|(_, m)| m.is_file()).collect(), &name);
+        } else {
+            loose.push((p, m));
+        }
+    }
+    folder(loose, "");
     out.sort_by_key(|c| std::cmp::Reverse(c.modified));
     out
 }
@@ -204,7 +290,14 @@ impl Shot {
         if !is_picture(p) {
             return None;
         }
-        let m = std::fs::metadata(p).ok()?;
+        Self::with(p, &std::fs::metadata(p).ok()?)
+    }
+
+    /// The same, `m` being what's known of the file.
+    fn with(p: &Path, m: &Metadata) -> Option<Shot> {
+        if !is_picture(p) {
+            return None;
+        }
         let game = p
             .parent()
             .filter(|d| d.file_name().is_some_and(|n| n != SHOTS))
@@ -227,12 +320,11 @@ fn is_picture(p: &Path) -> bool {
 /// Every screenshot in the clips folder's Screenshots (and its games' folders), the newest first.
 pub fn shots(root: &Path) -> Vec<Shot> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(root.join(SHOTS)).into_iter().flatten().flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().filter_map(|f| Shot::of(&f.path())));
+    for (p, m) in entries(&root.join(SHOTS)) {
+        if m.is_dir() {
+            out.extend(entries(&p).filter_map(|(p, m)| Shot::with(&p, &m)));
         } else {
-            out.extend(Shot::of(&p));
+            out.extend(Shot::with(&p, &m));
         }
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.modified));
@@ -363,86 +455,157 @@ pub fn load_picture(path: &Path) -> Option<(Vec<u32>, u32, u32)> {
 /// The picture at `secs` of a video (the frame showing then), as BGRA
 /// pixels (opaque) and its size. Media Foundation must be started.
 pub fn frame_at(path: &Path, secs: f64) -> Option<(Vec<u32>, u32, u32)> {
-    unsafe {
+    let mut frames = Frames::open(path, None)?;
+    if secs > 0.0 {
+        frames.seek(secs)?;
+    }
+    // From the keyframe before it, frame by frame to the one showing at `secs`.
+    let mut last = None;
+    for _ in 0..2000 {
+        let Some(f) = frames.next()? else { break };
+        let there = f.end > secs.max(0.0);
+        last = Some(f);
+        if there {
+            break;
+        }
+    }
+    frames.pixels(&last?)
+}
+
+/// A video's pictures one after another, from anywhere in it (no sound).
+/// It holds the file open. Media Foundation must be started.
+pub struct Frames {
+    reader: IMFSourceReader,
+    /// A row's pixels, and what's to be seen of the picture (x, y, w, h).
+    w: u32,
+    area: (u32, u32, u32, u32),
+}
+
+/// One of them, and when it shows, in seconds.
+pub struct Frame {
+    pub at: f64,
+    pub end: f64,
+    sample: IMFSample,
+}
+
+const PICTURE: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+impl Frames {
+    /// `fit`: pictures made small enough to go in a square this big, if
+    /// Windows' video processor will (otherwise they're their own size).
+    pub fn open(path: &Path, fit: Option<u32>) -> Option<Frames> {
+        unsafe {
+            fit.and_then(|side| Self::open_as(path, Some(side)).ok()).or_else(|| Self::open_as(path, None).ok())
+        }
+    }
+
+    unsafe fn open_as(path: &Path, fit: Option<u32>) -> Result<Frames> {
         let mut attrs: Option<IMFAttributes> = None;
-        MFCreateAttributes(&mut attrs, 1).ok()?;
-        let attrs = attrs?;
-        attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1).ok()?;
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs).ok()?;
-        let video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok()?;
-        reader.SetStreamSelection(video, true).ok()?;
-        let want = MFCreateMediaType().ok()?;
-        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
-        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
-        reader.SetCurrentMediaType(video, None, &want).ok()?;
-        let t = reader.GetCurrentMediaType(video).ok()?;
-        let size = t.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+        MFCreateAttributes(&mut attrs, 1)?;
+        let attrs = attrs.ok_or_else(windows::core::Error::empty)?;
+        // (Only the advanced one changes the size.)
+        let processing = match fit {
+            Some(_) => &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
+            None => &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        };
+        attrs.SetUINT32(processing, 1)?;
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path.as_os_str()), &attrs)?;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(PICTURE, true)?;
+        let want = MFCreateMediaType()?;
+        want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        if let Some(side) = fit {
+            let size = reader.GetNativeMediaType(PICTURE, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
+            let (w, h) = fitted((size >> 32) as u32, size as u32, side);
+            want.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64)?;
+            want.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+        }
+        reader.SetCurrentMediaType(PICTURE, None, &want)?;
+        let t = reader.GetCurrentMediaType(PICTURE)?;
+        let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (w, h) = ((size >> 32) as u32, size as u32);
         // What's to be seen of it (a 1080-line picture is decoded 1088 high).
-        let (mut ax, mut ay, mut aw, mut ah) = (0u32, 0u32, w, h);
+        let mut seen = (0u32, 0u32, w, h);
         let mut area = MFVideoArea::default();
         let blob = std::slice::from_raw_parts_mut(
             &mut area as *mut MFVideoArea as *mut u8,
             std::mem::size_of::<MFVideoArea>(),
         );
         if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, None).is_ok() && area.Area.cx > 0 && area.Area.cy > 0 {
-            ax = area.OffsetX.value.max(0) as u32;
-            ay = area.OffsetY.value.max(0) as u32;
-            aw = (area.Area.cx as u32).min(w.saturating_sub(ax));
-            ah = (area.Area.cy as u32).min(h.saturating_sub(ay));
+            let (x, y) = (area.OffsetX.value.max(0) as u32, area.OffsetY.value.max(0) as u32);
+            seen = (x, y, (area.Area.cx as u32).min(w.saturating_sub(x)), (area.Area.cy as u32).min(h.saturating_sub(y)));
         }
+        Ok(Frames { reader, w, area: seen })
+    }
+
+    /// The next picture is the keyframe at or before `secs`.
+    pub fn seek(&mut self, secs: f64) -> Option<()> {
         let at = (secs.max(0.0) * 1e7) as i64;
-        if at > 0 {
-            reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at)).ok()?;
-        }
-        // From the keyframe before it, frame by frame to the one showing at `secs`.
-        let mut last: Option<IMFSample> = None;
-        for _ in 0..2000 {
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(at)).ok() }
+    }
+
+    /// The next picture: Some(None) at the end, None if it can't be read.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Option<Frame>> {
+        loop {
             let (mut flags, mut ts) = (0u32, 0i64);
             let mut sample: Option<IMFSample> = None;
-            reader.ReadSample(video, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).ok()?;
+            unsafe {
+                self.reader.ReadSample(PICTURE, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample)).ok()?;
+            }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-                break;
+                return Some(None);
             }
-            let Some(s) = sample else { continue };
-            let dur = s.GetSampleDuration().unwrap_or(0);
-            last = Some(s);
-            if ts + dur > at {
-                break;
-            }
+            let Some(sample) = sample else { continue };
+            let dur = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+            return Some(Some(Frame { at: ts as f64 / 1e7, end: (ts + dur) as f64 / 1e7, sample }));
         }
-        let s = last?;
-        let buf = s.ConvertToContiguousBuffer().ok()?;
+    }
+
+    /// A picture's pixels (BGRA, opaque) and its size.
+    pub fn pixels(&self, f: &Frame) -> Option<(Vec<u32>, u32, u32)> {
+        let (ax, ay, aw, ah) = self.area;
         let mut px = vec![0u32; aw as usize * ah as usize];
-        // A 2D buffer says where its rows start and how far apart they are
-        // (bottom-up pictures have them backwards); otherwise rows are packed.
-        if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-            let (mut scan0, mut pitch) = (std::ptr::null_mut::<u8>(), 0i32);
-            b2.Lock2D(&mut scan0, &mut pitch).ok()?;
-            for y in 0..ah as usize {
-                let row = scan0.offset((y as isize + ay as isize) * pitch as isize) as *const u32;
-                let row = std::slice::from_raw_parts(row.add(ax as usize), aw as usize);
-                px[y * aw as usize..][..aw as usize].copy_from_slice(row);
-            }
-            let _ = b2.Unlock2D();
-        } else {
-            let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
-            buf.Lock(&mut at, None, Some(&mut len)).ok()?;
-            let data = std::slice::from_raw_parts(at as *const u32, len as usize / 4);
-            for y in 0..ah as usize {
-                let from = (y + ay as usize) * w as usize + ax as usize;
-                if let Some(row) = data.get(from..from + aw as usize) {
+        unsafe {
+            let buf = f.sample.ConvertToContiguousBuffer().ok()?;
+            // A 2D buffer says where its rows start and how far apart they are
+            // (bottom-up pictures have them backwards); otherwise rows are packed.
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                let (mut scan0, mut pitch) = (std::ptr::null_mut::<u8>(), 0i32);
+                b2.Lock2D(&mut scan0, &mut pitch).ok()?;
+                for y in 0..ah as usize {
+                    let row = scan0.offset((y as isize + ay as isize) * pitch as isize) as *const u32;
+                    let row = std::slice::from_raw_parts(row.add(ax as usize), aw as usize);
                     px[y * aw as usize..][..aw as usize].copy_from_slice(row);
                 }
+                let _ = b2.Unlock2D();
+            } else {
+                let (mut at, mut len) = (std::ptr::null_mut::<u8>(), 0u32);
+                buf.Lock(&mut at, None, Some(&mut len)).ok()?;
+                let data = std::slice::from_raw_parts(at as *const u32, len as usize / 4);
+                for y in 0..ah as usize {
+                    let from = (y + ay as usize) * self.w as usize + ax as usize;
+                    if let Some(row) = data.get(from..from + aw as usize) {
+                        px[y * aw as usize..][..aw as usize].copy_from_slice(row);
+                    }
+                }
+                let _ = buf.Unlock();
             }
-            let _ = buf.Unlock();
         }
         for p in &mut px {
             *p |= 0xFF00_0000;
         }
         Some((px, aw, ah))
     }
+}
+
+/// A picture `w` by `h` made to go in a square `side` big, its shape kept
+/// (never made bigger; even, as the video processor likes them).
+fn fitted(w: u32, h: u32, side: u32) -> (u32, u32) {
+    let k = (side as f64 / w.max(h).max(1) as f64).min(1.0);
+    let even = |v: u32| (((v as f64 * k / 2.0).round() as u32) * 2).max(2);
+    (even(w), even(h))
 }
 
 /// A name for a new file beside `path`: "<stem> <label>.mp4", or with (2), (3)...
@@ -1543,6 +1706,47 @@ pub(crate) mod tests {
         assert_eq!(day_words(today, today), "Today");
         assert_eq!(day_words(day(2026, 12, 31), today), "Yesterday");
         assert_eq!(day_words(day(2026, 11, 14), today), "14 November 2026");
+    }
+
+    /// Listing the clips again opens only the side files that changed.
+    #[test]
+    fn side_files_are_read_once() {
+        let root = std::env::temp_dir().join(format!("cascade-sides-{}", std::process::id()));
+        let game = root.join("Some game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(root.join(SHOTS).join("Some game")).unwrap();
+        for f in [game.join("a.mp4"), game.join("b.MP4"), root.join("c.mp4"), root.join(EXPORTS)] {
+            std::fs::write(f, "x").unwrap();
+        }
+        std::fs::write(root.join(SHOTS).join("Some game").join("s.png"), "xyz").unwrap();
+        let star = |favorite| Side { game: "Its real name".into(), favorite, ..Default::default() };
+        star(false).save(&game.join("a.mp4"));
+        star(true).save(&game.join("b.MP4"));
+        let find = |all: &[Clip], name: &str| all.iter().find(|c| c.name() == name).cloned().unwrap();
+
+        let mut sides = Sides::default();
+        let all = list_with(&root, &mut sides);
+        assert_eq!((all.len(), sides.opened), (3, 2));
+        assert_eq!((find(&all, "a").game.as_str(), find(&all, "c").game.as_str()), ("Its real name", ""));
+        assert!(find(&all, "b").side.favorite && !find(&all, "a").side.favorite);
+        assert_eq!(find(&all, "a").bytes, 1);
+        let shots = shots(&root);
+        assert_eq!((shots.len(), shots[0].game.as_str(), shots[0].bytes), (1, "Some game", 3));
+
+        // As the next Clips has them, from the disk.
+        let text = serde_json::to_vec(&sides).unwrap();
+        let mut sides: Sides = serde_json::from_slice(&text).unwrap();
+        let again = list_with(&root, &mut sides);
+        assert_eq!((again.len(), sides.opened), (3, 0));
+        assert!(find(&again, "b").side.favorite);
+
+        // One changed, one deleted.
+        Side { bookmarks: vec![1.0], ..star(true) }.save(&game.join("a.mp4"));
+        std::fs::remove_file(game.join("b.MP4")).unwrap();
+        let all = list_with(&root, &mut sides);
+        assert_eq!((all.len(), sides.opened, sides.seen.len()), (2, 1, 1));
+        assert!(find(&all, "a").side.favorite);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
