@@ -47,6 +47,7 @@ mod rail;
 mod select;
 mod share;
 mod shots;
+mod step;
 mod thumbs;
 mod zoom;
 
@@ -226,6 +227,8 @@ struct Anim {
     thumbs: HashMap<PathBuf, Instant>,
     /// The view coming in (0 to 1): the editor, or the gallery's empty page.
     scene: Spring,
+    /// The clip's header stays as it is meanwhile (only its panel comes in).
+    still_head: bool,
     /// From watching (0) to editing (1): the panel grows, the editing tools
     /// come in over the viewer's, the part picked and its handles fade in.
     edit: Spring,
@@ -283,6 +286,7 @@ impl Anim {
             quick: false,
             thumbs: HashMap::new(),
             scene: Spring::reveal(1.0),
+            still_head: false,
             edit: Spring::reveal(0.0),
             share: Spring::reveal(0.0),
             mixer: Spring::reveal(0.0),
@@ -320,6 +324,7 @@ impl Anim {
 
     /// The view starts coming in from nothing.
     fn restart_scene(&mut self) {
+        self.still_head = false;
         self.scene.snap(0.0);
         aim(&mut self.scene, 1.0, self.motion);
     }
@@ -707,6 +712,13 @@ struct Clips {
     /// they were last gone through (Delete goes on that way).
     ahead: Vec<(PathBuf, shots::Slot)>,
     forward: bool,
+    /// The clip open was come to with the arrows: they go on to the next
+    /// from it. It's on its way in still; the picture a clip left behind as
+    /// it was gone on from; one that's to open once it's back (see `step`).
+    stepping: bool,
+    coming: Option<step::Coming>,
+    left_still: Option<step::Still>,
+    back_to: Option<PathBuf>,
     /// What screenshots are drawn on with, the same from one to the next.
     pen: draw::Pen,
     /// The screenshot key, for the empty gallery's hint.
@@ -968,8 +980,12 @@ impl Clips {
         if !self.clips.iter().any(|c| c.side.favorite) {
             self.favs_only = false;
         }
+        // The one brought back is here again.
+        if let Some(path) = self.back_to.take().filter(|_| !self.drawing() && !self.editing && self.tl.is_none()) {
+            self.go_back_to(&path);
+        }
         // The one open has others beside it now.
-        if self.shot.is_some() && !self.shot_loading() {
+        if self.shot.is_some() && !self.shot_loading() || self.stepping && self.coming.is_none() {
             self.read_ahead();
         }
     }
@@ -1081,11 +1097,14 @@ impl Clips {
             (all, 0) => format!("{} are back", items_words(all.len())),
             _ => "Some came back, but not all: the rest are no longer in the Recycle Bin".to_string(),
         });
-        if self.open.is_none() && !self.drawing() {
-            match shown.first() {
-                Some(p) if big || self.shot.is_some() => self.shot_back(p),
-                Some(p) => self.reveal = Some(p.clone()),
-                None => {}
+        if let Some(p) = shown.first().filter(|_| !self.drawing()) {
+            let shot = Shot::of(p).is_some();
+            if self.open.is_none() && shot && (big || self.shot.is_some()) {
+                self.shot_back(p);
+            } else if big {
+                self.back_to = Some(p.clone());
+            } else if self.open.is_none() && self.shot.is_none() {
+                self.reveal = Some(p.clone());
             }
         }
         self.refresh();
@@ -1204,7 +1223,7 @@ impl Clips {
 
     fn place(&self) {
         unsafe {
-            if self.open.is_none() {
+            if self.open.is_none() || (self.coming.is_some() && self.player.is_none()) {
                 let _ = ShowWindow(self.video, SW_HIDE);
                 let _ = ShowWindow(self.spare, SW_HIDE);
                 return;
@@ -1246,7 +1265,8 @@ impl Clips {
             }
             let (x, y, vw, vh) = shape(self.player.as_ref().and_then(|v| v.picture_size()).or(before));
             let _ = MoveWindow(self.video, x, y, vw, vh, still);
-            let _ = ShowWindow(self.video, SW_SHOWNA);
+            // (One that was stepped to shows a still until its video's there.)
+            let _ = ShowWindow(self.video, if self.coming.is_some() { SW_HIDE } else { SW_SHOWNA });
             match &self.player {
                 Some(v) if v.shown() => v.fit(),
                 // Nothing in it yet: black at once, not what was on the screen there.
@@ -1406,6 +1426,13 @@ impl Clips {
     }
 
     fn edit(&mut self, clip: Clip) {
+        self.open_clip(clip);
+        self.load(0.0);
+    }
+
+    /// `clip` in the viewer, but nothing playing yet.
+    fn open_clip(&mut self, clip: Clip) {
+        self.stepping = false;
         self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
         if self.len <= 0.0 {
@@ -1421,7 +1448,6 @@ impl Clips {
         self.sel = (0.0, None);
         self.renaming = None;
         self.opened();
-        self.load(0.0);
     }
 
     /// The Timeline tab: the last part of what was played, as long as the
@@ -1622,13 +1648,25 @@ impl Clips {
             self.close_window();
             return;
         }
-        self.peek.hide();
-        self.leave();
-        self.forget_mix();
         // The gallery comes back to where this one is.
         if self.tl.is_none() {
             self.reveal = self.open.as_ref().map(|c| c.path.clone());
         }
+        self.leave_clip();
+        self.ahead.clear();
+        self.left_still = None;
+        self.anim.cards_back();
+        self.place();
+        self.refresh();
+    }
+
+    /// Lets go of what's open in the viewer, for the gallery or another.
+    fn leave_clip(&mut self) {
+        self.peek.hide();
+        self.leave();
+        self.forget_mix();
+        self.coming = None;
+        self.stepping = false;
         // The clip as it is now, for its card (the folder is read again behind it).
         if let Some(open) = self.open.as_ref().filter(|_| self.tl.is_none()) {
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == open.path) {
@@ -1654,9 +1692,6 @@ impl Clips {
         unsafe {
             let _ = SetWindowTextW(self.hwnd, w!("Clips"));
         }
-        self.anim.cards_back();
-        self.place();
-        self.refresh();
     }
 
     fn toggle(&mut self) {
@@ -2257,6 +2292,12 @@ impl Clips {
             self.say("Wait for the export to finish first");
             return;
         }
+        // Going through them, it's on to the next one (this one's picture
+        // is taken while there is one).
+        let on = self.stepping && !self.editing;
+        if on {
+            self.left_still = self.still();
+        }
         self.unload();
         let files = [clip.path.clone(), Side::path_for(&clip.path)];
         // A recording's window closes once it's gone (see LOADED).
@@ -2269,8 +2310,10 @@ impl Clips {
             });
             return;
         }
+        let next = if on { self.after_open() } else { None };
         self.recycle(&files, &files[..1], format!("\u{201C}{}\u{201D}", clip.name()));
-        self.close_editor();
+        self.from_big = on;
+        self.go_on(next);
     }
 
     /// Takes files being deleted out of the gallery at once, until the
@@ -2924,13 +2967,15 @@ impl Clips {
     fn draw_editor(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         // The header fades in and settles; the panel rises from below.
         let e = self.anim.scene.value.clamp(0.0, 1.0);
-        p.faded(e, 0.0, 0.0, w, TOP, || {
-            p.translate(0.0, (e - 1.0) * 10.0);
+        let he = if self.anim.still_head { 1.0 } else { e };
+        p.faded(he, 0.0, 0.0, w, TOP, || {
+            p.translate(0.0, (he - 1.0) * 10.0);
             self.draw_head(p, f, w, kit);
             p.translate(0.0, 0.0);
         });
         let ph = self.panel_h();
         stage(p, w, h, TOP, ph, self.share_w());
+        self.draw_coming(p, w, h);
         p.faded(e, 0.0, h - ph, w, ph, || {
             p.translate(0.0, (1.0 - e) * 48.0);
             self.draw_panel(p, f, w, h, kit);
@@ -2956,7 +3001,14 @@ impl Clips {
             let (star, look) = if clip.side.favorite { (0xE735, Look::Chosen) } else { (0xE734, Look::Plain) };
             kit.round(p, f, star_x, 32.0, 16.0, star, look, FAVORITE);
         }
-        let right = if self.solo { share_right - 112.0 - 8.0 } else { star_x - 16.0 - 8.0 };
+        let mut right = if self.solo { share_right - 112.0 - 8.0 } else { star_x - 16.0 - 8.0 };
+        // The ones either side of it in the gallery (nothing shows over a
+        // video, so not on the picture as a screenshot's are).
+        if w >= 900.0 && self.steps() {
+            kit.round(p, f, star_x - 76.0, 32.0, 16.0, 0xE76B, Look::Plain, step::PREV);
+            kit.round(p, f, star_x - 40.0, 32.0, 16.0, 0xE76C, Look::Plain, step::NEXT);
+            right -= 76.0;
+        }
         let nx = if self.solo { 24.0 } else { 60.0 };
         match &self.renaming {
             Some(name) => {
@@ -2982,9 +3034,18 @@ impl Clips {
                 if tracks > 1 && self.tl.is_none() {
                     sub = format!("{sub} \u{00B7} {tracks} sound tracks");
                 }
-                p.text(&sub, &f.small, nx, 38.0, right - nx - 12.0, 18.0, Align::Left, st.ink(0.6));
-                let end = p.measure(&sub, &f.small).min((right - nx - 90.0).max(0.0));
-                self.draw_zoom(p, f, nx + end + 10.0, 36.0, kit);
+                // What was just deleted, with Undo, takes its place for a while.
+                let gone = self.said().filter(|_| self.undo_said).map(str::to_string);
+                let (undo, ink) = if gone.is_some() { (60.0, 0.95) } else { (0.0, 0.6) };
+                let sub = gone.unwrap_or(sub);
+                let end = p.measure(&sub, &f.small).min((right - nx - 90.0 - undo).max(0.0));
+                let room = if undo > 0.0 { end + 2.0 } else { right - nx - 12.0 };
+                p.text(&sub, &f.small, nx, 38.0, room, 18.0, Align::Left, st.ink(ink));
+                let mut cx = nx + end + 10.0;
+                if undo > 0.0 {
+                    cx += zoom::chip(p, f, cx, 36.0, "Undo", None, shots::UNDO, kit) + 6.0;
+                }
+                self.draw_zoom(p, f, cx, 36.0, kit);
             }
         }
         let label = if self.renaming.is_some() { "Save name" } else { "Rename" };
@@ -3187,7 +3248,7 @@ impl Clips {
         // A turning arrow and the seconds (not the previous/next video's arrows).
         kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "5", Some(0xE7A7), Look::Plain, SKIP_BACK);
         bx += SKIP_W + 2.0;
-        let icon = if self.playing { 0xE769 } else { 0xE768 };
+        let icon = if self.playing || self.coming.is_some() { 0xE769 } else { 0xE768 };
         kit.round(p, f, bx + 18.0, cy, 18.0, icon, Look::Accent, PLAY);
         bx += 36.0 + 2.0;
         kit.button(p, f, bx, cy - 16.0, SKIP_W, 32.0, "5", Some(0xE7A6), Look::Plain, SKIP_FWD);
@@ -3296,7 +3357,8 @@ impl Clips {
             return;
         }
         let st = super::style();
-        let (text, ink) = match self.said() {
+        // (A delete's said in the header, with Undo.)
+        let (text, ink) = match self.said().filter(|_| !self.undo_said || self.tl.is_some()) {
             Some(s) => (s, 0.7),
             None => (idle, ink),
         };
@@ -3544,6 +3606,8 @@ impl App for Clips {
             }
             FAVORITE => self.toggle_favorite(),
             zoom::FIT => self.fit_picture(),
+            step::PREV => self.step(false),
+            step::NEXT => self.step(true),
             shots::UNDO => self.undo_delete(),
             _ => {}
         }
@@ -3790,7 +3854,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.peek.busy() || self.waiting() || self.held.is_some() || self.start_at.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.peek.busy() || self.waiting() || self.held.is_some() || self.start_at.is_some() || self.coming.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() || self.busy {
             // An export's progress, or a save's.
@@ -3843,12 +3907,17 @@ impl App for Clips {
             return true;
         }
         // The gallery's there: the players left behind go.
-        if !self.leaving.is_empty() && (!moving || self.left.elapsed() >= LEFT) {
+        // (Nor do they hold up the next picture sliding in.)
+        let still = !moving && self.anim.slide.done();
+        if !self.leaving.is_empty() && (still || self.left.elapsed() >= LEFT) {
             self.let_leave();
         }
         // The Timeline tab's there: it starts to play.
         if let Some((at, true)) = self.start_at {
             self.load(at);
+        }
+        if self.step_tick() {
+            return true;
         }
         // The picture catches up with a drag along the timeline.
         if let Some(t) = self.scrub {
@@ -3948,6 +4017,8 @@ impl App for Clips {
             VK_C if ctrl && self.tl.is_none() => self.press(share::COPY_CLIP, ctx),
             VK_S if !ctrl => self.frame(true),
             VK_SPACE => self.toggle(),
+            // Come to with the arrows, they go on from it.
+            VK_LEFT | VK_RIGHT if (ctrl || self.stepping) && self.steps() => self.step(key == VK_RIGHT),
             VK_RIGHT => self.seek(self.pos + SKIP_SECS),
             VK_LEFT => self.seek(self.pos - SKIP_SECS),
             VK_HOME if self.editing => self.seek(self.sel.0),
@@ -4087,7 +4158,10 @@ impl App for Clips {
                 self.peek.came();
                 return false;
             }
-            shots::SHOT_LOADED => self.shot_loaded(),
+            shots::SHOT_LOADED => {
+                self.shot_loaded();
+                self.clip_read();
+            }
             draw::DRAWN => {
                 let done = unsafe { Box::from_raw(lp.0 as *mut draw::Drawn) };
                 self.drawn_done(*done);
@@ -4317,6 +4391,10 @@ impl Clips {
                 shot: None,
                 ahead: Vec::new(),
                 forward: true,
+                stepping: false,
+                coming: None,
+                left_still: None,
+                back_to: None,
                 pen: draw::Pen::default(),
                 shot_key: s.shot_key.clone(),
                 clipping: s.capture,

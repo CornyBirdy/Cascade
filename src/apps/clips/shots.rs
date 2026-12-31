@@ -1,9 +1,10 @@
 //! Clips' screenshots: the ones the screenshot key (and Share > Save this
 //! frame) saved, as cards in the gallery beside the clips. One
 //! opens big, with Draw (see `draw`), Copy (the picture, to paste anywhere),
-//! Show in folder and Delete; the arrows step through the others, each
-//! sliding in from its side. Those either side are read ahead, so they're
-//! there when they're wanted. It can be looked at closer (see `zoom`).
+//! Show in folder and Delete; the arrows go on to the others and the clips
+//! among them, each sliding in from its side (see `step`). Those either side
+//! are read ahead, so they're there when they're wanted. It can be looked at
+//! closer (see `zoom`).
 //!
 //! What just happened is said in the header, never over the picture; a
 //! delete with Undo beside it.
@@ -18,18 +19,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::super::{Kit, Look, Mouse};
+use super::step::{slide_by, Pic, NEXT, PREV};
 use super::zoom::{chip, Frame, FIT};
-use super::{card_title, draw, eyes, glyph, when, Card, Clips, View, STAGE_IN, STAGE_RIM, TOP, WM_APP};
-use crate::clips::{Item, Shot};
+use super::{card_title, draw, eyes, glyph, when, Card, Clips, STAGE_IN, STAGE_RIM, TOP, WM_APP};
+use crate::clips::Shot;
 use crate::gfx::{Align, Color, Fonts, Painter};
-use crate::slide::after;
 use crate::theme::Depth;
 
 const SHOT_COPY: u32 = 940;
 const SHOT_SHOW: u32 = 941;
 const SHOT_DELETE: u32 = 942;
-const SHOT_PREV: u32 = 943;
-const SHOT_NEXT: u32 = 944;
 const SHOT_EYE: u32 = 945;
 /// Brings back what was just deleted (also in the gallery's message).
 pub(super) const UNDO: u32 = 947;
@@ -63,10 +62,8 @@ impl Picture {
 /// A screenshot's picture, once read (on a thread; `Some(None)`: it couldn't be).
 pub(super) type Slot = Arc<Mutex<Option<Option<Picture>>>>;
 
-/// The gap between two that slide by.
-const BETWEEN: f32 = 24.0;
 /// How long one can take to be read before the busy ring's shown over the last.
-const PATIENCE: Duration = Duration::from_millis(350);
+pub(super) const PATIENCE: Duration = Duration::from_millis(350);
 
 /// A screenshot open big.
 pub(super) struct ShotView {
@@ -86,6 +83,15 @@ pub(super) struct ShotView {
     pub(super) drawing: Option<draw::Drawing>,
 }
 
+impl ShotView {
+    /// Leaving for another: its file and picture, what was last seen on the
+    /// stage, and whether that was this one (rather than the one before it).
+    pub(super) fn leave(self) -> (PathBuf, Slot, Pic, bool) {
+        let shown = self.ready && self.fit.is_some();
+        (self.shot.path, self.picture, if shown { self.fit } else { self.from }, shown)
+    }
+}
+
 /// A picture's size on a stage `sw` by `sh`: all of it in sight, and not
 /// blown up past four times.
 fn fitted(sw: f32, sh: f32, iw: u32, ih: u32) -> (f32, f32) {
@@ -93,25 +99,36 @@ fn fitted(sw: f32, sh: f32, iw: u32, ih: u32) -> (f32, f32) {
     (iw as f32 * k, ih as f32 * k)
 }
 
-/// Reads the screenshot at `path` on a thread; the window hears `SHOT_LOADED`.
-fn read(path: PathBuf, hwnd: isize) -> Slot {
+/// Reads the screenshot at `path` (or the clip's first frame) on a thread;
+/// the window hears `SHOT_LOADED`.
+pub(super) fn read(path: PathBuf, clip: bool, hwnd: isize) -> Slot {
     let picture = Arc::new(Mutex::new(None));
     let slot = picture.clone();
     crate::named("clips shot", move || {
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                if clip {
+                    windows::Win32::System::Com::COINIT_MULTITHREADED
+                } else {
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED
+                },
             );
         }
-        let picture = crate::clips::load_picture(&path).map(|(px, w, h)| {
+        let frame = |(px, w, h)| Picture { vr: false, px, size: (w, h), kept: None };
+        let shot = |(px, w, h): (Vec<u32>, u32, u32)| {
             let all = (0, 0, w as usize, h as usize);
             let vr = eyes::could_be(w, h) && eyes::stereo(&px, w as usize, all);
             let kept = draw::Kept::read(&path, (if vr { w / 2 } else { w }, h));
             Picture { vr, px, size: (w, h), kept }
-        });
+        };
+        let picture = if clip {
+            crate::clips::frame_at(&path, 0.0).map(frame)
+        } else {
+            crate::clips::load_picture(&path).map(shot)
+        };
         if picture.is_none() {
-            crate::config::log(&format!("clips: couldn't read the screenshot {}", path.display()));
+            crate::config::log(&format!("clips: couldn't read the picture of {}", path.display()));
         }
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture);
         unsafe {
@@ -122,16 +139,6 @@ fn read(path: PathBuf, hwnd: isize) -> Slot {
 }
 
 impl Clips {
-    /// The screenshots shown now (of the game picked), by place in `shots`,
-    /// in the order their cards are in.
-    pub(super) fn shown_shots(&self) -> Vec<usize> {
-        let mut items = self.items(View::Shots);
-        items.retain(|&i| self.filter.as_ref().is_none_or(|g| self.game_of(i) == g));
-        self.sort_items(&mut items);
-        let cards = self.groups(items).into_iter().flat_map(|g| g.items);
-        cards.filter_map(|i| if let Item::Shot(i) = i { Some(i) } else { None }).collect()
-    }
-
     /// Screenshot `i`'s card (its button `id`).
     pub(super) fn shot_card(&self, id: u32, i: usize) -> Card {
         let s = &self.shots[i];
@@ -157,32 +164,8 @@ impl Clips {
         self.anim.restart_scene();
     }
 
-    /// On to `shot` from the one that's open: it slides in from the right
-    /// (`forward`) or the left, once it's read.
-    fn slide_to(&mut self, shot: Shot, forward: bool) {
-        self.forward = forward;
-        let mut from = None;
-        if let Some(v) = self.shot.take() {
-            // The one leaving: this one, if it was ever seen.
-            let shown = v.ready && v.fit.is_some();
-            from = if shown { v.fit } else { v.from };
-            self.anim.slide.leave(forward, shown);
-            self.ahead.push((v.shot.path, v.picture));
-        }
-        self.anim.near.reset();
-        if !self.anim.motion || from.is_none() {
-            from = None;
-            self.anim.slide.rest();
-        }
-        self.show_shot(shot, from);
-    }
-
-    fn show_shot(&mut self, shot: Shot, from: Option<(u32, ID2D1Bitmap)>) {
-        // Read ahead already, or read now.
-        let picture = match self.ahead.iter().position(|a| a.0 == shot.path) {
-            Some(n) => self.ahead.swap_remove(n).1,
-            None => read(shot.path.clone(), self.hwnd.0 as isize),
-        };
+    pub(super) fn show_shot(&mut self, shot: Shot, from: Pic) {
+        let picture = self.taken(&shot.path, false);
         self.shot = Some(ShotView {
             shot,
             picture,
@@ -196,26 +179,6 @@ impl Clips {
         self.shot_loaded();
     }
 
-    /// Reads the ones either side of the one open (and lets go of the rest).
-    pub(super) fn read_ahead(&mut self) {
-        let Some(cur) = self.shot.as_ref().map(|v| v.shot.path.clone()) else { return };
-        let shown = self.shown_shots();
-        let Some(at) = shown.iter().position(|&i| self.shots[i].path == cur) else {
-            self.ahead.clear();
-            return;
-        };
-        let near = [at.checked_sub(1), Some(at + 1)];
-        let near: Vec<PathBuf> =
-            near.iter().flatten().filter_map(|&n| shown.get(n)).map(|&i| self.shots[i].path.clone()).collect();
-        self.ahead.retain(|a| near.contains(&a.0));
-        for path in near {
-            if !self.ahead.iter().any(|a| a.0 == path) {
-                let slot = read(path.clone(), self.hwnd.0 as isize);
-                self.ahead.push((path, slot));
-            }
-        }
-    }
-
     pub(super) fn close_shot(&mut self) {
         // The gallery comes back to where this one is.
         self.reveal = self.shot.as_ref().map(|v| v.shot.path.clone());
@@ -223,18 +186,6 @@ impl Clips {
         self.ahead.clear();
         self.anim.cards_back();
         self.refresh();
-    }
-
-    /// The next (or last) screenshot of those shown.
-    fn step_shot(&mut self, forward: bool) {
-        let Some(cur) = self.shot.as_ref().map(|v| v.shot.path.clone()) else { return };
-        let shown = self.shown_shots();
-        let Some(at) = shown.iter().position(|&i| self.shots[i].path == cur) else { return };
-        let to = if forward { at + 1 } else { at.wrapping_sub(1) };
-        if let Some(&i) = shown.get(to) {
-            let s = self.shots[i].clone();
-            self.slide_to(s, forward);
-        }
     }
 
     /// The open screenshot's size as it's shown (one eye's view of a VR
@@ -334,35 +285,12 @@ impl Clips {
     fn delete_shot(&mut self) {
         let Some(path) = self.shot.as_ref().map(|v| v.shot.path.clone()) else { return };
         let name = self.shot.as_ref().map(|v| v.shot.name()).unwrap_or_default();
-        let next = self.next_shot(&path);
+        let next = self.after_open();
         // (Out of the list now, not when the folder's next read: stepping
         // back onto it would open a file that isn't there.)
         self.recycle(&[path.clone(), draw::kept_path(&path)], std::slice::from_ref(&path), format!("\u{201C}{name}\u{201D}"));
         self.from_big = true;
         self.go_on(next);
-    }
-
-    /// The screenshot to go on to from the one at `path`: the next one the
-    /// way they were being gone through, or at that end the one behind it.
-    /// With it, whether it comes from the right.
-    fn next_shot(&self, path: &std::path::Path) -> Option<(Shot, bool)> {
-        let shown = self.shown_shots();
-        let at = shown.iter().position(|&i| self.shots[i].path == path)?;
-        let (n, forward) = after(at, shown.len(), self.forward)?;
-        Some((self.shots[shown[n]].clone(), forward))
-    }
-
-    /// The open one's gone: on to `next`, or back to the gallery.
-    fn go_on(&mut self, next: Option<(Shot, bool)>) {
-        match next {
-            Some((s, forward)) => {
-                // (Turning back at the end doesn't change the way they're gone through.)
-                let way = self.forward;
-                self.slide_to(s, forward);
-                self.forward = way;
-            }
-            None => self.close_shot(),
-        }
     }
 
     /// A deleted one's back at `path`: it opens again, from the side it's on.
@@ -373,16 +301,7 @@ impl Clips {
             self.shots.insert(at, shot.clone());
             self.rank();
         }
-        let Some(cur) = self.shot.as_ref().map(|v| v.shot.path.clone()) else {
-            self.open_shot(shot);
-            return;
-        };
-        let shown = self.shown_shots();
-        let place = |p: &std::path::Path| shown.iter().position(|&i| self.shots[i].path == p);
-        let forward = place(path) > place(&cur);
-        let way = self.forward;
-        self.slide_to(shot, forward);
-        self.forward = way;
+        self.go_back_to(path);
     }
 
     /// Whether the open screenshot's picture is still being read.
@@ -404,8 +323,8 @@ impl Clips {
                 }
             }
             SHOT_DELETE => self.delete_shot(),
-            SHOT_PREV => self.step_shot(false),
-            SHOT_NEXT => self.step_shot(true),
+            PREV => self.step(false),
+            NEXT => self.step(true),
             SHOT_EYE => self.switch_eye(),
             FIT => self.fit_picture(),
             UNDO => self.undo_delete(),
@@ -424,8 +343,8 @@ impl Clips {
         let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
         match VIRTUAL_KEY(vk) {
             VK_ESCAPE | VK_BROWSER_BACK => self.close_shot(),
-            VK_LEFT => self.step_shot(false),
-            VK_RIGHT => self.step_shot(true),
+            VK_LEFT => self.step(false),
+            VK_RIGHT => self.step(true),
             VK_DELETE => self.delete_shot(),
             VK_C if ctrl => self.copy_shot(),
             VK_Z if ctrl => self.undo_delete(),
@@ -444,9 +363,13 @@ impl Clips {
     /// it), and the picture on its stage, fitted.
     pub(super) fn draw_shot(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
         let st = super::super::style();
+        let left = self.left_pic(p);
         // The last one has gone.
         let gone = self.anim.slide.done();
         let Some(view) = self.shot.as_mut() else { return };
+        if left.is_some() {
+            view.from = left;
+        }
         if gone {
             view.from = None;
         }
@@ -539,11 +462,11 @@ impl Clips {
                 // On its way in, the last one on its way out.
                 (Some(b), Some((iw, ih))) if sliding => {
                     self.fit_shot(p, f, b, fitted(sw, sh, iw, ih));
-                    self.draw_slide(p, (x, y, sw, sh));
+                    self.slide_shots(p, (x, y, sw, sh));
                 }
                 // Not read yet: the last one stays until it is.
                 (None, None) if sliding => {
-                    self.draw_slide(p, (x, y, sw, sh));
+                    self.slide_shots(p, (x, y, sw, sh));
                     if self.shot.as_ref().is_some_and(|v| v.since.elapsed() > PATIENCE) {
                         p.circle(x + sw / 2.0, y + sh / 2.0, 28.0, Color(0.0, 0.0, 0.0, 0.6));
                         st.spinner(p, x + sw / 2.0, y + sh / 2.0, 14.0, super::super::spin_time());
@@ -604,10 +527,9 @@ impl Clips {
             kit.hit(cx - 14.0, cy - 14.0, 28.0, 28.0, SHOT_EYE);
         }
         // The others, either side.
-        let shown = self.shown_shots();
-        if shown.len() > 1 {
-            kit.round(p, f, x + 28.0, y + sh / 2.0, 18.0, 0xE76B, Look::Plain, SHOT_PREV);
-            kit.round(p, f, x + sw - 28.0, y + sh / 2.0, 18.0, 0xE76C, Look::Plain, SHOT_NEXT);
+        if self.steps() {
+            kit.round(p, f, x + 28.0, y + sh / 2.0, 18.0, 0xE76B, Look::Plain, PREV);
+            kit.round(p, f, x + sw - 28.0, y + sh / 2.0, 18.0, 0xE76C, Look::Plain, NEXT);
         }
     }
 
@@ -638,18 +560,10 @@ impl Clips {
         v.fit.as_ref().map(|f| f.1.clone())
     }
 
-    /// One screenshot giving way to the next, on the stage (x, y, w, h).
-    fn draw_slide(&self, p: &Painter, (x, y, w, h): (f32, f32, f32, f32)) {
-        let Some(v) = &self.shot else { return };
-        let (old, new) = self.anim.slide.places();
-        p.clip(x, y, w, h);
-        for (one, at) in [(&v.from, old), (&v.fit, new)] {
-            let Some((_, b)) = one.as_ref().filter(|(g, _)| *g == p.generation() && at.abs() < 1.0) else { continue };
-            let (k, size) = (p.scale(), unsafe { b.GetPixelSize() });
-            let (bw, bh) = (size.width as f32 / k, size.height as f32 / k);
-            p.image_px(b, x + (w - bw) / 2.0 + at * (w + BETWEEN), y + (h - bh) / 2.0, 1.0);
+    fn slide_shots(&self, p: &Painter, area: (f32, f32, f32, f32)) {
+        if let Some(v) = &self.shot {
+            slide_by(p, &self.anim.slide, area, &v.from, &v.fit);
         }
-        p.unclip();
     }
 
     /// A picture has been read (or couldn't be): the open one's is drawn
@@ -671,7 +585,7 @@ impl Clips {
             self.anim.slide.start();
         }
         if failed && !path.exists() {
-            let next = self.next_shot(&path);
+            let next = self.after_open();
             self.forget_files(&[path]);
             self.say("That screenshot's no longer there");
             self.go_on(next);
