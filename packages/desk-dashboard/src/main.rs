@@ -25,6 +25,7 @@ mod adb;
 mod bambu;
 mod deck;
 mod games;
+mod macros;
 mod png;
 mod server;
 
@@ -62,6 +63,10 @@ enum Ev {
     Games(Vec<games::Game>),
     /// Cascade's word on the microphone (`mic muted` / `mic on`).
     Mic(bool),
+    /// Whether Cascade's game clips can clip (`clips on` / `clips off`).
+    Clips(bool),
+    /// The Macros package's macros, by name (None: it isn't on).
+    Macros(Option<Vec<String>>),
 }
 
 /// Jobs for the phone's thread (adb commands, one at a time).
@@ -288,6 +293,11 @@ impl App {
             Ev::Server(Note::Listening(n)) => {
                 if n > self.listening {
                     self.find_games();
+                    // The deck's macros, for its settings (on a thread: it asks another package).
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(Ev::Macros(macros::names()));
+                    });
                 }
                 self.listening = n;
                 let showing = n > 0;
@@ -336,6 +346,19 @@ impl App {
             Ev::Mic(muted) => {
                 self.hub.state.lock().unwrap().mic = json!(muted);
                 self.hub.tell("mic", &json!(muted));
+            }
+            Ev::Macros(names) => {
+                let v = json!(names);
+                let mut st = self.hub.state.lock().unwrap();
+                if st.macros != v {
+                    st.macros = v.clone();
+                    drop(st);
+                    self.hub.tell("macros", &v);
+                }
+            }
+            Ev::Clips(on) => {
+                self.hub.state.lock().unwrap().clips = json!(on);
+                self.hub.tell("clips", &json!(on));
             }
         }
     }
@@ -518,6 +541,17 @@ impl App {
                     Some(deck::Press::Open(path) | deck::Press::Web(path)) => games::shell::open(&path),
                     Some(deck::Press::Keys(vks)) => deck::send_keys(&vks),
                     Some(deck::Press::Layout(name)) => self.on_cmd(Cmd::Use(name)),
+                    Some(deck::Press::Macro(name)) => {
+                        std::thread::spawn(move || {
+                            if !macros::run(&name) {
+                                kit::log("couldn't run a macro: is Macros on?");
+                            }
+                        });
+                    }
+                    Some(deck::Press::Command(line)) => {
+                        kit::log("running a deck key's command");
+                        deck::run_command(&line);
+                    }
                     None => {}
                 }
             }
@@ -786,6 +820,11 @@ fn listen_cascade(tx: Sender<Ev>) {
             // Cascade's answer to `do mic` (kit doesn't know it).
             if let Some(m) = line.trim().strip_prefix("mic ") {
                 let _ = tx.send(Ev::Mic(m.trim() == "muted"));
+                continue;
+            }
+            // Whether game clips can clip: the deck hides those keys when not.
+            if let Some(m) = line.trim().strip_prefix("clips ") {
+                let _ = tx.send(Ev::Clips(m.trim() == "on"));
                 continue;
             }
             if let Some(s) = kit::parse(&line) {
@@ -1116,6 +1155,12 @@ fn clean_layout(l: &Value) -> Value {
                 if let Some(opts) = clean_opts(&t["opts"]) {
                     o["opts"] = opts;
                 }
+                // A cell of its own: [column, row].
+                if let Some([x, y]) = t["at"].as_array().map(Vec::as_slice) {
+                    if let (Some(x), Some(y)) = (x.as_u64().filter(|x| *x < 64), y.as_u64().filter(|y| *y < 64)) {
+                        o["at"] = json!([x, y]);
+                    }
+                }
                 o
             })
             .collect()
@@ -1291,6 +1336,9 @@ mod tests {
         assert!(clean_layout(&json!({"tiles": [{"kind": "clock", "opts": {"deep": []}}]}))["tiles"][0]
             .get("opts")
             .is_none());
+        let at = clean_layout(&json!({"tiles": [{"kind": "clock", "at": [3, 1]}, {"kind": "clock", "at": [-1, 0]}, {"kind": "clock", "at": "x"}]}));
+        assert_eq!(at["tiles"][0]["at"], json!([3, 1]));
+        assert!(at["tiles"][1].get("at").is_none() && at["tiles"][2].get("at").is_none());
     }
 
     #[test]

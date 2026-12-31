@@ -1212,6 +1212,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                     if let Some(scene) = crate::settings::pick_for_scene(owner, &apps) {
                         with_app(move |a| a.scene_picked(scene));
                     }
+                } else if key == crate::settings::OPT_PICK {
+                    // A dashboard tile's drop-down on the Widgets page.
+                    if let Some((k, v)) = crate::settings::pick_opt(owner) {
+                        with_app(|a| {
+                            let cfg = &a.cfg;
+                            // Only layout.json changes: nothing else to apply.
+                            a.settings.as_mut().map(|s| s.opt_picked(k, v, &|x: &str| setting_value(cfg, x)))
+                        });
+                    }
                 } else if key == crate::settings::TAG_PICK {
                     // The Features page's drop-down.
                     if let Some(tag) = crate::settings::pick_tag(owner) {
@@ -2000,6 +2009,7 @@ impl App {
         self.clock_tick();
         self.capture.configure(&self.cfg.clips);
         self.capture.sync_held();
+        self.hosts.clips(self.cfg.clips.on && self.cfg.clips.capture);
         self.hosts.sync();
         self.scenes_start();
         launcher::spawn_scan();
@@ -5700,6 +5710,7 @@ impl App {
         update::configure(&self.cfg.update_branch, &self.cfg.github_token);
         self.capture.configure(&self.cfg.clips);
         self.capture.sync_held();
+        self.hosts.clips(self.cfg.clips.on && self.cfg.clips.capture);
         self.update_when_free();
         self.cfg.save_battery(self.power);
         theme::set(&self.cfg.theme);

@@ -1,0 +1,12 @@
+[package]
+name = "macros"
+version = "1.0.0"
+description = "Macros for Cascade: keys, text, waits, apps, websites and commands one after another, from a hotkey, the panel or the Desk dashboard"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kit.workspace = true
+serde_json.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

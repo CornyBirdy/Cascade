@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Macros</title>
+<style>
+:root { color-scheme: dark; --bg: #1c1c1f; --panel: #26262a; --row: #2f2f34; --line: #3a3a40; --text: #f2f3f5; --dim: #a0a2aa;
+  --accent: #4cc2ff; --on-accent: #001a26; --bad: #ff6b60; --r: 10px; }
+@media (prefers-color-scheme: light) {
+  :root { color-scheme: light; --bg: #f3f3f5; --panel: #fff; --row: #f4f4f7; --line: #dcdde2; --text: #17181c; --dim: #5d6069;
+    --accent: #0067c0; --on-accent: #fff; --bad: #c42b1c; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 14px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; background: var(--bg); color: var(--text); }
+header { display: flex; align-items: center; gap: 12px; padding: 18px 24px 8px; }
+h1 { font: 600 20px "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; margin: 0; flex: 1; }
+#status { color: var(--dim); font-size: 13px; }
+main { display: grid; grid-template-columns: 240px 1fr; gap: 16px; padding: 8px 24px 24px; max-width: 1100px; }
+@media (max-width: 720px) { main { grid-template-columns: 1fr; } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; }
+#list button.item { display: block; width: 100%; text-align: left; border: 0; background: none; color: var(--text); padding: 9px 10px; border-radius: 8px; font: inherit; cursor: pointer; }
+#list button.item small { display: block; color: var(--dim); font-size: 12px; }
+#list button.item:hover { background: var(--row); }
+#list button.item.on { background: var(--row); box-shadow: inset 3px 0 0 var(--accent); }
+button.act { font: inherit; border: 1px solid var(--line); background: var(--row); color: var(--text); border-radius: 8px; padding: 7px 14px; cursor: pointer; }
+button.act:hover { border-color: var(--dim); }
+button.act.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.act.bad { color: var(--bad); }
+button.icon { border: 0; background: none; color: var(--dim); width: 30px; height: 30px; border-radius: 6px; cursor: pointer; font-size: 15px; }
+button.icon:hover { background: var(--line); color: var(--text); }
+button.icon:disabled { opacity: .3; cursor: default; background: none; }
+label.f { display: block; margin: 0 0 12px; }
+label.f > span { display: block; font-size: 12px; color: var(--dim); margin-bottom: 4px; }
+input, select, textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; }
+input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+input.wide { width: 100%; }
+.cap { display: flex; gap: 6px; align-items: center; }
+.cap input { flex: 1; cursor: pointer; }
+.chip { font: inherit; font-size: 12px; border: 1px solid var(--line); background: none; color: var(--dim); border-radius: 999px; padding: 3px 10px; cursor: pointer; }
+.chip.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.note { color: var(--bad); font-size: 12px; margin-top: 4px; }
+.hint { color: var(--dim); font-size: 12px; margin-top: 4px; }
+h2 { font-size: 13px; font-weight: 600; margin: 18px 0 8px; color: var(--dim); }
+.step { display: grid; grid-template-columns: 22px 210px 1fr auto; gap: 8px; align-items: start; background: var(--row); border-radius: var(--r); padding: 8px; margin-bottom: 6px; }
+.step .n { color: var(--dim); font-size: 12px; padding-top: 8px; text-align: right; }
+.step .args { display: flex; gap: 6px; flex-wrap: wrap; }
+.step .args > * { flex: 1; min-width: 120px; }
+.step textarea { min-height: 36px; resize: vertical; width: 100%; }
+.step .tools { display: flex; }
+.bar { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+.empty { color: var(--dim); padding: 30px 10px; text-align: center; }
+</style>
+</head>
+<body>
+<header><h1>Macros</h1><span id="status"></span></header>
+<main>
+  <div class="panel"><div id="list"></div><div class="bar"><button class="act" id="add">+ New macro</button></div></div>
+  <div class="panel" id="edit"></div>
+</main>
+<script>
+"use strict";
+const KEY = new URLSearchParams(location.search).get("k") || "";
+const api = (p, body) => fetch(p + "?k=" + encodeURIComponent(KEY), body === undefined ? {} : { method: "POST", body: JSON.stringify(body) });
+// What a step can be (steps.rs's `step_of`), and what it asks for.
+const KINDS = {
+  keys: { label: "Press keys", args: [["keys", "keys", "Press the keys here"]] },
+  text: { label: "Type text", args: [["text", "area", "Hello!"]] },
+  wait: { label: "Wait", args: [["ms", "number", "500"]], unit: "milliseconds" },
+  open: { label: "Open an app, file or folder", args: [["path", "text", "C:\\Program Files\\…\\app.exe, or notepad"]] },
+  web: { label: "Open a website", args: [["url", "text", "https://…"]] },
+  command: { label: "Run a command", args: [["line", "text", "shutdown /a"]], hint: "Run by cmd.exe, with no window" },
+  media: { label: "Media key", args: [["key", ["play-pause:Play/pause", "next:Next", "previous:Previous"]]] },
+  volume: { label: "Volume", args: [["key", ["up:Up", "down:Down", "mute:Mute"]]] },
+  cascade: { label: "Cascade", args: [["what", ["clip:Save a clip", "shot:Screenshot", "record:Start or stop recording", "mark:Bookmark", "mic:Mute or unmute the mic"]]] },
+};
+let M = { macros: [], problems: {} }, at = 0, saveT = null;
+const $ = id => document.getElementById(id);
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null) el.append(k);
+  return el;
+}
+function status(t) { $("status").textContent = t; }
+// Saved a moment after the last change.
+function changed(redraw) {
+  clearTimeout(saveT);
+  status("Saving…");
+  saveT = setTimeout(save, 500);
+  if (redraw) draw();
+  else drawList();
+}
+async function save() {
+  try {
+    const r = await api("/save", { macros: M.macros });
+    if (!r.ok) throw new Error();
+    const back = await r.json();
+    M.problems = back.problems || {};
+    status("Saved");
+    drawList(); drawProblem();
+  } catch (_) { status("Couldn't save: is Macros still on in Cascade?"); }
+}
+// "Ctrl+Shift+M" from a key press, the way steps.rs reads it.
+function comboOf(e, win) {
+  const names = { " ": "Space", Enter: "Enter", Tab: "Tab", Escape: "Esc", Backspace: "Backspace", Delete: "Delete", Insert: "Insert",
+    Home: "Home", End: "End", PageUp: "PageUp", PageDown: "PageDown", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left",
+    ArrowRight: "Right", PrintScreen: "PrintScreen", Pause: "Pause" };
+  let k = names[e.key] || null;
+  if (!k && /^F([1-9]|1\d|2[0-4])$/.test(e.key)) k = e.key;
+  if (!k && /^Key[A-Z]$/.test(e.code)) k = e.code.slice(3);
+  if (!k && /^Digit\d$/.test(e.code)) k = e.code.slice(5);
+  if (!k) return null;
+  return [e.ctrlKey && "Ctrl", e.shiftKey && "Shift", e.altKey && "Alt", (win || e.metaKey) && "Win", k].filter(Boolean).join("+");
+}
+// A box that takes the keys pressed in it, with a Win chip (Windows keeps Win's own).
+function keyBox(value, set, placeholder) {
+  let win = /(^|\+)Win\+/.test(value || "");
+  const box = h("input", { value: value || "", placeholder, readonly: true, "aria-label": placeholder });
+  const chip = h("button", { class: "chip" + (win ? " on" : ""), title: "Add the Windows key", onclick: () => {
+    win = !win; chip.classList.toggle("on", win);
+    const v = box.value.replace(/(^|\+)Win(?=\+)/, "").replace(/^\+/, "");
+    if (v) { const parts = v.split("+"); const key = parts.pop(); box.value = [...parts.filter(p => p !== "Win"), win && "Win", key].filter(Boolean).join("+"); set(box.value); }
+  } }, "Win");
+  box.addEventListener("keydown", e => {
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey) return;
+    e.preventDefault();
+    if ((e.key === "Backspace" || e.key === "Delete") && !e.ctrlKey && !e.altKey && !e.shiftKey && !win) { box.value = ""; set(""); return; }
+    const c = comboOf(e, win);
+    if (c) { box.value = c; set(c); }
+  });
+  return h("div", { class: "cap" }, box, chip);
+}
+function drawList() {
+  const list = $("list");
+  list.textContent = "";
+  if (!M.macros.length) list.append(h("div", { class: "empty" }, "No macros yet"));
+  M.macros.forEach((m, i) => list.append(h("button", { class: "item" + (i === at ? " on" : ""), onclick: () => { at = i; draw(); } },
+    m.name || "Untitled", h("small", {}, M.problems[m.name] || m.hotkey || `${m.steps.length} step${m.steps.length === 1 ? "" : "s"}`))));
+}
+function drawProblem() {
+  const p = $("problem"), m = M.macros[at];
+  if (p && m) p.textContent = M.problems[m.name] || "";
+}
+function uniqueName(base) {
+  let n = base, k = 2;
+  while (M.macros.some(m => m.name.toLowerCase() === n.toLowerCase())) n = `${base} ${k++}`;
+  return n;
+}
+function stepRow(m, s, i) {
+  const kind = KINDS[s.do];
+  const pick = h("select", { "aria-label": `Step ${i + 1}`, onchange: () => { m.steps[i] = { do: pick.value }; changed(true); } },
+    Object.entries(KINDS).map(([k, v]) => h("option", { value: k, selected: k === s.do }, v.label)),
+    kind ? null : h("option", { value: s.do, selected: true }, `Unknown (${s.do})`));
+  const args = h("div", { class: "args" });
+  for (const [key, type, ph] of (kind ? kind.args : [])) {
+    const set = v => { s[key] = type === "number" ? Math.max(0, Math.min(60000, parseInt(v, 10) || 0)) : v; changed(); };
+    if (Array.isArray(type)) {
+      if (s[key] == null) s[key] = type[0].split(":")[0];
+      args.append(h("select", { onchange: e => set(e.target.value) }, type.map(c => { const [v, l] = c.split(":"); return h("option", { value: v, selected: v === s[key] }, l); })));
+    } else if (type === "keys") args.append(keyBox(s[key], set, ph));
+    else if (type === "area") args.append(h("textarea", { placeholder: ph, oninput: e => set(e.target.value) }, s[key] || ""));
+    else args.append(h("input", { type: type === "number" ? "number" : "text", min: 0, max: 60000, value: s[key] ?? "", placeholder: ph, oninput: e => set(e.target.value) }));
+  }
+  if (kind && (kind.hint || kind.unit)) args.append(h("div", { class: "hint", style: "flex-basis: 100%" }, kind.hint || kind.unit));
+  const move = d => { const j = i + d; [m.steps[i], m.steps[j]] = [m.steps[j], m.steps[i]]; changed(true); };
+  return h("div", { class: "step" }, h("div", { class: "n" }, i + 1), pick, args,
+    h("div", { class: "tools" },
+      h("button", { class: "icon", title: "Up", "aria-label": "Move up", disabled: i === 0, onclick: () => move(-1) }, "↑"),
+      h("button", { class: "icon", title: "Down", "aria-label": "Move down", disabled: i === m.steps.length - 1, onclick: () => move(1) }, "↓"),
+      h("button", { class: "icon", title: "Remove", "aria-label": "Remove step", onclick: () => { m.steps.splice(i, 1); changed(true); } }, "✕")));
+}
+function draw() {
+  drawList();
+  const ed = $("edit");
+  ed.textContent = "";
+  const m = M.macros[at];
+  if (!m) { ed.append(h("div", { class: "empty" }, "Make a macro: steps done one after another, started by a hotkey, from the widgets panel or from the Desk dashboard's button deck.")); return; }
+  const name = h("input", { class: "wide", value: m.name, maxlength: 60, "aria-label": "Name", onchange: () => {
+    const n = name.value.trim();
+    if (!n || M.macros.some((o, i) => i !== at && o.name.toLowerCase() === n.toLowerCase())) { name.value = m.name; status("Each macro needs a name of its own"); return; }
+    m.name = n; changed();
+  } });
+  ed.append(h("label", { class: "f" }, h("span", {}, "Name"), name));
+  ed.append(h("label", { class: "f" }, h("span", {}, "Hotkey (optional)"),
+    keyBox(m.hotkey, v => { m.hotkey = v; changed(); }, "Press the keys here: Ctrl, Alt or Win and another"),
+    h("div", { class: "hint" }, "Backspace takes it off. F13 to F24 work alone."), h("div", { class: "note", id: "problem" })));
+  drawProblem();
+  ed.append(h("h2", {}, "Steps"));
+  if (!m.steps.length) ed.append(h("div", { class: "hint" }, "No steps yet."));
+  m.steps.forEach((s, i) => ed.append(stepRow(m, s, i)));
+  ed.append(h("div", { class: "bar" },
+    h("button", { class: "act", disabled: m.steps.length >= 64, onclick: () => { m.steps.push({ do: "keys" }); changed(true); } }, "+ Add a step"),
+    h("span", { style: "flex: 1" }),
+    h("button", { class: "act main", onclick: async () => { clearTimeout(saveT); await save(); api("/run", { name: m.name }); } }, "▶ Run now"),
+    h("button", { class: "act bad", onclick: e => {
+      if (e.target.dataset.sure) { M.macros.splice(at, 1); at = Math.max(0, at - 1); changed(true); }
+      else { e.target.dataset.sure = 1; e.target.textContent = "Tap again to delete"; }
+    } }, "Delete macro")));
+}
+$("add").addEventListener("click", () => {
+  M.macros.push({ name: uniqueName("New macro"), hotkey: "", steps: [] });
+  at = M.macros.length - 1; changed(true);
+});
+(async () => {
+  try {
+    const r = await api("/list");
+    if (!r.ok) throw new Error();
+    M = await r.json();
+    M.macros = M.macros || []; M.problems = M.problems || {};
+  } catch (_) { status("Couldn't reach Macros: open this from Start's Edit macros"); }
+  draw();
+})();
+</script>
+</body>
+</html>
