@@ -324,6 +324,14 @@ drag_match = false
 # size on each and carrying on from one to the next.
 wallpaper_match = false
 
+# ---- Desktop icons (shell mode) ----
+# Keep them in columns by themselves, with no gaps. Off, they stay where you
+# drag them.
+desktop_auto_arrange = false
+# An icon you drag goes to the nearest place on a grid. Off, exactly where you
+# let it go.
+desktop_align_grid = true
+
 # ---- Alt+Tab ----
 # Cascade's own window switcher (live previews, same theme) instead of Windows'.
 alt_tab = true
@@ -748,6 +756,9 @@ pub struct Config {
     pub status_click: String,
     /// Shell mode: how the desktop's icons are ordered (name, size, type or date).
     pub desktop_sort: String,
+    /// Shell mode: the desktop's icons in columns by themselves, and dragged ones on a grid.
+    pub desktop_auto_arrange: bool,
+    pub desktop_align_grid: bool,
     pub battery_percent: bool,
     pub show_clock: bool,
     pub clock_seconds: bool,
@@ -956,6 +967,8 @@ impl Default for Config {
             show_status: true,
             status_click: "notch".into(),
             desktop_sort: "name".into(),
+            desktop_auto_arrange: false,
+            desktop_align_grid: true,
             battery_percent: false,
             show_clock: true,
             clock_seconds: false,
@@ -1393,6 +1406,8 @@ impl Config {
                 "show_status" => set_b(&mut c.show_status),
                 "status_click" if matches!(v, "notch" | "windows") => c.status_click = v.into(),
                 "desktop_sort" if matches!(v, "name" | "size" | "type" | "date") => c.desktop_sort = v.into(),
+                "desktop_auto_arrange" => set_b(&mut c.desktop_auto_arrange),
+                "desktop_align_grid" => set_b(&mut c.desktop_align_grid),
                 "battery_percent" => set_b(&mut c.battery_percent),
                 "show_clock" => set_b(&mut c.show_clock),
                 "clock_seconds" => set_b(&mut c.clock_seconds),
@@ -1631,6 +1646,8 @@ impl Config {
             "show_status" => b(self.show_status),
             "status_click" => self.status_click.clone(),
             "desktop_sort" => self.desktop_sort.clone(),
+            "desktop_auto_arrange" => b(self.desktop_auto_arrange),
+            "desktop_align_grid" => b(self.desktop_align_grid),
             "battery_percent" => b(self.battery_percent),
             "show_clock" => b(self.show_clock),
             "clock_seconds" => b(self.clock_seconds),

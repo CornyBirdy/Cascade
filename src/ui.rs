@@ -1251,7 +1251,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
             return LRESULT(0);
         }
         msg::DESK_ITEMS => {
-            let items = Box::from_raw(lp.0 as *mut Vec<crate::deskicons::Item>);
+            let items = Box::from_raw(lp.0 as *mut crate::deskicons::Loaded);
             with_app(move |a| {
                 if let Some(d) = &mut a.deskicons {
                     d.set_items(*items);
@@ -2570,10 +2570,7 @@ impl App {
                 let (x, y) = lparam_xy(lp);
                 d.on_release(x, y, _wp.0 & 0x0008 != 0, _wp.0 & 0x0004 != 0);
             }
-            WM_CAPTURECHANGED => {
-                let (x, y) = (i32::MIN, i32::MIN);
-                d.on_release(x, y, false, false);
-            }
+            WM_CAPTURECHANGED => d.on_capture_lost(),
             WM_RBUTTONDOWN => {
                 let (x, y) = lparam_xy(lp);
                 if let Some(paths) = d.menu_paths_at(x, y) {
@@ -3601,6 +3598,11 @@ impl App {
                     // A taskbar came or went: the notch keeps clear of it.
                     self.update_display();
                     self.sync_notch_row();
+                    // The desktop's icons too.
+                    let (area, dpi) = (self.area, self.dpi);
+                    if let Some(d) = &mut self.deskicons {
+                        d.place(area, dpi);
+                    }
                 }
                 return None;
             }

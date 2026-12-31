@@ -1225,12 +1225,28 @@ unsafe fn desktop_menu_(owner: HWND) {
     const TASKMGR: usize = 11;
     const SETTINGS: usize = 12;
     const SHOW_ICONS: usize = 13;
+    const AUTO_ARRANGE: usize = 14;
+    const ALIGN_GRID: usize = 15;
     const ICON: usize = 20; // + WINDOWS_ICONS index
     const SORT: usize = 40; // + Sort::ALL index
     const FIT: usize = 100; // + Fit::ALL index
 
-    let mut view =
-        vec![check(SHOW_ICONS, "Show desktop icons", deskicons::shown()), Entry::Header("Desktop icons".into())];
+    let cfg = config::Config::load();
+    let (auto, align) = (cfg.desktop_auto_arrange, cfg.desktop_align_grid);
+    let mut view = vec![
+        check(AUTO_ARRANGE, "Auto arrange icons", auto),
+        // (Arranged by themselves, they're always on the grid.)
+        Entry::Item(Item {
+            id: ALIGN_GRID,
+            text: "Align icons to grid".into(),
+            checked: align || auto,
+            enabled: !auto,
+            ..Default::default()
+        }),
+        Entry::Separator,
+        check(SHOW_ICONS, "Show desktop icons", deskicons::shown()),
+        Entry::Header("Desktop icons".into()),
+    ];
     for (i, (guid, name, _)) in WINDOWS_ICONS.iter().enumerate() {
         view.push(check(ICON + i, *name, deskicons::windows_icon_shown(guid)));
     }
@@ -1300,6 +1316,8 @@ unsafe fn desktop_menu_(owner: HWND) {
             msg::post(msg::OPEN_SETTINGS, 0, 0);
         }
         SHOW_ICONS => deskicons::set_shown(!deskicons::shown()),
+        AUTO_ARRANGE => deskicons::set_arrange("desktop_auto_arrange", !auto),
+        ALIGN_GRID => deskicons::set_arrange("desktop_align_grid", !align),
         n if (ICON..ICON + WINDOWS_ICONS.len()).contains(&n) => {
             let guid = WINDOWS_ICONS[n - ICON].0;
             deskicons::set_windows_icon_shown(guid, !deskicons::windows_icon_shown(guid));
