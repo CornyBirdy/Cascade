@@ -7,6 +7,11 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-31
 
 **Added**
+- **View 360° photos as a sphere** (not tried on a PC yet): when Photos opens an equirectangular picture (from an Osmo 360, Insta360, a drone's panorama and so on), there's a **View in 360°** button at the bottom right, also in the right-click menu and on the **3** key. You look around from inside it.
+  - Drag to look around (let go while moving and it glides on), or use the arrow keys. The wheel or + and - zoom, and all the way out it turns into a little planet. Double-click or 0 goes back to how it started, F11 is fullscreen, and Esc or **Flat picture** goes back to the flat picture.
+  - It's drawn on the graphics card, and photos over 8K are read again at their full size (up to 16K) so they stay sharp zoomed in.
+  - Page Up and Page Down go through the folder's pictures, and the next 360° photo stays in 360°.
+  - A picture counts as one if its tags say so, or if it's twice as wide as it's high and its left and right ends meet. One that's only the right shape (a VR screenshot with both eyes in it, say) has it in the right-click menu but no button. Panoramas that only cover part of the sphere work too if they're tagged.
 - **Draw on screenshots in Clips** (not tried on a PC yet): open a screenshot and press **Draw** (or D). There's a pen, highlighter, arrow, box, circle, text and an eraser, in six colours and three sizes, with undo and redo.
   - **Save** keeps your drawing with the screenshot without touching the picture itself. The **Annotations** button (the eye, or H) then hides it or shows it, and pressing Draw again carries on from where you left it. Copy copies what you see.
   - **Save as new** makes a separate picture with the drawing in it, for sharing: "(edited)" beside the original. Leaving with something not saved asks first.

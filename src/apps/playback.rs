@@ -709,12 +709,12 @@ unsafe fn engine_rate(me: &IMFMediaEngine, rate: f32) {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Held by each test that plays a video for real: one at a time, as they'd
     /// slow each other down (and one times how fast it plays).
-    pub(in crate::apps) fn alone() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn alone() -> std::sync::MutexGuard<'static, ()> {
         static PLAYING: Mutex<()> = Mutex::new(());
         PLAYING.lock().unwrap_or_else(|e| e.into_inner())
     }
