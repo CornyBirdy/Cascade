@@ -109,6 +109,8 @@ impl Preview {
             let dark = BOOL(1);
             let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
         }
+        // Round-cornered and not shown yet, as a panel's blur is.
+        crate::backdrop::park(hwnd);
         Self {
             hwnd,
             app: None,

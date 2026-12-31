@@ -16,6 +16,8 @@ Settings > Cascade > What's new shows the latest.
 
 **Changed**
 - **The arrow keys on the desktop** go to the nearest icon that way, and **Shift+click** selects everything in the box between two icons, now that icons can be anywhere.
+**Fixed**
+- **The small grey dot in the top-left corner of the screen**, on top of every app, was Cascade's: one of the see-through windows that blur what's behind a panel. It was waiting there, hidden and one pixel big, and Windows drew its round corners and shadow anyway. Those windows now wait off the screen.
 
 ## 2026-12-30
 
