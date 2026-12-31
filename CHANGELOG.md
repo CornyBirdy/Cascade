@@ -33,6 +33,9 @@ Settings > Cascade > What's new shows the latest.
   - When the adapter is back, Cascade notices by itself and turns Bluetooth on again if it was on before. The switch in Controls works again without restarting Cascade.
 
 **Changed**
+- **Every button deck key can be set from Cascade's Settings** (Desk dashboard 1.9.0, not tried on a PC yet): Game, Open an app, Website, Shortcut, Switch layout, Run a command and Run a macro aren't greyed out under "Set on the phone" any more. Pick one and a second drop-down beside it says what it works on.
+  - Open an app lists Start's apps, or browse for a program, file or folder, or type a path. A game is one of the Steam and Epic games the dashboard found, and layouts and macros are listed by name.
+  - A website, a shortcut or a command is typed in a box over the button's settings: Enter keeps it, Esc leaves it as it was.
 - **Deleting a picture goes on to the next one** in the direction you were going, in Clips and Photos. Going left through them, it used to jump back to one you had just seen.
 - **What Clips says about a screenshot is in the header now**, not over the picture, where it couldn't be read. In the gallery the message has a solid background.
 - **The arrow keys on the desktop** go to the nearest icon that way, and **Shift+click** selects everything in the box between two icons, now that icons can be anywhere.
