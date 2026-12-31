@@ -124,7 +124,7 @@ unsafe fn load(wic: Option<&IWICImagingFactory>, id: &str, own: Option<&str>) ->
     let pixels = match (&item, wic) {
         (_, Some(wic)) if is_own => own_icon(wic).or_else(|_| load_icon(item.as_ref().ok_or(E_FAIL)?, wic)),
         (Some(item), Some(wic)) => {
-            store_icon(item, wic).or_else(|| small_icon(item, wic)).map(Ok).unwrap_or_else(|| load_icon(item, wic))
+            store_icon(item, wic).or_else(|| small_icon(id, item, wic)).map(Ok).unwrap_or_else(|| load_icon(item, wic))
         }
         _ => Ok(Vec::new()),
     }
@@ -263,19 +263,24 @@ pub(crate) unsafe fn load_icon(item: &IShellItem, wic: &IWICImagingFactory) -> R
 /// to fill the slot. Asked for big, the shell shows these small inside a
 /// frame, which looks like an outline round the app. None for icons that
 /// come in big sizes (or whose file can't be read): the shell draws those.
-unsafe fn small_icon(item: &IShellItem, wic: &IWICImagingFactory) -> Option<Vec<u8>> {
-    for (file, index) in icon_locations(item) {
+unsafe fn small_icon(id: &str, item: &IShellItem, wic: &IWICImagingFactory) -> Option<Vec<u8>> {
+    for (file, index) in icon_locations(id, item) {
         let Some(largest) = largest_icon(&file, index) else { continue };
         if largest >= ICON_SIZE {
             return None;
         }
         let mut icon = HICON::default();
-        SHDefExtractIconW(&HSTRING::from(file.as_str()), index, 0, Some(&mut icon as *mut _), None, largest)
-            .ok()
-            .ok()?;
+        let file = HSTRING::from(file.as_str());
+        let found = SHDefExtractIconW(&file, index, 0, Some(&mut icon as *mut _), None, largest);
+        // S_FALSE (nothing extracted) counts as success: check the icon too.
+        if found.is_err() || icon.is_invalid() {
+            continue;
+        }
         let result = wic.CreateBitmapFromHICON(icon).and_then(|bmp| to_pixels(wic, &bmp));
         let _ = DestroyIcon(icon);
-        return result.ok();
+        if let Ok(pixels) = result {
+            return Some(pixels);
+        }
     }
     None
 }
@@ -341,8 +346,11 @@ fn best_logo(logo: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 /// Where an item's icon may come from, best first: (file, index as for
-/// ExtractIcon). The shell's own answer, then a Start entry's program.
-unsafe fn icon_locations(item: &IShellItem) -> Vec<(String, i32)> {
+/// ExtractIcon). The shell's own answer, then a Start entry's program, then
+/// the app id itself when it names a program: an exe path, or a Start entry
+/// kept as `{known folder}\path\app.exe` (see `program_of_app_id`), which
+/// has no link to read.
+unsafe fn icon_locations(id: &str, item: &IShellItem) -> Vec<(String, i32)> {
     let mut out = Vec::new();
     if let Ok(pidl) = SHGetIDListFromObject(item) {
         let mut info = SHFILEINFOW::default();
@@ -357,7 +365,7 @@ unsafe fn icon_locations(item: &IShellItem) -> Vec<(String, i32)> {
         let name = &info.szDisplayName;
         let file = String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]);
         if found != 0 && !file.is_empty() {
-            out.push((file, info.iIcon));
+            out.push((crate::shellmode::expand_env(&file), info.iIcon));
         }
     }
     if let Ok(item) = item.cast::<IShellItem2>() {
@@ -365,9 +373,14 @@ unsafe fn icon_locations(item: &IShellItem) -> Vec<(String, i32)> {
             let s = p.to_string().unwrap_or_default();
             CoTaskMemFree(Some(p.0 as *const _));
             if !s.is_empty() {
-                out.push((s, 0));
+                out.push((crate::shellmode::expand_env(&s), 0));
             }
         }
+    }
+    let file = program_of_app_id(id).unwrap_or_else(|| crate::shellmode::expand_env(id));
+    let named = [".exe", ".dll", ".ico"].iter().any(|e| file.to_ascii_lowercase().ends_with(e));
+    if named && !out.iter().any(|(f, _)| f.eq_ignore_ascii_case(&file)) {
+        out.push((file, 0));
     }
     out
 }

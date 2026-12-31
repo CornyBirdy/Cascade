@@ -30,6 +30,7 @@ Settings > Cascade > What's new shows the latest.
 - **Changing the accent colour is quick** (not tried on a PC yet): Cascade froze after each colour while it waited for every open window to take it up, one at a time, and set itself up again from scratch. Now Cascade's own colours change straight away, and other windows follow in the background. Trying several in a row only tells them about the last one.
 - **Clips opens straight away** (not timed on a PC yet), also with thousands of clips and screenshots on a hard disk. It used to go to every single one on the disk before showing anything, which could take half a minute the first time after starting the PC. Now the window comes up at once and the list is read behind it, from the folders' own listings. The first time after this update takes a little longer than the ones after it.
   - Thumbnails show as soon as they're read, without waiting for each clip's length.
+- **Some apps' small icons sat inside a frame** (untested on Windows) on the dock and in Start: older apps whose icon comes only in small sizes, where Windows didn't say which file it's in (some under Program Files (x86), or with a `%ProgramFiles%` style path). Cascade now also looks in the program itself, and tries the next place when one gives no icon.
 
 ## 2026-12-30
 
