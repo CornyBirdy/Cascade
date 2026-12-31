@@ -12,12 +12,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use super::super::{Kit, Look};
-use super::{Clips, CARD, LOADED, TOP};
+use super::{Clips, CARD, TOP};
 use crate::clips::{Item, Side};
 use crate::gfx::{Align, Color, Fonts, Painter};
 
@@ -113,7 +111,7 @@ impl Picks {
 }
 
 /// "1 item", "12 items".
-fn items_words(n: usize) -> String {
+pub(super) fn items_words(n: usize) -> String {
     format!("{n} item{}", if n == 1 { "" } else { "s" })
 }
 
@@ -229,24 +227,16 @@ impl Clips {
             self.say(format!("Press Delete again to move {} to the Recycle Bin", items_words(picked.len())));
             return;
         }
-        let files: Vec<String> = picked
+        let files: Vec<PathBuf> = picked
             .iter()
             .flat_map(|p| {
-                // A clip's side file goes with it.
-                let side = self.clips.iter().any(|c| &c.path == p).then(|| Side::path_for(p));
-                std::iter::once(p.clone()).chain(side)
+                // A clip's side file goes with it, and what's drawn on a screenshot.
+                let clip = self.clips.iter().any(|c| &c.path == p);
+                [p.clone(), if clip { Side::path_for(p) } else { super::draw::kept_path(p) }]
             })
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().into_owned())
             .collect();
-        let hwnd = self.hwnd.0 as isize;
-        crate::deskicons::delete_then(self.hwnd, &files, false, move || unsafe {
-            // The gallery reads the folder again once they're gone.
-            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), LOADED, WPARAM(1), LPARAM(0));
-        });
         self.picks.clear();
-        self.forget_files(&picked);
-        self.say(format!("{} moved to the Recycle Bin", items_words(picked.len())));
+        self.recycle(&files, &picked, items_words(picked.len()));
     }
 
     /// The row's buttons. True if `id` was one.

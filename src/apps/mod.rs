@@ -109,6 +109,11 @@ pub trait App {
     fn wheel(&mut self, delta: i32, ctx: &Ctx) -> bool {
         false
     }
+    /// The pointer over the app's canvas (`IDC_CROSS`, say), when it isn't
+    /// the arrow; over a button it always is.
+    fn cursor(&self) -> Option<PCWSTR> {
+        None
+    }
     /// The pointer left the window; true to redraw.
     fn leave(&mut self) -> bool {
         false
@@ -523,6 +528,13 @@ unsafe extern "system" fn proc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 step(hwnd);
             }
         }
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let own = with(|h| if h.kit.hover.is_none() { h.app.cursor() } else { None }).flatten();
+            if let Some(c) = own.and_then(|c| LoadCursorW(None, c).ok()) {
+                SetCursor(Some(c));
+                return LRESULT(1);
+            }
+        }
         WM_MOUSEMOVE => {
             let (x, y) = appwin::mouse(hwnd, lp);
             let redraw = with(|h| {
@@ -897,4 +909,73 @@ pub fn stamped(prefix: &str, ext: &str) -> String {
         "{prefix} {:04}-{:02}-{:02} {:02}{:02}{:02}.{ext}",
         t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
     )
+}
+
+/// For the tests that open an app's window and use the mouse in it.
+#[cfg(test)]
+pub(crate) mod tests_window {
+    use super::*;
+
+    pub fn com() {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
+    /// The window of this class, once it's there.
+    pub fn window(class: PCWSTR) -> HWND {
+        for _ in 0..200 {
+            if let Ok(h) = unsafe { FindWindowW(class, PCWSTR::null()) } {
+                return h;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the window never opened");
+    }
+
+    /// The mouse pressed at the first of `pts` (logical units), moved
+    /// through them and let go at the last. (Posted, as the mouse's own are.)
+    pub fn drag(hwnd: HWND, pts: &[(f32, f32)]) {
+        let k = appwin::scale(hwnd);
+        let post = |m: u32, at: (f32, f32)| unsafe {
+            let at = (((at.1 * k) as isize) << 16) | (at.0 * k) as isize;
+            let _ = PostMessageW(Some(hwnd), m, WPARAM(0), LPARAM(at));
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        post(WM_LBUTTONDOWN, pts[0]);
+        for p in &pts[1..] {
+            post(WM_MOUSEMOVE, *p);
+        }
+        post(WM_LBUTTONUP, pts[pts.len() - 1]);
+    }
+
+    /// A key pressed in it.
+    pub fn key(hwnd: HWND, vk: VIRTUAL_KEY) {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(vk.0 as usize), LPARAM(0));
+        }
+    }
+
+    /// What's in the window now (its frame too), whatever's over it: BGRA, and its size.
+    pub fn grab(hwnd: HWND) -> (Vec<u32>, i32, i32) {
+        use windows::Win32::Graphics::Gdi::*;
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        unsafe {
+            let mut r = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut r);
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            let (bitmap, px) = crate::snip::dib(w, h).unwrap();
+            let dc = CreateCompatibleDC(None);
+            let old = SelectObject(dc, bitmap.into());
+            // (PW_RENDERFULLCONTENT: what the graphics card draws in it too.)
+            let _ = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(2));
+            let _ = GdiFlush();
+            let out = px.iter().map(|p| p | 0xFF00_0000).collect();
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            (out, w, h)
+        }
+    }
 }

@@ -7,6 +7,12 @@ Settings > Cascade > What's new shows the latest.
 ## 2026-12-31
 
 **Added**
+- **Draw on screenshots in Clips** (not tried on a PC yet): open a screenshot and press **Draw** (or D). There's a pen, highlighter, arrow, box, circle, text and an eraser, in six colours and three sizes, with undo and redo.
+  - **Save** keeps your drawing with the screenshot without touching the picture itself. The **Annotations** button (the eye, or H) then hides it or shows it, and pressing Draw again carries on from where you left it. Copy copies what you see.
+  - **Save as new** makes a separate picture with the drawing in it, for sharing: "(edited)" beside the original. Leaving with something not saved asks first.
+- **Zoom into screenshots and clips** (not tried on a PC yet): turn the wheel over the picture to go closer at the pointer, and drag to move about. A double-click, or the percentage beside the name, shows all of it again. In a clip it works while it plays, while it's paused and on the Timeline tab, and it doesn't change what's saved. Over the timeline the wheel still zooms the timeline.
+- **Undo a delete in Clips and Photos** (not tried on a PC yet): after deleting a clip or a screenshot, **Undo** is there beside the message for 12 seconds, and **Ctrl+Z** brings back the last one for as long as the window is open, then the one before it. In Photos it's Ctrl+Z.
+- **Pictures slide from one to the next** (not tried on a PC yet) when you go left or right, in Clips' screenshots and in Photos.
 - **Put desktop icons anywhere** (untested on Windows by hand): drag an icon, or several selected ones, to any place on any screen, and it stays there. It used to be columns down the left only.
   - They line up on a grid. Turn off **View > Align icons to grid** in the desktop's right-click menu to leave them exactly where you let go.
   - **View > Auto arrange icons** (off) keeps them in columns by themselves, as before.
@@ -22,6 +28,8 @@ Settings > Cascade > What's new shows the latest.
   - When the adapter is back, Cascade notices by itself and turns Bluetooth on again if it was on before. The switch in Controls works again without restarting Cascade.
 
 **Changed**
+- **Deleting a picture goes on to the next one** in the direction you were going, in Clips and Photos. Going left through them, it used to jump back to one you had just seen.
+- **What Clips says about a screenshot is in the header now**, not over the picture, where it couldn't be read. In the gallery the message has a solid background.
 - **The arrow keys on the desktop** go to the nearest icon that way, and **Shift+click** selects everything in the box between two icons, now that icons can be anywhere.
 - **The notch is frosted in the Acrylic theme** (untested on Windows): with **Blur** off, the lip and the pop-ups that look like it were an almost solid grey, even beside a see-through taskbar. They now always blur what's behind them, with enough tint for the text to read. **Tint** makes it stronger, and Blur still decides for the taskbar and the other panels. Liquid Glass and the classic black notch are as they were.
 - **Installed, on the Features page**: beside **All**, **On** and **Not installed**, it lists the packages you have, with those that are on at the top and those that are off under them.
