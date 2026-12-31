@@ -2281,7 +2281,7 @@ impl App {
         }
         self.widgets.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
         self.switcher.configure(self.cfg.acrylic, self.cfg.taskbar_opacity, self.cfg.corner_radius());
-        self.notch_blur = theme::style_backdrop(
+        self.notch_blur = theme::style_lip(
             &self.notch_backdrop,
             self.cfg.acrylic,
             self.cfg.taskbar_opacity,

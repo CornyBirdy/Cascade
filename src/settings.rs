@@ -2124,11 +2124,11 @@ fn rows(section: usize) -> Vec<Row> {
             row("accent", "Accent colour", "", Accents(false)),
             heading("h_glass", "Glass"),
             row("corners", "Corners", "Taskbar, Start menu, panels and the lip.", Tiles(Picker::Corners)),
-            row("acrylic", "Blur", "Blur what's behind panels and the lip. Liquid Glass with Refraction on is always glass.", Toggle),
+            row("acrylic", "Blur", "Blur what's behind the taskbar and panels. The lip in Acrylic, and Liquid Glass with Refraction on, always do.", Toggle),
             row(
                 "taskbar_opacity",
                 "Tint",
-                "How strong the glass's tint is: taskbar, panels and the lip.",
+                "How strong the glass's tint is: taskbar, panels and the lip (at least 50% on the lip in Acrylic, so its text reads).",
                 slider(0.0, 1.0, 0.05, Unit::Percent),
             ),
             row(
