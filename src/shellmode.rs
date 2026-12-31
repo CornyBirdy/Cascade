@@ -2759,13 +2759,21 @@ fn start_program(file: &str, args: &str) {
 
 /// Where a shortcut (.lnk) points.
 pub(crate) unsafe fn link_target(path: &Path) -> Option<String> {
+    link_parts(path).map(|(target, _)| target)
+}
+
+/// What a shortcut (.lnk) runs: the program (or file), and its arguments.
+pub(crate) unsafe fn link_parts(path: &Path) -> Option<(String, String)> {
     let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
     let file: IPersistFile = link.cast().ok()?;
     file.Load(&HSTRING::from(path.as_os_str()), STGM_READ).ok()?;
     let mut buf = [0u16; 1024];
     link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    Some(String::from_utf16_lossy(&buf[..end])).filter(|t| !t.is_empty())
+    let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]);
+    let target = text(&buf);
+    let mut args = [0u16; 1024];
+    let args = link.GetArguments(&mut args).map(|_| text(&args)).unwrap_or_default();
+    (!target.is_empty()).then_some((target, args))
 }
 
 /// Runs what's set to start with Windows, which is Explorer's job when it's
