@@ -407,6 +407,9 @@ impl App {
     /// The line under the list or form, if there's something to say.
     fn net_note(&self) -> Option<String> {
         if self.bt_open {
+            if self.radios.bt_stopped {
+                return Some("The adapter has stopped working. Try restarting the PC.".into());
+            }
             if self.radios.bluetooth == Some(false) {
                 return Some("Bluetooth is off.".into());
             }
@@ -449,6 +452,9 @@ impl App {
 
     /// The footer buttons of a list page.
     fn list_buttons(&self) -> Vec<(Hot, &'static str)> {
+        if self.bt_open && self.radios.bt_stopped {
+            return vec![(Hot::BtSettings, "Bluetooth settings")];
+        }
         if self.bt_open {
             let search = match (self.bt_page == BtPage::Add, self.bt.searching) {
                 (true, true) => "Stop looking",
