@@ -2860,6 +2860,8 @@ enum DevPart {
 #[derive(Clone, Copy, PartialEq)]
 enum DevBlock {
     Add,
+    /// The adapter has stopped working (instead of Add).
+    Stopped,
     Label(&'static str),
     Looking,
     Found(usize),
@@ -2872,7 +2874,7 @@ enum DevBlock {
 impl DevBlock {
     fn h(self) -> f32 {
         match self {
-            DevBlock::Add | DevBlock::Paired(_) => 68.0,
+            DevBlock::Add | DevBlock::Stopped | DevBlock::Paired(_) => 68.0,
             DevBlock::Label(_) => 36.0,
             DevBlock::Looking | DevBlock::NonePaired => 52.0,
             DevBlock::Found(_) => 60.0,
@@ -2890,7 +2892,7 @@ const DEV_GAP: f32 = 4.0;
 
 /// What the Bluetooth list shows, in order.
 fn dev_blocks(r: &crate::bt::Report) -> Vec<DevBlock> {
-    let mut out = vec![DevBlock::Add];
+    let mut out = vec![if r.stopped { DevBlock::Stopped } else { DevBlock::Add }];
     if r.prompt.is_some() {
         out.push(DevBlock::Prompt);
     }
@@ -3414,6 +3416,17 @@ impl Settings {
                     };
                     line2(p, "Add a device", sub, dim);
                 }
+                DevBlock::Stopped => {
+                    let amber = Color(1.0, 0.72, 0.28, 1.0);
+                    crate::ui::fluent(p, f, 0xE7BA, x + 30.0, y + h / 2.0, 16.0, amber, || {
+                        p.line(x + 30.0, y + h / 2.0 - 7.0, x + 30.0, y + h / 2.0 + 2.0, amber, 1.8);
+                        p.circle(x + 30.0, y + h / 2.0 + 6.5, 1.3, amber);
+                    });
+                    let title = "The Bluetooth adapter has stopped working";
+                    let sub = "Try restarting the PC. Cascade notices by itself when the adapter is back.";
+                    p.text(title, &f.body, x + 56.0, y + 14.0, w - 72.0, 20.0, Align::Left, white);
+                    p.text(sub, &f.small, x + 56.0, y + 35.0, w - 72.0, 18.0, Align::Left, dim);
+                }
                 DevBlock::Looking => {
                     let t = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -3473,7 +3486,13 @@ impl Settings {
                     }
                 }
                 DevBlock::NonePaired => {
-                    let text = if rep.loading { "Reading your devices\u{2026}" } else { "Nothing is paired yet." };
+                    let text = if rep.stopped {
+                        "They show again when the adapter is back."
+                    } else if rep.loading {
+                        "Reading your devices\u{2026}"
+                    } else {
+                        "Nothing is paired yet."
+                    };
                     p.text(text, &f.body, x + 20.0, y, w - 40.0, h, Align::Left, dim);
                 }
                 _ => {}

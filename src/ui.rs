@@ -3789,6 +3789,8 @@ impl App {
             }
             WM_DEVICECHANGE => {
                 crate::tablet::devices_changed();
+                // Perhaps the Bluetooth adapter, stopping or coming back.
+                let _ = self.radio_tx.send(RadioCmd::Rescan);
                 if let Some(c) = unsafe { devices::parse(wp, lp) } {
                     self.on_device(c);
                 }
@@ -3812,7 +3814,11 @@ impl App {
             msg::RADIOS => {
                 let was = self.radios.wifi;
                 let bt_was = self.radios.bluetooth;
+                let stopped_was = self.radios.bt_stopped;
                 self.radios = Radios::unpack(wp.0);
+                if self.radios.bt_stopped != stopped_was {
+                    self.on_bt_stopped(self.radios.bt_stopped);
+                }
                 // Bluetooth came on with its list open: the devices can connect now.
                 if self.bt_open && self.radios.bluetooth == Some(true) && bt_was != Some(true) {
                     bt::send(bt::Cmd::List);
@@ -3933,6 +3939,22 @@ impl App {
             std::thread::spawn(move || unsafe {
                 MessageBoxW(None, &windows::core::HSTRING::from(text), w!("Cascade"), MB_OK | MB_ICONINFORMATION);
             });
+        }
+    }
+
+    /// The Bluetooth adapter stopped working, or came back (see `radios`).
+    fn on_bt_stopped(&mut self, stopped: bool) {
+        bt::set_stopped(stopped);
+        crate::winset::net::reread();
+        let (text, color) = if stopped {
+            ("The Bluetooth adapter has stopped working", Color(1.0, 0.72, 0.28, 1.0))
+        } else {
+            ("The Bluetooth adapter is working again", theme::accent())
+        };
+        if self.quiet() {
+            self.hold_line(text.into());
+        } else {
+            self.notify(text.into(), color, false);
         }
     }
 
@@ -4949,6 +4971,10 @@ impl App {
                     m.playing = !m.playing;
                 }
                 let _ = self.media_tx.send(MediaCmd::PlayPause);
+            }
+            // Nothing to turn on: the list says why.
+            Hot::Bluetooth if self.radios.bt_stopped => {
+                self.net_click(Hot::BtMore);
             }
             Hot::Wifi | Hot::Bluetooth => {
                 let (kind, slot) = if hot == Hot::Wifi {
@@ -9774,6 +9800,7 @@ impl App {
                 (Hot::Wifi, _) if matches!(net, crate::netstate::Icon::Wifi { .. }) => joined.unwrap_or("Connected"),
                 (Hot::Wifi, _) => crate::netstate::label(net).unwrap_or("On"),
                 (Hot::Bluetooth, Some(true)) if paired.is_some() => paired.unwrap_or("On"),
+                (Hot::Bluetooth, _) if self.radios.bt_stopped => "Stopped",
                 (_, Some(true)) => "On",
                 (_, Some(false)) => "Off",
                 (_, None) => "Unavailable",
@@ -9786,7 +9813,8 @@ impl App {
             };
             let text_w = if more.is_some() { tile_w - 52.0 - WIFI_MORE_W + 8.0 } else { tile_w - 52.0 };
             p.text(label, &fonts.label, x + 48.0, y + 7.0, text_w, 18.0, Align::Left, white);
-            let sub = if weak { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
+            let trouble = weak || (hot == Hot::Bluetooth && self.radios.bt_stopped);
+            let sub = if trouble { amber.alpha(alpha) } else { Color::white(0.58 * alpha) };
             p.text(status, &fonts.small, x + 48.0, y + 25.0, text_w, 16.0, Align::Left, sub);
             if let Some(more) = more {
                 let mx = x + tile_w - WIFI_MORE_W;

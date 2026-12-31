@@ -271,7 +271,18 @@ pub fn radio(k: RadioKind) -> Option<bool> {
     }
 }
 
+/// Reads everything again if it has been read before (a radio stopped or came back).
+pub fn reread() {
+    let read_before = with(|s| s.read_at.is_some() && !std::mem::replace(&mut s.reading, true));
+    if read_before {
+        std::thread::spawn(read);
+    }
+}
+
 pub fn set_radio(k: RadioKind, on: bool) {
+    if k == RadioKind::Bluetooth {
+        crate::radios::asked_bluetooth(on);
+    }
     std::thread::spawn(move || {
         let target = if on { RadioState::On } else { RadioState::Off };
         for r in radios().into_iter().filter(|r| kind(r) == Some(k)) {
@@ -297,6 +308,8 @@ pub fn set_airplane(on: bool) {
             s.airplane.take()
         }
     });
+    // Also while its adapter has stopped, so it doesn't come back on in airplane mode.
+    crate::radios::asked_bluetooth(!on && before.is_none_or(|b| b.1));
     std::thread::spawn(move || {
         for r in radios() {
             let back_on = match kind(&r) {

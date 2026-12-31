@@ -18,6 +18,8 @@ Settings > Cascade > What's new shows the latest.
 - **Resize widgets from their top-left corner too** (not tried on a PC yet), on the phone and in Settings' Widgets page. On the phone the red × moved to the top-right corner to make room.
 - **Button deck** (not tried on a PC yet): a key can run a command of your own (run by cmd.exe, with no window), and the Clips keys (save a clip, record, bookmark) hide while Clips is off. In Settings, each button is one drop-down now instead of a row of every choice, and all 12 buttons are there.
 - **See what's on Clips' timeline by pointing at it**: rest the pointer anywhere along the timeline, in a clip, the Timeline tab or a screen recording being edited, and a small picture of that moment comes up over it in a speech bubble, with its time. It follows the pointer, and gets more exact when the pointer stops.
+- **Cascade says when the Bluetooth adapter stops working** (not tried with a real failure yet): Windows only shows Bluetooth as off, with a switch that does nothing. The notch now says so when it happens, and **Controls** and **Settings > Bluetooth** show it instead of looking for devices that can't be found.
+  - When the adapter is back, Cascade notices by itself and turns Bluetooth on again if it was on before. The switch in Controls works again without restarting Cascade.
 
 **Changed**
 - **The arrow keys on the desktop** go to the nearest icon that way, and **Shift+click** selects everything in the box between two icons, now that icons can be anywhere.
