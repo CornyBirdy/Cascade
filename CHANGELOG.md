@@ -58,6 +58,7 @@ Settings > Cascade > What's new shows the latest.
 
 **Changed**
 - **The notch is frosted in the Acrylic theme** (untested on Windows): with **Blur** off, the lip and the pop-ups that look like it were an almost solid grey, even beside a see-through taskbar. They now always blur what's behind them, with enough tint for the text to read. **Tint** makes it stronger, and Blur still decides for the taskbar and the other panels. Liquid Glass and the classic black notch are as they were.
+- **Installed, on the Features page**: beside **All**, **On** and **Not installed**, it lists the packages you have, with those that are on at the top and those that are off under them.
 - **Clips keeps your place** (untested on Windows): going back from a screenshot or clip, the gallery shows the one you were looking at, even after stepping through with the arrows.
 - **The top of the Features page is tidier**: the tags are a drop-down beside the search box (**All categories**), with how many features each one has. Under it, **All**, **On**, **Not installed** and **Updates** are on the left with the count, and **Add your own** is a button on the right.
 - **The Win+X menu is always on**: it's a part of Windows rather than an extra, so **Quick links menu** is no longer in **Settings > Cascade > Features**, and the **Win+X** switch in the shortcut settings is gone. If you had it off, Win+X and right-clicking Start now open Cascade's menu.

@@ -1,8 +1,8 @@
 //! Settings > Cascade > Features (`Ctl::Features`): one list of everything
 //! Cascade can do, so there's one place to look. What's built in
 //! (`library::FEATURES`) has a switch; a package has one too once it's
-//! installed, and Install until then. A search box, All / On / Not
-//! installed and a tag each (`cascade_manifest::TAGS`) narrow it down.
+//! installed, and Install until then. A search box, All / On / Installed /
+//! Not installed and a tag each (`cascade_manifest::TAGS`) narrow it down.
 //!
 //! Rows stay short: a name, its tag and a line about it. The rest is behind
 //! a word on the row, in a panel that opens under it: Preview (the feature's
@@ -46,7 +46,7 @@ pub(super) enum FtPart {
     /// The search box, and the × that empties it.
     Find,
     Clear,
-    /// All, On, Not installed or Updates.
+    /// All, On, Installed, Not installed or Updates.
     Show(Show),
     /// The tags' drop-down, and the tag on row `0`.
     Tags,
@@ -69,6 +69,8 @@ pub(super) enum Show {
     #[default]
     All,
     On,
+    /// The packages there are, those on first.
+    Installed,
     New,
     Updates,
 }
@@ -258,6 +260,8 @@ const OWN: &str = "Add your own";
 const OPEN_S: f32 = 0.2;
 const GAP: f32 = 4.0;
 const BAR_H: f32 = 36.0;
+/// On and Off over the installed packages.
+const HEAD_H: f32 = 28.0;
 /// Between things side by side over the list.
 const GAP_X: f32 = 8.0;
 /// A row, closed, with one line about it.
@@ -274,10 +278,12 @@ const PIC_K: f32 = 0.44;
 enum Block {
     /// The search box and the tags' drop-down.
     Bar,
-    /// All / On / Not installed, how many there are, and Add your own.
+    /// All / On / Installed / Not installed, how many there are, and Add your own.
     Filters,
     /// What's being done, or happened, to a package that has no row now (just removed, or filtered out).
     Status,
+    /// Over the installed packages that are on (or off).
+    Head(bool),
     /// Row `0` of the items.
     Item(usize),
     /// Nothing matches.
@@ -357,6 +363,11 @@ fn matches(text: &str, query: &str) -> bool {
     query.to_lowercase().split_whitespace().all(|w| text.contains(w))
 }
 
+/// Puts the rows of `list` that are on before those that are off (each lot stays in order).
+fn on_first(list: &mut [usize], items: &[Item], get: &dyn Fn(&str) -> String) {
+    list.sort_by_key(|&k| !items[k].on(get));
+}
+
 /// Every feature, built in or a package, by tag: what's built in, then
 /// Cascade's own packages (which stay put when they're installed), then others.
 fn items(pkgs: Vec<Package>, off: &[String], get: &dyn Fn(&str) -> String) -> Vec<Item> {
@@ -424,6 +435,9 @@ impl Settings {
         let tag = self.ft.borrow().tag;
         let mut list = self.ft_untagged(items, get);
         list.retain(|&k| tag.is_none_or(|t| items[k].tag == t));
+        if self.ft.borrow().show == Show::Installed {
+            on_first(&mut list, items, get);
+        }
         list
     }
 
@@ -436,6 +450,7 @@ impl Settings {
             .filter(|(_, it)| match ui.show {
                 Show::All => true,
                 Show::On => it.on(get),
+                Show::Installed => matches!(it.what, What::Pkg(..)),
                 Show::New => matches!(it.what, What::Offer(..)),
                 Show::Updates => self.ft_update(it),
             })
@@ -444,11 +459,12 @@ impl Settings {
             .collect()
     }
 
-    /// All, On and Not installed (and Updates while there are any), with their labels.
+    /// All, On, Installed and Not installed (and Updates while there are any), with their labels.
     fn ft_shows(&self, items: &[Item]) -> Vec<(Show, String)> {
         let mut out = vec![
             (Show::All, "All".to_string()),
             (Show::On, "On".to_string()),
+            (Show::Installed, "Installed".to_string()),
             (Show::New, "Not installed".to_string()),
         ];
         let n = items.iter().filter(|it| self.ft_update(it)).count();
@@ -482,15 +498,20 @@ impl Settings {
         ((x, y, (w - tw - GAP_X).max(80.0), BAR_H), (x + w - tw, y, tw, BAR_H))
     }
 
-    /// Where All / On / Not installed go on the line under it.
-    fn ft_segs(&self, items: &[Item], x: f32, y: f32) -> Vec<(Show, String, Rect)> {
+    /// Where All / On / Installed / Not installed go on the line under it.
+    fn ft_segs(&self, items: &[Item], x: f32, y: f32, w: f32) -> Vec<(Show, String, Rect)> {
+        let shows = self.ft_shows(items);
+        // Closer together where a narrow window would have them under Add your own.
+        let words: f32 = shows.iter().map(|(_, l)| self.ft_width(l, false).ceil()).sum();
+        let room = w - self.ft_own(x, y, w).2 - GAP_X;
+        let pad = ((room - words) / shows.len() as f32).floor().clamp(12.0, 28.0);
         let mut sx = x;
         let place = |(show, label): (Show, String)| {
-            let sw = (self.ft_width(&label, false) + 28.0).ceil();
+            let sw = self.ft_width(&label, false).ceil() + pad;
             sx += sw;
             (show, label, (sx - sw, y, sw, BAR_H))
         };
-        self.ft_shows(items).into_iter().map(place).collect()
+        shows.into_iter().map(place).collect()
     }
 
     /// The line about a row: what it does, or (in its colour) what's being
@@ -705,9 +726,14 @@ impl Settings {
             add(Block::Status, 24.0, 4.0);
         }
         let motion = self.motion.get();
+        let heads = self.ft.borrow().show == Show::Installed;
+        let mut head = None;
         for &k in &listed {
             let it = &items[k];
             let on = it.on(get);
+            if heads && head.replace(on) != Some(on) {
+                add(Block::Head(on), HEAD_H, 2.0);
+            }
             let open = self.ft.borrow().open(&it.id(), motion);
             let panel = if open > 0.0 { self.ft_panel(it, w, on).map_or(0.0, |p| p.h * open) } else { 0.0 };
             add(Block::Item(k), self.ft_row_h(0, k, it, w, on) + panel, GAP);
@@ -831,8 +857,17 @@ impl Settings {
                 Block::Bar => self.ft_paint_bar(p, f, i, x, y, w),
                 Block::Filters => {
                     let n = placed.blocks.iter().filter(|(b, ..)| matches!(b, Block::Item(_))).count();
+                    let (every, installed) = {
+                        let ui = self.ft.borrow();
+                        (ui.tag.is_none() && ui.query.is_empty(), ui.show == Show::Installed)
+                    };
+                    let on = |pkg: bool| {
+                        items.iter().filter(|it| it.on(get) && (!pkg || matches!(it.what, What::Pkg(..)))).count()
+                    };
                     let text = if n == items.len() {
-                        format!("{n} features, {} on", items.iter().filter(|it| it.on(get)).count())
+                        format!("{n} features, {} on", on(false))
+                    } else if every && installed {
+                        format!("{n} packages, {} on", on(true))
                     } else {
                         format!("{n} of {}", items.len())
                     };
@@ -846,6 +881,10 @@ impl Settings {
                         let c = if s.wrong { Color(1.0, 0.6, 0.5, 1.0) } else { Color::white(0.8) };
                         p.text(&s.text, &f.small, x + 2.0, y, w - 4.0, h, Align::Left, c);
                     }
+                }
+                Block::Head(on) => {
+                    let text = if on { "On" } else { "Off" };
+                    p.text(text, &f.label, x + 2.0, y, w - 4.0, h, Align::Left, Color::white(0.8));
                 }
                 Block::Item(k) => self.ft_paint_item(p, f, i, k, &items[k], (x, y, w, h), get, wall),
                 Block::None => {
@@ -923,7 +962,7 @@ impl Settings {
     fn ft_paint_filters(&self, p: &Painter, f: &Fonts, i: usize, items: &[Item], count: &str, (x, y, w): (f32, f32, f32)) {
         let show = self.ft.borrow().show;
         // All / On / Not installed, as Settings' segmented buttons are.
-        let segs = self.ft_segs(items, x, y);
+        let segs = self.ft_segs(items, x, y, w);
         let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return };
         let (sx, sw) = (first.2 .0, last.2 .0 + last.2 .2 - first.2 .0);
         p.rrect(sx, y, sw, BAR_H, 6.0, Color::white(0.06));
@@ -1102,12 +1141,12 @@ impl Settings {
                 }
             }
             Block::Filters => {
-                let segs = self.ft_segs(&items, x, y);
+                let segs = self.ft_segs(&items, x, y, w);
                 let show = segs.iter().find(|(.., r)| inside(*r, lx, ly)).map(|(s, ..)| FtPart::Show(*s));
                 show.or_else(|| inside(self.ft_own(x, y, w), lx, ly).then_some(FtPart::Own))
             }
             Block::None => inside(self.ft_all(x, y, w), lx, ly).then_some(FtPart::All),
-            Block::Status => None,
+            Block::Status | Block::Head(_) => None,
             Block::Item(k) => {
                 let it = &items[k];
                 let on = it.on(get);
@@ -1318,6 +1357,19 @@ mod tests {
     fn installing_a_package_doesnt_move_its_row() {
         let at = |l: &[Item]| l.iter().position(|i| i.package() == "discord");
         assert_eq!(at(&list(vec![], &[])), at(&list(vec![installed("discord")], &[])));
+    }
+
+    #[test]
+    fn installed_packages_that_are_on_come_first() {
+        let get = |k: &str| Config::default().get(k);
+        let all = list(vec![installed("discord"), installed("steam"), installed("stocks")], &["steam".to_string()]);
+        let mut rows: Vec<usize> = (0..all.len()).filter(|&k| matches!(all[k].what, What::Pkg(..))).collect();
+        let before = rows.clone();
+        on_first(&mut rows, &all, &get);
+        assert_eq!(all[*rows.last().unwrap()].package(), "steam");
+        // The others keep their order.
+        let others = |l: &[usize]| l.iter().copied().filter(|&k| all[k].package() != "steam").collect::<Vec<_>>();
+        assert_eq!(others(&rows), others(&before));
     }
 
     #[test]
