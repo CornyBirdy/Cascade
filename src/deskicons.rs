@@ -1745,7 +1745,7 @@ pub fn delete_tracked(owner: HWND, paths: &[String], for_good: bool, redo: bool,
 /// copy if it has several): (where it was, the bin's own name for it).
 unsafe fn bin_lookup(originals: &[String]) -> Vec<(String, String)> {
     let mut best: std::collections::HashMap<String, (u64, String)> = std::collections::HashMap::new();
-    let want: Vec<String> = originals.iter().map(|p| p.trim_end_matches('\\').to_lowercase()).collect();
+    let wants: Vec<String> = originals.iter().map(|p| whole(p)).collect();
     let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) else {
         return Vec::new();
     };
@@ -1770,20 +1770,33 @@ unsafe fn bin_lookup(originals: &[String]) -> Vec<(String, String)> {
                 deleted = ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64;
             }
         }
-        let key = orig.trim_end_matches('\\').to_lowercase();
-        if !want.contains(&key) {
-            continue;
-        }
         let bin_path = text(SIGDN_FILESYSPATH).filter(|s| !s.is_empty()).or_else(|| text(SIGDN_DESKTOPABSOLUTEPARSING));
         let Some(bin_path) = bin_path else { continue };
+        let orig = orig.trim_end_matches('\\').to_lowercase();
+        // (With Windows hiding file extensions the name comes without its own;
+        // the bin's name for it always has it.)
+        let bare = std::path::Path::new(&bin_path).extension().map(|e| format!("{orig}.{}", e.to_string_lossy().to_lowercase()));
+        let Some(key) = std::iter::once(orig).chain(bare).find(|k| wants.contains(k)) else { continue };
         if best.get(&key).is_none_or(|(d, _)| deleted >= *d) {
             best.insert(key, (deleted, bin_path));
         }
     }
     originals
         .iter()
-        .filter_map(|o| best.get(&o.trim_end_matches('\\').to_lowercase()).map(|(_, b)| (o.clone(), b.clone())))
+        .zip(&wants)
+        .filter_map(|(o, w)| best.get(w).map(|(_, b)| (o.clone(), b.clone())))
         .collect()
+}
+
+/// `path` as the Recycle Bin has it, in small letters: its folder's name in
+/// full ("RUNNER~1" is short for another). The folder's still there; the file isn't.
+unsafe fn whole(path: &str) -> String {
+    let path = path.trim_end_matches('\\');
+    let Some((dir, name)) = path.rsplit_once('\\') else { return path.to_lowercase() };
+    let mut long = vec![0u16; 1024];
+    let n = windows::Win32::Storage::FileSystem::GetLongPathNameW(&HSTRING::from(dir), Some(&mut long)) as usize;
+    let dir = if (1..long.len()).contains(&n) { String::from_utf16_lossy(&long[..n]) } else { dir.to_string() };
+    format!("{}\\{name}", dir.trim_end_matches('\\')).to_lowercase()
 }
 
 /// Ctrl+V: what's on the clipboard, into the Desktop folder. On a thread of

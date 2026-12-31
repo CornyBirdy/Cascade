@@ -1576,10 +1576,26 @@ pub(crate) mod tests {
 
     /// A real clip `secs` long with a busy picture and `tracks` sound tracks (a tone each).
     pub(crate) unsafe fn movie(name: &str, w: u32, h: u32, fps: u32, secs: u32, tracks: usize) -> PathBuf {
+        let mut seed = 1u32;
+        movie_of(name, (w, h), fps, secs, tracks, |sec, n, i| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if i < w * h { ((i / 7 + n * 3) as u8 / 2) + (seed >> 27) as u8 } else { 100 + sec as u8 * 5 }
+        })
+    }
+
+    /// The same with a picture of `px`'s: its NV12 bytes, by the second, the frame in it, and the byte.
+    pub(crate) unsafe fn movie_of(
+        name: &str,
+        (w, h): (u32, u32),
+        fps: u32,
+        secs: u32,
+        tracks: usize,
+        mut px: impl FnMut(u32, u32, u32) -> u8,
+    ) -> PathBuf {
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).unwrap();
         let file = std::env::temp_dir().join(format!("cascade-{name}-{}.mp4", std::process::id()));
-        let write = || -> Result<()> {
+        let mut write = || -> Result<()> {
             let sink = MFCreateSinkWriterFromURL(&HSTRING::from(file.as_os_str()), None, None)?;
             let kind = |sub: &GUID| -> Result<IMFMediaType> {
                 let t = MFCreateMediaType()?;
@@ -1603,17 +1619,11 @@ pub(crate) mod tests {
                 outs.push(o);
             }
             sink.BeginWriting()?;
-            let mut seed = 1u32;
             for sec in 0..secs {
                 let at = sec as i64 * 10_000_000;
                 let step = 10_000_000 / fps as i64;
                 for n in 0..fps {
-                    let frame: Vec<u8> = (0..w * h * 3 / 2)
-                        .map(|i| {
-                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                            if i < w * h { ((i / 7 + n * 3) as u8 / 2) + (seed >> 27) as u8 } else { 100 + sec as u8 * 5 }
-                        })
-                        .collect();
+                    let frame: Vec<u8> = (0..w * h * 3 / 2).map(|i| px(sec, n, i)).collect();
                     sink.WriteSample(video, &crate::recorder::sample(&frame, at + n as i64 * step, step)?)?;
                 }
                 for (k, o) in outs.iter().enumerate() {

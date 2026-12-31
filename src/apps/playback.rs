@@ -40,6 +40,9 @@ const NO_WORD: Duration = Duration::from_millis(700);
 /// How long a file may take to open before nothing waits for it any more.
 const SLOW: Duration = Duration::from_millis(1500);
 
+/// All of the picture (see `Video::show_part`).
+const ALL: (f32, f32, f32, f32) = (0.0, 0.0, 1.0, 1.0);
+
 /// Each player made gets a number, so news from one already let go is ignored.
 static MADE: AtomicU32 = AtomicU32::new(0);
 
@@ -152,6 +155,8 @@ pub struct Video {
     seeking: bool,
     /// When the picture it starts on was ready.
     pictured: Option<Instant>,
+    /// The part of the picture that shows (left, top, right, bottom, of 1).
+    part: (f32, f32, f32, f32),
 }
 
 impl Video {
@@ -185,6 +190,7 @@ impl Video {
                         frame: false,
                         seeking: false,
                         pictured: None,
+                        part: ALL,
                     })
                 }
                 Err(e) => {
@@ -238,6 +244,7 @@ impl Video {
                 frame: false,
                 seeking: false,
                 pictured: None,
+                part: ALL,
             })
         }
     }
@@ -457,6 +464,8 @@ impl Video {
     /// gallery's cards) showed beside it.
     pub fn fit(&self) {
         let _at = super::stall::at("the player drawing its picture at its size");
+        let (left, top, right, bottom) = self.part;
+        let source = MFVideoNormalizedRect { left, top, right, bottom };
         unsafe {
             match &self.kind {
                 Kind::Engine { me, ready: true, .. } => {
@@ -466,13 +475,25 @@ impl Video {
                     let f = fitted(me, r);
                     let whole = (f.right - f.left - (r.right - r.left)).abs() <= 2
                         && (f.bottom - f.top - (r.bottom - r.top)).abs() <= 2;
-                    let _ = me.UpdateVideoStream(None, Some(if whole { &r } else { &f }), Some(&black));
+                    // (All of it, told nothing: as it's always been.)
+                    let part = (self.part != ALL).then_some(&source as *const _);
+                    let _ = me.UpdateVideoStream(part, Some(if whole { &r } else { &f }), Some(&black));
                 }
                 Kind::Engine { .. } => {}
                 Kind::Old(mf) => {
+                    let _ = mf.SetVideoSourceRect(&source);
                     let _ = mf.UpdateVideo();
                 }
             }
+        }
+    }
+
+    /// Shows only `part` of the picture (left, top, right, bottom, of 1), as
+    /// big as the window: how Clips looks closer.
+    pub fn show_part(&mut self, part: (f32, f32, f32, f32)) {
+        if self.part != part {
+            self.part = part;
+            self.fit();
         }
     }
 
