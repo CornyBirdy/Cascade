@@ -283,11 +283,14 @@ pub const PAGES: &[Page] = &[
         "controls_mixer",
         "quick_more",
     ]),
-    part("pg_keys", "Windows & shortcuts", "Super drag, snapping, Alt+Tab and the Win+key menus", 0xE765, "pg_desktop", &[
+    part("pg_keys", "Windows & shortcuts", "Super drag, snapping, Alt+Tab, drawing on the screen and the Win+key menus", 0xE765, "pg_desktop", &[
         "super_drag",
         "snap_drag",
         "alt_tab",
         "alt_tab_look",
+        "#Draw on screen",
+        "annotate",
+        "annotate_key",
     ]),
     part("pg_win_keys", "Win+key menus", "Win+N, Win+A, Win+V, Win+Tab and Win+R in Cascade's look", 0xE765, "pg_keys", &[
         "shortcut_win_n",

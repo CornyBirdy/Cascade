@@ -609,6 +609,8 @@ struct App {
     quick: QuickMenu,
     /// The pop-up showing your desktops as you switch between them.
     deskosd: DeskOsd,
+    /// Draw on screen (see `annotate`), made when its key's first held.
+    annotate: Option<crate::annotate::Annotate>,
     /// Shell mode: notification pop-ups (made the first time one's needed).
     banner: Option<crate::banner::Banner>,
     /// Cascade's AutoPlay box (see `autoplay`), made when a drive first needs asking about.
@@ -1729,14 +1731,23 @@ unsafe extern "system" fn collect_monitor(h: HMONITOR, _: HDC, _: *mut RECT, out
 
 /// Every screen but the main one, left to right: (its rect, its DPI scale).
 fn other_screens() -> Vec<(RECT, f32)> {
+    let main = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    screens(|m| m != main)
+}
+
+/// Every screen, left to right, as in `other_screens`.
+fn all_screens() -> Vec<(RECT, f32)> {
+    screens(|_| true)
+}
+
+fn screens(wanted: impl Fn(HMONITOR) -> bool) -> Vec<(RECT, f32)> {
     let mut mons: Vec<HMONITOR> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(None, None, Some(collect_monitor), LPARAM(&mut mons as *mut _ as isize));
     }
-    let main = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
     let mut out: Vec<(RECT, f32)> = mons
         .into_iter()
-        .filter(|&m| m != main)
+        .filter(|&m| wanted(m))
         .filter_map(|m| unsafe {
             let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
             if !GetMonitorInfoW(m, &mut mi).as_bool() {
@@ -1913,6 +1924,7 @@ impl App {
             flyout: Flyout::new(flyout_hwnd, flyout_backdrop),
             quick: QuickMenu::new(quick_hwnd, quick_backdrop),
             deskosd: DeskOsd::new(osd_hwnd, osd_backdrop),
+            annotate: None,
             banner: None,
             autoplay: None,
             snapfly: None,
@@ -2074,6 +2086,7 @@ impl App {
     }
 
     fn shutdown(&mut self) {
+        keyhook::draw_key(None);
         keyhook::configure(false, false, 0);
         crate::intro::cancel();
         // Windows' own minimise animation back, as it was.
@@ -2246,6 +2259,7 @@ impl App {
             self.cfg.alt_tab,
             keyhook::shortcuts(&self.cfg),
         );
+        keyhook::draw_key(self.cfg.annotate_key());
         if !self.cfg.alt_tab {
             self.switcher.hide_now();
         }
@@ -2274,6 +2288,9 @@ impl App {
             s.pop.configure();
         }
         self.deskosd.configure();
+        if let Some(a) = &mut self.annotate {
+            a.configure();
+        }
         if let Some(b) = &mut self.banner {
             b.configure();
         }
@@ -2799,6 +2816,49 @@ impl App {
         if let Some(s) = &mut self.snapstrip {
             s.show(want, anchor, from_w / want.map_or(1.0, |w| w.k).max(0.1));
         }
+    }
+
+    /// The key to draw on the screen went down, or was let go of.
+    fn on_annotate(&mut self, down: bool) {
+        if !down {
+            if let Some(a) = &mut self.annotate {
+                a.stop();
+            }
+            return;
+        }
+        let Some((mods, _)) = self.cfg.annotate_key() else { return };
+        let (class, instance) = (w!("CascadeWindow"), self.instance);
+        let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if self.annotate.is_none() {
+            let (Ok(hwnd), Ok(backdrop)) = (create_window(class, instance, ex), Backdrop::create(instance)) else {
+                return;
+            };
+            self.annotate = Some(crate::annotate::Annotate::new(hwnd, backdrop));
+        }
+        // The strip comes out on the screen the pointer's on.
+        let mut at = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        let screens = all_screens();
+        let on = |r: &RECT| at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
+        let Some(&(rect, k)) = screens.iter().find(|(r, _)| on(r)).or(screens.first()) else { return };
+        let (anchor, from) = self.pop_anchor(shell::work_area_of(rect));
+        let shift = mods & crate::capture::keys::SHIFT == 0;
+        if let Some(a) = &mut self.annotate {
+            a.start(&screens, &self.cfg.annotate_colour, shift, anchor, k, from / k.max(0.1), || {
+                create_window(class, instance, ex).ok()
+            });
+        }
+    }
+
+    fn handle_annotate(&mut self, hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+        let (done, colour) = self.annotate.as_mut()?.handle(hwnd, m, wp, lp);
+        if let Some(c) = colour.filter(|c| *c != self.cfg.annotate_colour) {
+            self.cfg.annotate_colour = c.into();
+            Config::set("annotate_colour", c);
+        }
+        done
     }
 
     fn handle_snap_flyout(&mut self, m: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
@@ -3464,6 +3524,9 @@ impl App {
         if self.snapfly.as_ref().is_some_and(|f| f.hwnd() == hwnd) {
             return self.handle_snap_flyout(m, wp, lp);
         }
+        if self.annotate.as_ref().is_some_and(|a| a.owns(hwnd)) {
+            return self.handle_annotate(hwnd, m, wp, lp);
+        }
         if hwnd == self.deskosd.hwnd {
             if m == WM_TIMER && wp.0 == deskosd::TIMER_HIDE {
                 self.deskosd.on_timer();
@@ -3699,6 +3762,7 @@ impl App {
             WM_WTSSESSION_CHANGE => {
                 if wp.0 == WTS_SESSION_LOCK {
                     crate::intro::on_lock();
+                    self.on_annotate(false);
                     crate::scenes::watch::tell(|t| t.locked = true);
                     self.hosts.power("lock", None);
                 }
@@ -3806,6 +3870,7 @@ impl App {
                 }
             }
             m if m == crate::snapdrag::strip_msg() => self.sync_snap_strip(),
+            msg::ANNOTATE => self.on_annotate(wp.0 != 0),
             msg::NETWORK => {
                 self.link = crate::netstate::Link::unpack(wp.0);
                 self.dock.dirty = true;
@@ -5777,6 +5842,10 @@ impl App {
         crate::intro::configure(&self.cfg);
         if self.cfg.lock_picture != old.lock_picture {
             crate::lockscreen::configure(&self.cfg.lock_picture);
+        }
+        // (The admin helper reads its keys as it starts.)
+        if self.cfg.annotate_key() != old.annotate_key() {
+            helper::restart();
         }
         crate::ducker::configure(self.cfg.ducker_params());
         self.perf = Perf::new(self.cfg.perf_log);
@@ -8504,6 +8573,7 @@ impl App {
             || self.flyout.wants_frame()
             || self.quick.wants_frame()
             || self.deskosd.wants_frame()
+            || self.annotate.as_ref().is_some_and(|a| a.wants_frame())
             || self.banner.as_ref().is_some_and(|b| b.wants_frame())
             || self.autoplay.as_ref().is_some_and(|p| p.wants_frame())
             || self.snapfly.as_ref().is_some_and(|f| f.wants_frame())
@@ -8661,6 +8731,10 @@ impl App {
         if self.deskosd.wants_frame() {
             fast |= self.deskosd.step(dt);
             let _ = self.deskosd.render(&mut self.gfx);
+        }
+        if let Some(a) = self.annotate.as_mut().filter(|a| a.wants_frame()) {
+            fast |= a.step(dt);
+            let _ = a.render(&mut self.gfx);
         }
         if let Some(b) = self.banner.as_mut().filter(|b| b.wants_frame()) {
             fast |= b.step(dt);

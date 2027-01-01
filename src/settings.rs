@@ -399,6 +399,7 @@ fn aliases(key: &str) -> &'static str {
         "taskbar_screen_running" => "multi monitor multiple screens displays pinned apps per screen contents running only",
         "taskbar_screen_search" => "multi monitor multiple screens displays search box per screen contents",
         "taskbar_screen_clock" => "multi monitor multiple screens displays clock per screen contents",
+        "annotate" | "annotate_key" => "annotate annotation annotations draw drawing live screen pen arrow circle square box highlight present presentation zoomit epic pen overlay hotkey shortcut",
         "win_mouse_precision" => "mouse acceleration accel pointer precision enhance raw input sensitivity",
         "win_mouse_speed" => "mouse sensitivity dpi cursor speed pointer",
         "win_mouse_wheel" => "mouse scroll wheel speed scrolling lines",
@@ -1582,6 +1583,14 @@ fn rows(section: usize) -> Vec<Row> {
             ),
             row("alt_tab", "Alt+Tab switcher", "Cascade's own, with live previews, instead of Windows'.", Toggle),
             row("alt_tab_look", "Alt+Tab look", "Cards with live previews, larger previews, big app icons, or a list of titles.", Tiles(Picker::AltTab)),
+            heading("h_annotate", "Draw on screen"),
+            row(
+                "annotate",
+                "Draw on screen",
+                "Hold the key below and draw over anything with the mouse. Let go and it's gone. Each hold starts with the pen; the arrow, square, circle and colours come out of the notch. Shift keeps a shape even, and a right-click takes back the last one.",
+                Toggle,
+            ),
+            row("annotate_key", "Key to hold", "Click the box, then press the keys.", Keys { mouse: false }),
             heading("h_menus", "Windows' shortcut menus, in Cascade's look"),
             row(
                 "shortcut_win_n",
@@ -2597,6 +2606,7 @@ fn shown(section: usize, key: &str, get: &dyn Fn(&str) -> String) -> bool {
         (4, k) if k.starts_with("start_place_") => on("start_show_sidebar"),
         (4, "start_sidebar_compact" | "start_show_profile" | "start_show_cascade") => on("start_show_sidebar"),
         (page::KEYS, "run_open") => on("run_box"),
+        (page::KEYS, "annotate_key") => on("annotate"),
         (4, "profile_picture_choose") => on("start_show_sidebar") && on("start_show_profile"),
         (4, "profile_picture_clear") => {
             on("start_show_sidebar") && on("start_show_profile") && !get("profile_picture").trim().is_empty()
@@ -4937,8 +4947,12 @@ impl Settings {
             }
             Grab::Done(keys) => {
                 let key = g.key;
-                let text =
-                    if keys == [BACKSPACE] { Some("none".to_string()) } else { crate::tablet::keys_text(&keys) };
+                let hold = key == "annotate_key";
+                let text = match hold {
+                    true => crate::capture::keys::hold_text(&keys),
+                    false if keys == [BACKSPACE] => Some("none".to_string()),
+                    false => crate::tablet::keys_text(&keys),
+                };
                 match text {
                     Some(t) => {
                         self.grab = None;
@@ -4946,7 +4960,14 @@ impl Settings {
                     }
                     None => {
                         g.held.clear();
-                        g.note = Some("A button can't press that key. Try another.".to_string());
+                        g.note = Some(
+                            if hold {
+                                "That key types something. Add Ctrl, Alt or Win, or use a function key."
+                            } else {
+                                "A button can't press that key. Try another."
+                            }
+                            .to_string(),
+                        );
                         crate::keygrab::start(self.hwnd);
                         None
                     }
