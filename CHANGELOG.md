@@ -4,6 +4,14 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2027-01-01
+
+**Added**
+- **Draw on screen** (off by default, not tried on a PC yet): hold **Alt+Q** and draw over anything on your screen with the mouse. Let go and it's gone. Turn it on in **Settings > Cascade > Features**; the key is in **Windows & shortcuts**.
+  - Each hold starts with the pen. A strip comes out of the notch with an arrow, a square, a circle and six colours to click while you hold the key.
+  - **Shift** keeps a shape even, a right-click takes back the last thing you drew, and **Esc** clears it all.
+  - The app you're in keeps the keyboard. It doesn't show over games in exclusive fullscreen.
+
 ## 2026-12-31
 
 **Added**
