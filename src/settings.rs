@@ -3604,7 +3604,7 @@ impl Settings {
         if self.grab.take().is_some() {
             crate::keygrab::stop();
         }
-        self.sc_leave();
+        self.sc_leave(false);
         if section != self.section {
             self.page_since = Instant::now();
             // Setup's steps come in from the side they're on.
@@ -5041,7 +5041,7 @@ impl Settings {
 
     /// All text boxes' values (when the window closes).
     pub fn commit_all(&self) -> Vec<Change> {
-        self.sc_leave();
+        self.sc_leave(false);
         self.edits.iter().filter_map(|(h, _, _)| self.commit_edit(*h)).collect()
     }
 

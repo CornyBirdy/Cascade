@@ -20,6 +20,9 @@ Settings > Cascade > What's new shows the latest.
   - Open an app lists Start's apps, or browse for a program, file or folder, or type a path. A game is one of the Steam and Epic games the dashboard found, and layouts and macros are listed by name.
   - A website, a shortcut or a command is typed in a box over the button's settings: Enter keeps it, Esc leaves it as it was.
 
+**Fixed**
+- **A new scene is kept when you press Done** (Settings > Scenes, not tried on a PC yet). One with nothing under When or Do yet was thrown away, even with a name typed. Leaving with Back or another page keeps it too, as long as you changed something.
+
 ## 2026-12-31
 
 **Added**

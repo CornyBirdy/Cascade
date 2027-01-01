@@ -465,6 +465,19 @@ impl Scene {
         }
     }
 
+    /// What New scene opens.
+    pub fn blank(id: u32) -> Scene {
+        Scene { name: "New scene".into(), ..Scene::new(id) }
+    }
+
+    /// Still just as New scene opened it (or with its name wiped): leaving
+    /// the editor any way but Done then makes no scene.
+    pub fn untouched(&self) -> bool {
+        let blank = Scene::blank(self.id);
+        let name = if self.name.is_empty() { blank.name.clone() } else { self.name.clone() };
+        Scene { name, ..self.clone() } == blank
+    }
+
     pub fn slots(&self) -> Vec<(String, String)> {
         self.does.iter().flat_map(Do::slots).collect()
     }
@@ -581,4 +594,23 @@ pub fn templates() -> Vec<(Scene, &'static str)> {
             "On the last of the battery: saves what's left.",
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_new_scene_left_as_it_was_is_untouched() {
+        assert!(Scene::blank(3).untouched());
+        assert!(Scene { name: String::new(), ..Scene::blank(3) }.untouched());
+        // A name alone is enough to keep it.
+        assert!(!Scene { name: "test scene".into(), ..Scene::blank(3) }.untouched());
+        assert!(!Scene { icon: ICONS[1].0, ..Scene::blank(3) }.untouched());
+        assert!(!Scene { say: false, ..Scene::blank(3) }.untouched());
+        assert!(!Scene { when: vec![When::Mic], ..Scene::blank(3) }.untouched());
+        for (t, _) in templates() {
+            assert!(!t.untouched(), "{}", t.name);
+        }
+    }
 }
