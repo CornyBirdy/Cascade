@@ -502,7 +502,7 @@ dependencies = [
 
 [[package]]
 name = "desk-dashboard"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "cascade-kit",
  "serde_json",

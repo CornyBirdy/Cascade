@@ -418,7 +418,10 @@ is one of the Steam or Epic games found on the PC, started by its own
 launcher; a website must be http or https; a command (`17`) is run by
 `cmd /c` with no window, in the user's folder. Cascade says `clips on` or
 `clips off` to packages with `controls`; the deck hides its clip, record
-and bookmark keys while it's off.
+and bookmark keys while it's off. The package writes the games it finds
+to `games.json` beside the layout (`[{"key", "name"}]`), so Cascade's
+Settings can offer them for a deck key too: every key can be set there,
+as on the phone.
 
 **Macros** (`macros`) keeps its macros in
 `%APPDATA%\Cascade\macros\macros.json` (`{"macros": [{"name", "hotkey",
