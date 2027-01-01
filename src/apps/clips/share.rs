@@ -28,7 +28,7 @@ pub(super) const SHARE: u32 = 900;
 pub(super) const SHARE_CLOSE: u32 = 901;
 pub(super) const COPY_CLIP: u32 = 902;
 const COPY_FRAME: u32 = 903;
-const SAVE_FRAME: u32 = 904;
+pub(super) const SAVE_FRAME: u32 = 904;
 const EXPORT: u32 = 905;
 const EXPORT_STOP: u32 = 906;
 const EXPORT_COPY: u32 = 907;
@@ -213,7 +213,7 @@ impl Clips {
         if let Some(segs) = &self.tl {
             // The timeline: the part picked, within one game's session (as Save as new does).
             if !self.editing {
-                return Err("Edit, then pick the part to export".into());
+                return Err("The part picked is what's exported: move its ends, then Export".into());
             }
             let g = self.seg_at(from).and_then(|i| segs.get(i)).ok_or("Nothing on the timeline")?;
             let pieces = g.pieces.iter().map(|(p, at)| (p.clone(), at - g.at)).collect();
@@ -369,7 +369,10 @@ impl Clips {
         let at = (self.pos - start).max(0.0);
         let s = crate::config::Config::load().clips;
         let (root, copy, hwnd) = (self.root.clone(), s.shot_copy, self.hwnd.0 as isize);
-        let game = if clip.game.is_empty() { clip.name() } else { clip.game.clone() };
+        // (On the timeline, the game that's on there.)
+        let on = self.seg_at(self.pos).and_then(|i| Some(self.tl.as_ref()?.get(i)?.game.clone()));
+        let game = on.unwrap_or_else(|| clip.game.clone());
+        let game = if game.is_empty() { clip.name() } else { game };
         let solo = self.solo;
         crate::named("clips frame", move || {
             unsafe {

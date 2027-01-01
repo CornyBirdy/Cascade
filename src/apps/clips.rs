@@ -41,6 +41,7 @@ mod eyes;
 mod mix;
 mod mixer;
 mod moments;
+mod part;
 mod peek;
 mod pick;
 mod rail;
@@ -698,6 +699,10 @@ struct Clips {
     /// The timeline zoomed in: the part shown (where it starts, how long),
     /// or None for all of it (see `view`).
     zoom: Option<(f64, f64)>,
+    /// That on its way to another, and as it was before a part was picked
+    /// on the Timeline tab (see `part`).
+    closer: Option<part::Closer>,
+    zoom_was: Option<Option<(f64, f64)>>,
     /// How fast it plays (see `SPEEDS`), and when the player is next asked
     /// whether it took the speed (it can say no, and says so without a word).
     speed: f32,
@@ -1203,6 +1208,10 @@ impl Clips {
         if on {
             self.sel_was = self.sel;
             self.kept = false;
+            // (On the Timeline tab; in a clip it's all of it until it's changed.)
+            self.pick_part();
+        } else {
+            self.view_back();
         }
         self.drag = None;
         self.hover_h = None;
@@ -1664,6 +1673,7 @@ impl Clips {
         let Some(g) = self.tl.as_ref().and_then(|v| v.iter().rev().find(|g| g.game == game)).cloned() else { return };
         if self.editing {
             self.sel = (g.at, Some(g.end));
+            self.show_part_picked();
         }
         self.seek(g.at);
         self.say(format!("{} \u{00B7} {} to {}", g.game, hms(g.at), hms(g.end)));
@@ -1712,6 +1722,7 @@ impl Clips {
         self.anim.mixer.snap(0.0);
         self.tl = None;
         self.zoom = None;
+        (self.closer, self.zoom_was) = (None, None);
         self.drawn_seg = None;
         self.pieces.clear();
         self.open = None;
@@ -1927,6 +1938,7 @@ impl Clips {
 
     /// Zooms in (`by` under 1) or out around time `at`, which stays where it is.
     fn zoom_by(&mut self, by: f64, at: f64) {
+        self.closer = None;
         if !self.zoomable() {
             self.zoom = None;
             return;
@@ -1939,6 +1951,7 @@ impl Clips {
 
     /// Moves a zoomed-in view along by `secs`.
     fn pan(&mut self, secs: f64) {
+        self.closer = None;
         if let Some((a, span)) = self.zoom {
             self.zoom = Some(((a + secs).clamp(0.0, (self.len - span).max(0.0)), span));
         }
@@ -3342,6 +3355,7 @@ impl Clips {
         kit.button(p, f, edit_x, y + (WELL - 36.0) / 2.0, 120.0, 36.0, label, Some(icon), Look::Accent, EDIT);
         let edit_x = self.draw_sound_button(p, f, x, edit_x, y, kit);
         let edit_x = self.draw_bar_share(p, f, x, edit_x, y, kit);
+        let edit_x = self.draw_bar_shot(p, f, x, edit_x, y, kit);
         // (A save goes on with its button out of sight.)
         let saving = self.save_words(self.save_by).filter(|_| self.busy).unwrap_or_default();
         self.draw_status(p, f, x + 4.0, edit_x - 8.0, y + (WELL - 32.0) / 2.0, &saving, 0.7);
@@ -3361,6 +3375,18 @@ impl Clips {
         left
     }
 
+    /// Screenshot, left of the timeline's Share: what's showing, saved with
+    /// the game's other screenshots (S does it too).
+    fn draw_bar_shot(&mut self, p: &Painter, f: &Fonts, x: f32, right: f32, y: f32, kit: &mut Kit) -> f32 {
+        if self.tl.is_none() {
+            return right;
+        }
+        let (label, bw) = if right - x > 134.0 + 180.0 { ("Screenshot", 126.0) } else { ("", 36.0) };
+        let left = right - 8.0 - bw;
+        kit.button(p, f, left, y + (WELL - 36.0) / 2.0, bw, 36.0, label, Some(0xE722), Look::Soft, share::SAVE_FRAME);
+        left
+    }
+
     /// Share, in a clip's header (`right`: where it ends): lit while its panel's open.
     fn draw_share_button(&mut self, p: &Painter, f: &Fonts, right: f32, kit: &mut Kit) {
         let look = if self.share.open { Look::Chosen } else { Look::Key };
@@ -3375,7 +3401,8 @@ impl Clips {
             w - SIDE
         } else {
             let sound_x = self.draw_sound_button(p, f, x, w - SIDE + 8.0, y, kit);
-            self.draw_bar_share(p, f, x, sound_x, y, kit)
+            let share_x = self.draw_bar_share(p, f, x, sound_x, y, kit);
+            self.draw_bar_shot(p, f, x, share_x, y, kit)
         };
         let (s, e) = (self.sel.0, self.sel_end());
         let idle = format!("{} picked", hms(e - s));
@@ -3589,9 +3616,15 @@ impl App for Clips {
             PLAY => self.toggle(),
             SKIP_BACK => self.seek(self.pos - SKIP_SECS),
             SKIP_FWD => self.seek(self.pos + SKIP_SECS),
+            SET_START | SET_END if self.move_part(id == SET_START) => {}
             SET_START => self.sel.0 = self.pos.min(self.sel_end() - 1.0).max(0.0),
             SET_END => self.sel.1 = Some(self.pos.max(self.sel.0 + 1.0).min(self.len)),
-            WHOLE => self.sel = (0.0, None),
+            WHOLE => {
+                self.sel = (0.0, None);
+                if self.tl.is_some() {
+                    self.show_part_picked();
+                }
+            }
             MARK => self.add_mark(),
             PREV_MARK => self.jump_mark(false),
             NEXT_MARK => self.jump_mark(true),
@@ -3901,7 +3934,7 @@ impl App for Clips {
         }
         // Every frame while something moves (the playhead too, while it
         // plays); otherwise only what the page needs.
-        if self.anim.busy() || self.peek.busy() || self.waiting() || self.held.is_some() || self.start_at.is_some() || self.coming.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
+        if self.anim.busy() || self.closer.is_some() || self.peek.busy() || self.waiting() || self.held.is_some() || self.start_at.is_some() || self.coming.is_some() || !self.leaving.is_empty() || (self.open.is_some() && (self.playing || self.drag.is_some() || self.scrub.is_some())) {
             FRAME
         } else if self.share.running.is_some() || self.busy {
             // An export's progress, or a save's.
@@ -3931,7 +3964,7 @@ impl App for Clips {
         // (and the timer slows down).
         let room = self.room();
         let zooming = self.anim.near.moving();
-        let moving = self.anim.step();
+        let moving = self.anim.step() | self.closer_tick();
         if zooming {
             self.show_part();
         }
@@ -4097,8 +4130,14 @@ impl App for Clips {
                 self.press(SET_START, ctx);
             }
             VK_O => {
+                let fresh = !self.editing && self.tl.is_some();
                 self.set_editing(true);
-                self.press(SET_END, ctx);
+                // (Just picked, it starts there: it's to end there.)
+                if fresh {
+                    self.end_part();
+                } else {
+                    self.press(SET_END, ctx);
+                }
             }
             VK_M => self.add_mark(),
             VK_F if !ctrl => self.toggle_favorite(),
@@ -4431,6 +4470,8 @@ impl Clips {
                 remakes: mix::Remakes::default(),
                 piece_apps: HashMap::new(),
                 zoom: None,
+                closer: None,
+                zoom_was: None,
                 speed: 1.0,
                 speed_check: None,
                 vol_drag: false,
@@ -4735,8 +4776,26 @@ mod tests {
                 press(if n % 2 == 0 { EDIT } else { CANCEL });
                 worst = worst.max(watch(60 + n * 37 % 400));
             }
+            // What's showing as a screenshot, then Clip: a minute of it, as
+            // the clip key saves (and its start can be a few seconds early).
+            press(share::SAVE_FRAME);
+            let asked = Instant::now();
+            while crate::clips::shots(&root).is_empty() && asked.elapsed() < Duration::from_secs(20) {
+                worst = worst.max(watch(200));
+            }
+            let shots: Vec<String> = crate::clips::shots(&root).into_iter().map(|s| s.game).collect();
             press(EDIT);
             watch(500);
+            press(SAVE_NEW);
+            let asked = Instant::now();
+            let mut minute = None;
+            while minute.is_none() && asked.elapsed() < Duration::from_secs(40) {
+                worst = worst.max(watch(300));
+                minute = crate::clips::list(&root).iter().find_map(|c| crate::clips::duration(&c.path));
+            }
+            // Then all of it.
+            watch(500);
+            press(WHOLE);
             press(SAVE_NEW);
             let started = Instant::now();
             let saved = || {
@@ -4755,6 +4814,8 @@ mod tests {
             let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             std::thread::sleep(Duration::from_secs(1));
             let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(shots, ["Test"]);
+            assert!(minute.is_some_and(|d| (59.0..67.0).contains(&d)), "Clip saved {minute:?}");
             assert!(clip.is_some(), "nothing was saved");
             assert!(worst < Duration::from_secs(3), "{worst:?} without an answer");
         }
