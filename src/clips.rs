@@ -526,16 +526,18 @@ impl Frames {
         let size = t.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (w, h) = ((size >> 32) as u32, size as u32);
         // What's to be seen of it (a 1080-line picture is decoded 1088 high).
-        let mut seen = (0u32, 0u32, w, h);
-        let mut area = MFVideoArea::default();
-        let blob = std::slice::from_raw_parts_mut(
-            &mut area as *mut MFVideoArea as *mut u8,
-            std::mem::size_of::<MFVideoArea>(),
-        );
-        if t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, None).is_ok() && area.Area.cx > 0 && area.Area.cy > 0 {
-            let (x, y) = (area.OffsetX.value.max(0) as u32, area.OffsetY.value.max(0) as u32);
-            seen = (x, y, (area.Area.cx as u32).min(w.saturating_sub(x)), (area.Area.cy as u32).min(h.saturating_sub(y)));
-        }
+        let area = aperture(&t).or_else(|| {
+            // The type it's turned into doesn't always say: the file's own does.
+            if fit.is_some() {
+                return None;
+            }
+            let own = reader.GetNativeMediaType(PICTURE, 0).ok()?;
+            let size = own.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+            let (ow, oh) = ((size >> 32) as u32, size as u32);
+            aperture(&own).or((padded(ow, w) && padded(oh, h)).then_some((0, 0, ow, oh)))
+        });
+        let (x, y, aw, ah) = area.unwrap_or((0, 0, w, h));
+        let seen = (x, y, aw.min(w.saturating_sub(x)), ah.min(h.saturating_sub(y)));
         Ok(Frames { reader, w, area: seen })
     }
 
@@ -598,6 +600,21 @@ impl Frames {
         }
         Some((px, aw, ah))
     }
+}
+
+/// The part of a video's pictures to be seen (x, y, w, h), if its type says.
+unsafe fn aperture(t: &IMFMediaType) -> Option<(u32, u32, u32, u32)> {
+    let mut area = MFVideoArea::default();
+    let blob =
+        std::slice::from_raw_parts_mut(&mut area as *mut MFVideoArea as *mut u8, std::mem::size_of::<MFVideoArea>());
+    t.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, blob, None).ok()?;
+    let (w, h) = (area.Area.cx, area.Area.cy);
+    (w > 0 && h > 0).then(|| (area.OffsetX.value.max(0) as u32, area.OffsetY.value.max(0) as u32, w as u32, h as u32))
+}
+
+/// Whether `decoded` is `own` filled up to the codec's blocks (16, or 64 for AV1 and HEVC).
+fn padded(own: u32, decoded: u32) -> bool {
+    own > 0 && own <= decoded && decoded - own < 64
 }
 
 /// A picture `w` by `h` made to go in a square `side` big, its shape kept

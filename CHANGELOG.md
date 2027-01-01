@@ -12,8 +12,9 @@ Settings > Cascade > What's new shows the latest.
   - **Shift** keeps a shape even, a right-click takes back the last thing you drew, and **Esc** clears it all.
   - The app you're in keeps the keyboard. It doesn't show over games in exclusive fullscreen.
 - **Left and right go through clips and screenshots together** in Clips (not tried on a PC yet), in the order the gallery shows them; clips used to be passed over. It follows what the gallery is set to: with **Screenshots** picked it's only screenshots, with **Clips** only clips, and the same for the game picked and Favourites. A clip slides in too, and starts playing once it's there.
-  - In a clip you came to that way, the left and right keys go on to the next one. In a clip you opened from the gallery they still skip 5 seconds, and **Ctrl+Left / Right** go to the one before or after. The 5-second buttons are there either way, and there are arrows beside the star.
-  - Deleting a clip on the way goes on to the next one, with Undo.
+  - The arrow buttons are at the left and right of a clip, at the same height as on a screenshot, so you can keep clicking through both.
+  - The left and right keys skip 5 seconds instead while you're editing a clip, or after you've clicked its timeline (it gets an outline). Click the picture to go back to moving between clips. **Ctrl+Left / Right** always move between them, and the 5-second buttons are still there.
+  - Deleting a clip goes on to the next one, with Undo.
 
 **Changed**
 - **The button deck's settings read down, one button a row** (Desk dashboard 1.10.0): in Settings, each button's name, what it does and what it works on sit on a line of their own, lined up under each other, instead of running on across and wrapping. Other dashboard widgets' settings are laid out the same way, a named setting a row.
@@ -24,6 +25,7 @@ Settings > Cascade > What's new shows the latest.
   - A website, a shortcut or a command is typed in a box over the button's settings: Enter keeps it, Esc leaves it as it was.
 
 **Fixed**
+- **Moving to a clip is smooth** (not tried on a PC yet): going from one clip to another had no animation, and the picture stopped a little to the right of its place, then jumped into it and changed size when the video started. What was on the screen before could also flash up for a moment.
 - **A new scene is kept when you press Done** (Settings > Scenes, not tried on a PC yet). One with nothing under When or Do yet was thrown away, even with a name typed. Leaving with Back or another page keeps it too, as long as you changed something.
 
 ## 2026-12-31
