@@ -1103,13 +1103,17 @@ impl Clips {
     fn restored(&mut self, back: Back) {
         let big = std::mem::take(&mut self.from_big);
         // (A clip's side file isn't one to count.)
-        let shown: Vec<PathBuf> =
+        let mut shown: Vec<PathBuf> =
             back.files.iter().filter(|f| !f.ends_with(".json")).map(PathBuf::from).collect();
         self.deleting.retain(|p| !shown.contains(p));
+        // (Nor is a VR screenshot's other file.)
+        let find = |f: &Path| shown.iter().find(|p| p.as_os_str().eq_ignore_ascii_case(f)).cloned();
+        let twins: Vec<PathBuf> = shown.iter().filter_map(|p| crate::clips::twin(p, find)).collect();
+        shown.retain(|p| !twins.contains(p));
         self.say(match (shown.as_slice(), back.lost) {
             ([], _) => "Couldn't bring it back: it's no longer in the Recycle Bin, or its name is taken".to_string(),
             ([one], 0) => {
-                let name = one.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = crate::clips::shot_name(one);
                 format!("\u{201C}{name}\u{201D} is back")
             }
             (all, 0) => format!("{} are back", items_words(all.len())),

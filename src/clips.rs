@@ -277,12 +277,17 @@ pub struct Shot {
     pub path: PathBuf,
     pub game: String,
     pub modified: SystemTime,
+    /// (Its `twin`'s too.)
     pub bytes: u64,
+    /// Of a VR one that holds both eyes' views: SteamVR's other file of the
+    /// same moment, with one eye's (see `twin`). It isn't shown, and goes
+    /// where this one goes.
+    pub twin: Option<PathBuf>,
 }
 
 impl Shot {
     pub fn name(&self) -> String {
-        self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        shot_name(&self.path)
     }
 
     /// A screenshot's entry, if `p` is one.
@@ -290,7 +295,17 @@ impl Shot {
         if !is_picture(p) {
             return None;
         }
-        Self::with(p, &std::fs::metadata(p).ok()?)
+        let mut shot = Self::with(p, &std::fs::metadata(p).ok()?)?;
+        shot.pair(|f| f.exists().then(|| f.to_path_buf()));
+        Some(shot)
+    }
+
+    /// Finds its twin, `find` being how a file is looked for.
+    fn pair(&mut self, find: impl Fn(&Path) -> Option<PathBuf>) {
+        self.twin = twin(&self.path, find);
+        if let Some(m) = self.twin.as_ref().and_then(|t| std::fs::metadata(t).ok()) {
+            self.bytes += m.len();
+        }
     }
 
     /// The same, `m` being what's known of the file.
@@ -309,23 +324,89 @@ impl Shot {
             game,
             modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             bytes: m.len(),
+            twin: None,
         })
     }
+}
+
+/// What the name of a VR screenshot with both eyes' views ends with.
+/// SteamVR saves two files of each: “20221005164632_1.jpg” with one eye's
+/// view, and “20221005164632_1_vr.jpg” with both side by side.
+pub const BOTH_EYES: &str = "_vr";
+
+/// The name of the screenshot `p` up to `BOTH_EYES`, if it ends with that.
+pub fn both_eyes(p: &Path) -> Option<String> {
+    let stem = p.file_stem().filter(|_| is_picture(p))?.to_str()?;
+    let (name, end) = stem.split_at_checked(stem.len().checked_sub(BOTH_EYES.len())?)?;
+    (end.eq_ignore_ascii_case(BOTH_EYES) && !name.is_empty()).then(|| name.to_string())
+}
+
+/// A name Steam gives (“20221005164632_1”) as the import calls it (“<game>
+/// 2022-10-05 16-46-32”), and which of that second's it is.
+fn imported_name(game: &str, stem: &str) -> Option<(String, u32)> {
+    crate::clipimport::scan::steam_shot(stem)?;
+    let (rest, n) = stem.rsplit_once('_')?;
+    let at = rest.rsplit('_').next()?;
+    let (d, t) = at.split_at_checked(8)?;
+    let day = format!("{}-{}-{} {}-{}-{}", &d[..4], &d[4..6], &d[6..], &t[..2], &t[2..4], &t[4..]);
+    Some((format!("{game} {day}"), n.parse().ok()?))
+}
+
+/// The folder a screenshot is in, its game's.
+fn folder_of(p: &Path) -> Option<&str> {
+    p.parent()?.file_name()?.to_str().filter(|n| *n != SHOTS)
+}
+
+/// A screenshot's name as it's shown.
+pub fn shot_name(p: &Path) -> String {
+    let Some(name) = both_eyes(p) else {
+        return p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    };
+    folder_of(p).and_then(|g| imported_name(g, &name)).map_or(name, |n| n.0)
+}
+
+/// The file with one eye's view of the moment that the screenshot `p` holds
+/// both eyes' of, if `find` finds it beside it: under Steam's name, or the
+/// one the import gives it. (Not if something's drawn on it: that would be
+/// out of sight.)
+pub fn twin(p: &Path, find: impl Fn(&Path) -> Option<PathBuf>) -> Option<PathBuf> {
+    let name = both_eyes(p)?;
+    let imported = folder_of(p).and_then(|g| imported_name(g, &name)).map(|(name, n)| match n {
+        0 | 1 => name,
+        n => format!("{name} ({n})"),
+    });
+    let ext = p.extension()?.to_str()?;
+    let names = std::iter::once(name).chain(imported);
+    names.flat_map(|n| [ext, "jpg", "png", "jpeg"].map(|e| p.with_file_name(format!("{n}.{e}")))).find_map(|f| {
+        let mut drawn = f.clone().into_os_string();
+        drawn.push(".json");
+        find(&f).filter(|_| find(Path::new(&drawn)).is_none())
+    })
 }
 
 fn is_picture(p: &Path) -> bool {
     p.extension().is_some_and(|e| ["png", "jpg", "jpeg"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-/// Every screenshot in the clips folder's Screenshots (and its games' folders), the newest first.
+/// Every screenshot in the clips folder's Screenshots (and its games'
+/// folders), the newest first. A VR one that's in two files is there once.
 pub fn shots(root: &Path) -> Vec<Shot> {
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     for (p, m) in entries(&root.join(SHOTS)) {
         if m.is_dir() {
-            out.extend(entries(&p).filter_map(|(p, m)| Shot::with(&p, &m)));
+            files.extend(entries(&p));
         } else {
-            out.extend(Shot::with(&p, &m));
+            files.push((p, m));
         }
+    }
+    let mut out: Vec<Shot> = files.iter().filter_map(|(p, m)| Shot::with(p, m)).collect();
+    if out.iter().any(|s| both_eyes(&s.path).is_some()) {
+        // (Names that differ only in case are the same file's.)
+        let key = |p: &Path| p.to_string_lossy().to_lowercase();
+        let there: HashMap<String, &PathBuf> = files.iter().map(|(p, _)| (key(p), p)).collect();
+        out.iter_mut().for_each(|s| s.pair(|f| there.get(&key(f)).map(|p| p.to_path_buf())));
+        let twins: std::collections::HashSet<PathBuf> = out.iter().filter_map(|s| s.twin.clone()).collect();
+        out.retain(|s| !twins.contains(&s.path));
     }
     out.sort_by_key(|s| std::cmp::Reverse(s.modified));
     out
@@ -1777,6 +1858,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_vr_screenshot_in_two_files_is_there_once() {
+        let root = std::env::temp_dir().join(format!("cascade-twins-{}", std::process::id()));
+        let dir = root.join(SHOTS).join("Some game");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in [
+            // Imported, the single ones under the game's name.
+            "20221005164632_1_vr.jpg",
+            "Some game 2022-10-05 16-46-32.jpg",
+            "20221005164632_2_vr.png",
+            "Some game 2022-10-05 16-46-32 (2).jpg",
+            // As Steam has them, and as the import calls both now.
+            "20230101000000_1.JPG",
+            "20230101000000_1_VR.jpg",
+            "Some game 2024-02-03 04-05-06.jpg",
+            "Some game 2024-02-03 04-05-06_vr.jpg",
+            // The other one's gone, or is drawn on; and an ordinary one.
+            "20250101000000_1_vr.jpg",
+            "20260101000000_1_vr.jpg",
+            "Some game 2026-01-01 00-00-00.jpg",
+            "Some game 2026-01-01 00-00-00.jpg.json",
+            "Some game 2026-02-02 00-00-00.jpg",
+        ] {
+            std::fs::write(dir.join(f), "xy").unwrap();
+        }
+        let mut all: Vec<_> = shots(&root).into_iter().map(|s| (s.name(), s.bytes, s.twin.is_some())).collect();
+        all.sort();
+        let one = Shot::of(&dir.join("20221005164632_2_vr.png")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let name = |at: &str| format!("Some game {at}");
+        let want = [
+            (name("2022-10-05 16-46-32"), 4, true),
+            (name("2022-10-05 16-46-32"), 4, true),
+            (name("2023-01-01 00-00-00"), 4, true),
+            (name("2024-02-03 04-05-06"), 4, true),
+            (name("2025-01-01 00-00-00"), 2, false),
+            (name("2026-01-01 00-00-00"), 2, false),
+            (name("2026-01-01 00-00-00"), 2, false),
+            (name("2026-02-02 00-00-00"), 2, false),
+        ];
+        assert_eq!(all, want);
+        assert_eq!(one.twin, Some(dir.join("Some game 2022-10-05 16-46-32 (2).jpg")));
+    }
+
+    #[test]
     fn clips_and_screenshots_go_by_age_together() {
         let at = |secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let clip = |secs| Clip {
@@ -1786,7 +1911,7 @@ pub(crate) mod tests {
             modified: at(secs),
             bytes: 0,
         };
-        let shot = |secs| Shot { path: PathBuf::new(), game: String::new(), modified: at(secs), bytes: 0 };
+        let shot = |secs| Shot { path: PathBuf::new(), game: String::new(), modified: at(secs), bytes: 0, twin: None };
         let (clips, shots) = ([clip(9), clip(5), clip(1)], [shot(7), shot(5), shot(3)]);
         let (c, s) = (Item::Clip, Item::Shot);
         assert_eq!(newest_first(&clips, &shots), [c(0), s(0), c(1), s(1), s(2), c(2)]);

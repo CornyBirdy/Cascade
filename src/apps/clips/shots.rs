@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use super::super::{Kit, Look, Mouse};
 use super::step::{slide_by, Pic, NEXT, PREV};
 use super::zoom::{chip, Frame, FIT};
-use super::{card_title, draw, eyes, glyph, when, Card, Clips, STAGE_IN, STAGE_RIM, TOP, WM_APP};
+use super::{card_title, draw, eyes, when, Card, Clips, STAGE_IN, STAGE_RIM, TOP, WM_APP};
 use crate::clips::Shot;
 use crate::gfx::{Align, Color, Fonts, Painter};
 use crate::theme::Depth;
@@ -73,6 +73,8 @@ pub(super) struct ShotView {
     pub(super) picture: Slot,
     bmp: Option<(u32, ID2D1Bitmap)>,
     fit: Option<(u32, ID2D1Bitmap)>,
+    /// It holds both eyes' views: by its name, until it's been read.
+    vr: bool,
     /// It's been read, and seen to (see `shot_loaded`).
     ready: bool,
     /// The one before it, on its way out (or shown until this one's read),
@@ -118,7 +120,7 @@ pub(super) fn read(path: PathBuf, clip: bool, hwnd: isize) -> Slot {
         let frame = |(px, w, h)| Picture { vr: false, px, size: (w, h), kept: None };
         let shot = |(px, w, h): (Vec<u32>, u32, u32)| {
             let all = (0, 0, w as usize, h as usize);
-            let vr = eyes::could_be(w, h) && eyes::stereo(&px, w as usize, all);
+            let vr = eyes::both(&path, (w, h), || eyes::stereo(&px, w as usize, all));
             let kept = draw::Kept::read(&path, (if vr { w / 2 } else { w }, h));
             Picture { vr, px, size: (w, h), kept }
         };
@@ -167,6 +169,7 @@ impl Clips {
     pub(super) fn show_shot(&mut self, shot: Shot, from: Pic) {
         let picture = self.taken(&shot.path, false);
         self.shot = Some(ShotView {
+            vr: crate::clips::both_eyes(&shot.path).is_some(),
             shot,
             picture,
             bmp: None,
@@ -261,17 +264,9 @@ impl Clips {
         }
     }
 
-    /// Whether the screenshot open is a VR one with both eyes' views.
-    pub(super) fn shot_is_vr(&self) -> bool {
-        self.shot.as_ref().is_some_and(|v| {
-            let picture = v.picture.lock().unwrap_or_else(|e| e.into_inner());
-            picture.as_ref().and_then(Option::as_ref).is_some_and(|p| p.vr)
-        })
-    }
-
     /// The other eye's view, from here on (the cards follow as they're read again).
     fn switch_eye(&mut self) {
-        if !self.shot_is_vr() {
+        if !self.shot.as_ref().is_some_and(|v| v.vr) {
             return;
         }
         self.eye = self.eye.other();
@@ -283,12 +278,13 @@ impl Clips {
     }
 
     fn delete_shot(&mut self) {
-        let Some(path) = self.shot.as_ref().map(|v| v.shot.path.clone()) else { return };
-        let name = self.shot.as_ref().map(|v| v.shot.name()).unwrap_or_default();
+        let Some(shot) = self.shot.as_ref().map(|v| v.shot.clone()) else { return };
+        let (path, name) = (shot.path.clone(), shot.name());
         let next = self.after_open();
         // (Out of the list now, not when the folder's next read: stepping
         // back onto it would open a file that isn't there.)
-        self.recycle(&[path.clone(), draw::kept_path(&path)], std::slice::from_ref(&path), format!("\u{201C}{name}\u{201D}"));
+        let files: Vec<PathBuf> = [path.clone(), draw::kept_path(&path)].into_iter().chain(shot.twin).collect();
+        self.recycle(&files, &files, format!("\u{201C}{name}\u{201D}"));
         self.from_big = true;
         self.go_on(next);
     }
@@ -383,7 +379,10 @@ impl Clips {
         let pic = pic.lock().unwrap_or_else(|e| e.into_inner());
         let failed = matches!(*pic, Some(None));
         let read = pic.as_ref().and_then(Option::as_ref);
-        let vr = read.is_some_and(|p| p.vr);
+        if let Some(p) = read {
+            view.vr = p.vr;
+        }
+        let vr = view.vr;
         let size = read.map(|p| (if vr { p.size.0 / 2 } else { p.size.0 }, p.size.1));
         if view.bmp.as_ref().is_none_or(|(g, _)| *g != gen) {
             if let Some((px, pw, ph)) = read.map(|p| p.seen(self.eye)) {
@@ -401,7 +400,14 @@ impl Clips {
             let more = if self.kept(|_| ()).is_some() { eye } else { 0.0 };
             let mut right =
                 if drawing { self.draw_shot_head(p, f, w, kit) } else { w - 24.0 - 4.0 * 128.0 - 24.0 - more };
-            p.text(&shot.name(), &f.title, 60.0, 8.0, right - 72.0, 30.0, Align::Left, st.ink(0.95));
+            // A VR one: which eye's view it is, and a click shows the other's.
+            let mut end = right;
+            if vr && !drawing {
+                let label = self.eye.label();
+                end -= p.measure(label, &f.small) + 38.0 + 12.0;
+                chip(p, f, end, 21.0, label, Some(0xE8AB), SHOT_EYE, kit);
+            }
+            p.text(&shot.name(), &f.title, 60.0, 8.0, end - 72.0, 30.0, Align::Left, st.ink(0.95));
             let mut sub = when(shot.modified);
             if !shot.game.is_empty() {
                 sub = format!("{} \u{00B7} {sub}", shot.game);
@@ -417,7 +423,7 @@ impl Clips {
             let said = self.said().map(str::to_string);
             let (sub, ink) = said.as_ref().map_or((sub, 0.6), |s| (s.clone(), 0.95));
             let undo = said.is_some() && self.undo_said;
-            let room = right - 72.0 - if undo { 60.0 } else { 0.0 } - if self.anim.near.on() { 80.0 } else { 0.0 };
+            let room = end - 72.0 - if undo { 60.0 } else { 0.0 } - if self.anim.near.on() { 80.0 } else { 0.0 };
             let sw = p.measure(&sub, &f.small).min(room.max(40.0));
             let in_by = if said.is_some() { self.anim.say.value.clamp(0.0, 1.0) } else { 1.0 };
             p.text(&sub, &f.small, 60.0, 38.0, sw + 2.0, 18.0, Align::Left, st.ink(ink * in_by));
@@ -505,26 +511,6 @@ impl Clips {
         if drawing {
             self.draw_tools(p, f, w, h, kit);
             return;
-        }
-        // A VR one: which eye's view it is, small and faint in the corner of
-        // the picture until the pointer's on it. A click shows the other's.
-        if let (true, false, true, Some((iw, ih))) = (vr, sliding, self.anim.near.off(), size) {
-            let (dw, dh) = fitted(sw, sh, iw, ih);
-            let (cx, cy) = (x + (sw + dw) / 2.0 - 24.0, y + (sh + dh) / 2.0 - 24.0);
-            let (hot, _) = kit.lit(SHOT_EYE);
-            let hv = self.anim.glow(SHOT_EYE, hot as u32 as f32).min(1.0);
-            p.faded(e, cx - 200.0, cy - 16.0, 216.0, 32.0, || {
-                if hv > 0.01 {
-                    let label = self.eye.label();
-                    let tw = p.measure(label, &f.small) + 40.0;
-                    p.rrect(cx + 14.0 - tw, cy - 14.0, tw, 28.0, 14.0, Color(0.0, 0.0, 0.0, 0.6 * hv));
-                    let left = cx + 26.0 - tw;
-                    p.text(label, &f.small, left, cy - 14.0, tw - 38.0, 28.0, Align::Left, Color::white(0.9 * hv));
-                }
-                p.circle(cx, cy, 14.0, Color(0.0, 0.0, 0.0, 0.28 * (1.0 - hv)));
-                glyph(p, f, 0xE7B3, cx - 8.0, cy - 8.0, 16.0, Color::white(0.4 + 0.5 * hv));
-            });
-            kit.hit(cx - 14.0, cy - 14.0, 28.0, 28.0, SHOT_EYE);
         }
         // The others, either side.
         if self.steps() {
@@ -669,5 +655,77 @@ mod tests {
         assert!(opened && next && closer == Some(1), "opened {opened}, next {next}, closer {closer:?}");
         assert!(on, "Delete didn't go on to the next");
         assert!(back, "it didn't come back");
+    }
+
+    /// A VR screenshot as SteamVR saves it, in two files: it's gone through
+    /// once, its eye's switched with the button (and nothing's over the
+    /// picture), and both files go and come back together.
+    #[test]
+    fn a_vr_screenshot_is_one_picture() {
+        let _alone = super::super::playback::tests::alone();
+        let root = std::env::temp_dir().join(format!("cascade-vr-{}", std::process::id()));
+        let dir = root.join("Screenshots").join("Test");
+        std::fs::create_dir_all(&dir).unwrap();
+        com();
+        // The left eye's half is red and the right's green; the other screenshot's blue.
+        let colours = [0xFFC0_2020u32, 0xFF20_C020, 0xFF20_20C0];
+        let both: Vec<u32> = (0..1601 * 800).map(|i| colours[(i % 1601 > 800) as usize]).collect();
+        let paths = ["20260903180754_1_vr.png", "Test 2026-09-03 18-07-54.png", "other.png"].map(|n| dir.join(n));
+        for (n, (px, w)) in [(both, 1601), (vec![colours[0]; 800 * 800], 800), (vec![colours[2]; 1600 * 900], 1600)].into_iter().enumerate() {
+            let p = &paths[n];
+            assert!(unsafe { crate::snip::save_image(p, &px, w, px.len() as i32 / w) });
+            let at = std::time::SystemTime::now() - Duration::from_secs(3600 * (n as u64 + 1));
+            std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(at).unwrap();
+        }
+        let (folder, open) = (root.clone(), paths[2].clone());
+        std::thread::spawn(move || {
+            super::super::super::run(w!("CascadeVrTest"), "VR test", "Cascade.VrTest", 1180, 780, |ctx| {
+                let mut app = Clips::new(ctx, &Default::default(), folder, false);
+                app.anim.motion = true;
+                app.refresh_now();
+                app.open_shot(Shot::of(&open).unwrap());
+                Box::new(app)
+            });
+        });
+        let hwnd = window(w!("CascadeVrTest"));
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        // The colour at a place across and down the window.
+        let at = |x: f32, y: f32| {
+            let (px, w, h) = grab(hwnd);
+            let at = px[((h as f32 * y) as i32 * w + (w as f32 * x) as i32) as usize];
+            colours.iter().position(|c| (0..3).all(|b| ((at >> (b * 8)) & 0xFF).abs_diff((c >> (b * 8)) & 0xFF) < 12))
+        };
+        let until = |ok: &dyn Fn() -> bool| (0..100).any(|_| ok() || { wait(100); false });
+        let press = |id: u32| unsafe {
+            let _ = PostMessageW(Some(hwnd), super::super::tests::PRESS, WPARAM(id as usize), LPARAM(0));
+        };
+        let opened = until(&|| at(0.5, 0.5) == Some(2));
+        // To it, and there's nothing past it: its other file isn't gone through.
+        key(hwnd, VK_LEFT);
+        let there = until(&|| matches!(at(0.5, 0.5), Some(0 | 1)));
+        wait(900);
+        let first = at(0.5, 0.5);
+        // (All the way into its corner, where the button used to be.)
+        let clear = (0..14).all(|n| at(0.5 + 0.02 * n as f32, 0.95) == first);
+        key(hwnd, VK_LEFT);
+        wait(900);
+        let stays = at(0.5, 0.5) == first;
+        press(SHOT_EYE);
+        let other = until(&|| at(0.5, 0.5) == first.map(|n| 1 - n));
+        // (As it was: it's kept in the settings.)
+        press(SHOT_EYE);
+        let same = until(&|| at(0.5, 0.5) == first);
+        key(hwnd, VK_DELETE);
+        let gone = until(&|| !paths[0].exists() && !paths[1].exists()) && until(&|| at(0.5, 0.5) == Some(2));
+        press(UNDO);
+        let back = until(&|| paths[0].exists() && paths[1].exists()) && until(&|| at(0.5, 0.5) == first);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        wait(700);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(opened && there && clear && stays, "opened {opened}, there {there}, clear {clear}, stays {stays}");
+        assert!(other && same, "other {other}, same {same}");
+        assert!(gone && back, "gone {gone}, back {back}");
     }
 }
