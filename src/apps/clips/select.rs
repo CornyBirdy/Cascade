@@ -232,11 +232,13 @@ impl Clips {
             .flat_map(|p| {
                 // A clip's side file goes with it, and what's drawn on a screenshot.
                 let clip = self.clips.iter().any(|c| &c.path == p);
-                [p.clone(), if clip { Side::path_for(p) } else { super::draw::kept_path(p) }]
+                let twin = self.shots.iter().find(|s| &s.path == p).and_then(|s| s.twin.clone());
+                [Some(p.clone()), Some(if clip { Side::path_for(p) } else { super::draw::kept_path(p) }), twin]
             })
+            .flatten()
             .collect();
         self.picks.clear();
-        self.recycle(&files, &picked, items_words(picked.len()));
+        self.recycle(&files, &files, items_words(picked.len()));
     }
 
     /// The row's buttons. True if `id` was one.

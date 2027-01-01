@@ -23,8 +23,10 @@ Settings > Cascade > What's new shows the latest.
 - **Every button deck key can be set from Cascade's Settings** (Desk dashboard 1.9.0, not tried on a PC yet): Game, Open an app, Website, Shortcut, Switch layout, Run a command and Run a macro aren't greyed out under "Set on the phone" any more. Pick one and a second drop-down beside it says what it works on.
   - Open an app lists Start's apps, or browse for a program, file or folder, or type a path. A game is one of the Steam and Epic games the dashboard found, and layouts and macros are listed by name.
   - A website, a shortcut or a command is typed in a box over the button's settings: Enter keeps it, Esc leaves it as it was.
+- **The button for the other eye of a VR screenshot is always there** in Clips (not tried on a PC yet), beside Draw and Copy instead of over the picture. It says which eye you're looking at; click it or press **E** for the other.
 
 **Fixed**
+- **VR screenshots are in Clips once** (not tried on a PC yet): SteamVR saves each one as two files, one with a single eye and one with both, so they showed up twice. Now they're one picture, and deleting it (or undoing that) takes both files. Importing from Steam only brings in the one with both eyes. Ones with both eyes also show the game's name now, instead of Steam's number.
 - **Moving to a clip is smooth** (not tried on a PC yet): going from one clip to another had no animation, and the picture stopped a little to the right of its place, then jumped into it and changed size when the video started. What was on the screen before could also flash up for a moment.
 
 ## 2026-12-31

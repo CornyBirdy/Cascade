@@ -332,6 +332,9 @@ pub fn target(f: &Found, root: &Path) -> PathBuf {
         (Some(t), _) if !file_safe(t).is_empty() => file_safe(t),
         _ => format!("{game} {}", local_stamp(f.when)),
     };
+    // (Both eyes' views of a VR one: Clips tells it by that.)
+    let vr = matches!(&f.how, How::Copy(p) if f.shot && f.title.is_none() && crate::clips::both_eyes(p).is_some());
+    let base = if vr { base + crate::clips::BOTH_EYES } else { base };
     let base = if f.recording { format!("{base} (recording)") } else { base };
     let ext = match &f.how {
         How::Copy(p) if f.shot => p.extension().map(|e| e.to_string_lossy().to_lowercase()),

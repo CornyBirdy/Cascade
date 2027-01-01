@@ -54,6 +54,12 @@ impl Eye {
     }
 }
 
+/// Whether the picture of the screenshot at `path` holds both eyes' views,
+/// given its size: as SteamVR's name for it says, or else by `look`.
+pub fn both(path: &Path, (w, h): (u32, u32), look: impl FnOnce() -> bool) -> bool {
+    could_be(w, h) && (crate::clips::both_eyes(path).is_some() || look())
+}
+
 /// `eye`'s half of the screenshot at `path` as a card's thumbnail
 /// (`px` square), if it's one with both eyes'. Call on a thread that has
 /// COM.
@@ -67,11 +73,20 @@ pub fn thumbnail(path: &Path, eye: Eye, px: u32) -> Option<Vec<u8>> {
     let px = crate::filesio::thumbnail(&path.to_string_lossy(), side as u32)?;
     let px: Vec<u32> = px.as_chunks::<4>().0.iter().map(|p| u32::from_le_bytes(*p)).collect();
     let high = (side * h as usize / w as usize).min(side);
-    if !stereo(&px, side, (0, (side - high) / 2, side, high)) {
+    if !filled(&px, side, high) || !both(path, (w, h), || stereo(&px, side, (0, (side - high) / 2, side, high))) {
         return None;
     }
     let middle = &px[(side - one) / 2 * side..][..one * side];
     Some(eye.half(middle, side as u32).0.into_iter().flat_map(u32::to_le_bytes).collect())
+}
+
+/// Whether a thumbnail (`side` square) is of a picture `high` once it fills
+/// the width, with nothing over and under it. Windows gives the file type's
+/// icon when it can't make one, and half of that is no eye's view.
+fn filled(px: &[u32], side: usize, high: usize) -> bool {
+    let there = |x: usize, y: usize| px[y * side + x] >> 24 > 0;
+    let (mid, bar) = (side / 2, (side - high) / 4);
+    there(1, mid) && there(side - 2, mid) && !there(mid, bar) && !there(mid, side - 1 - bar)
 }
 
 /// Whether a picture this size could hold two eyes' views: each about as
@@ -212,6 +227,16 @@ mod tests {
         assert!(!stereo(&vec![0xFF00_0000; 2 * w * h], 2 * w, whole));
         let bands: Vec<u32> = (0..2 * w * h).map(|i| 0xFF00_0000 | (i / (2 * w) / 4) as u32).collect();
         assert!(!stereo(&bands, 2 * w, whole));
+    }
+
+    #[test]
+    fn an_icon_is_no_eyes_view() {
+        let of = |w: usize, h: usize| -> Vec<u32> {
+            let inside = |at: usize, size: usize| at.abs_diff(64) <= size / 2;
+            (0..128 * 128).map(|i| if inside(i % 128, w) && inside(i / 128, h) { 0xFF12_3456 } else { 0 }).collect()
+        };
+        assert!(filled(&of(128, 64), 128, 64) && filled(&of(128, 84), 128, 84));
+        assert!(!filled(&of(90, 120), 128, 64) && !filled(&of(128, 128), 128, 64));
     }
 
     #[test]

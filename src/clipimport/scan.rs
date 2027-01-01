@@ -520,8 +520,9 @@ pub fn medal_folders(json: &str) -> Vec<PathBuf> {
 
 /// A Steam screenshot's name, "20221005164632_1", or its copy's outside
 /// Steam, "1139280_20221005164632_1": the app, if it's there, and when (the
-/// wall clock's).
+/// wall clock's). A VR one with both eyes' views has "_vr" after it.
 pub fn steam_shot(stem: &str) -> Option<(Option<u32>, i64)> {
+    let stem = stem.strip_suffix(crate::clips::BOTH_EYES).unwrap_or(stem);
     let mut p = stem.rsplitn(3, '_');
     let n = p.next()?;
     let at = p.next()?;
@@ -586,6 +587,20 @@ fn picture(p: PathBuf, source: Source, game: Option<String>) -> Option<Found> {
     })
 }
 
+/// Leaves out the one-eye file of each VR screenshot whose file with both
+/// eyes' views is there too: they're the same picture.
+fn once(mut all: Vec<Found>) -> Vec<Found> {
+    let path = |f: &Found| match &f.how {
+        How::Copy(p) => Some(p.clone()),
+        _ => None,
+    };
+    let there: std::collections::HashSet<PathBuf> = all.iter().filter_map(path).collect();
+    let twins: std::collections::HashSet<PathBuf> =
+        there.iter().filter_map(|p| crate::clips::twin(p, |f| there.get(f).cloned())).collect();
+    all.retain(|f| path(f).is_none_or(|p| !twins.contains(&p)));
+    all
+}
+
 /// Every picture in `root` and its folders (one level down, each a game's).
 pub fn pictures(root: &Path, source: Source) -> Vec<Found> {
     let mut out = Vec::new();
@@ -605,7 +620,7 @@ pub fn pictures(root: &Path, source: Source) -> Vec<Found> {
             out.extend(picture(p, source, None));
         }
     }
-    out
+    once(out)
 }
 
 /// The names Steam keeps for games that aren't its own, by the folder their
@@ -645,7 +660,7 @@ pub fn steam_shots(user: &Path) -> Vec<Found> {
             }
         }
     }
-    out
+    once(out)
 }
 
 #[cfg(test)]
@@ -657,6 +672,7 @@ mod tests {
         let at = utc_stamp("20221005", "164632").unwrap();
         assert_eq!(steam_shot("20221005164632_1"), Some((None, at)));
         assert_eq!(steam_shot("1139280_20221005164632_12"), Some((Some(1139280), at)));
+        assert_eq!(steam_shot("20221005164632_1_vr"), Some((None, at)));
         assert_eq!(steam_shot("20221005164632"), None);
         assert_eq!(steam_shot("my_20221005164632_1"), None);
         assert_eq!(steam_shot("holiday_1"), None);
@@ -686,11 +702,17 @@ mod tests {
                 std::fs::write(d.join("20221005164632_1.jpg"), b"x").unwrap();
             }
         }
+        // A VR one is two files there, and one to import.
+        for f in ["20230101000000_1.jpg", "20230101000000_1_vr.jpg"] {
+            std::fs::write(shots("730").join(f), b"x").unwrap();
+        }
         let vdf = format!("\"screenshots\"\n{{\n\t\"shortcutnames\"\n\t{{\n\t\t\"{own}\"\t\t\"The Long Drive\"\n\t}}\n}}\n");
         std::fs::write(user.join("760").join("screenshots.vdf"), vdf).unwrap();
         let mut found = steam_shots(&user);
         let _ = std::fs::remove_dir_all(&user);
-        found.sort_by_key(|f| f.appid);
+        found.sort_by_key(|f| (f.appid, f.when));
+        let vr = found.remove(1);
+        assert!(vr.key.ends_with("20230101000000_1_vr.jpg") && vr.title.is_none() && vr.local, "{}", vr.key);
         let said: Vec<_> = found.iter().map(|f| (f.appid, f.game.as_str(), f.shot, f.local)).collect();
         assert_eq!(said, [(Some(730), "", true, true), (Some(2789567361), "The Long Drive", true, true)]);
     }
