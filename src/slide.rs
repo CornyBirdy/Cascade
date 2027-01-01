@@ -59,6 +59,12 @@ impl Slide {
         self.way.settled() && self.way.target == WAY
     }
 
+    /// The new one's within a pixel of its place (the spring's last stretch
+    /// takes a while, and can't be seen).
+    pub fn landed(&self) -> bool {
+        self.way.target == WAY && (WAY - self.way.value).abs() < 1.0
+    }
+
     /// Still moving (one that waits isn't).
     pub fn moving(&self) -> bool {
         !self.way.settled()
@@ -113,6 +119,7 @@ mod tests {
         assert_eq!(s.places(), (0.0, 1.0));
         assert!(!s.done() && !s.moving());
         s.start();
+        assert!(!s.landed());
         let mut last = s.places();
         let mut frames = 0;
         while !s.done() {
@@ -123,7 +130,7 @@ mod tests {
             frames += 1;
         }
         assert!((s.places().1).abs() < 0.001 && (s.places().0 + 1.0).abs() < 0.001);
-        assert!((12..45).contains(&frames), "{frames} frames");
+        assert!((12..45).contains(&frames) && s.landed(), "{frames} frames");
         s.leave(false, true);
         assert!((s.places().1 + 1.0).abs() < 0.001);
     }

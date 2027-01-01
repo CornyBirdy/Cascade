@@ -241,6 +241,8 @@ struct Anim {
     near: zoom::Zoom,
     /// From one screenshot open big to the next.
     slide: crate::slide::Slide,
+    /// It hasn't begun: the video that was left is still over it.
+    slide_waits: bool,
     /// The Sound mixer's list: how far it's scrolled, and where each app's
     /// row is in it (they glide when the apps playing change), in pixels.
     mixer_scroll: Spring,
@@ -293,6 +295,7 @@ impl Anim {
             draw: Spring::reveal(0.0),
             near: Default::default(),
             slide: Default::default(),
+            slide_waits: false,
             mixer_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
             menu: Spring::reveal(0.0),
             menu_scroll: Spring::new(0.0, 420.0, 40.0).pixels(),
@@ -398,7 +401,9 @@ impl Anim {
             s.step(dt);
         }
         self.near.step(dt);
-        self.slide.step(dt);
+        if !self.slide_waits {
+            self.slide.step(dt);
+        }
         for s in self.glow.values_mut().chain(self.mixer_rows.values_mut()) {
             s.step(dt);
         }
@@ -712,13 +717,25 @@ struct Clips {
     /// they were last gone through (Delete goes on that way).
     ahead: Vec<(PathBuf, shots::Slot)>,
     forward: bool,
-    /// The clip open was come to with the arrows: they go on to the next
-    /// from it. It's on its way in still; the picture a clip left behind as
-    /// it was gone on from; one that's to open once it's back (see `step`).
-    stepping: bool,
+    /// The clip open is on its way in still; the picture a clip left behind
+    /// as it was gone on from, and the stage it was on; one that's to open
+    /// once it's back (see `step`).
     coming: Option<step::Coming>,
     left_still: Option<step::Still>,
+    left_on: step::Stage,
     back_to: Option<PathBuf>,
+    /// The ones either side of the clip are to be read, once it plays.
+    ahead_due: bool,
+    /// A video that's been left stays on the screen until what comes after
+    /// it has been drawn under it (true: it has), or what was there before
+    /// would show for a moment.
+    under: Option<bool>,
+    /// Since when a video's been over the still of it: that's painted away
+    /// after a moment. And all of the window's to be drawn next (see `moved`).
+    covered: Option<Instant>,
+    whole: bool,
+    /// The timeline was clicked last: the left and right keys move along it.
+    on_line: bool,
     /// What screenshots are drawn on with, the same from one to the next.
     pen: draw::Pen,
     /// The screenshot key, for the empty gallery's hint.
@@ -985,9 +1002,10 @@ impl Clips {
             self.go_back_to(&path);
         }
         // The one open has others beside it now.
-        if self.shot.is_some() && !self.shot_loading() || self.stepping && self.coming.is_none() {
+        if self.shot.is_some() && !self.shot_loading() {
             self.read_ahead();
         }
+        self.ahead_due |= self.open.is_some() && !self.solo && self.tl.is_none();
     }
 
     /// Opens game clips' settings over the gallery (at setting `key`, if any).
@@ -1224,8 +1242,10 @@ impl Clips {
     fn place(&self) {
         unsafe {
             if self.open.is_none() || (self.coming.is_some() && self.player.is_none()) {
-                let _ = ShowWindow(self.video, SW_HIDE);
-                let _ = ShowWindow(self.spare, SW_HIDE);
+                if self.under.is_none() {
+                    let _ = ShowWindow(self.video, SW_HIDE);
+                    let _ = ShowWindow(self.spare, SW_HIDE);
+                }
                 return;
             }
             let mut r = RECT::default();
@@ -1244,14 +1264,16 @@ impl Clips {
             // The Share panel takes room at the right.
             let share = (side_panel * k).round() as i32;
             let (aw, ah) = ((r.right - 2 * side - share).max(1), (r.bottom - top - panel - gap).max(1));
+            // (Beside the picture there's room for the arrows.)
+            let most = (aw - 2 * (self.side_room() * k).round() as i32).max(1);
             // The window takes the picture's own shape, centred in the room
             // (the frame's black shows round it): the player then fills its
             // window edge to edge, leaving none of it unpainted.
             let shape = |size: Option<(u32, u32)>| match size {
                 Some((pw, ph)) => {
-                    let k = (aw as f64 / pw as f64).min(ah as f64 / ph as f64);
+                    let k = (most as f64 / pw as f64).min(ah as f64 / ph as f64);
                     let (vw, vh) =
-                        (((pw as f64 * k).round() as i32).clamp(1, aw), ((ph as f64 * k).round() as i32).clamp(1, ah));
+                        (((pw as f64 * k).round() as i32).clamp(1, most), ((ph as f64 * k).round() as i32).clamp(1, ah));
                     (side + (aw - vw) / 2, top + (ah - vh) / 2, vw, vh)
                 }
                 None => (side, top, aw, ah),
@@ -1432,7 +1454,8 @@ impl Clips {
 
     /// `clip` in the viewer, but nothing playing yet.
     fn open_clip(&mut self, clip: Clip) {
-        self.stepping = false;
+        self.ahead_due = !self.solo;
+        self.on_line = false;
         self.forget_mix();
         self.len = self.secs_of(&clip.path).unwrap_or(0.0);
         if self.len <= 0.0 {
@@ -1663,10 +1686,13 @@ impl Clips {
     /// Lets go of what's open in the viewer, for the gallery or another.
     fn leave_clip(&mut self) {
         self.peek.hide();
+        if self.coming.is_none() && self.player.as_ref().is_some_and(|v| v.shown()) {
+            self.under = Some(false);
+        }
         self.leave();
         self.forget_mix();
         self.coming = None;
-        self.stepping = false;
+        self.covered = None;
         // The clip as it is now, for its card (the folder is read again behind it).
         if let Some(open) = self.open.as_ref().filter(|_| self.tl.is_none()) {
             if let Some(c) = self.clips.iter_mut().find(|c| c.path == open.path) {
@@ -2294,7 +2320,7 @@ impl Clips {
         }
         // Going through them, it's on to the next one (this one's picture
         // is taken while there is one).
-        let on = self.stepping && !self.editing;
+        let on = self.steps();
         if on {
             self.left_still = self.still();
         }
@@ -2976,6 +3002,12 @@ impl Clips {
         let ph = self.panel_h();
         stage(p, w, h, TOP, ph, self.share_w());
         self.draw_coming(p, w, h);
+        // The others, either side of the picture (see `side_room`).
+        if self.steps() && self.side_room() > 0.0 && h - ph - TOP > 80.0 {
+            let (y, r) = (Clips::arrows_y(h), w - STAGE_IN - self.share_w());
+            kit.round(p, f, STAGE_IN + 28.0, y, 18.0, 0xE76B, Look::Plain, step::PREV);
+            kit.round(p, f, r - 28.0, y, 18.0, 0xE76C, Look::Plain, step::NEXT);
+        }
         p.faded(e, 0.0, h - ph, w, ph, || {
             p.translate(0.0, (1.0 - e) * 48.0);
             self.draw_panel(p, f, w, h, kit);
@@ -3001,14 +3033,7 @@ impl Clips {
             let (star, look) = if clip.side.favorite { (0xE735, Look::Chosen) } else { (0xE734, Look::Plain) };
             kit.round(p, f, star_x, 32.0, 16.0, star, look, FAVORITE);
         }
-        let mut right = if self.solo { share_right - 112.0 - 8.0 } else { star_x - 16.0 - 8.0 };
-        // The ones either side of it in the gallery (nothing shows over a
-        // video, so not on the picture as a screenshot's are).
-        if w >= 900.0 && self.steps() {
-            kit.round(p, f, star_x - 76.0, 32.0, 16.0, 0xE76B, Look::Plain, step::PREV);
-            kit.round(p, f, star_x - 40.0, 32.0, 16.0, 0xE76C, Look::Plain, step::NEXT);
-            right -= 76.0;
-        }
+        let right = if self.solo { share_right - 112.0 - 8.0 } else { star_x - 16.0 - 8.0 };
         let nx = if self.solo { 24.0 } else { 60.0 };
         match &self.renaming {
             Some(name) => {
@@ -3104,6 +3129,10 @@ impl Clips {
         follow(&mut an.head, to_head, drag.is_some() || live);
         let (a, b, hx) = (an.a.value, an.b.value, an.head.value);
         p.rrect(tx, ty, tw, th, 6.0, st.wash(0.10));
+        // Clicked last: the left and right keys move along it, not to the next clip.
+        if self.on_line && self.steps() {
+            p.stroke_rrect(tx - 2.0, ty - 2.0, tw + 4.0, th + 4.0, 8.0, st.accent.alpha(0.75), 1.5);
+        }
         // The Timeline tab: which game was on, each in its colour, named where there's room.
         if let Some(segs) = &self.tl {
             p.clip(tx, ty, tw, th);
@@ -3486,6 +3515,8 @@ impl Clips {
 
 impl App for Clips {
     fn draw(&mut self, p: &Painter, f: &Fonts, w: f32, h: f32, kit: &mut Kit) {
+        self.under = self.under.map(|_| true);
+        self.whole = false;
         // The settings, over the gallery (which fades out as they come in).
         if let Some(t) = self.settings.as_ref().map(|s| s.shown_by()) {
             if t < 0.999 {
@@ -3678,6 +3709,10 @@ impl App for Clips {
             }
             return true;
         }
+        let was_on_line = self.on_line;
+        if ev == Mouse::Down {
+            self.on_line = on_strip || on_track || mark.is_some();
+        }
         match ev {
             Mouse::Down if on_strip => {
                 self.drag = Some(Drag::View);
@@ -3780,6 +3815,7 @@ impl App for Clips {
                 self.say(format!("Bookmark at {} removed", hms(m)));
                 true
             }
+            Mouse::Down => was_on_line,
             _ => false,
         }
     }
@@ -3826,6 +3862,10 @@ impl App for Clips {
         // In the editor, once it has come in, only the panel under the
         // picture moves (the playhead, the handles, what just happened).
         // While it grows into editing (or back), the picture moves too: all of it.
+        // (Nor is it only the panel while another clip slides in.)
+        if self.coming.is_some() || self.under.is_some() || self.whole {
+            return None;
+        }
         if self.settings.is_some() || self.open.is_none() || self.anim.near.moving() || !self.anim.scene.settled() || !self.anim.edit.settled() {
             return None;
         }
@@ -3849,6 +3889,9 @@ impl App for Clips {
     }
 
     fn tick_ms(&self) -> u32 {
+        if self.under.is_some() || self.covered.is_some() {
+            return FRAME;
+        }
         if let Some(s) = &self.settings {
             return if s.busy() { FRAME } else { 0 };
         }
@@ -3869,6 +3912,12 @@ impl App for Clips {
     }
 
     fn tick(&mut self, _: &Ctx) -> bool {
+        // What's after the video has been drawn under it: it can go.
+        if self.under == Some(true) {
+            self.under = None;
+            self.place();
+        }
+        self.anim.slide_waits = self.under.is_some();
         if let Some(s) = &mut self.settings {
             let moved = s.tick();
             return self.settings_gone() || moved;
@@ -3908,7 +3957,7 @@ impl App for Clips {
         }
         // The gallery's there: the players left behind go.
         // (Nor do they hold up the next picture sliding in.)
-        let still = !moving && self.anim.slide.done();
+        let still = !moving && self.anim.slide.done() && self.coming.as_ref().is_none_or(|c| c.placed());
         if !self.leaving.is_empty() && (still || self.left.elapsed() >= LEFT) {
             self.let_leave();
         }
@@ -4017,8 +4066,9 @@ impl App for Clips {
             VK_C if ctrl && self.tl.is_none() => self.press(share::COPY_CLIP, ctx),
             VK_S if !ctrl => self.frame(true),
             VK_SPACE => self.toggle(),
-            // Come to with the arrows, they go on from it.
-            VK_LEFT | VK_RIGHT if (ctrl || self.stepping) && self.steps() => self.step(key == VK_RIGHT),
+            // To the next clip or screenshot; along the timeline once that's
+            // been clicked, and while editing.
+            VK_LEFT | VK_RIGHT if (ctrl || !self.on_line) && self.steps() => self.step(key == VK_RIGHT),
             VK_RIGHT => self.seek(self.pos + SKIP_SECS),
             VK_LEFT => self.seek(self.pos - SKIP_SECS),
             VK_HOME if self.editing => self.seek(self.sel.0),
@@ -4112,6 +4162,7 @@ impl App for Clips {
             }
             zoom::VIDEO_MOUSE => {
                 let (x, y) = (lp.0 as i16 as i32, (lp.0 >> 16) as i16 as i32);
+                self.on_line = false;
                 self.video_mouse(wp.0 as u32, x, y);
                 // (Nothing said back: the window's drawn again only for a click.)
                 return !self.anim.near.dragging();
@@ -4391,9 +4442,14 @@ impl Clips {
                 shot: None,
                 ahead: Vec::new(),
                 forward: true,
-                stepping: false,
                 coming: None,
                 left_still: None,
+                left_on: Default::default(),
+                ahead_due: false,
+                under: None,
+                covered: None,
+                whole: false,
+                on_line: false,
                 back_to: None,
                 pen: draw::Pen::default(),
                 shot_key: s.shot_key.clone(),
