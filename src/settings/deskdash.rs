@@ -194,8 +194,9 @@ const BUTTONS: Opt = ("buttons", "Buttons", Kind::Switch(Some(true)));
 const GRAPH: Opt = ("graph", "Graph", Kind::Switch(Some(true)));
 const GPU: Opt = ("gpu", "Graphics card", Kind::Gpu);
 /// What a deck button does (`b1`…`b12`), as the page numbers them (`DECK`
-/// in dash.html and deck.rs too). The ones from Game on need more than the
-/// pick (`deck_ask`).
+/// in dash.html and deck.rs too). The ones from Open on need more than the
+/// pick (`deck_ask`). A game (9) is picked under Open a game or app, which
+/// stands for both (`deck_shown_as`).
 const DECK: &[(i64, &str)] = &[
     (0, "Off"),
     (1, "Save clip"),
@@ -209,8 +210,7 @@ const DECK: &[(i64, &str)] = &[
     (13, "Volume up"),
     (14, "Volume down"),
     (15, "Mute sound"),
-    (9, "Game"),
-    (10, "Open an app"),
+    (10, "Open a game or app"),
     (11, "Website"),
     (12, "Shortcut"),
     (16, "Switch layout"),
@@ -221,9 +221,8 @@ const DECK: &[(i64, &str)] = &[
 /// What a deck button's action needs besides being picked.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DeckAsk {
-    /// One of the games the package found (`g<n>`).
-    Game,
-    /// An app from Start, or a file or folder (`p<n>`).
+    /// One of the games the package found (`g<n>`, as 9), or an app from
+    /// Start, a file or a folder (`p<n>`, as 10).
     App,
     /// Words typed (`p<n>`): what they are, and an example.
     Text(&'static str, &'static str),
@@ -237,8 +236,7 @@ pub enum DeckAsk {
 /// macro picks).
 pub fn deck_ask(code: i64) -> Option<DeckAsk> {
     Some(match code {
-        9 => DeckAsk::Game,
-        10 => DeckAsk::App,
+        9 | 10 => DeckAsk::App,
         11 => DeckAsk::Text("Address", "https://\u{2026}"),
         12 => DeckAsk::Text("Keys", "Ctrl+Shift+M"),
         16 => DeckAsk::Layout,
@@ -250,9 +248,27 @@ pub fn deck_ask(code: i64) -> Option<DeckAsk> {
 
 /// A deck button's other settings by its number (1 to 12): what it works
 /// on (`p`), its game (`g`) and its own name (`l`).
+pub const DECK_B: [&str; 12] = ["b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8", "b9", "b10", "b11", "b12"];
 pub const DECK_P: [&str; 12] = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12"];
 pub const DECK_G: [&str; 12] = ["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10", "g11", "g12"];
 pub const DECK_L: [&str; 12] = ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12"];
+
+/// The action deck code `is` shows as in Settings' list: a game is one of
+/// Open a game or app's.
+pub fn deck_shown_as(is: i64) -> i64 {
+    if is == 9 {
+        10
+    } else {
+        is
+    }
+}
+
+/// The deck actions to offer in the drop-down, with `is` picked now: Run a
+/// macro only while the Macros package is on (or it's the one picked).
+pub fn deck_choices(is: i64) -> Vec<(i64, &'static str)> {
+    let macros = crate::packages::get("macros").is_some_and(|p| p.on() && p.usable());
+    DECK.iter().copied().filter(|&(v, _)| v != 18 || macros || is == 18).collect()
+}
 
 /// The games the package found on this PC (key, name), as it last wrote
 /// them (games.json, written whenever it looks).
@@ -567,6 +583,7 @@ mod tests {
         assert_eq!(games, vec![("epic:x".into(), "alan wake".into()), ("steam:570".into(), "Dota 2".into())]);
         assert_eq!(names_in(&json!({"layouts": [{"name": "Gaming"}]})), vec!["main", "Gaming"]);
         assert!(deck_ask(1).is_none());
+        assert_eq!((deck_ask(9), deck_shown_as(9), deck_shown_as(11)), (Some(DeckAsk::App), 10, 11));
         assert_eq!(deck_ask(11), Some(DeckAsk::Text("Address", "https://\u{2026}")));
     }
 

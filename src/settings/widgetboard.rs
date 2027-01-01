@@ -537,6 +537,7 @@ pub fn browse(n: usize, folder: bool) {
         let path = path.to_string_lossy().into_owned();
         let name = deskdash::deck_value_name(10, &path);
         *BROWSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Picked::Set(vec![
+            (deskdash::DECK_B[n - 1], 10.into()),
             (deskdash::DECK_P[n - 1], path.into()),
             (deskdash::DECK_L[n - 1], name.into()),
         ]));
@@ -585,16 +586,6 @@ fn value_menu(
     };
     let set = |k: &'static str, v: &str| Picked::Set(vec![(k, v.into())]);
     match ask {
-        DeckAsk::Game => {
-            let g = deck_str(extra, gk);
-            let games = deskdash::games();
-            if games.is_empty() {
-                none(&mut list, "No games found yet (Steam and Epic games are looked for when the dashboard starts)");
-            }
-            for (key, name) in &games {
-                add(&mut list, name, 0, *key == g, set(gk, key));
-            }
-        }
         DeckAsk::Layout => {
             for name in deskdash::layout_names() {
                 let shown = deskdash::deck_value_name(16, &name);
@@ -611,6 +602,22 @@ fn value_menu(
             }
         }
         DeckAsk::App => {
+            let bk = deskdash::DECK_B[n - 1];
+            let is = deskdash::opt(extra, bk).and_then(serde_json::Value::as_i64).unwrap_or(0);
+            add(&mut list, "Browse for a program or file\u{2026}", 0xE838, false, Picked::Browse(n, false));
+            add(&mut list, "Choose a folder\u{2026}", 0xE8B7, false, Picked::Browse(n, true));
+            add(&mut list, "Type a path\u{2026}", 0xE70F, false, Picked::Type(n));
+            // The games the dashboard found, started by their own launchers.
+            let g = deck_str(extra, gk);
+            let games = deskdash::games();
+            if !games.is_empty() {
+                list.push(Entry::Separator);
+                list.push(Entry::Header("Games".into()));
+            }
+            for (key, name) in &games {
+                let sets = vec![(bk, 9.into()), (gk, key.as_str().into())];
+                add(&mut list, name, 0, is == 9 && *key == g, Picked::Set(sets));
+            }
             // Only what Windows can open (not Cascade's own apps).
             let mut apps: Vec<&(String, String)> = apps
                 .iter()
@@ -621,21 +628,16 @@ fn value_menu(
             let l = deck_str(extra, lk);
             let auto = l.is_empty() || l == deskdash::deck_value_name(10, &p) || apps.iter().any(|(n, t)| *t == p && *n == l);
             if !apps.is_empty() {
+                list.push(Entry::Separator);
                 list.push(Entry::Header("Start's apps".into()));
             }
             for (name, target) in apps {
-                let mut sets = vec![(pk, target.as_str().into())];
+                let mut sets = vec![(bk, 10.into()), (pk, target.as_str().into())];
                 if auto {
                     sets.push((lk, name.as_str().into()));
                 }
-                add(&mut list, name, 0, *target == p, Picked::Set(sets));
+                add(&mut list, name, 0, is == 10 && *target == p, Picked::Set(sets));
             }
-            if !list.is_empty() {
-                list.push(Entry::Separator);
-            }
-            add(&mut list, "Browse for a program or file\u{2026}", 0xE838, false, Picked::Browse(n, false));
-            add(&mut list, "Choose a folder\u{2026}", 0xE8B7, false, Picked::Browse(n, true));
-            add(&mut list, "Type a path\u{2026}", 0xE70F, false, Picked::Type(n));
         }
         DeckAsk::Text(..) => add(&mut list, "Type\u{2026}", 0xE70F, false, Picked::Type(n)),
     }
@@ -648,7 +650,7 @@ fn deck_value_label(extra: &Option<serde_json::Value>, n: usize, code: i64, ask:
     use deskdash::DeckAsk;
     let p = deck_str(extra, deskdash::DECK_P[n - 1]);
     let shown = match ask {
-        DeckAsk::Game => {
+        DeckAsk::App if code == 9 => {
             let g = deck_str(extra, deskdash::DECK_G[n - 1]);
             if g.is_empty() {
                 g
@@ -672,8 +674,7 @@ fn deck_value_label(extra: &Option<serde_json::Value>, n: usize, code: i64, ask:
         DeckAsk::Text(..) => shown,
         _ if shown.is_empty() => {
             let what = match ask {
-                DeckAsk::Game => "a game",
-                DeckAsk::App => "an app",
+                DeckAsk::App => "a game or app",
                 DeckAsk::Layout => "a layout",
                 _ => "a macro",
             };
@@ -691,8 +692,11 @@ struct Chip {
     on: Option<bool>,
     act: Do,
     at: Rect,
-    /// A row of its own (a deck button's words being typed).
+    /// The rest of its row (a deck button's words being typed).
     full: bool,
+    /// Starts a row: each setting with a name has one of its own, so they
+    /// read down the box instead of running on across it.
+    row: bool,
 }
 
 /// The settings of the dashboard tile that was clicked.
@@ -708,8 +712,13 @@ struct Inspect {
 /// button. `gpus` are the graphics cards' names; `more` says it has
 /// settings elsewhere too; `typing`, the deck button whose words are being typed.
 fn chips_for(s: &Slot, gpus: &[String], more: bool, typing: Option<usize>) -> Vec<Chip> {
-    let chip = |label: &str, on: Option<bool>, act: Do| Chip { label: label.into(), on, act, at: Rect::default(), full: false };
-    let mut out = Vec::new();
+    let chip = |label: &str, on: Option<bool>, act: Do| {
+        let row = act == Do::Name || act == Do::More;
+        Chip { label: label.into(), on, act, at: Rect::default(), full: false, row }
+    };
+    let mut out: Vec<Chip> = Vec::new();
+    // Switches share a row, started after a named setting's.
+    let mut switches = false;
     let deck = s.id == "deck";
     let keys = if deck { deskdash::deck_shown(&s.extra) } else { 0 };
     for &(key, label, kind) in deskdash::options(&s.id) {
@@ -721,11 +730,16 @@ fn chips_for(s: &Slot, gpus: &[String], more: bool, typing: Option<usize>) -> Ve
         match kind {
             deskdash::Kind::Switch(def) => {
                 let on = now.and_then(|v| v.as_bool()).or(def).unwrap_or(s.w > 1 || s.h > 1);
-                out.push(chip(label, Some(on), Do::Set(key, (!on).into())));
+                let mut c = chip(label, Some(on), Do::Set(key, (!on).into()));
+                c.row = !switches && !out.is_empty();
+                out.push(c);
+                switches = true;
+                continue;
             }
             deskdash::Kind::Pick(choices, def) if choices.len() > MANY => {
                 let is = now.and_then(|v| v.as_i64()).unwrap_or(def);
-                let name = choices.iter().find(|c| c.0 == is).map_or("Other", |c| c.1);
+                let shown = if deck { deskdash::deck_shown_as(is) } else { is };
+                let name = choices.iter().find(|c| c.0 == shown).map_or("Other", |c| c.1);
                 out.push(chip(label, None, Do::Name));
                 out.push(chip(&format!("{name}  \u{25BE}"), None, Do::Menu(key, choices, is)));
                 // What a deck button works on, after what it does.
@@ -748,6 +762,7 @@ fn chips_for(s: &Slot, gpus: &[String], more: bool, typing: Option<usize>) -> Ve
             }
             deskdash::Kind::Gpu => {}
         }
+        switches = false;
     }
     if more {
         out.push(chip("More settings\u{2026}", None, Do::More));
@@ -755,26 +770,43 @@ fn chips_for(s: &Slot, gpus: &[String], more: bool, typing: Option<usize>) -> Ve
     out
 }
 
-/// Puts `chips` in rows `w` wide (`text_w` is a label's width), a name kept
-/// with the choice after it, and says how tall they are.
+/// Puts `chips` in rows `w` wide (`text_w` is a label's width), and says
+/// how tall they are. A named setting starts a row, with its name in a
+/// column and its drop-downs lined up after it; its choices wrap under
+/// themselves, not under the name.
 fn place_chips(chips: &mut [Chip], w: f32, text_w: &dyn Fn(&str) -> f32) -> f32 {
-    let wide = |c: &Chip| if c.full { w } else { text_w(&c.label) + if c.act == Do::Name { 4.0 } else { 22.0 } };
-    let (mut x, mut y) = (0.0, 0.0);
-    for k in 0..chips.len() {
-        let cw = wide(&chips[k]).min(w);
-        let with = match chips.get(k + 1) {
-            Some(next) if chips[k].act == Do::Name => cw + CHIP_GAP + wide(next),
-            _ => cw,
+    let own = |c: &Chip| text_w(&c.label) + if c.act == Do::Name { 4.0 } else { 22.0 };
+    let column = |of: &dyn Fn(&Do) -> bool| chips.iter().filter(|c| of(&c.act)).map(own).fold(0.0, f32::max).min(w * 0.4);
+    let name_w = column(&|d| *d == Do::Name);
+    let menu_w = column(&|d| matches!(d, Do::Menu(..)));
+    let (mut x, mut y, mut indent) = (0.0, 0.0, 0.0);
+    for c in chips.iter_mut() {
+        let mut cw = match c.act {
+            Do::Name => name_w,
+            Do::Menu(..) => own(c).max(menu_w).min(w),
+            _ => own(c).min(w),
         };
-        if x > 0.0 && x + with > w {
-            x = 0.0;
+        if c.row && x > 0.0 {
+            (x, indent) = (0.0, 0.0);
             y += CHIP_H + CHIP_GAP;
-        } else if x > 0.0 && chips[k].act == Do::Name {
-            // A little air before a new set of choices.
-            x += CHIP_GAP;
         }
-        chips[k].at = (x, y, cw, CHIP_H);
+        if c.full {
+            // The rest of the row, if there's room enough to type in.
+            cw = w - x;
+            if cw < 200.0 && x > indent {
+                x = indent;
+                y += CHIP_H + CHIP_GAP;
+                cw = w - x;
+            }
+        } else if x > indent && x + cw > w {
+            x = indent;
+            y += CHIP_H + CHIP_GAP;
+        }
+        c.at = (x, y, cw, CHIP_H);
         x += cw + CHIP_GAP;
+        if c.act == Do::Name {
+            indent = x;
+        }
     }
     if chips.is_empty() {
         0.0
@@ -1438,8 +1470,17 @@ impl Settings {
                     &Do::Menu(key, choices, is) => {
                         // Drops down from the chip, once this click's handler is done.
                         let at = self.wb_chip_screen(&l, &n.chips[k]);
-                        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(Asked::Pick(opt_menu(choices, is), at, key, choices.iter().map(|c| c.0).collect()));
+                        let asked = if placed.list(Dest::Dash)[n.tile].id == "deck" {
+                            // Run a macro only with Macros on; a game shows as Open a game or app
+                            // (picking that again keeps the game).
+                            let list = deskdash::deck_choices(is);
+                            let shown = deskdash::deck_shown_as(is);
+                            let values = list.iter().map(|c| if c.0 == shown { is } else { c.0 }).collect();
+                            Asked::Pick(opt_menu(&list, shown), at, key, values)
+                        } else {
+                            Asked::Pick(opt_menu(choices, is), at, key, choices.iter().map(|c| c.0).collect())
+                        };
+                        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(asked);
                         crate::winset::queue(OPT_PICK);
                         return None;
                     }
@@ -1827,9 +1868,12 @@ impl Settings {
             // A path typed for an app names the button after it, as one picked does.
             let opens = deskdash::tiles().iter().find(|t| t.id == "deck").and_then(|t| {
                 deskdash::opt(&t.extra, &format!("b{n}")).and_then(serde_json::Value::as_i64)
-            }) == Some(10);
+            });
+            let opens = matches!(opens, Some(9 | 10));
             let mut sets = vec![(deskdash::DECK_P[n - 1], serde_json::Value::from(text.as_str()))];
             if opens {
+                // (A game's button becomes one that opens what was typed.)
+                sets.push((deskdash::DECK_B[n - 1], 10.into()));
                 sets.push((deskdash::DECK_L[n - 1], deskdash::deck_value_name(10, &text).into()));
             }
             deskdash::set_deck(&sets);
@@ -2595,7 +2639,7 @@ mod tests {
         let value = |n: usize| chips.iter().find(|c| matches!(c.act, Do::Value(b, _) if b == n)).map(|c| c.label.clone());
         // Nothing greyed out: what the button works on follows what it does.
         assert_eq!(value(5).as_deref(), Some("example.com"));
-        assert_eq!(value(6).as_deref(), Some("Choose an app\u{2026}  \u{25BE}"));
+        assert_eq!(value(6).as_deref(), Some("Choose a game or app\u{2026}  \u{25BE}"));
         assert_eq!(value(7).as_deref(), Some("Type the command\u{2026}"));
         // Clip, screenshot and the rest need nothing more.
         assert_eq!(value(1), None);
@@ -2604,7 +2648,19 @@ mod tests {
         assert!(typing.iter().any(|c| c.full && c.act == Do::Value(7, deskdash::deck_ask(17).unwrap())));
         place_chips(&mut typing, 300.0, &|t| t.len() as f32 * 7.0);
         let row = typing.iter().find(|c| c.full).unwrap();
-        assert_eq!((row.at.0, row.at.2), (0.0, 300.0));
+        assert_eq!(row.at.0 + row.at.2, 300.0);
+        assert!(row.at.2 >= 200.0);
+        // One button a row: each name starts a line, under the one before.
+        let mut chips = chips;
+        place_chips(&mut chips, 900.0, &|t| t.len() as f32 * 7.0);
+        let names: Vec<Rect> = chips.iter().filter(|c| c.act == Do::Name).map(|c| c.at).collect();
+        assert!(names.len() >= 6);
+        assert!(names.windows(2).all(|p| p[0].0 == 0.0 && p[1].0 == 0.0 && p[1].1 > p[0].1));
+        // What the buttons do lines up, and so does what they work on.
+        let menus: Vec<f32> = chips.iter().filter(|c| matches!(c.act, Do::Menu(..))).map(|c| c.at.0).collect();
+        assert!(menus.windows(2).all(|p| p[0] == p[1]));
+        let values: Vec<f32> = chips.iter().filter(|c| matches!(c.act, Do::Value(..))).map(|c| c.at.0).collect();
+        assert!(values.windows(2).all(|p| p[0] == p[1]));
     }
 
     #[test]
