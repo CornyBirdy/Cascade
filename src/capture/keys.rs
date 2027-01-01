@@ -116,6 +116,27 @@ pub fn text(mods: u32, vk: u32) -> Option<String> {
     parse(&t).map(|_| t)
 }
 
+/// The text of a key to hold down, as `parse` reads it back, from the keys
+/// pressed into a shortcut box (`keygrab`'s, its modifiers as one each). None
+/// for one that types something or moves the text cursor by itself: held,
+/// it's taken from every app.
+pub fn hold_text(pressed: &[u16]) -> Option<String> {
+    let (mut mods, mut key) = (0, None);
+    for &k in pressed {
+        match k {
+            crate::keygrab::ALT => mods |= ALT,
+            crate::keygrab::CTRL => mods |= CTRL,
+            crate::keygrab::SHIFT => mods |= SHIFT,
+            crate::keygrab::WIN => mods |= WIN,
+            k => key = Some(k as u32),
+        }
+    }
+    let key = key?;
+    // Function keys, the number pad, Pause, Scroll Lock and Insert.
+    let alone = matches!(key, 0x70..=0x87 | 0x60..=0x69 | 0x13 | 0x91 | 0x2D);
+    (mods & !SHIFT != 0 || alone).then(|| text(mods, key)).flatten()
+}
+
 /// The same shortcut, however it's written.
 pub fn same(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Some(x), Some(y)) if x == y)
@@ -169,6 +190,17 @@ mod tests {
         // Ctrl+F11 needs its Ctrl, and closing the game stays Alt+F4.
         assert!(of(&["Ctrl+F11"]).iter().all(|(_, t)| t.starts_with("Ctrl+")));
         assert!(!of(&["F4"]).iter().any(|(_, t)| t.contains("Alt+")));
+    }
+
+    #[test]
+    fn a_key_to_hold_types_nothing() {
+        use crate::keygrab as g;
+        assert_eq!(hold_text(&[g::ALT, b'Q' as u16]).as_deref(), Some("Alt+Q"));
+        assert_eq!(hold_text(&[0x78]).as_deref(), Some("F9"));
+        assert_eq!(hold_text(&[g::CTRL, g::SHIFT, 0x20]).as_deref(), Some("Ctrl+Shift+Space"));
+        for typed in [&[b'Q' as u16][..], &[g::SHIFT, b'Q' as u16], &[0x20], &[0x25], &[g::ALT], &[g::BACKSPACE], &[]] {
+            assert_eq!(hold_text(typed), None, "{typed:?}");
+        }
     }
 
     #[test]

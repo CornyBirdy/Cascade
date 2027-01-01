@@ -9,6 +9,9 @@
 //! F12 and Shift+F12 come through here too when one of Clips' shortcuts is
 //! set to them, as Windows won't register those for any app (see `take_f12`).
 //!
+//! So does the key held to draw on the screen (see `draw_key`): the press,
+//! the repeats and the release are all Cascade's.
+//!
 //! A shortcut's key press and release are kept from Windows, so it never
 //! sees the combination; a mask key tap (see below) stops the Win release
 //! that follows from opening its Start menu.
@@ -55,6 +58,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::capture::keys;
 use crate::msg;
 
 /// Set in the admin helper, which tells the main Cascade window instead.
@@ -202,6 +206,15 @@ static F12: [AtomicI32; 2] = [AtomicI32::new(0), AtomicI32::new(0)];
 static F12_HELD: AtomicBool = AtomicBool::new(false);
 /// Tick count of the latest F12 press (repeats included).
 static F12_AT: AtomicU32 = AtomicU32::new(0);
+/// The key held to draw on the screen (see `annotate`): its modifiers (as in
+/// `capture::keys`) in the high half, the key in the low one. 0: none.
+static DRAW_KEY: AtomicU32 = AtomicU32::new(0);
+/// That key's held: its press was kept from Windows, so the rest is too.
+static DRAW_HELD: AtomicBool = AtomicBool::new(false);
+/// ...and it's drawing (Esc ends that before the key's let go of).
+static DRAW_ON: AtomicBool = AtomicBool::new(false);
+/// Tick count of its latest press (repeats included).
+static DRAW_AT: AtomicU32 = AtomicU32::new(0);
 static ALT_DOWN: AtomicBool = AtomicBool::new(false);
 static CTRL_DOWN: AtomicBool = AtomicBool::new(false);
 static SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
@@ -300,6 +313,21 @@ fn down_now(vk: VIRTUAL_KEY) -> bool {
     state as u16 & 0x8000 != 0
 }
 
+/// The modifiers held right now, as in `capture::keys`.
+fn held_mods() -> u32 {
+    [(VK_MENU, keys::ALT), (VK_CONTROL, keys::CTRL), (VK_SHIFT, keys::SHIFT), (VK_LWIN, keys::WIN), (VK_RWIN, keys::WIN)]
+        .into_iter()
+        .filter(|(vk, _)| down_now(*vk))
+        .fold(0, |m, (_, bit)| m | bit)
+}
+
+/// Whether this copy may take the drawing key. Cascade always may; the admin
+/// helper sees keys Cascade can't, but only while there's a Cascade to draw.
+/// (Whichever hook comes first keeps the key from the other.)
+fn draws_here() -> bool {
+    !IN_HELPER.load(Ordering::Relaxed) || crate::helper::main_window().is_some()
+}
+
 /// Asks the mask worker to tap the mask key a moment from now.
 fn request_mask() {
     if let Ok(tx) = MASK_TX.try_lock() {
@@ -368,6 +396,38 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         // notification: tell Cascade so its pop-up still shows. The key goes on.
         if down && !injected && (vk == VK_VOLUME_UP.0 || vk == VK_VOLUME_DOWN.0 || vk == VK_VOLUME_MUTE.0) {
             notify(msg::VOLUME_KEY, vk as usize);
+        }
+        // The key held to draw on the screen. Sent ones count (a mouse's or a
+        // pad's own button set to it). Esc ends it with the key still down.
+        if down && vk == VK_ESCAPE.0 && DRAW_ON.swap(false, Ordering::Relaxed) {
+            notify(msg::ANNOTATE, 0);
+            return LRESULT(1);
+        }
+        let draw = DRAW_KEY.load(Ordering::Relaxed);
+        if draw != 0 && vk as u32 == draw & 0xFFFF {
+            if down {
+                let gap = k.time.wrapping_sub(DRAW_AT.swap(k.time, Ordering::Relaxed));
+                if DRAW_HELD.load(Ordering::Relaxed) && gap <= REPEAT_GAP {
+                    return LRESULT(1);
+                }
+                let take = held_mods() == draw >> 16 && draws_here();
+                DRAW_HELD.store(take, Ordering::Relaxed);
+                DRAW_ON.store(take, Ordering::Relaxed);
+                if take {
+                    COMBO.store(true, Ordering::Relaxed);
+                    // Alt or Win let go of after this isn't a press of its own
+                    // (a menu bar lighting up, the Start menu).
+                    if (draw >> 16) & (keys::ALT | keys::WIN) != 0 {
+                        mask_tap();
+                    }
+                    notify(msg::ANNOTATE, 1);
+                    return LRESULT(1);
+                }
+            } else if up && DRAW_HELD.swap(false, Ordering::Relaxed) {
+                DRAW_ON.store(false, Ordering::Relaxed);
+                notify(msg::ANNOTATE, 0);
+                return LRESULT(1);
+            }
         }
         // F12 or Shift+F12 as one of Clips' shortcuts (see `take_f12`). Sent
         // ones count too (a macro key, say), as they do for registered shortcuts.
@@ -690,12 +750,23 @@ pub fn drop_f12(id: i32) {
     }
 }
 
+/// The key to hold to draw on the screen (see `annotate`), or none: the main
+/// window gets `msg::ANNOTATE` as it goes down (1) and is let go of (0).
+pub fn draw_key(key: Option<(u32, u32)>) {
+    let v = key.map_or(0, |(mods, vk)| (mods << 16) | vk);
+    if DRAW_KEY.swap(v, Ordering::Relaxed) != v && DRAW_HELD.swap(false, Ordering::Relaxed) {
+        notify(msg::ANNOTATE, 0);
+    }
+    sync_thread();
+}
+
 /// Starts or stops the hook's thread to match what's wanted of it.
 fn sync_thread() {
     let wanted = WIN_ON.load(Ordering::Relaxed)
         || TAB_ON.load(Ordering::Relaxed)
         || SHORTCUTS.load(Ordering::Relaxed) != 0
         || SUPER_ON.load(Ordering::Relaxed)
+        || DRAW_KEY.load(Ordering::Relaxed) != 0
         || F12.iter().any(|f| f.load(Ordering::Relaxed) != 0);
     let mut thread = THREAD.lock().unwrap_or_else(|e| e.into_inner());
     if wanted && thread.is_none() {
@@ -718,6 +789,10 @@ fn stop(thread: &mut Option<(u32, JoinHandle<()>)>) {
         flag.store(false, Ordering::Relaxed);
     }
     HELD_SHORTCUTS.store(0, Ordering::Relaxed);
+    DRAW_ON.store(false, Ordering::Relaxed);
+    if DRAW_HELD.swap(false, Ordering::Relaxed) {
+        notify(msg::ANNOTATE, 0);
+    }
 }
 
 /// Installs the hook afresh. Windows can quietly drop a keyboard hook (one

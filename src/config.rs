@@ -67,6 +67,12 @@ cursor_edge = normal
 cursor_pack =
 # Hold the Win key and drag a window by any part of it.
 super_drag = true
+# Draw on screen: hold annotate_key and draw over anything with the mouse; let
+# go and it's gone. annotate_colour (the last one picked): red, yellow, green,
+# blue, white or black.
+annotate = false
+annotate_key = Alt+Q
+annotate_colour = red
 # Every animation below at once (off: none of them, whatever they're set to).
 animations = true
 # Windows go into their taskbar button when minimised, and come back out of it.
@@ -642,6 +648,9 @@ pub struct Config {
     pub notch_fullscreen: bool,
     pub battery_saver: bool,
     pub super_drag: bool,
+    pub annotate: bool,
+    pub annotate_key: String,
+    pub annotate_colour: String,
     /// The master switch over every animation (minimise, snap, menus, wobbly windows).
     pub animations: bool,
     pub min_animation: bool,
@@ -862,6 +871,9 @@ impl Default for Config {
             notch_fullscreen: false,
             battery_saver: false,
             super_drag: true,
+            annotate: false,
+            annotate_key: "Alt+Q".into(),
+            annotate_colour: "red".into(),
             animations: true,
             min_animation: true,
             min_style: "windows".into(),
@@ -1173,6 +1185,11 @@ impl Config {
         (left.join(","), right.join(","))
     }
 
+    /// The key held to draw on the screen (modifiers, key), while that's on.
+    pub fn annotate_key(&self) -> Option<(u32, u32)> {
+        self.annotate.then(|| crate::capture::keys::parse(&self.annotate_key)).flatten()
+    }
+
     /// The notch rests as a thin lip that pulls it down on hover.
     pub fn lip(&self) -> bool {
         self.notch_style == "lip"
@@ -1253,6 +1270,9 @@ impl Config {
                 "notch_fullscreen" => set_b(&mut c.notch_fullscreen),
                 "battery_saver" => set_b(&mut c.battery_saver),
                 "super_drag" => set_b(&mut c.super_drag),
+                "annotate" => set_b(&mut c.annotate),
+                "annotate_key" => c.annotate_key = v.trim().to_string(),
+                "annotate_colour" => c.annotate_colour = v.trim().to_lowercase(),
                 "animations" => set_b(&mut c.animations),
                 "min_animation" => set_b(&mut c.min_animation),
                 "cursor_style" if matches!(v, "windows" | "pack") || crate::cursors::draw::Shape::parse(v).is_some() => {
@@ -1511,6 +1531,9 @@ impl Config {
             "notch_fullscreen" => b(self.notch_fullscreen),
             "battery_saver" => b(self.battery_saver),
             "super_drag" => b(self.super_drag),
+            "annotate" => b(self.annotate),
+            "annotate_key" => self.annotate_key.clone(),
+            "annotate_colour" => self.annotate_colour.clone(),
             "animations" => b(self.animations),
             "min_animation" => b(self.min_animation),
             "min_style" => self.min_style.clone(),

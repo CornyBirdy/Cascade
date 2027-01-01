@@ -741,6 +741,8 @@ pub enum Art {
     Files,
     /// Task View: the windows flying into their cards, and back.
     TaskView,
+    /// Draw on screen: a window with a circle and an arrow drawn over it.
+    Draw,
     /// Game clips: a game's picture with a clip being saved off it.
     Clips,
 }
@@ -774,7 +776,7 @@ const fn card(
 
 use crate::settings::page;
 
-pub const FEATURES: [Card; 21] = [
+pub const FEATURES: [Card; 22] = [
     card(
         "super_drag",
         "Super drag",
@@ -894,6 +896,15 @@ pub const FEATURES: [Card; 21] = [
         &[],
         page::KEYS,
         Art::Clipboard,
+    ),
+    card(
+        "annotate",
+        "Draw on screen",
+        "Hold Alt+Q and draw over anything with the mouse. Let go and it's gone.",
+        3,
+        &[],
+        page::KEYS,
+        Art::Draw,
     ),
     Card {
         key: "file_manager",
@@ -1033,6 +1044,7 @@ pub fn glyph(a: Art) -> u32 {
         Art::Duck => 0xE767,
         Art::Share => 0xE72D,
         Art::Pen => 0xEDC6,
+        Art::Draw => 0xE70F,
         Art::Screens => 0xE7F4,
         _ => 0xE768,
     }
@@ -1962,6 +1974,25 @@ pub fn art(
             for i in 0..4 {
                 p.rrect(x + w * 0.76, y + h * (0.3 + 0.1 * i as f32), w * 0.05, h * 0.06, 1.0, Color::white(0.25));
             }
+        }
+        Art::Draw => {
+            wallpaper(p, x, y, w, h, wall, tone);
+            window(p, x + w * 0.12, y + h * 0.26, w * 0.5, h * 0.56, 1.0);
+            // The strip out of the notch, and what's drawn.
+            p.rrect(x + w * 0.34, y - 4.0, w * 0.32, h * 0.12 + 4.0, 4.0, Color(0.02, 0.02, 0.03, 1.0));
+            for i in 0..4 {
+                let c = Color::white(if i == 0 { 0.9 } else { 0.35 });
+                p.circle(x + w * (0.395 + 0.07 * i as f32), y + h * 0.06, h * 0.02, c);
+            }
+            let red = crate::marks::COLOURS[0];
+            p.stroke_ellipse(x + w * 0.2, y + h * 0.42, w * 0.26, h * 0.26, red, 2.0);
+            p.polyline(&[(x + w * 0.84, y + h * 0.3), (x + w * 0.52, y + h * 0.52)], false, red, 2.0);
+            p.polyline(
+                &[(x + w * 0.6, y + h * 0.37), (x + w * 0.52, y + h * 0.52), (x + w * 0.62, y + h * 0.53)],
+                false,
+                red,
+                2.0,
+            );
         }
         Art::Clips => {
             wallpaper(p, x, y, w, h, wall, tone);

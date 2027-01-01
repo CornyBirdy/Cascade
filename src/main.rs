@@ -6,6 +6,7 @@ compile_error!("Cascade is a Windows app.");
 
 mod appicons;
 mod archive;
+mod annotate;
 mod apps;
 mod appwin;
 mod audio;
@@ -70,6 +71,7 @@ mod lensmath;
 mod library;
 mod lockscreen;
 mod maker;
+mod marks;
 mod media;
 mod menu;
 mod netstate;
@@ -266,6 +268,8 @@ pub mod msg {
     pub const CLOCK: u32 = WM_APP + 70;
     /// Scenes (see `scenes`): wParam says what (`scenes::FACTS`...), lParam a boxed value or a scene's id.
     pub const SCENES: u32 = WM_APP + 76;
+    /// The key held to draw on the screen went down (wParam 1) or was let go of (0), see `annotate`.
+    pub const ANNOTATE: u32 = WM_APP + 72;
     /// A window (wParam) is going into its button, heard before the app
     /// itself is done with it (see `minanim::watch`).
     pub const MINIMISING: u32 = WM_APP + 80;
