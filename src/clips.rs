@@ -752,7 +752,8 @@ pub fn duration(path: &Path) -> Option<f64> {
 /// track as they are), with its bookmarks; returns where the copy really
 /// starts (the keyframe at or before `from`) and its length. `keep` says
 /// which sound tracks go with it and how loud (see `join`; empty: all of
-/// them); `said` hears how far along it is (0 to 1).
+/// them); `said` hears how far along it is (0 to 1). It has `src`'s date: a
+/// part of an old clip is as old, and sorted with it.
 pub fn cut(src: &Path, dst: &Path, from: f64, to: f64, keep: &[f32], said: &dyn Fn(f32)) -> Result<(f64, f64)> {
     let side = Side::load(src);
     let names = side.as_ref().map(|s| s.audio_tracks.clone()).unwrap_or_default();
@@ -764,7 +765,17 @@ pub fn cut(src: &Path, dst: &Path, from: f64, to: f64, keep: &[f32], said: &dyn 
         s.volumes.clear();
         s.save(dst);
     }
+    if let Ok(made) = std::fs::metadata(src).and_then(|m| m.modified()) {
+        date(dst, made);
+    }
     Ok((real, len))
+}
+
+/// Gives a clip the date it's shown with and sorted by.
+pub fn date(file: &Path, made: SystemTime) {
+    if let Err(e) = std::fs::OpenOptions::new().write(true).open(file).and_then(|f| f.set_modified(made)) {
+        crate::config::log(&format!("clips: couldn't date {} ({e})", file.display()));
+    }
 }
 
 /// Track `i`'s volume in `keep` (full when it's not there; 0: left out).
@@ -1855,6 +1866,21 @@ pub(crate) mod tests {
         assert_eq!((all.len(), sides.opened, sides.seen.len()), (2, 1, 1));
         assert!(find(&all, "a").side.favorite);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_part_of_a_clip_is_as_old_as_it() {
+        unsafe {
+            let clip = movie("dated", 320, 180, 30, 4, 1);
+            let (last_year, part) = (SystemTime::now() - std::time::Duration::from_secs(365 * 86_400), beside(&clip, "cut"));
+            date(&clip, last_year);
+            let cut = cut(&clip, &part, 1.0, 3.0, &[], &|_| {});
+            let made = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+            let apart = made(&part).duration_since(made(&clip));
+            let _ = (std::fs::remove_file(&clip), std::fs::remove_file(&part));
+            assert!(cut.is_ok());
+            assert_eq!(apart.unwrap(), std::time::Duration::ZERO);
+        }
     }
 
     #[test]

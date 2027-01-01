@@ -309,7 +309,7 @@ fn part_of(p: &Path) -> PathBuf {
 }
 
 /// Unix seconds as local "YYYY-MM-DD HH-MM-SS".
-fn local_stamp(unix: i64) -> String {
+pub fn local_stamp(unix: i64) -> String {
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     let ft = (unix.max(0) as u64) * 10_000_000 + 116_444_736_000_000_000;
     let f = FILETIME { dwLowDateTime: ft as u32, dwHighDateTime: (ft >> 32) as u32 };

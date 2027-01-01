@@ -15,6 +15,7 @@ Settings > Cascade > What's new shows the latest.
   - The arrow buttons are at the left and right of a clip, at the same height as on a screenshot, so you can keep clicking through both.
   - The left and right keys skip 5 seconds instead while you're editing a clip, or after you've clicked its timeline (it gets an outline). Click the picture to go back to moving between clips. **Ctrl+Left / Right** always move between them, and the 5-second buttons are still there.
   - Deleting a clip goes on to the next one, with Undo.
+- **Screenshot button on Clips' Timeline tab** (not tried on a PC yet), beside Share: it saves what's showing with that game's other screenshots. **S** does the same.
 
 **Changed**
 - **The button deck's settings read down, one button a row** (Desk dashboard 1.10.0): in Settings, each button's name, what it does and what it works on sit on a line of their own, lined up under each other, instead of running on across and wrapping. Other dashboard widgets' settings are laid out the same way, a named setting a row.
@@ -23,9 +24,11 @@ Settings > Cascade > What's new shows the latest.
 - **Every button deck key can be set from Cascade's Settings** (Desk dashboard 1.9.0, not tried on a PC yet): Game, Open an app, Website, Shortcut, Switch layout, Run a command and Run a macro aren't greyed out under "Set on the phone" any more. Pick one and a second drop-down beside it says what it works on.
   - Open an app lists Start's apps, or browse for a program, file or folder, or type a path. A game is one of the Steam and Epic games the dashboard found, and layouts and macros are listed by name.
   - A website, a shortcut or a command is typed in a box over the button's settings: Enter keeps it, Esc leaves it as it was.
+- **Clip on the Timeline tab picks a clip of your usual length** (not tried on a PC yet): from where it's playing, as long as the clip key saves (Clip length in Clips' settings), instead of the whole timeline. The timeline zooms in on it so both ends are easy to drag, and goes back when you're done. Near the end it's the last part of the game.
 - **The button for the other eye of a VR screenshot is always there** in Clips (not tried on a PC yet), beside Draw and Copy instead of over the picture. It says which eye you're looking at; click it or press **E** for the other.
 
 **Fixed**
+- **Clips saved from an edit keep their date** (not tried on a PC yet): Cut this clip and Save as new clip gave them today's, so part of a year-old clip went to the top of the gallery. Now it has the original's date and sits beside it. One saved from the Timeline tab has the time it was played.
 - **VR screenshots are in Clips once** (not tried on a PC yet): SteamVR saves each one as two files, one with a single eye and one with both, so they showed up twice. Now they're one picture, and deleting it (or undoing that) takes both files. Importing from Steam only brings in the one with both eyes. Ones with both eyes also show the game's name now, instead of Steam's number.
 - **Moving to a clip is smooth** (not tried on a PC yet): going from one clip to another had no animation, and the picture stopped a little to the right of its place, then jumped into it and changed size when the video started. What was on the screen before could also flash up for a moment.
 
