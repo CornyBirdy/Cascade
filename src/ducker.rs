@@ -167,8 +167,8 @@ struct State {
     /// When "ducking for..." was last logged, and how many ducks since.
     logged: Option<Instant>,
     unlogged: u32,
-    /// Each session's recent readings in dB (newest last), for `echo_of`.
-    history: HashMap<String, std::collections::VecDeque<f32>>,
+    /// Each session's recent readings, to tell an echo.
+    echoes: Echoes,
     /// When an echo was last logged.
     echo_logged: Option<Instant>,
     /// How many looks in a row the trigger has had nothing playing.
@@ -408,6 +408,46 @@ impl Sessions {
     }
 }
 
+/// Every session's recent levels (newest last), to tell whether the trigger's
+/// sound is only another app's played back (`echo_of`). The ducker and
+/// Settings' live meter each keep one.
+#[derive(Default)]
+struct Echoes {
+    history: HashMap<String, std::collections::VecDeque<f32>>,
+}
+
+impl Echoes {
+    /// Takes one look's readings of every session.
+    fn look(&mut self, list: &[Sess]) {
+        for s in list {
+            let h = self.history.entry(s.id.clone()).or_default();
+            h.push_back(if s.active { db(s.peak) } else { SILENT });
+            while h.len() > ECHO_LOOKS + ECHO_LAG {
+                h.pop_front();
+            }
+        }
+        self.history.retain(|id, _| list.iter().any(|s| s.id == *id));
+    }
+
+    /// Which other app trigger session `t`'s recent sound only copies, and how closely.
+    fn of(&self, t: &Sess, list: &[Sess], trigger: &[String]) -> Option<(String, f32)> {
+        let recent = |id: &str| self.history.get(id).map(|h| h.iter().copied().collect::<Vec<f32>>());
+        let mine = recent(&t.id)?;
+        // Cascade's own sessions (Clips recording an app) copy whatever
+        // they record, the trigger included, so they're never compared.
+        let others: Vec<(&str, Vec<f32>)> = list
+            .iter()
+            .filter(|s| s.active && !listed(&s.name, trigger) && s.name != "cascade")
+            .filter_map(|s| Some((s.name.as_str(), recent(&s.id)?)))
+            .collect();
+        echo_of(&mine, others.iter().map(|(n, h)| (*n, h.as_slice()))).map(|(name, r)| (name.to_string(), r))
+    }
+
+    fn clear(&mut self) {
+        self.history.clear();
+    }
+}
+
 /// One look at the sessions: decides whether the others should be down, moves
 /// them a step towards it and applies that.
 fn tick(st: &mut State, p: &Params, dt: Duration, sessions: &mut Sessions) -> Result<()> {
@@ -416,7 +456,7 @@ fn tick(st: &mut State, p: &Params, dt: Duration, sessions: &mut Sessions) -> Re
             return Ok(());
         }
         // The levels from before the wait say nothing about now.
-        st.history.clear();
+        st.echoes.clear();
     }
     let list = sessions.read(|_| true)?;
     let now = Instant::now();
@@ -424,28 +464,8 @@ fn tick(st: &mut State, p: &Params, dt: Duration, sessions: &mut Sessions) -> Re
     let level = loudest.map_or(SILENT, |s| db(s.peak));
     st.quiet = if loudest.is_some() { 0 } else { st.quiet.saturating_add(1) };
 
-    // Every session's recent levels, to tell whether the trigger's sound is
-    // only another app's played back.
-    for s in &list {
-        let h = st.history.entry(s.id.clone()).or_default();
-        h.push_back(if s.active { db(s.peak) } else { SILENT });
-        while h.len() > ECHO_LOOKS + ECHO_LAG {
-            h.pop_front();
-        }
-    }
-    st.history.retain(|id, _| list.iter().any(|s| s.id == *id));
-    let echo = loudest.filter(|_| level > db(p.loud)).and_then(|t| {
-        let recent = |id: &str| st.history.get(id).map(|h| h.iter().copied().collect::<Vec<f32>>());
-        let mine = recent(&t.id)?;
-        // Cascade's own sessions (Clips recording an app) copy whatever
-        // they record, the trigger included, so they're never compared.
-        let others: Vec<(&str, Vec<f32>)> = list
-            .iter()
-            .filter(|s| s.active && !listed(&s.name, &p.trigger) && s.name != "cascade")
-            .filter_map(|s| Some((s.name.as_str(), recent(&s.id)?)))
-            .collect();
-        echo_of(&mine, others.iter().map(|(n, h)| (*n, h.as_slice()))).map(|(name, r)| (name.to_string(), r))
-    });
+    st.echoes.look(&list);
+    let echo = loudest.filter(|_| level > db(p.loud)).and_then(|t| st.echoes.of(t, &list, &p.trigger));
     if let Some((app, r)) = &echo {
         if st.echo_logged.is_none_or(|t| now.duration_since(t) >= LOG_EVERY) {
             crate::config::log(&format!(
@@ -565,23 +585,33 @@ fn run(stop: Arc<AtomicBool>) {
 
 /// A look at how loud the trigger apps are, for Settings' live meter beside
 /// "Counts as sound above". It reads the same session meters the ducker
-/// does (`Sessions`), so the bar and the cutoff are on the same scale.
+/// does (`Sessions`), so the bar and the cutoff are on the same scale, and
+/// like the ducker it leaves out sound that only copies another app's (your
+/// music played back through Discord), so the bar shows what the ducker hears.
 #[derive(Default)]
 pub struct Meter {
     sessions: Sessions,
+    echoes: Echoes,
 }
 
 impl Meter {
     /// The loudest peak (0 to 1, linear) among the active sessions of the
-    /// `trigger` apps, as the ducker would count it; 0 when they're quiet or
-    /// not playing, None when no app is chosen or the output can't be read.
-    /// Called on the UI thread, where COM is already set up.
+    /// `trigger` apps, as the ducker would count it; 0 when they're quiet,
+    /// not playing or only echoing another app, None when no app is chosen
+    /// or the output can't be read. Called on the UI thread, where COM is
+    /// already set up.
     pub fn peak(&mut self, trigger: &[String]) -> Option<f32> {
         if trigger.is_empty() {
             return None;
         }
-        let list = self.sessions.read(|name| listed(name, trigger)).ok()?;
-        Some(list.iter().fold(0.0, |m, s| m.max(s.peak)))
+        let list = self.sessions.read(|_| true).ok()?;
+        self.echoes.look(&list);
+        let mine = list.iter().filter(|s| s.active && listed(&s.name, trigger));
+        let loudest = mine.max_by(|a, b| a.peak.total_cmp(&b.peak));
+        Some(match loudest {
+            Some(t) if self.echoes.of(t, &list, trigger).is_none() => t.peak,
+            _ => 0.0,
+        })
     }
 }
 
