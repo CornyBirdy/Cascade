@@ -418,6 +418,8 @@ const INSPECT_PAD: f32 = 12.0;
 const INSPECT_HEAD: f32 = 30.0;
 const CHIP_H: f32 = 26.0;
 const CHIP_GAP: f32 = 6.0;
+/// Room for a typed setting's name, before its text box.
+const TYPE_NAME_W: f32 = 84.0;
 /// How big the corner that resizes a placed widget is.
 const GRIP: f32 = 13.0;
 /// The bank: its title, a tile (a picture of the widget over its name),
@@ -464,46 +466,221 @@ enum Do {
     More,
     /// A drop-down of one of many (`key`, its choices and which it is now).
     Menu(&'static str, &'static [(i64, &'static str)], i64),
+    /// What deck button `n` (1 to 12) works on: picked from a list, or typed.
+    Value(usize, deskdash::DeckAsk),
 }
+
+/// The text box (one of Settings' `edits`) that a deck button's address,
+/// keys, command or path is typed in, over its chip.
+pub const TYPING: &str = "widgets_typing";
 
 /// The queued action (`winset::queue`) that opens a tile setting's
 /// drop-down: a menu waits for its answer, so it opens once this window's
 /// handler has returned.
 pub const OPT_PICK: &str = "widgets_opt_pick";
 
-/// The drop-down to open: its items, the box it drops from (screen pixels),
-/// the setting and the value each item stands for.
-type Asked = (Vec<crate::menu::Entry>, RECT, &'static str, Vec<i64>);
+/// The drop-down to open, from the box it drops from (screen pixels).
+enum Asked {
+    /// Items, the setting, and the value each item stands for.
+    Pick(Vec<crate::menu::Entry>, RECT, &'static str, Vec<i64>),
+    /// What deck button `n` works on, as it is now (the tile's `extra`).
+    Value(usize, deskdash::DeckAsk, RECT, Option<serde_json::Value>),
+}
 static ASKED: std::sync::Mutex<Option<Asked>> = std::sync::Mutex::new(None);
+/// A file or folder picked in Windows' box (on a thread of its own), for
+/// the next `pick_opt`.
+static BROWSED: std::sync::Mutex<Option<Picked>> = std::sync::Mutex::new(None);
 
-/// Opens the drop-down asked for: the setting and what was picked.
-pub fn pick_opt(owner: windows::Win32::Foundation::HWND) -> Option<(&'static str, i64)> {
-    let (list, at, key, values) = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+/// What came of a tile setting's drop-down.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Picked {
+    /// Settings of the tile, set.
+    Set(Vec<(&'static str, serde_json::Value)>),
+    /// Deck button `n`'s path, to be typed.
+    Type(usize),
+    /// Deck button `n`'s file (or folder, true), to be picked in Windows' box.
+    Browse(usize, bool),
+}
+
+/// Opens the drop-down asked for: what was picked. `apps` are Start's
+/// (name, target), for a deck button that opens one.
+pub fn pick_opt(owner: windows::Win32::Foundation::HWND, apps: &[(String, String)]) -> Option<Picked> {
+    if let Some(p) = BROWSED.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Some(p);
+    }
+    let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+    let (list, at, picks) = match asked {
+        Asked::Pick(list, at, key, values) => {
+            (list, at, values.into_iter().map(|v| Picked::Set(vec![(key, v.into())])).collect())
+        }
+        Asked::Value(n, ask, at, extra) => {
+            let (list, picks) = value_menu(n, ask, &extra, apps);
+            (list, at, picks)
+        }
+    };
     crate::menu::set_anchor(at);
     let id = crate::menu::show(owner, list, crate::menu::Place::Cursor);
-    Some((key, *values.get(id.checked_sub(1)?)?))
+    picks.into_iter().nth(id.checked_sub(1)?)
+}
+
+/// A file or folder for deck button `n`, asked for in Windows' box on a
+/// thread of its own (it's slow to load without Explorer); it comes back
+/// through `pick_opt`.
+pub fn browse(n: usize, folder: bool) {
+    crate::shell::off_thread(move || {
+        let path = if folder {
+            crate::shell::choose_folder("Choose the folder the button opens")
+        } else {
+            crate::shell::choose_file("Choose what the button opens", &[("Programs and files", "*.*")])
+        };
+        let Some(path) = path else { return };
+        let path = path.to_string_lossy().into_owned();
+        let name = deskdash::deck_value_name(10, &path);
+        *BROWSED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Picked::Set(vec![
+            (deskdash::DECK_P[n - 1], path.into()),
+            (deskdash::DECK_L[n - 1], name.into()),
+        ]));
+        crate::winset::queue(OPT_PICK);
+    });
 }
 
 /// A pick has more choices than fit as chips: it drops down instead.
 const MANY: usize = 6;
 
-/// The drop-down's items for `choices` with `is` ticked: one the phone set
-/// (that Settings can't) shows ticked and greyed, under them.
-fn opt_menu(choices: &[(i64, &str)], is: i64, phone: &[(i64, &str)]) -> Vec<crate::menu::Entry> {
+/// The drop-down's items for `choices` with `is` ticked.
+fn opt_menu(choices: &[(i64, &str)], is: i64) -> Vec<crate::menu::Entry> {
     use crate::menu::{Entry, Item};
-    let mut out: Vec<Entry> = choices
+    choices
         .iter()
         .enumerate()
         .map(|(k, &(v, l))| Entry::Item(Item { id: k + 1, text: l.into(), checked: v == is, enabled: true, ..Default::default() }))
-        .collect();
-    if !phone.is_empty() {
-        out.push(Entry::Separator);
-        out.push(Entry::Header("Set on the phone".into()));
-        out.extend(phone.iter().map(|&(v, l)| {
-            Entry::Item(Item { id: 0, text: l.into(), checked: v == is, enabled: false, ..Default::default() })
-        }));
+        .collect()
+}
+
+/// A deck button's setting `key` as words (trimmed).
+fn deck_str(extra: &Option<serde_json::Value>, key: &str) -> String {
+    deskdash::opt(extra, key).and_then(|v| v.as_str()).unwrap_or("").trim().to_string()
+}
+
+/// The menu of what deck button `n` can work on (`ask`), and what each item
+/// does: the games found, Start's apps, the layouts or the macros.
+fn value_menu(
+    n: usize,
+    ask: deskdash::DeckAsk,
+    extra: &Option<serde_json::Value>,
+    apps: &[(String, String)],
+) -> (Vec<crate::menu::Entry>, Vec<Picked>) {
+    use crate::menu::{Entry, Item};
+    use deskdash::DeckAsk;
+    let (pk, gk, lk) = (deskdash::DECK_P[n - 1], deskdash::DECK_G[n - 1], deskdash::DECK_L[n - 1]);
+    let p = deck_str(extra, pk);
+    let mut list = Vec::new();
+    let mut picks = Vec::new();
+    let mut add = |list: &mut Vec<Entry>, text: &str, icon: u32, checked: bool, pick: Picked| {
+        picks.push(pick);
+        list.push(Entry::Item(Item { id: picks.len(), text: text.into(), icon, checked, enabled: true, ..Default::default() }));
+    };
+    let none = |list: &mut Vec<Entry>, text: &str| {
+        list.push(Entry::Item(Item { id: 0, text: text.into(), enabled: false, ..Default::default() }));
+    };
+    let set = |k: &'static str, v: &str| Picked::Set(vec![(k, v.into())]);
+    match ask {
+        DeckAsk::Game => {
+            let g = deck_str(extra, gk);
+            let games = deskdash::games();
+            if games.is_empty() {
+                none(&mut list, "No games found yet (Steam and Epic games are looked for when the dashboard starts)");
+            }
+            for (key, name) in &games {
+                add(&mut list, name, 0, *key == g, set(gk, key));
+            }
+        }
+        DeckAsk::Layout => {
+            for name in deskdash::layout_names() {
+                let shown = deskdash::deck_value_name(16, &name);
+                add(&mut list, &shown, 0, name == p, set(pk, &name));
+            }
+        }
+        DeckAsk::Macro => {
+            let names = deskdash::macro_names();
+            if names.is_empty() {
+                none(&mut list, "No macros yet: make one in Start > Edit macros");
+            }
+            for name in &names {
+                add(&mut list, name, 0, *name == p, set(pk, name));
+            }
+        }
+        DeckAsk::App => {
+            // Only what Windows can open (not Cascade's own apps).
+            let mut apps: Vec<&(String, String)> = apps
+                .iter()
+                .filter(|(_, t)| t.starts_with("shell:") || std::path::Path::new(t).is_absolute())
+                .collect();
+            apps.sort_by_key(|(n, _)| n.to_lowercase());
+            // The button's own name follows the app, unless it was given another.
+            let l = deck_str(extra, lk);
+            let auto = l.is_empty() || l == deskdash::deck_value_name(10, &p) || apps.iter().any(|(n, t)| *t == p && *n == l);
+            if !apps.is_empty() {
+                list.push(Entry::Header("Start's apps".into()));
+            }
+            for (name, target) in apps {
+                let mut sets = vec![(pk, target.as_str().into())];
+                if auto {
+                    sets.push((lk, name.as_str().into()));
+                }
+                add(&mut list, name, 0, *target == p, Picked::Set(sets));
+            }
+            if !list.is_empty() {
+                list.push(Entry::Separator);
+            }
+            add(&mut list, "Browse for a program or file\u{2026}", 0xE838, false, Picked::Browse(n, false));
+            add(&mut list, "Choose a folder\u{2026}", 0xE8B7, false, Picked::Browse(n, true));
+            add(&mut list, "Type a path\u{2026}", 0xE70F, false, Picked::Type(n));
+        }
+        DeckAsk::Text(..) => add(&mut list, "Type\u{2026}", 0xE70F, false, Picked::Type(n)),
     }
-    out
+    (list, picks)
+}
+
+/// What deck button `n` (doing `code`) works on, for its chip: the value
+/// shortly, or what to do to give it one.
+fn deck_value_label(extra: &Option<serde_json::Value>, n: usize, code: i64, ask: deskdash::DeckAsk) -> String {
+    use deskdash::DeckAsk;
+    let p = deck_str(extra, deskdash::DECK_P[n - 1]);
+    let shown = match ask {
+        DeckAsk::Game => {
+            let g = deck_str(extra, deskdash::DECK_G[n - 1]);
+            if g.is_empty() {
+                g
+            } else {
+                deskdash::games().into_iter().find(|(k, _)| *k == g).map_or(g, |(_, name)| name)
+            }
+        }
+        DeckAsk::App if !p.is_empty() => {
+            let l = deck_str(extra, deskdash::DECK_L[n - 1]);
+            if l.is_empty() {
+                deskdash::deck_value_name(code, &p)
+            } else {
+                l
+            }
+        }
+        _ => deskdash::deck_value_name(code, &p),
+    };
+    let shown = if shown.chars().count() > 40 { format!("{}\u{2026}", shown.chars().take(39).collect::<String>()) } else { shown };
+    match ask {
+        DeckAsk::Text(what, _) if shown.is_empty() => format!("Type the {}\u{2026}", what.to_lowercase()),
+        DeckAsk::Text(..) => shown,
+        _ if shown.is_empty() => {
+            let what = match ask {
+                DeckAsk::Game => "a game",
+                DeckAsk::App => "an app",
+                DeckAsk::Layout => "a layout",
+                _ => "a macro",
+            };
+            format!("Choose {what}\u{2026}  \u{25BE}")
+        }
+        _ => format!("{shown}  \u{25BE}"),
+    }
 }
 
 /// One thing in a tile's settings: its words, whether it's on (None: a
@@ -514,6 +691,8 @@ struct Chip {
     on: Option<bool>,
     act: Do,
     at: Rect,
+    /// A row of its own (a deck button's words being typed).
+    full: bool,
 }
 
 /// The settings of the dashboard tile that was clicked.
@@ -527,9 +706,9 @@ struct Inspect {
 
 /// The chips for a tile of widget `s`: its settings as they are, then a
 /// button. `gpus` are the graphics cards' names; `more` says it has
-/// settings elsewhere too.
-fn chips_for(s: &Slot, gpus: &[String], more: bool) -> Vec<Chip> {
-    let chip = |label: &str, on: Option<bool>, act: Do| Chip { label: label.into(), on, act, at: Rect::default() };
+/// settings elsewhere too; `typing`, the deck button whose words are being typed.
+fn chips_for(s: &Slot, gpus: &[String], more: bool, typing: Option<usize>) -> Vec<Chip> {
+    let chip = |label: &str, on: Option<bool>, act: Do| Chip { label: label.into(), on, act, at: Rect::default(), full: false };
     let mut out = Vec::new();
     let deck = s.id == "deck";
     let keys = if deck { deskdash::deck_shown(&s.extra) } else { 0 };
@@ -546,10 +725,16 @@ fn chips_for(s: &Slot, gpus: &[String], more: bool) -> Vec<Chip> {
             }
             deskdash::Kind::Pick(choices, def) if choices.len() > MANY => {
                 let is = now.and_then(|v| v.as_i64()).unwrap_or(def);
-                let phone = if deck { deskdash::DECK_PHONE } else { &[] };
-                let name = choices.iter().chain(phone).find(|c| c.0 == is).map_or("Other", |c| c.1);
+                let name = choices.iter().find(|c| c.0 == is).map_or("Other", |c| c.1);
                 out.push(chip(label, None, Do::Name));
                 out.push(chip(&format!("{name}  \u{25BE}"), None, Do::Menu(key, choices, is)));
+                // What a deck button works on, after what it does.
+                let n = key.strip_prefix('b').and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=12).contains(n));
+                if let (true, Some(n), Some(ask)) = (deck, n, deskdash::deck_ask(is)) {
+                    let mut c = chip(&deck_value_label(&s.extra, n, is, ask), None, Do::Value(n, ask));
+                    c.full = typing == Some(n);
+                    out.push(c);
+                }
             }
             deskdash::Kind::Pick(choices, def) => {
                 let is = now.and_then(|v| v.as_i64()).unwrap_or(def);
@@ -573,7 +758,7 @@ fn chips_for(s: &Slot, gpus: &[String], more: bool) -> Vec<Chip> {
 /// Puts `chips` in rows `w` wide (`text_w` is a label's width), a name kept
 /// with the choice after it, and says how tall they are.
 fn place_chips(chips: &mut [Chip], w: f32, text_w: &dyn Fn(&str) -> f32) -> f32 {
-    let wide = |c: &Chip| text_w(&c.label) + if c.act == Do::Name { 4.0 } else { 22.0 };
+    let wide = |c: &Chip| if c.full { w } else { text_w(&c.label) + if c.act == Do::Name { 4.0 } else { 22.0 } };
     let (mut x, mut y) = (0.0, 0.0);
     for k in 0..chips.len() {
         let cw = wide(&chips[k]).min(w);
@@ -1130,7 +1315,7 @@ impl Settings {
             _ => tiles.iter().position(|s| &s.id == id)?,
         };
         let w = bank.iter().find(|w| &w.id == id)?;
-        let mut chips = chips_for(&tiles[tile], &crate::sysmon::gpu_names(), has_more(w, Dest::Dash));
+        let mut chips = chips_for(&tiles[tile], &crate::sysmon::gpu_names(), has_more(w, Dest::Dash), self.wb_typing.get());
         if chips.is_empty() {
             return None;
         }
@@ -1252,20 +1437,21 @@ impl Settings {
                     }
                     &Do::Menu(key, choices, is) => {
                         // Drops down from the chip, once this click's handler is done.
-                        let c = n.chips.get(k)?;
-                        let (cx, cy) = (l.inspect.0 + INSPECT_PAD + c.at.0, l.inspect.1 + INSPECT_HEAD + c.at.1);
-                        let kk = self.k;
-                        let mut a = POINT { x: (cx * kk) as i32, y: (cy * kk) as i32 };
-                        let mut b = POINT { x: ((cx + c.at.2) * kk) as i32, y: ((cy + c.at.3) * kk) as i32 };
-                        unsafe {
-                            let _ = ClientToScreen(self.hwnd, &mut a);
-                            let _ = ClientToScreen(self.hwnd, &mut b);
-                        }
-                        let phone = if placed.list(Dest::Dash)[n.tile].id == "deck" { deskdash::DECK_PHONE } else { &[] };
-                        let at = RECT { left: a.x, top: a.y, right: b.x, bottom: b.y };
+                        let at = self.wb_chip_screen(&l, &n.chips[k]);
                         *ASKED.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((opt_menu(choices, is, phone), at, key, choices.iter().map(|c| c.0).collect()));
+                            Some(Asked::Pick(opt_menu(choices, is), at, key, choices.iter().map(|c| c.0).collect()));
                         crate::winset::queue(OPT_PICK);
+                        return None;
+                    }
+                    &Do::Value(b, ask) => {
+                        let extra = placed.list(Dest::Dash)[n.tile].extra.clone();
+                        if matches!(ask, deskdash::DeckAsk::Text(..)) {
+                            self.wb_type(b, &extra);
+                        } else {
+                            let at = self.wb_chip_screen(&l, &n.chips[k]);
+                            *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Asked::Value(b, ask, at, extra));
+                            crate::winset::queue(OPT_PICK);
+                        }
                         return None;
                     }
                 }
@@ -1563,15 +1749,97 @@ impl Settings {
 
     /// Keeps `now`: the settings that changed, and the dashboard's tiles
     /// (sent to the package) if they did.
-    /// `v` was picked from the drop-down of the clicked tile's setting `key`.
-    pub fn opt_picked(&mut self, key: &'static str, v: i64, get: &dyn Fn(&str) -> String) -> Option<Change> {
+    /// `p` came of the drop-down of one of the clicked tile's settings.
+    pub fn opt_picked(&mut self, p: Picked, get: &dyn Fn(&str) -> String) -> Option<Change> {
+        let sets = match p {
+            Picked::Set(sets) => sets,
+            Picked::Type(n) => {
+                let (bank, placed, _) = self.wb_state(get);
+                let n_at = self.wb_inspect(&bank, &placed)?;
+                let extra = placed.list(Dest::Dash).get(n_at.tile)?.extra.clone();
+                self.wb_type(n, &extra);
+                return None;
+            }
+            Picked::Browse(n, folder) => {
+                browse(n, folder);
+                return None;
+            }
+        };
         let (bank, placed, _) = self.wb_state(get);
-        let n = self.wb_inspect(&bank, &placed)?;
+        let Some(n) = self.wb_inspect(&bank, &placed) else {
+            // A file picked after the deck's settings were closed: kept all the same.
+            deskdash::set_deck(&sets);
+            self.fit_dirty.set(true);
+            self.invalidate();
+            return None;
+        };
         let mut now = placed.clone();
         let s = now.lists[Dest::Dash.n()].get_mut(n.tile)?;
-        s.extra = deskdash::with_opt(&s.extra, key, v.into());
+        for (key, v) in sets {
+            s.extra = deskdash::with_opt(&s.extra, key, v);
+        }
         self.hovered = None;
         self.wb_commit(&placed, &now, get)
+    }
+
+    /// A chip's box on the screen, in pixels (for a menu to drop from).
+    fn wb_chip_screen(&self, l: &Layout, c: &Chip) -> RECT {
+        let (cx, cy) = (l.inspect.0 + INSPECT_PAD + c.at.0, l.inspect.1 + INSPECT_HEAD + c.at.1);
+        let kk = self.k;
+        let mut a = POINT { x: (cx * kk) as i32, y: (cy * kk) as i32 };
+        let mut b = POINT { x: ((cx + c.at.2) * kk) as i32, y: ((cy + c.at.3) * kk) as i32 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut a);
+            let _ = ClientToScreen(self.hwnd, &mut b);
+        }
+        RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }
+    }
+
+    fn wb_typing_box(&self) -> Option<windows::Win32::Foundation::HWND> {
+        self.edits.iter().find(|(_, k, _)| *k == TYPING).map(|(h, ..)| *h)
+    }
+
+    /// Starts typing what deck button `n` works on, in a box over its chip
+    /// (put there when the chip is next drawn).
+    fn wb_type(&self, n: usize, extra: &Option<serde_json::Value>) {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, SetWindowTextW};
+        let Some(h) = self.wb_typing_box() else { return };
+        let text = deck_str(extra, deskdash::DECK_P[n - 1]);
+        self.wb_typing.set(Some(n));
+        self.wb_box.set(None);
+        self.fit_dirty.set(true);
+        self.invalidate();
+        unsafe {
+            let _ = SetWindowTextW(h, &windows::core::HSTRING::from(text.as_str()));
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(h));
+            SendMessageW(h, 0x00B1, Some(windows::Win32::Foundation::WPARAM(0)), Some(windows::Win32::Foundation::LPARAM(-1)));
+        }
+    }
+
+    /// Stops typing a deck button's words, keeping them (`keep`) or not.
+    pub(super) fn wb_typed(&self, keep: bool) {
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        let Some(n) = self.wb_typing.take() else { return };
+        self.wb_box.set(None);
+        let Some(h) = self.wb_typing_box() else { return };
+        if keep {
+            let text = super::edit_text(h).trim().to_string();
+            // A path typed for an app names the button after it, as one picked does.
+            let opens = deskdash::tiles().iter().find(|t| t.id == "deck").and_then(|t| {
+                deskdash::opt(&t.extra, &format!("b{n}")).and_then(serde_json::Value::as_i64)
+            }) == Some(10);
+            let mut sets = vec![(deskdash::DECK_P[n - 1], serde_json::Value::from(text.as_str()))];
+            if opens {
+                sets.push((deskdash::DECK_L[n - 1], deskdash::deck_value_name(10, &text).into()));
+            }
+            deskdash::set_deck(&sets);
+        }
+        // (Hiding it takes the focus from it, which comes back to `commit_edit`: done by then.)
+        unsafe {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        self.fit_dirty.set(true);
+        self.invalidate();
     }
 
     fn wb_commit(&mut self, was: &Placed, now: &Placed, get: &dyn Fn(&str) -> String) -> Option<Change> {
@@ -1899,6 +2167,22 @@ impl Settings {
             p.glyph_at(0xE711, x.0 + x.2 / 2.0, x.1 + x.3 / 2.0, 10.0, c);
             for (k, c) in n.chips.iter().enumerate() {
                 let r = (nx + INSPECT_PAD + c.at.0, ny + INSPECT_HEAD + c.at.1, c.at.2, c.at.3);
+                if c.full {
+                    // Being typed: its name, then the text box (one of Settings' own).
+                    p.rrect(r.0, r.1, r.2, r.3, CHIP_H / 2.0, Color::white(0.10));
+                    p.stroke_rrect(r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0, CHIP_H / 2.0, accent.alpha(0.7), 1.0);
+                    let what = match c.act {
+                        Do::Value(_, deskdash::DeckAsk::Text(w, _)) => w,
+                        _ => "Path",
+                    };
+                    p.text(what, &f.small, r.0 + 12.0, r.1, TYPE_NAME_W - 12.0, r.3, Align::Left, Color::white(0.6));
+                    let b = (r.0 + TYPE_NAME_W, r.1 - 2.0, r.2 - TYPE_NAME_W - 6.0, CHIP_H + 4.0);
+                    if self.wb_box.get() != Some(b) {
+                        self.wb_box.set(Some(b));
+                        self.place_edits();
+                    }
+                    continue;
+                }
                 if c.act == Do::Name {
                     p.text(&c.label, &f.small, r.0, r.1, r.2, r.3, Align::Left, Color::white(0.55));
                     continue;
@@ -2283,22 +2567,44 @@ mod tests {
         let mut s = slot("system", (1, 1));
         s.extra = deskdash::with_opt(&None, "graph", false.into());
         let gpus = ["RTX 5070 Ti".to_string(), "GTX 1660 SUPER".to_string()];
-        let mut chips = chips_for(&s, &gpus, false);
+        let mut chips = chips_for(&s, &gpus, false, None);
         let on = |chips: &[Chip], l: &str| chips.iter().find(|c| c.label == l).unwrap().on;
         assert_eq!(on(&chips, "Graphs"), Some(false));
         assert_eq!(on(&chips, "CPU"), Some(true));
         // Network is for tiles bigger than one cell, until it's set.
         assert_eq!(on(&chips, "Network"), Some(false));
-        assert_eq!(on(&chips_for(&slot("system", (2, 1)), &[], false), "Network"), Some(true));
+        assert_eq!(on(&chips_for(&slot("system", (2, 1)), &[], false, None), "Network"), Some(true));
         assert_eq!(on(&chips, "RTX 5070 Ti"), Some(true));
         // Nothing to set on an empty space.
-        assert!(chips_for(&slot("blank", (1, 1)), &gpus, false).is_empty());
+        assert!(chips_for(&slot("blank", (1, 1)), &gpus, false, None).is_empty());
         // One graphics card: nothing to choose.
-        assert!(!chips_for(&s, &gpus[..1], false).iter().any(|c| c.label == "Graphics card"));
+        assert!(!chips_for(&s, &gpus[..1], false, None).iter().any(|c| c.label == "Graphics card"));
         // They wrap, inside the width.
         let h = place_chips(&mut chips, 300.0, &|t| t.len() as f32 * 7.0);
         assert!(h > CHIP_H);
         assert!(chips.iter().all(|c| c.at.0 + c.at.2 <= 300.0 && c.at.1 + c.at.3 <= h));
+    }
+
+    #[test]
+    fn every_deck_button_is_set_here() {
+        let mut s = slot("deck", (2, 1));
+        for (k, v) in [("b5", serde_json::json!(11)), ("p5", serde_json::json!("https://www.example.com/x")), ("b6", serde_json::json!(10)), ("b7", serde_json::json!(17))] {
+            s.extra = deskdash::with_opt(&s.extra, k, v);
+        }
+        let chips = chips_for(&s, &[], false, None);
+        let value = |n: usize| chips.iter().find(|c| matches!(c.act, Do::Value(b, _) if b == n)).map(|c| c.label.clone());
+        // Nothing greyed out: what the button works on follows what it does.
+        assert_eq!(value(5).as_deref(), Some("example.com"));
+        assert_eq!(value(6).as_deref(), Some("Choose an app\u{2026}  \u{25BE}"));
+        assert_eq!(value(7).as_deref(), Some("Type the command\u{2026}"));
+        // Clip, screenshot and the rest need nothing more.
+        assert_eq!(value(1), None);
+        // Typing takes a row of its own.
+        let mut typing = chips_for(&s, &[], false, Some(7));
+        assert!(typing.iter().any(|c| c.full && c.act == Do::Value(7, deskdash::deck_ask(17).unwrap())));
+        place_chips(&mut typing, 300.0, &|t| t.len() as f32 * 7.0);
+        let row = typing.iter().find(|c| c.full).unwrap();
+        assert_eq!((row.at.0, row.at.2), (0.0, 300.0));
     }
 
     #[test]

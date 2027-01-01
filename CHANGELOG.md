@@ -4,6 +4,18 @@ What changed in Cascade, newest first. Every push to the main branch is built an
 published as a release (`build-N`), and its notes are the top section of this file.
 Settings > Cascade > What's new shows the latest.
 
+## 2027-01-01
+
+**Added**
+- **Left and right go through clips and screenshots together** in Clips (not tried on a PC yet), in the order the gallery shows them; clips used to be passed over. It follows what the gallery is set to: with **Screenshots** picked it's only screenshots, with **Clips** only clips, and the same for the game picked and Favourites. A clip slides in too, and starts playing once it's there.
+  - In a clip you came to that way, the left and right keys go on to the next one. In a clip you opened from the gallery they still skip 5 seconds, and **Ctrl+Left / Right** go to the one before or after. The 5-second buttons are there either way, and there are arrows beside the star.
+  - Deleting a clip on the way goes on to the next one, with Undo.
+
+**Changed**
+- **Every button deck key can be set from Cascade's Settings** (Desk dashboard 1.9.0, not tried on a PC yet): Game, Open an app, Website, Shortcut, Switch layout, Run a command and Run a macro aren't greyed out under "Set on the phone" any more. Pick one and a second drop-down beside it says what it works on.
+  - Open an app lists Start's apps, or browse for a program, file or folder, or type a path. A game is one of the Steam and Epic games the dashboard found, and layouts and macros are listed by name.
+  - A website, a shortcut or a command is typed in a box over the button's settings: Enter keeps it, Esc leaves it as it was.
+
 ## 2026-12-31
 
 **Added**

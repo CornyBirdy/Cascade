@@ -3120,6 +3120,10 @@ pub struct Settings {
     /// (from the row's corner), drawn and aimed at, so widgets slide aside
     /// when one is carried in or moved (see `widgetboard`).
     wb_slides: RefCell<widgetboard::Slides>,
+    /// The deck button whose words are being typed on the Widgets page, and
+    /// where their text box goes (drawn there by `wb_paint`).
+    wb_typing: Cell<Option<usize>>,
+    wb_box: Cell<Option<(f32, f32, f32, f32)>>,
     /// The Desk dashboard tile whose settings show on the Widgets page: its
     /// place and widget.
     wb_tile: Option<(usize, String)>,
@@ -4187,6 +4191,8 @@ impl Settings {
                 fades: RefCell::default(),
                 slides: RefCell::default(),
                 wb_slides: RefCell::default(),
+                wb_typing: Cell::new(None),
+                wb_box: Cell::new(None),
                 wb_tile: None,
                 pressed: None,
                 bt_pin: String::new(),
@@ -4733,6 +4739,7 @@ impl Settings {
                 let row_key = match key {
                     scenes::WORDS => scenes::ROW,
                     features::FIND => features::ROW,
+                    widgetboard::TYPING => "widget_board",
                     k => k,
                 };
                 let Some(i) = rows.iter().position(|r| r.key == row_key) else {
@@ -4748,6 +4755,13 @@ impl Settings {
                         }
                     },
                     Ctl::Packages => self.pkg_link_rect(i),
+                    Ctl::Widgets => match self.wb_box.get().filter(|_| self.wb_typing.get().is_some()) {
+                        Some(r) => r,
+                        None => {
+                            let _ = ShowWindow(e, SW_HIDE);
+                            continue;
+                        }
+                    },
                     Ctl::Scenes => match self.sc_box(i, key) {
                         Some(r) => r,
                         None => {
@@ -4839,6 +4853,7 @@ impl Settings {
     /// Creates the text boxes for the current section.
     pub fn sync_edits(&mut self, get: &dyn Fn(&str) -> String) {
         self.sc_take_boxes();
+        self.wb_typed(true);
         self.refit(get, crate::update::current());
         unsafe {
             for (h, _, _) in self.edits.drain(..) {
@@ -4855,6 +4870,8 @@ impl Settings {
                     // Scenes page's name and words: kept out of the config (see each).
                     Ctl::Features => boxes.push((features::FIND, false, self.ft_query())),
                     Ctl::Packages => boxes.push((r.key, false, String::new())),
+                    // A deck button's words, typed over its chip (hidden till then).
+                    Ctl::Widgets => boxes.push((widgetboard::TYPING, false, String::new())),
                     Ctl::Scenes => {
                         boxes.push((scenes::ROW, false, self.sc_name()));
                         boxes.push((scenes::WORDS, false, String::new()));
@@ -4887,6 +4904,9 @@ impl Settings {
                 crate::editbox::adopt(e);
                 if key == packages::ROW {
                     Self::pkg_adopt_edit(e);
+                }
+                if key == widgetboard::TYPING {
+                    crate::editbox::tell_keys(e);
                 }
                 self.edits.push((e, key, loaded));
             }
@@ -4974,6 +4994,10 @@ impl Settings {
             self.ft_left();
             return None;
         }
+        if *key == widgetboard::TYPING {
+            self.wb_typed(true);
+            return None;
+        }
         if self.sc_commit(key) {
             return None;
         }
@@ -4982,6 +5006,16 @@ impl Settings {
             return None;
         }
         Some(Change::Set(key, text))
+    }
+
+    /// Enter (`keep`) or Esc was pressed in a text box that asked to hear them.
+    pub fn box_done(&self, edit: HWND, keep: bool) {
+        if self.edits.iter().any(|(h, key, _)| *h == edit && *key == widgetboard::TYPING) {
+            self.wb_typed(keep);
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+            }
+        }
     }
 
     /// All text boxes' values (when the window closes).
