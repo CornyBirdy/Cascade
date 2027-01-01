@@ -198,7 +198,7 @@ impl Clips {
 
     /// Where the open screenshot's stage is in a window `w` by `h` (x, y, w,
     /// h): over the drawing tools, while they're in.
-    fn shot_stage(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    pub(super) fn shot_stage(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
         (STAGE_IN, TOP, w - 2.0 * STAGE_IN, h - TOP - 16.0 - self.draw_room())
     }
 
@@ -528,8 +528,9 @@ impl Clips {
         }
         // The others, either side.
         if self.steps() {
-            kit.round(p, f, x + 28.0, y + sh / 2.0, 18.0, 0xE76B, Look::Plain, PREV);
-            kit.round(p, f, x + sw - 28.0, y + sh / 2.0, 18.0, 0xE76C, Look::Plain, NEXT);
+            let y = Clips::arrows_y(h);
+            kit.round(p, f, x + 28.0, y, 18.0, 0xE76B, Look::Plain, PREV);
+            kit.round(p, f, x + sw - 28.0, y, 18.0, 0xE76C, Look::Plain, NEXT);
         }
     }
 
@@ -562,7 +563,7 @@ impl Clips {
 
     fn slide_shots(&self, p: &Painter, area: (f32, f32, f32, f32)) {
         if let Some(v) = &self.shot {
-            slide_by(p, &self.anim.slide, area, &v.from, &v.fit);
+            slide_by(p, &self.anim.slide, (self.left_on, area), &v.from, &v.fit);
         }
     }
 
