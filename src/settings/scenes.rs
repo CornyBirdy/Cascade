@@ -4,7 +4,8 @@
 //! happens after. See `crate::scenes` for what runs them.
 //!
 //! The editor works on a copy, saved when it's left (Done, back, another
-//! page or closing the window), so a half-made scene never runs. Its menus
+//! page or closing the window), so a half-made scene never runs. A new one
+//! left as it was opened is only made by Done. Its menus
 //! are in `scenepick`: they wait for an answer, so they run once this
 //! window's handler has returned, and come back as `scene_picked`.
 
@@ -628,8 +629,8 @@ impl Settings {
         true
     }
 
-    /// Leaves the editor, keeping the scene.
-    pub(super) fn sc_leave(&self) {
+    /// Leaves the editor, keeping the scene. `done`: by its Done button.
+    pub(super) fn sc_leave(&self, done: bool) {
         if !self.sc_editing() {
             return;
         }
@@ -639,8 +640,8 @@ impl Settings {
         self.invalidate();
         let mut s = e.s;
         s.does.retain(|d| !matches!(d, Do::Say { text: t } | Do::Web { url: t } if t.is_empty()));
-        // Opened and nothing added: it was never made.
-        if e.fresh && s.when.is_empty() && s.does.is_empty() {
+        // New scene, then away again with nothing changed: it was never made.
+        if e.fresh && !done && s.untouched() {
             return;
         }
         if s.name.is_empty() {
@@ -704,7 +705,7 @@ impl Settings {
         if self.section != tree::SCENES || !self.sc_editing() {
             return false;
         }
-        self.sc_leave();
+        self.sc_leave(false);
         self.sc_to_list(get);
         true
     }
@@ -801,8 +802,7 @@ impl Settings {
         let list = crate::scenes::list();
         match part {
             ScPart::New => {
-                let s = Scene { name: "New scene".into(), ..Scene::new(crate::scenes::new_id()) };
-                self.sc_open(s, true, get);
+                self.sc_open(Scene::blank(crate::scenes::new_id()), true, get);
             }
             ScPart::Offer(k) => {
                 if let Some((s, _)) = templates().into_iter().nth(k) {
@@ -827,8 +827,12 @@ impl Settings {
                     crate::msg::post(crate::msg::SCENES, crate::scenes::FLIP, s.id as isize);
                 }
             }
-            ScPart::Back | ScPart::Done => {
+            ScPart::Back => {
                 self.sc_back(get);
+            }
+            ScPart::Done => {
+                self.sc_leave(true);
+                self.sc_to_list(get);
             }
             ScPart::Delete => {
                 let armed = self.sc.borrow().confirm.is_some_and(|t| t.elapsed().as_secs() < CONFIRM_S);
