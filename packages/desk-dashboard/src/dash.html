@@ -948,8 +948,8 @@ const DECK = [null,
   { what: "record", label: "Record", icon: "record" }, { what: "mark", label: "Bookmark", icon: "mark" },
   { what: "mic", label: "Mute mic", icon: "mic" }, { what: "play-pause", label: "Play/pause", icon: "play" },
   { what: "next", label: "Next", icon: "next" }, { what: "previous", label: "Previous", icon: "prev" },
-  { what: "game", label: "Game", icon: "pad" },
-  { what: "open", label: "Open an app", icon: "app", ask: ["App, file or folder", "C:\\Program Files\\…\\app.exe"] },
+  { what: "game", label: "Open a game or app", icon: "pad" },
+  { what: "open", label: "Open a game or app", icon: "app", ask: ["App, file or folder", "C:\\Program Files\\…\\app.exe"] },
   { what: "web", label: "Website", icon: "web", ask: ["Address", "https://…"] },
   { what: "keys", label: "Shortcut", icon: "keys", ask: ["Keys", "Ctrl+Shift+M"] },
   { what: "vol-up", label: "Volume up", icon: "volup" }, { what: "vol-down", label: "Volume down", icon: "voldown" },
@@ -1403,17 +1403,26 @@ function openTile(i) {
       };
       for (let n = 1; n <= Math.min(DECK_MAX, Math.max(6, last + 1)); n++) {
         const b = opt(t, "b" + n, DECK_DEFAULT[n - 1]);
+        // A game is one of Open a game or app's (9 shows as 10). Run a macro
+        // only while Macros answers (or it's the one picked).
+        const shownB = b === 9 ? 10 : b;
         const pick = h("select", { class: "pickone", "aria-label": `Button ${n}` },
-          DECK.map((d, v) => h("option", { value: v, selected: v === b ? "" : null }, d ? d.label : "Off")));
-        pick.addEventListener("change", () => { setOpt(t, "b" + n, +pick.value); changed(); });
+          DECK.map((d, v) => (v === 9 || (d && d.what === "macro" && S.macros == null && b !== v)) ? null
+            : h("option", { value: v, selected: v === shownB ? "" : null }, d ? d.label : "Off")));
+        pick.addEventListener("change", () => { if (+pick.value !== shownB) setOpt(t, "b" + n, +pick.value); changed(); });
         kids.push(optRow(`Button ${n}`, pick));
-        if (DECK[b] && DECK[b].what === "game") {
-          const g = opt(t, "g" + n, "");
-          const which = h("select", { class: "pickone", "aria-label": `Button ${n}'s game` },
-            h("option", { value: "", selected: g ? null : "" }, games.length ? "Pick a game" : "No games found"),
-            games.map(x => h("option", { value: x.key, selected: x.key === g ? "" : null }, x.name)));
-          which.addEventListener("change", () => { setOpt(t, "g" + n, which.value); changed(); });
-          kids.push(optRow("Game", which, "Steam and Epic games on the PC"));
+        if (b === 9 || b === 10) {
+          const g = b === 9 ? opt(t, "g" + n, "") : "";
+          const which = h("select", { class: "pickone", "aria-label": `Button ${n}: what it opens` },
+            h("option", { value: "", selected: g ? null : "" }, "An app, file or folder"),
+            games.length ? h("optgroup", { label: "Games on the PC" },
+              games.map(x => h("option", { value: x.key, selected: x.key === g ? "" : null }, x.name))) : null);
+          which.addEventListener("change", () => {
+            if (which.value) { setOpt(t, "b" + n, 9); setOpt(t, "g" + n, which.value); }
+            else setOpt(t, "b" + n, 10);
+            changed();
+          });
+          kids.push(optRow("Opens", which, games.length ? "A game, or what's typed below" : null));
         }
         const d = DECK[b];
         const askSub = { keys: "Ctrl, Shift, Alt or Win, then a key", command: "Run by cmd.exe, with no window", open: "Or the name of a program, such as notepad" };
