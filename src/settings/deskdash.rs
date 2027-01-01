@@ -194,7 +194,8 @@ const BUTTONS: Opt = ("buttons", "Buttons", Kind::Switch(Some(true)));
 const GRAPH: Opt = ("graph", "Graph", Kind::Switch(Some(true)));
 const GPU: Opt = ("gpu", "Graphics card", Kind::Gpu);
 /// What a deck button does (`b1`…`b12`), as the page numbers them (`DECK`
-/// in dash.html and deck.rs too).
+/// in dash.html and deck.rs too). The ones from Game on need more than the
+/// pick (`deck_ask`).
 const DECK: &[(i64, &str)] = &[
     (0, "Off"),
     (1, "Save clip"),
@@ -208,13 +209,121 @@ const DECK: &[(i64, &str)] = &[
     (13, "Volume up"),
     (14, "Volume down"),
     (15, "Mute sound"),
+    (9, "Game"),
+    (10, "Open an app"),
+    (11, "Website"),
+    (12, "Shortcut"),
+    (16, "Switch layout"),
+    (17, "Run a command"),
+    (18, "Run a macro"),
 ];
 
-/// What a deck button can do that needs more than a pick (a game, an app,
-/// an address, keys, a layout, a command, a macro): set on the phone, or at
-/// localhost:8777/?edit, and only named here.
-pub const DECK_PHONE: &[(i64, &str)] =
-    &[(9, "Game"), (10, "Open an app"), (11, "Website"), (12, "Shortcut"), (16, "Switch layout"), (17, "Run a command"), (18, "Run a macro")];
+/// What a deck button's action needs besides being picked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeckAsk {
+    /// One of the games the package found (`g<n>`).
+    Game,
+    /// An app from Start, or a file or folder (`p<n>`).
+    App,
+    /// Words typed (`p<n>`): what they are, and an example.
+    Text(&'static str, &'static str),
+    /// One of the dashboard's layouts (`p<n>`).
+    Layout,
+    /// One of the Macros package's macros, by name (`p<n>`).
+    Macro,
+}
+
+/// What deck action `code` needs (as the page's `ask`, and its layout and
+/// macro picks).
+pub fn deck_ask(code: i64) -> Option<DeckAsk> {
+    Some(match code {
+        9 => DeckAsk::Game,
+        10 => DeckAsk::App,
+        11 => DeckAsk::Text("Address", "https://\u{2026}"),
+        12 => DeckAsk::Text("Keys", "Ctrl+Shift+M"),
+        16 => DeckAsk::Layout,
+        17 => DeckAsk::Text("Command", "notepad C:\\notes.txt"),
+        18 => DeckAsk::Macro,
+        _ => return None,
+    })
+}
+
+/// A deck button's other settings by its number (1 to 12): what it works
+/// on (`p`), its game (`g`) and its own name (`l`).
+pub const DECK_P: [&str; 12] = ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12"];
+pub const DECK_G: [&str; 12] = ["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10", "g11", "g12"];
+pub const DECK_L: [&str; 12] = ["l1", "l2", "l3", "l4", "l5", "l6", "l7", "l8", "l9", "l10", "l11", "l12"];
+
+/// The games the package found on this PC (key, name), as it last wrote
+/// them (games.json, written whenever it looks).
+pub fn games() -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(home().join("games.json")).unwrap_or_default();
+    games_in(&serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+fn games_in(v: &Value) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| Some((g["key"].as_str()?.to_string(), g["name"].as_str()?.to_string())))
+        .collect();
+    out.sort_by_key(|(_, n)| n.to_lowercase());
+    out
+}
+
+/// The dashboard's layouts by name: the main one first (as "main").
+pub fn layout_names() -> Vec<String> {
+    names_in(&layout())
+}
+
+fn names_in(l: &Value) -> Vec<String> {
+    let more = l["layouts"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str());
+    std::iter::once("main").chain(more).map(str::to_string).collect()
+}
+
+/// The Macros package's macros by name (its macros.json).
+pub fn macro_names() -> Vec<String> {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let text = std::fs::read_to_string(base.join("Cascade").join("macros").join("macros.json")).unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    v["macros"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str()).map(str::to_string).collect()
+}
+
+/// Changes settings of the deck on the dashboard (if there is one), as
+/// Settings types them in (outside a click, so straight to the layout).
+pub fn set_deck(sets: &[(&str, Value)]) {
+    let mut tiles = tiles();
+    let Some(t) = tiles.iter_mut().find(|t| t.id == "deck") else { return };
+    if sets.iter().all(|(k, v)| opt(&t.extra, k) == Some(v)) {
+        return;
+    }
+    for (k, v) in sets {
+        t.extra = with_opt(&t.extra, k, v.clone());
+    }
+    save(&tiles);
+}
+
+/// What a deck button works on, shortly (as the page names a key): an
+/// app's file name, a website's host.
+pub fn deck_value_name(code: i64, p: &str) -> String {
+    let p = p.trim();
+    match code {
+        10 => {
+            let last = p.trim_end_matches(['"', '\\', '/']).rsplit(['\\', '/']).next().unwrap_or(p);
+            let lower = last.to_ascii_lowercase();
+            let cut = [".exe", ".lnk", ".bat", ".cmd"].iter().find(|e| lower.ends_with(*e)).map_or(0, |e| e.len());
+            last[..last.len() - cut].to_string()
+        }
+        11 => {
+            let host = p.split_once("://").map_or(p, |(_, r)| r);
+            let host = host.split(['/', '?', '#']).next().unwrap_or(host);
+            host.strip_prefix("www.").unwrap_or(host).to_string()
+        }
+        16 if p == "main" => "Main".into(),
+        _ => p.to_string(),
+    }
+}
 
 /// A deck shows its buttons in use and one more (six at least).
 pub fn deck_shown(extra: &Option<Value>) -> usize {
@@ -446,6 +555,20 @@ fn post(layout: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deck_values_are_named_shortly() {
+        assert_eq!(deck_value_name(10, "C:\\Program Files\\Spotify\\Spotify.exe"), "Spotify");
+        assert_eq!(deck_value_name(10, "D:\\Games\\"), "Games");
+        assert_eq!(deck_value_name(11, "https://www.youtube.com/watch?v=1"), "youtube.com");
+        assert_eq!(deck_value_name(16, "main"), "Main");
+        assert_eq!(deck_value_name(17, " notepad "), "notepad");
+        let games = games_in(&json!([{"key": "steam:570", "name": "Dota 2"}, {"key": "epic:x", "name": "alan wake"}, {"name": "no key"}]));
+        assert_eq!(games, vec![("epic:x".into(), "alan wake".into()), ("steam:570".into(), "Dota 2".into())]);
+        assert_eq!(names_in(&json!({"layouts": [{"name": "Gaming"}]})), vec!["main", "Gaming"]);
+        assert!(deck_ask(1).is_none());
+        assert_eq!(deck_ask(11), Some(DeckAsk::Text("Address", "https://\u{2026}")));
+    }
 
     #[test]
     fn layouts_for_routines_are_kept() {

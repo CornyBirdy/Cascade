@@ -1215,12 +1215,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
                         with_app(move |a| a.scene_picked(scene));
                     }
                 } else if key == crate::settings::OPT_PICK {
-                    // A dashboard tile's drop-down on the Widgets page.
-                    if let Some((k, v)) = crate::settings::pick_opt(owner) {
+                    // A dashboard tile's drop-down on the Widgets page (or a file
+                    // picked for a deck button).
+                    let apps = with_app(|a| a.launcher.app_list()).unwrap_or_default();
+                    if let Some(p) = crate::settings::pick_opt(owner, &apps) {
                         with_app(|a| {
                             let cfg = &a.cfg;
                             // Only layout.json changes: nothing else to apply.
-                            a.settings.as_mut().map(|s| s.opt_picked(k, v, &|x: &str| setting_value(cfg, x)))
+                            a.settings.as_mut().map(|s| s.opt_picked(p, &|x: &str| setting_value(cfg, x)))
                         });
                     }
                 } else if key == crate::settings::TAG_PICK {
@@ -6433,6 +6435,14 @@ impl App {
                 if let Some(s) = self.settings.as_mut() {
                     s.search_changed(&|k: &str| setting_value(cfg, k));
                 }
+                return Some(LRESULT(0));
+            }
+            // Enter or Esc in a text box that asked to hear them (a deck button's words).
+            WM_COMMAND
+                if (wp.0 >> 16) & 0xFFFF == crate::editbox::ENTERED as usize
+                    || (wp.0 >> 16) & 0xFFFF == crate::editbox::ESCAPED as usize =>
+            {
+                s.box_done(HWND(lp.0 as *mut _), (wp.0 >> 16) & 0xFFFF == crate::editbox::ENTERED as usize);
                 return Some(LRESULT(0));
             }
             // Another text box changed as it was typed in.

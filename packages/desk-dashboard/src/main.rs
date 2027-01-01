@@ -342,6 +342,12 @@ impl App {
                 self.games = list;
                 self.hub.state.lock().unwrap().games = v.clone();
                 self.hub.tell("games", &v);
+                // For Cascade's Settings, which picks a deck button's game too.
+                let (dir, text) = (adb::home(), v.to_string());
+                let part = dir.join("games.json.tmp");
+                if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&part, text).is_ok() {
+                    let _ = std::fs::rename(&part, dir.join("games.json"));
+                }
             }
             Ev::Mic(muted) => {
                 self.hub.state.lock().unwrap().mic = json!(muted);
