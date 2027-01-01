@@ -797,17 +797,13 @@ fn hms(s: f64) -> String {
     }
 }
 
-/// A new clip saved from the timeline: in the game's folder, named for the game and now.
-fn timeline_clip_path(root: &Path, game: &str) -> PathBuf {
-    let safe: String =
-        game.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { ' ' } else { c }).collect();
-    let safe = safe.trim().trim_end_matches('.');
-    let safe = if safe.is_empty() { "Game" } else { safe };
-    let dir = root.join(safe);
+/// A new clip saved from the timeline: in the game's folder, named for the game and when it was played.
+fn timeline_clip_path(root: &Path, game: &str, played: std::time::SystemTime) -> PathBuf {
+    let safe = crate::clips::file_safe(game);
+    let dir = root.join(&safe);
     let _ = std::fs::create_dir_all(&dir);
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let base =
-        format!("{safe} {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let unix = played.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let base = format!("{safe} {}", crate::clipimport::local_stamp(unix));
     let mut p = dir.join(format!("{base}.mp4"));
     let mut n = 2;
     while p.exists() {
@@ -2042,13 +2038,15 @@ impl Clips {
                 note = Some(format!("Only {}'s part goes in, to {}", g.game, hms(g.end)));
             }
             to = to.min(g.end);
+            // (As the clip key's are dated: when its end was played.)
+            let played = if g.sess.started > 0 { g.wall(to) } else { std::time::SystemTime::now() };
             let pieces: Vec<(PathBuf, f64)> = g.pieces.iter().map(|(p, at)| (p.clone(), at - g.at)).collect();
             let marks: Vec<f64> =
                 clip.side.bookmarks.iter().filter(|m| **m >= g.at && **m <= g.end).map(|m| m - g.at).collect();
             let highlights = crate::highlight::cut(&clip.side.highlights, g.at, g.end);
             from -= g.at;
             to -= g.at;
-            from_session = Some((g.sess.clone(), pieces, marks, highlights));
+            from_session = Some((g.sess.clone(), pieces, marks, highlights, played));
         }
         if self.busy {
             return;
@@ -2098,8 +2096,8 @@ impl Clips {
             let owner = HWND(hwnd as *mut _);
             let said = |f: f32| progress.store(f.clamp(0.0, 1.0).to_bits(), Ordering::Release);
             let began = Instant::now();
-            let done: Done = if let Some((s, pieces, marks, highlights)) = from_session {
-                let dst = timeline_clip_path(&root, &s.game);
+            let done: Done = if let Some((s, pieces, marks, highlights, played)) = from_session {
+                let dst = timeline_clip_path(&root, &s.game, played);
                 // One track, the same in every piece and as loud as it is (the
                 // Mix, mostly): copied, with nothing to make again.
                 let mut each = places.values();
@@ -2125,6 +2123,7 @@ impl Clips {
                             ..Default::default()
                         };
                         side.cut(real, real + len).save(&dst);
+                        crate::clips::date(&dst, played);
                         Ok((dst, len, false))
                     }
                     Err(e) => {
@@ -4793,8 +4792,10 @@ mod tests {
                 worst = worst.max(watch(300));
                 minute = crate::clips::list(&root).iter().find_map(|c| crate::clips::duration(&c.path));
             }
-            // Then all of it.
+            // It has the date it was played (the session began a second into 1970).
             watch(500);
+            let dated = crate::clips::list(&root)[0].modified.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            // Then all of it.
             press(WHOLE);
             press(SAVE_NEW);
             let started = Instant::now();
@@ -4816,6 +4817,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&root);
             assert_eq!(shots, ["Test"]);
             assert!(minute.is_some_and(|d| (59.0..67.0).contains(&d)), "Clip saved {minute:?}");
+            assert!((60..=121).contains(&dated), "dated {dated} s into 1970");
             assert!(clip.is_some(), "nothing was saved");
             assert!(worst < Duration::from_secs(3), "{worst:?} without an answer");
         }

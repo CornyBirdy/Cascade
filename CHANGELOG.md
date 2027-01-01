@@ -28,6 +28,7 @@ Settings > Cascade > What's new shows the latest.
 - **The button for the other eye of a VR screenshot is always there** in Clips (not tried on a PC yet), beside Draw and Copy instead of over the picture. It says which eye you're looking at; click it or press **E** for the other.
 
 **Fixed**
+- **Clips saved from an edit keep their date** (not tried on a PC yet): Cut this clip and Save as new clip gave them today's, so part of a year-old clip went to the top of the gallery. Now it has the original's date and sits beside it. One saved from the Timeline tab has the time it was played.
 - **VR screenshots are in Clips once** (not tried on a PC yet): SteamVR saves each one as two files, one with a single eye and one with both, so they showed up twice. Now they're one picture, and deleting it (or undoing that) takes both files. Importing from Steam only brings in the one with both eyes. Ones with both eyes also show the game's name now, instead of Steam's number.
 - **Moving to a clip is smooth** (not tried on a PC yet): going from one clip to another had no animation, and the picture stopped a little to the right of its place, then jumped into it and changed size when the video started. What was on the screen before could also flash up for a moment.
 
