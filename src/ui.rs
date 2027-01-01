@@ -3544,6 +3544,11 @@ impl App {
             return self.handle_switcher(m, wp, lp);
         }
         if m == msg::APPBAR {
+            // Drawing on the screen covers it, but it isn't a fullscreen app.
+            let drawing = self.annotate.as_ref().is_some_and(|a| a.up());
+            if drawing && wp.0 as u32 == ABN_FULLSCREENAPP && lp.0 != 0 {
+                return Some(LRESULT(0));
+            }
             if let Some(i) = self.screens.iter().position(|d| d.hwnd == hwnd) {
                 // Another screen's taskbar: only that screen is affected.
                 match wp.0 as u32 {

@@ -14,7 +14,7 @@
 //! release nobody sees (the lock screen, a permission prompt) must not
 //! leave the screens covered: `check` looks for those, and Esc ends it too.
 
-use windows::core::Result;
+use windows::core::{w, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, OpenInputDesktop, DESKTOP_READOBJECTS};
@@ -319,6 +319,11 @@ impl Annotate {
         self.pop.configure();
     }
 
+    /// Whether it's over the screens, held or still fading.
+    pub fn up(&self) -> bool {
+        self.shows > 0.0
+    }
+
     /// Whether `hwnd` is one of its windows.
     pub fn owns(&self, hwnd: HWND) -> bool {
         self.pop.hwnd == hwnd || self.panes.iter().any(|p| p.hwnd == hwnd)
@@ -341,6 +346,11 @@ impl Annotate {
     ) {
         while self.panes.len() < screens.len() {
             let Some(hwnd) = window() else { break };
+            // It fills a screen, but it's no fullscreen app: Explorer isn't
+            // to tell the taskbars to make way for one.
+            unsafe {
+                let _ = SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(std::ptr::without_provenance_mut(1))));
+            }
             self.panes.push(Pane {
                 hwnd,
                 layer: Layer::default(),
@@ -585,7 +595,6 @@ impl Annotate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::core::w;
     use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 
     #[test]
